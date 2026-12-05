@@ -164,6 +164,7 @@ def main() -> None:
             add_generation_prompt=True,
         )
         inputs = tokenizer([text], return_tensors="pt").to(model.device)
+        inputs.pop("token_type_ids", None)
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
