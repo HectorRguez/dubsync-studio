@@ -68,11 +68,19 @@ def test_health_and_defaults_endpoints(client: TestClient) -> None:
     defaults = client.get("/api/config/defaults")
     assert defaults.status_code == 200
     d = defaults.json()
-    assert d["default_options"]["stem_model"] == "mel_band_roformer_ep3005"
-    assert d["default_options"]["voice_strategy"] == "bootstrap_seedvc_qwen3_icl"
+    assert d["default_options"]["stem_model"] == "bs_roformer"
+    assert d["default_options"]["translator"] == "local_qwen3_4b"
+    assert d["default_options"]["voice_strategy"] == "bootstrap_cbvc_qwen3_icl"
     assert d["default_options"]["lipsync_engine"] == "latentsync_v16"
     assert d["default_options"]["inference_steps"] == 20
-    assert any(lang["code"] == "es" for lang in d["languages"])
+    assert d["default_options"]["accent_style_prompt"] == ""
+    assert d["default_options"]["multi_speaker"] is False
+    es_lang = next(lang for lang in d["languages"] if lang["code"] == "es")
+    assert "Spain (Castilian Madrid)" in es_lang["accents"]
+    assert "Mexico (CDMX)" in es_lang["accents"]
+    assert "Colombia (Bogotá)" in es_lang["accents"]
+    assert "Argentina (Rioplatense)" in es_lang["accents"]
+    assert "Latin America (Neutral)" in es_lang["accents"]
 
 
 def test_full_mock_job_lifecycle_sse_range_and_delete(client: TestClient, tmp_path: Path) -> None:
@@ -81,9 +89,11 @@ def test_full_mock_job_lifecycle_sse_range_and_delete(client: TestClient, tmp_pa
     options = {
         "source_lang": "en",
         "target_lang": "es",
-        "accent": "Castilian Spanish (Spain)",
-        "stem_model": "mel_band_roformer_ep3005",
-        "voice_strategy": "bootstrap_seedvc_qwen3_icl",
+        "accent": "Spain (Castilian Madrid)",
+        "accent_style_prompt": "Warm Madrid broadcaster, natural Castilian idioms",
+        "stem_model": "bs_roformer",
+        "translator": "local_qwen3_4b",
+        "voice_strategy": "bootstrap_cbvc_qwen3_icl",
         "lipsync_engine": "latentsync_v16",
         "inference_steps": 20,
         "mix_room_tone": True,
@@ -117,6 +127,7 @@ def test_full_mock_job_lifecycle_sse_range_and_delete(client: TestClient, tmp_pa
         "source.mp4",
         "vocals_stem.wav",
         "bg_stem.wav",
+        "dubbed_vocals_dry.wav",
         "dubbed_audio.wav",
         "final_dubbed.mp4",
     ):

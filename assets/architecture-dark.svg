@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 342" width="980" height="342" role="img" aria-label="DubSync Studio end-to-end zero-accent video dubbing and 512x512 lip-sync architecture.">
+  <title>DubSync Studio Architecture: BS-RoFormer, Parakeet-TDT, Qwen3-ForcedAligner, Qwen3-4B, ChatterboxVC + Qwen3-TTS ICL, MediaPipe + LatentSync v1.6, and FFmpeg Master Mux</title>
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#9198a1" />
+    </marker>
+    <marker id="arr-g-dark" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#3fb984" />
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Main GPU Container -->
+  <rect x="132" y="10" width="702" height="278" rx="10" fill="#122021" stroke="#245d48" stroke-width="1.35" />
+  <text x="146" y="29" font-size="11" font-weight="800" fill="#3fb984" letter-spacing="0.7">GPU · ISOLATED PYTHON 3.11 PIPELINE (12–24 GiB VRAM · FP16 / BF16)</text>
+
+  <!-- CPU Column Labels -->
+  <text x="2" y="48" font-size="10.8" font-weight="800" fill="#9198a1" letter-spacing="0.7">CPU · INGEST</text>
+  <text x="852" y="48" font-size="10.8" font-weight="800" fill="#9198a1" letter-spacing="0.7">CPU · MASTER</text>
+
+  <!-- Left CPU Input Card -->
+  <rect x="0" y="58" width="114" height="196" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.2" />
+  <text x="57" y="83" text-anchor="middle" font-size="12.2" font-weight="700" fill="#e6edf3">Inputs</text>
+  <text x="57" y="104" text-anchor="middle" font-size="10.2" fill="#9198a1">Source Video</text>
+  <text x="57" y="118" text-anchor="middle" font-size="9.5" fill="#9198a1">1080p / 4K · 25fps</text>
+  <line x1="16" y1="130" x2="98" y2="130" stroke="#484f58" stroke-width="0.8" opacity="0.55" />
+  <text x="57" y="148" text-anchor="middle" font-size="10.2" fill="#9198a1">Target Lang</text>
+  <text x="57" y="162" text-anchor="middle" font-size="9.5" fill="#9198a1">&amp; Regional Accent</text>
+  <line x1="16" y1="174" x2="98" y2="174" stroke="#484f58" stroke-width="0.8" opacity="0.55" />
+  <text x="57" y="192" text-anchor="middle" font-size="9.6" font-weight="600" fill="#3fb984">Music + SFX</text>
+  <text x="57" y="206" text-anchor="middle" font-size="9.6" font-weight="600" fill="#3fb984">Multi-Speaker</text>
+  <text x="57" y="220" text-anchor="middle" font-size="9.6" font-weight="600" fill="#3fb984">Auto Subtitles</text>
+  <text x="57" y="242" text-anchor="middle" font-size="8.8" class="mono" fill="#9198a1">FastAPI · CLI</text>
+
+  <!-- Stage 1: Stem Separation (ByteDance BS-RoFormer) -->
+  <rect x="148" y="46" width="142" height="90" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.2" />
+  <g transform="translate(157,55) scale(0.95)">
+      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
+      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
+      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
+      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
+    </g>
+  <text x="174" y="65" font-size="11.3" font-weight="700" fill="#e6edf3">1. BS-RoFormer</text>
+  <text x="157" y="83" font-size="9.6" fill="#9198a1">ep_317 · MIT</text>
+  <text x="157" y="98" font-size="9.6" fill="#9198a1">Vocals: 29.3 dB SI-SNR</text>
+  <text x="157" y="113" font-size="9.6" fill="#3fb984">BG Music+SFX: 18.2 dB</text>
+  <text x="157" y="128" font-size="8.8" class="mono" fill="#9198a1">ByteDance · audio-sep</text>
+
+  <!-- Stage 2: ASR & Forced Alignment (NVIDIA Parakeet + Qwen3) -->
+  <rect x="308" y="46" width="154" height="90" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.2" />
+  <g transform="translate(317,55) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#76b900"/>
+      <path d="M2.2,6.2 C4.0,3.2 8.8,3.0 10.8,6.0 C8.8,9.0 4.2,9.2 2.2,6.2 Z" fill="none" stroke="#ffffff" stroke-width="1.35"/>
+      <circle cx="6.7" cy="6.1" r="1.5" fill="#ffffff"/>
+    </g>
+  <g transform="translate(333,55) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
+      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
+    </g>
+  <text x="351" y="65" font-size="11.3" font-weight="700" fill="#e6edf3">2. ASR &amp; Align</text>
+  <text x="317" y="83" font-size="9.6" fill="#9198a1">Parakeet-TDT 0.6B · 86× RT</text>
+  <text x="317" y="98" font-size="9.6" fill="#9198a1">Qwen3-ForcedAligner 0.6B</text>
+  <text x="317" y="113" font-size="9.6" fill="#3fb984">≥0.35s pauses + free SRT/VTT</text>
+  <text x="317" y="128" font-size="8.8" class="mono" fill="#9198a1">NVIDIA CC-BY · Qwen Ap2</text>
+
+  <!-- Stage 3: Small Local LLM Translation (Qwen3-4B) -->
+  <rect x="480" y="46" width="142" height="90" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.2" />
+  <g transform="translate(489,55) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
+      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
+    </g>
+  <text x="506" y="65" font-size="11.3" font-weight="700" fill="#e6edf3">3. Local MT</text>
+  <text x="489" y="83" font-size="9.6" fill="#9198a1">Qwen3-4B-Instruct</text>
+  <text x="489" y="98" font-size="9.6" fill="#9198a1">8.1 GB FP16 · 5.5s/clip</text>
+  <text x="489" y="113" font-size="9.6" fill="#3fb984">Duration + dialect idioms</text>
+  <text x="489" y="128" font-size="8.8" class="mono" fill="#9198a1">Qwen · Apache 2.0</text>
+
+  <!-- Stage 4: Zero-Accent Voice Cloning (HERO EMERALD) -->
+  <rect x="640" y="46" width="180" height="106" rx="6" fill="#35a877" />
+  <g transform="translate(649,55) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
+      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
+    </g>
+  <g transform="translate(665,55) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117"/>
+      <path d="M2.2,7.5 L4.2,3.5 L6.2,8.8 L8.4,2.8 L10.6,7.0" fill="none" stroke="#38bdf8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  <text x="683" y="65" font-size="11.5" font-weight="800" fill="#0d1117">4. Zero-Accent Voice</text>
+  <text x="649" y="83" font-size="9.6" font-weight="600" fill="#0d1117" opacity="0.95">5s Native Anchor (VoiceDesign)</text>
+  <text x="649" y="98" font-size="9.6" font-weight="600" fill="#0d1117" opacity="0.95">→ ChatterboxVC (MIT) · 1×/spk</text>
+  <text x="649" y="113" font-size="9.6" font-weight="700" fill="#0d1117">→ Qwen3-TTS 1.7B (ICL)</text>
+  <text x="649" y="128" font-size="9.1" font-weight="500" fill="#0d1117" opacity="0.92">VAD trim · bounded atempo</text>
+  <text x="649" y="143" font-size="8.5" class="mono" font-weight="600" fill="#0d1117" opacity="0.90">Apache 2.0 + MIT · 0% bleed</text>
+
+  <!-- Stage 5: 512x512 Lip-Sync (HERO AMBER) -->
+  <rect x="444" y="170" width="376" height="80" rx="6" fill="#c4922a" />
+  <g transform="translate(454,179) scale(0.95)">
+      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
+      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
+      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
+      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
+    </g>
+  <g transform="translate(471,179) scale(0.95)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117" opacity="0.88"/>
+      <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
+      <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
+      <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
+      <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
+    </g>
+  <text x="490" y="189" font-size="11.4" font-weight="800" fill="#0d1117">5. LatentSync v1.6 (512×512) + MediaPipe Crop</text>
+  <text x="454" y="207" font-size="9.4" font-weight="600" fill="#0d1117" opacity="0.94">Driven by DRY Vocals only (no drum/SFX jitter) · DeepCache + VAE slice</text>
+  <text x="454" y="222" font-size="9.4" font-weight="600" fill="#0d1117" opacity="0.94">Preserves braces/teeth · Multi-speaker: TalkNet-ASD per-face routing</text>
+  <text x="454" y="238" font-size="8.4" class="mono" font-weight="600" fill="#0d1117" opacity="0.90">ByteDance OpenRAIL++-M · Code Apache 2.0 · MediaPipe Apache 2.0</text>
+
+  <!-- Preserved BG Music + SFX Bypass Bus (Bottom of GPU box) -->
+  <rect x="148" y="170" width="276" height="44" rx="5" fill="#132320" stroke="#245d48" stroke-width="1.1" stroke-dasharray="4,2" />
+  <text x="286" y="189" text-anchor="middle" font-size="10.0" font-weight="700" fill="#3fb984">Preserved Music + SFX + Room Tone Bus</text>
+  <text x="286" y="204" text-anchor="middle" font-size="9.0" fill="#9198a1">44.1 kHz stereo stem bypasses Lip-Sync → Master Mix</text>
+
+  <!-- Video Frames Direct Passthrough Pill -->
+  <rect x="148" y="226" width="276" height="24" rx="4" fill="#161b22" stroke="#484f58" stroke-width="0.9" />
+  <text x="286" y="242" text-anchor="middle" font-size="9.3" fill="#9198a1">1080p / 4K Frames (512×512 face patch updated)</text>
+
+  <!-- Zero-cost Subtitles Note -->
+  <text x="385" y="274" text-anchor="middle" font-size="9.4" font-weight="600" fill="#3fb984">Stage 2 + Stage 4 timestamps emit synced Target &amp; Source SRT/VTT captions at 0.0 s extra GPU cost</text>
+
+  <!-- Right CPU Output Card (FFmpeg) -->
+  <rect x="850" y="58" width="130" height="196" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.2" />
+  <g transform="translate(861,70) scale(0.98)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#007808"/>
+      <path d="M2.3,3.0 L5.5,3.0 L2.3,6.4 L7.5,3.0 L10.5,3.0 L3.5,9.2 L10.5,5.6 L10.5,9.2 L7.2,9.2" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  <text x="879" y="81" font-size="11.8" font-weight="700" fill="#e6edf3">FFmpeg Mux</text>
+  <text x="915" y="104" text-anchor="middle" font-size="9.8" fill="#9198a1">Dub Vox (-16 LUFS)</text>
+  <text x="915" y="118" text-anchor="middle" font-size="9.8" fill="#3fb984">+ Preserved Music/SFX</text>
+  <line x1="864" y1="130" x2="966" y2="130" stroke="#484f58" stroke-width="0.8" opacity="0.55" />
+  <text x="915" y="148" text-anchor="middle" font-size="9.8" fill="#9198a1">-c:v copy (1080p/4K)</text>
+  <text x="915" y="162" text-anchor="middle" font-size="9.8" fill="#9198a1">44.1 kHz Stereo AAC</text>
+  <text x="915" y="176" text-anchor="middle" font-size="9.8" fill="#9198a1">+ mov_text SRT / VTT</text>
+  <line x1="864" y1="188" x2="966" y2="188" stroke="#484f58" stroke-width="0.8" opacity="0.55" />
+  <text x="915" y="210" text-anchor="middle" font-size="10.8" font-weight="700" fill="#3fb984">→ Dubbed MP4</text>
+  <text x="915" y="226" text-anchor="middle" font-size="9.2" fill="#9198a1">+ .srt · .vtt · stems</text>
+  <text x="915" y="243" text-anchor="middle" font-size="8.6" class="mono" fill="#9198a1">LGPL/GPL CLI</text>
+
+  <!-- ARROWS -->
+  <!-- Inputs -> Stage 1 (audio) -->
+  <path d="M114,91 L144,91" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Inputs -> Original Video Frames passthrough -->
+  <path d="M114,238 L144,238" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Stage 1 -> Stage 2 (clean vocals) -->
+  <path d="M290,91 L304,91" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Stage 1 -> BG Music+SFX bus -->
+  <path d="M219,136 L219,166" fill="none" stroke="#3fb984" stroke-width="1.5" marker-end="url(#arr-g-dark)" />
+  <!-- Stage 2 -> Stage 3 -->
+  <path d="M462,91 L476,91" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Stage 3 -> Stage 4 -->
+  <path d="M622,91 L636,91" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Stage 4 (Dry Dubbed Vocals) -> Stage 5 (Lip-Sync) -->
+  <path d="M730,152 L730,166" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#arr-dark)" />
+  <!-- Stage 4 (Dry Dubbed Vocals) -> FFmpeg Master Audio Mix -->
+  <path d="M820,99 L846,99" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Video Frames Passthrough -> Stage 5 -->
+  <path d="M424,238 L440,238" fill="none" stroke="#9198a1" stroke-width="1.5" marker-end="url(#arr-dark)" />
+  <!-- Stage 5 (Lip-Synced Video) -> FFmpeg Mux -->
+  <path d="M820,210 L846,210" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#arr-dark)" />
+  <!-- Preserved BG Bus -> right side around under Stage 5 -> FFmpeg Audio Mix -->
+  <path d="M424,192 L434,192 L434,260 L838,260 L838,118 L846,118" fill="none" stroke="#3fb984" stroke-width="1.4" stroke-dasharray="4,2" stroke-linejoin="round" marker-end="url(#arr-g-dark)" />
+
+  <!-- Bottom Company & License Legend Bar -->
+  <g transform="translate(0, 302)">
+    <rect x="0" y="0" width="980" height="34" rx="6" fill="#21262d" stroke="#30363d" stroke-width="1" />
+    <g transform="translate(14,11) scale(0.9)">
+      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
+      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
+      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
+      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
+    </g>
+    <text x="32" y="21" font-size="10" font-weight="600" fill="#c9d1d9">ByteDance</text>
+    <text x="92" y="21" font-size="9.0" fill="#9198a1">BS-RoFormer · LatentSync</text>
+
+    <g transform="translate(220,11) scale(0.9)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#76b900"/>
+      <path d="M2.2,6.2 C4.0,3.2 8.8,3.0 10.8,6.0 C8.8,9.0 4.2,9.2 2.2,6.2 Z" fill="none" stroke="#ffffff" stroke-width="1.35"/>
+      <circle cx="6.7" cy="6.1" r="1.5" fill="#ffffff"/>
+    </g>
+    <text x="238" y="21" font-size="10" font-weight="600" fill="#c9d1d9">NVIDIA</text>
+    <text x="280" y="21" font-size="9.0" fill="#9198a1">Parakeet-TDT</text>
+
+    <g transform="translate(356,11) scale(0.9)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
+      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
+    </g>
+    <text x="374" y="21" font-size="10" font-weight="600" fill="#c9d1d9">Alibaba Qwen</text>
+    <text x="450" y="21" font-size="9.0" fill="#9198a1">Aligner · 4B · TTS</text>
+
+    <g transform="translate(554,11) scale(0.9)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0ea5e9"/>
+      <path d="M2.2,7.5 L4.2,3.5 L6.2,8.8 L8.4,2.8 L10.6,7.0" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="572" y="21" font-size="10" font-weight="600" fill="#c9d1d9">Resemble AI</text>
+    <text x="640" y="21" font-size="9.0" fill="#9198a1">ChatterboxVC</text>
+
+    <g transform="translate(722,11) scale(0.9)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117" opacity="0.88"/>
+      <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
+      <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
+      <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
+      <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
+    </g>
+    <text x="740" y="21" font-size="10" font-weight="600" fill="#c9d1d9">Google</text>
+    <text x="782" y="21" font-size="9.0" fill="#9198a1">MediaPipe</text>
+
+    <g transform="translate(848,11) scale(0.9)">
+      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#007808"/>
+      <path d="M2.3,3.0 L5.5,3.0 L2.3,6.4 L7.5,3.0 L10.5,3.0 L3.5,9.2 L10.5,5.6 L10.5,9.2 L7.2,9.2" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="866" y="21" font-size="10" font-weight="600" fill="#c9d1d9">FFmpeg</text>
+    <text x="912" y="21" font-size="9.0" fill="#9198a1">Master Mux</text>
+  </g>
+</svg>

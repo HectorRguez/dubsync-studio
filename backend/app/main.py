@@ -34,11 +34,11 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
         code="es",
         label="Spanish",
         accents=[
-            "Castilian Spanish (Spain)",
-            "Mexican Spanish (LATAM)",
-            "Colombian Spanish (LATAM)",
-            "Argentine Spanish (Rioplatense)",
-            "Neutral Latin American Spanish",
+            "Spain (Castilian Madrid)",
+            "Mexico (CDMX)",
+            "Colombia (Bogotá)",
+            "Argentina (Rioplatense)",
+            "Latin America (Neutral)",
         ],
     ),
     LanguageOption(
@@ -90,16 +90,19 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 
 STEM_MODELS: list[ModelOption] = [
     ModelOption(
-        id="mel_band_roformer_ep3005",
-        label="Mel-Band RoFormer (ep_3005)",
-        license="MIT",
-        description="Default. Empirically zero vocal bleed in room-tone/background stem.",
-    ),
-    ModelOption(
-        id="bs_roformer_ep317",
+        id="bs_roformer",
         label="BS-RoFormer (ep_317)",
         license="MIT",
-        description="High-SDR alternative vocal separator via audio-separator.",
+        description=(
+            "Default. +5.1 dB better Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) "
+            "and 2x faster than Mel-Band RoFormer."
+        ),
+    ),
+    ModelOption(
+        id="mel_roformer",
+        label="Mel-Band RoFormer (ep_3005)",
+        license="MIT",
+        description="Alternative vocal separator via audio-separator with ultra-clean room-tone stem.",
     ),
 ]
 
@@ -107,7 +110,7 @@ ASR_ENGINES: list[ModelOption] = [
     ModelOption(
         id="parakeet_qwen3_aligned",
         label="Parakeet-TDT-0.6B-v3 + Qwen3-ForcedAligner",
-        license="Apache 2.0",
+        license="CC-BY-4.0 / Apache 2.0",
         description="Fast ONNX transcription paired with exact word-level timestamps & >=0.35s pause clause splitting.",
     ),
     ModelOption(
@@ -119,12 +122,24 @@ ASR_ENGINES: list[ModelOption] = [
     ModelOption(
         id="parakeet_onnx",
         label="NVIDIA Parakeet-TDT-0.6B-v3 (ONNX)",
-        license="Apache 2.0",
+        license="CC-BY-4.0",
         description="Lightweight CPU/GPU ONNX transcription with built-in token timestamps.",
     ),
 ]
 
 TRANSLATOR_PRESETS: list[TranslatorOption] = [
+    TranslatorOption(
+        id="local_qwen3_4b",
+        label="Qwen3-4B-Instruct (Apache 2.0, ~8.1GB)",
+        model_id="Qwen/Qwen3-4B-Instruct-2507",
+        params="4B",
+        vram_gb="~8.1 GB FP16",
+        license="Apache 2.0",
+        description=(
+            "Default. Best commercial-safe small local translator with strong regional dialect, "
+            "idiom, and duration-budget control on any 12-16 GB GPU."
+        ),
+    ),
     TranslatorOption(
         id="local_qwen3_1_7b",
         label="Qwen3-1.7B (Apache 2.0, ~3.5GB)",
@@ -133,18 +148,9 @@ TRANSLATOR_PRESETS: list[TranslatorOption] = [
         vram_gb="~3.5 GB FP16",
         license="Apache 2.0",
         description=(
-            "Default ultra-lightweight local translator running in non-thinking mode "
-            "(enable_thinking=False) for crisp duration-aware JSON output on any 12-16 GB GPU."
+            "Ultra-lightweight local translator running in non-thinking mode "
+            "(enable_thinking=False) for tight VRAM budgets."
         ),
-    ),
-    TranslatorOption(
-        id="local_qwen3_4b",
-        label="Qwen3-4B-Instruct (Apache 2.0, ~8GB)",
-        model_id="Qwen/Qwen3-4B-Instruct-2507",
-        params="4B",
-        vram_gb="~8 GB FP16",
-        license="Apache 2.0",
-        description="Higher-quality small local instruction translator fitting comfortably on a single 12-16 GB GPU.",
     ),
     TranslatorOption(
         id="local_hy_mt_1_8b",
@@ -180,16 +186,28 @@ TRANSLATOR_PRESETS: list[TranslatorOption] = [
 
 VOICE_STRATEGIES: list[ModelOption] = [
     ModelOption(
+        id="bootstrap_cbvc_qwen3_icl",
+        label="Zero-Accent-Bleed (VoiceDesign -> ChatterboxVC -> Qwen3 ICL)",
+        license="Apache 2.0 / MIT",
+        description=(
+            "Default. 5s native anchor (VoiceDesign or custom dialect clip) -> MIT ChatterboxVC "
+            "timbre conversion -> cached Apache 2.0 Qwen3-TTS-1.7B-Base ICL. Zero GPL-3.0."
+        ),
+    ),
+    ModelOption(
         id="bootstrap_seedvc_qwen3_icl",
-        label="Zero-Accent-Bleed (VoiceDesign -> Seed-VC -> Qwen3 ICL)",
-        license="Apache 2.0",
-        description="Default. 5s native accent bootstrap -> Seed-VC speaker timbre -> cached Qwen3-TTS-1.7B-Base ICL.",
+        label="Optional Seed-VC Bootstrap (VoiceDesign -> Seed-VC -> Qwen3 ICL)",
+        license="GPL-3.0 (Isolated Subprocess)",
+        description=(
+            "Optional isolated GPL-3.0 Seed-VC subprocess for 5s timbre bootstrap -> cached "
+            "Qwen3-TTS-1.7B-Base ICL."
+        ),
     ),
     ModelOption(
         id="native_chatterboxvc",
-        label="Native TTS + ChatterboxVC",
+        label="Native TTS + ChatterboxVC (Per-Clause)",
         license="MIT",
-        description="Native VoiceDesign speech converted via ChatterboxVC (with Perth watermarker guard).",
+        description="Native VoiceDesign speech converted clause-by-clause via ChatterboxVC (with Perth guard).",
     ),
     ModelOption(
         id="qwen3_direct_icl",
@@ -203,14 +221,17 @@ LIPSYNC_ENGINES: list[ModelOption] = [
     ModelOption(
         id="latentsync_v16",
         label="LatentSync v1.6 (512x512)",
-        license="Apache 2.0",
-        description="Default. 512x512 diffusion lip-sync with cc>=7 FP16 T4 fix, VAE slicing, and 44.1kHz stereo remux.",
+        license="Apache 2.0 / Open RAIL++-M",
+        description=(
+            "Default. 512x512 diffusion lip-sync driven by DRY dubbed vocals (no drum/SFX jitter), "
+            "with cc>=7 FP16 T4 fix, VAE slicing, and 44.1kHz stereo full-mix remux."
+        ),
     ),
     ModelOption(
         id="musetalk_v15",
         label="MuseTalk v1.5",
         license="MIT",
-        description="Real-time lip-sync fallback with 44.1kHz stereo AAC remux.",
+        description="Real-time lip-sync fallback driven by dry vocals + 44.1kHz stereo AAC full-mix remux.",
     ),
     ModelOption(
         id="none",
@@ -307,7 +328,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "stem_model": cfg.stem_default_model,
                 "asr_engine": cfg.asr_default_engine,
                 "pause_threshold_s": cfg.asr_pause_threshold_s,
-                "translation_provider": cfg.llm_provider,
+                "translator": cfg.llm_provider,
                 "voice_strategy": cfg.voice_default_strategy,
                 "lipsync_engine": cfg.lipsync_default_engine,
                 "inference_steps": cfg.lipsync_inference_steps,
@@ -338,6 +359,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create_job(
         file: UploadFile = File(...),
         options: str = Form(default="{}"),
+        dialect_anchor: UploadFile | None = File(default=None),
     ) -> JobRecord:
         try:
             raw_opts = json.loads(options) if options else {}
@@ -355,10 +377,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="Uploaded video file is empty.",
             )
 
+        anchor_bytes = await dialect_anchor.read() if dialect_anchor is not None else None
         job = manager.create_job(
             filename=file.filename or "source.mp4",
             source_bytes=payload_bytes,
             options=parsed_options,
+            dialect_anchor_bytes=anchor_bytes or None,
+            dialect_anchor_filename=dialect_anchor.filename if dialect_anchor is not None else None,
         )
         manager.start_job(job.id)
         return job

@@ -19,6 +19,7 @@ from app.pipeline.audio_utils import (
     run_ffmpeg,
 )
 from app.pipeline.lipsync import run_lipsync
+from app.pipeline.multispeaker import build_speaker_profiles, run_speaker_diarization_hook
 from app.pipeline.stems import run_stem_separation
 from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
 from app.pipeline.translate import apply_segments_override, run_translation
@@ -38,6 +39,7 @@ class PipelineArtifacts:
     dubbed_audio_wav: Path
     final_dubbed_mp4: Path
     segments: list[SpeechSegment]
+    dubbed_vocals_dry_wav: Path | None = None
     subtitles_target_srt: Path | None = None
     subtitles_target_vtt: Path | None = None
     subtitles_source_srt: Path | None = None
@@ -91,6 +93,7 @@ def _run_mock_pipeline(
     vocals_wav = job_dir / "vocals_stem.wav"
     bg_wav = job_dir / "bg_stem.wav"
     dubbed_wav = job_dir / "dubbed_audio.wav"
+    dubbed_vocals_dry_wav = job_dir / "dubbed_vocals_dry.wav"
     final_mp4 = job_dir / "final_dubbed.mp4"
 
     # Stage 1: Stems
@@ -250,6 +253,7 @@ def _run_mock_pipeline(
                 mock_clips,
                 total_duration_s=duration_s,
                 output_wav=dubbed_wav,
+                dry_vocals_out=dubbed_vocals_dry_wav,
                 bg_stem_wav=bg_wav,
                 mix_room_tone=options.mix_room_tone,
                 target_lufs=options.target_lufs,
@@ -257,8 +261,10 @@ def _run_mock_pipeline(
                 ffmpeg_bin=settings.ffmpeg_bin,
             )
         except Exception:
+            shutil.copy2(vocals_wav, dubbed_vocals_dry_wav)
             shutil.copy2(vocals_wav, dubbed_wav)
     else:
+        shutil.copy2(vocals_wav, dubbed_vocals_dry_wav)
         shutil.copy2(vocals_wav, dubbed_wav)
 
     segments = _attach_placed_timestamps(segments, mock_clips)
@@ -317,6 +323,7 @@ def _run_mock_pipeline(
         vocals_stem_wav=vocals_wav,
         bg_stem_wav=bg_wav,
         dubbed_audio_wav=dubbed_wav,
+        dubbed_vocals_dry_wav=dubbed_vocals_dry_wav,
         final_dubbed_mp4=final_mp4,
         segments=segments,
         subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
@@ -398,6 +405,18 @@ def run_dubbing_pipeline(
                 log_cb=_log,
             )
             segments = asr_res.segments
+            if options.multi_speaker:
+                segments = run_speaker_diarization_hook(
+                    stems.vocals_wav,
+                    segments,
+                    settings=settings,
+                    log_cb=_log,
+                )
+                profiles = build_speaker_profiles(segments)
+                _log(
+                    f"Multi-speaker mode active: detected {len(profiles)} speaker profile(s) "
+                    f"({', '.join(sorted(profiles.keys()))})."
+                )
             _segs(segments)
             _stage(
                 StageName.ASR,
@@ -423,6 +442,7 @@ def run_dubbing_pipeline(
             source_lang=options.source_lang,
             target_lang=options.target_lang,
             accent=options.accent,
+            accent_style_prompt=options.accent_style_prompt,
             provider=options.translator,
             segments_override=options.segments_override,
             settings=settings,
@@ -455,6 +475,8 @@ def run_dubbing_pipeline(
             job_dir,
             target_lang=options.target_lang,
             accent=options.accent,
+            accent_style_prompt=options.accent_style_prompt,
+            dialect_anchor_path=options.dialect_anchor_path,
             voice_strategy=options.voice_strategy,
             mix_room_tone=options.mix_room_tone,
             target_lufs=options.target_lufs,
@@ -488,12 +510,12 @@ def run_dubbing_pipeline(
         _stage(StageName.VOICE, StageStatus.FAILED, 0.0, str(exc))
         raise
 
-    # Stage 5: 512x512 Lip-Sync & High-Quality Audio Remux
+    # Stage 5: 512x512 Lip-Sync (driven by DRY dubbed vocals) & High-Quality Full-Mix Remux
     _stage(
         StageName.LIPSYNC,
         StageStatus.RUNNING,
         10.0,
-        f"Running {options.lipsync_engine} ({options.inference_steps} steps)",
+        f"Running {options.lipsync_engine} ({options.inference_steps} steps, dry vocals drive)",
     )
     try:
         lipsync_res = run_lipsync(
@@ -505,6 +527,7 @@ def run_dubbing_pipeline(
             guidance_scale=options.guidance_scale,
             face_sr=options.face_sr,
             settings=settings,
+            lipsync_audio_wav=voice_res.dubbed_vocals_dry_wav,
             subtitle_srt=sub_artifacts.target_srt if sub_artifacts else None,
             burn_subtitles=options.burn_subtitles,
             subtitle_lang=options.target_lang,
@@ -525,6 +548,7 @@ def run_dubbing_pipeline(
         vocals_stem_wav=stems.vocals_wav,
         bg_stem_wav=stems.bg_wav,
         dubbed_audio_wav=voice_res.dubbed_audio_wav,
+        dubbed_vocals_dry_wav=voice_res.dubbed_vocals_dry_wav,
         final_dubbed_mp4=lipsync_res.final_video_mp4,
         segments=translated_segments,
         subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,

@@ -8,16 +8,35 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+StemSeparatorPreset = Literal[
+    "bs_roformer",
+    "mel_roformer",
+]
+
 TranslatorPreset = Literal[
-    "local_qwen3_1_7b",
     "local_qwen3_4b",
+    "local_qwen3_1_7b",
     "local_hy_mt_1_8b",
     "openai_compatible",
     "segments_override",
 ]
 
+VoiceStrategyPreset = Literal[
+    "bootstrap_cbvc_qwen3_icl",
+    "bootstrap_seedvc_qwen3_icl",
+    "native_chatterboxvc",
+    "qwen3_direct_icl",
+]
+
+_LEGACY_STEM_MODEL_MAP: dict[str, str] = {
+    "bs_roformer": "bs_roformer",
+    "bs_roformer_ep317": "bs_roformer",
+    "mel_roformer": "mel_roformer",
+    "mel_band_roformer_ep3005": "mel_roformer",
+}
+
 _LEGACY_TRANSLATION_PROVIDER_MAP: dict[str, str] = {
-    "local_qwen25": "local_qwen3_1_7b",
+    "local_qwen25": "local_qwen3_4b",
     "override_only": "segments_override",
     "openai_compatible": "openai_compatible",
     "local_qwen3_1_7b": "local_qwen3_1_7b",
@@ -61,6 +80,7 @@ class SpeechSegment(BaseModel):
     start: float
     end: float
     text: str
+    speaker_id: str = Field(default="SPEAKER_00")
     translated_text: str | None = None
     placed_start: float | None = None
     placed_end: float | None = None
@@ -76,28 +96,40 @@ class SegmentOverride(BaseModel):
     end: float = Field(gt=0.0)
     text: str = Field(min_length=1)
     source_text: str | None = None
+    speaker_id: str = Field(default="SPEAKER_00")
 
 
 class PipelineOptions(BaseModel):
     source_lang: str = Field(default="en", description="ISO-639-1 source language code")
     target_lang: str = Field(default="es", description="ISO-639-1 target language code")
     accent: str = Field(
-        default="Castilian Spanish (Spain)",
-        description="Target regional accent / VoiceDesign style instruction",
+        default="Spain (Castilian Madrid)",
+        description="Target regional accent / VoiceDesign style preset",
     )
-    stem_model: Literal["mel_band_roformer_ep3005", "bs_roformer_ep317"] = Field(
-        default="mel_band_roformer_ep3005"
+    accent_style_prompt: str = Field(
+        default="",
+        description=(
+            "Optional free-form voice, dialect, idiom, and delivery guidance passed into both "
+            "Stage 3 translation and Stage 4 VoiceDesign bootstrap."
+        ),
+    )
+    dialect_anchor_path: str | None = Field(
+        default=None,
+        description=(
+            "Optional path to a user-supplied ~5s native human dialect anchor audio clip "
+            "to replace synthetic VoiceDesign bootstrap."
+        ),
+    )
+    stem_model: StemSeparatorPreset = Field(
+        default="bs_roformer",
+        description="Stage 1 stem separator (bs_roformer ep_317 default, or mel_roformer ep_3005)",
     )
     asr_engine: Literal["parakeet_qwen3_aligned", "parakeet_onnx", "qwen3_asr_aligned"] = Field(
         default="parakeet_qwen3_aligned"
     )
     pause_threshold_s: float = Field(default=0.35, ge=0.15, le=1.5)
-    translator: TranslatorPreset = Field(default="local_qwen3_1_7b")
-    voice_strategy: Literal[
-        "bootstrap_seedvc_qwen3_icl",
-        "native_chatterboxvc",
-        "qwen3_direct_icl",
-    ] = Field(default="bootstrap_seedvc_qwen3_icl")
+    translator: TranslatorPreset = Field(default="local_qwen3_4b")
+    voice_strategy: VoiceStrategyPreset = Field(default="bootstrap_cbvc_qwen3_icl")
     lipsync_engine: Literal["latentsync_v16", "musetalk_v15", "none"] = Field(
         default="latentsync_v16"
     )
@@ -107,18 +139,38 @@ class PipelineOptions(BaseModel):
     mix_room_tone: bool = Field(default=True)
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     speaker_gender_hint: Literal["auto", "male", "female"] = Field(default="auto")
+    multi_speaker: bool = Field(
+        default=False,
+        description=(
+            "Enable multi-speaker diarization, per-speaker voice bootstrap, and per-face "
+            "active speaker detection audio routing."
+        ),
+    )
     enable_subtitles: bool = Field(default=True)
     burn_subtitles: bool = Field(default=False)
     segments_override: list[SegmentOverride] | None = Field(default=None)
 
+    @property
+    def stem_separator(self) -> StemSeparatorPreset:
+        """Alias for stem_model reflecting the Stage 1 stem separator preset."""
+        return self.stem_model
+
     @model_validator(mode="before")
     @classmethod
     def _migrate_legacy_fields(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "translator" not in data and "translation_provider" in data:
-            legacy = str(data.get("translation_provider", ""))
-            migrated = _LEGACY_TRANSLATION_PROVIDER_MAP.get(legacy, "local_qwen3_1_7b")
-            data = {**data, "translator": migrated}
-        return data
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        if "translator" not in updated and "translation_provider" in updated:
+            legacy = str(updated.get("translation_provider", ""))
+            updated["translator"] = _LEGACY_TRANSLATION_PROVIDER_MAP.get(legacy, "local_qwen3_4b")
+        if "stem_model" not in updated and "stem_separator" in updated:
+            updated["stem_model"] = updated["stem_separator"]
+        if "stem_model" in updated and isinstance(updated["stem_model"], str):
+            raw_stem = updated["stem_model"]
+            if raw_stem in _LEGACY_STEM_MODEL_MAP:
+                updated["stem_model"] = _LEGACY_STEM_MODEL_MAP[raw_stem]
+        return updated
 
 
 DubbingOptions = PipelineOptions

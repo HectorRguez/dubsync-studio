@@ -28,13 +28,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-lang", default="es", help="Target ISO language code (default: es)")
     parser.add_argument(
         "--accent",
-        default="Castilian Spanish (Spain)",
-        help="Target regional accent style for VoiceDesign bootstrap",
+        default="Spain (Castilian Madrid)",
+        help="Target regional accent preset for VoiceDesign bootstrap & dialect translation",
+    )
+    parser.add_argument(
+        "--accent-style-prompt",
+        default="",
+        help="Optional free-form voice, dialect, idiom, and delivery guidance",
+    )
+    parser.add_argument(
+        "--dialect-anchor",
+        type=Path,
+        default=None,
+        help="Optional path to a ~5s native human dialect anchor WAV clip",
     )
     parser.add_argument(
         "--stem-model",
-        choices=["mel_band_roformer_ep3005", "bs_roformer_ep317"],
-        default="mel_band_roformer_ep3005",
+        "--stem-separator",
+        dest="stem_model",
+        choices=["bs_roformer", "mel_roformer", "bs_roformer_ep317", "mel_band_roformer_ep3005"],
+        default="bs_roformer",
+        help="Stage 1 stem separator (default: bs_roformer -> BS-RoFormer ep_317, MIT)",
     )
     parser.add_argument(
         "--asr-engine",
@@ -45,14 +59,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--translator",
         choices=[
-            "local_qwen3_1_7b",
             "local_qwen3_4b",
+            "local_qwen3_1_7b",
             "local_hy_mt_1_8b",
             "openai_compatible",
             "segments_override",
         ],
-        default="local_qwen3_1_7b",
-        help="Translation preset (default: local_qwen3_1_7b -> Qwen/Qwen3-1.7B)",
+        default="local_qwen3_4b",
+        help="Translation preset (default: local_qwen3_4b -> Qwen/Qwen3-4B-Instruct-2507)",
     )
     parser.add_argument(
         "--segments-override-json",
@@ -62,8 +76,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--voice-strategy",
-        choices=["bootstrap_seedvc_qwen3_icl", "native_chatterboxvc", "qwen3_direct_icl"],
-        default="bootstrap_seedvc_qwen3_icl",
+        choices=[
+            "bootstrap_cbvc_qwen3_icl",
+            "bootstrap_seedvc_qwen3_icl",
+            "native_chatterboxvc",
+            "qwen3_direct_icl",
+        ],
+        default="bootstrap_cbvc_qwen3_icl",
+        help="Stage 4 voice strategy (default: bootstrap_cbvc_qwen3_icl, Apache 2.0 + MIT)",
     )
     parser.add_argument(
         "--lipsync-engine",
@@ -73,9 +93,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--inference-steps", type=int, default=20, help="LatentSync diffusion steps")
     parser.add_argument("--guidance-scale", type=float, default=1.5, help="LatentSync guidance scale")
     parser.add_argument("--face-sr", choices=["none", "codeformer", "gpen"], default="none")
-    parser.add_argument("--no-room-tone", action="store_true", help="Disable Mel-Band RoFormer BG mix")
+    parser.add_argument("--no-room-tone", action="store_true", help="Disable BS-RoFormer BG mix")
     parser.add_argument("--target-lufs", type=float, default=-16.0)
     parser.add_argument("--gender-hint", choices=["auto", "male", "female"], default="auto")
+    parser.add_argument("--multi-speaker", action="store_true", help="Enable multi-speaker diarization/ASD scaffold")
     parser.add_argument("--no-subtitles", action="store_true", help="Disable zero-cost SRT/VTT subtitle generation")
     parser.add_argument("--burn-subtitles", action="store_true", help="Burn styled target subtitles into video frames")
     parser.add_argument("--mock", action="store_true", help="Run deterministic CPU mock pipeline")
@@ -101,6 +122,8 @@ def main() -> int:
         source_lang=args.source_lang,
         target_lang=args.target_lang,
         accent=args.accent,
+        accent_style_prompt=args.accent_style_prompt,
+        dialect_anchor_path=str(args.dialect_anchor.resolve()) if args.dialect_anchor else None,
         stem_model=args.stem_model,
         asr_engine=args.asr_engine,
         pause_threshold_s=args.pause_threshold,
@@ -113,6 +136,7 @@ def main() -> int:
         mix_room_tone=not args.no_room_tone,
         target_lufs=args.target_lufs,
         speaker_gender_hint=args.gender_hint,
+        multi_speaker=args.multi_speaker,
         enable_subtitles=not args.no_subtitles,
         burn_subtitles=args.burn_subtitles,
         segments_override=overrides,

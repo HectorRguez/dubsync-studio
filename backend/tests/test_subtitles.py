@@ -250,15 +250,24 @@ def test_remux_soft_mux_mov_text_and_burn_in_with_ffprobe(tmp_path: Path) -> Non
 def test_small_local_translator_models_and_options_defaults() -> None:
     assert DubbingOptions is PipelineOptions
     opts = DubbingOptions()
-    assert opts.translator == "local_qwen3_1_7b"
+    assert opts.translator == "local_qwen3_4b"
+    assert opts.stem_model == "bs_roformer"
+    assert opts.stem_separator == "bs_roformer"
+    assert opts.voice_strategy == "bootstrap_cbvc_qwen3_icl"
     assert opts.enable_subtitles is True
     assert opts.burn_subtitles is False
 
-    # Legacy translation_provider migrates seamlessly
-    migrated = DubbingOptions.model_validate({"translation_provider": "local_qwen25"})
-    assert migrated.translator == "local_qwen3_1_7b"
-    migrated_override = DubbingOptions.model_validate({"translation_provider": "override_only"})
+    # Legacy translation_provider & stem_model names migrate seamlessly
+    migrated = DubbingOptions.model_validate(
+        {"translation_provider": "local_qwen25", "stem_model": "mel_band_roformer_ep3005"}
+    )
+    assert migrated.translator == "local_qwen3_4b"
+    assert migrated.stem_model == "mel_roformer"
+    migrated_override = DubbingOptions.model_validate(
+        {"translation_provider": "override_only", "stem_separator": "bs_roformer_ep317"}
+    )
     assert migrated_override.translator == "segments_override"
+    assert migrated_override.stem_model == "bs_roformer"
 
     assert LOCAL_TRANSLATOR_MODELS["local_qwen3_1_7b"] == "Qwen/Qwen3-1.7B"
     assert LOCAL_TRANSLATOR_MODELS["local_qwen3_4b"] == "Qwen/Qwen3-4B-Instruct-2507"
@@ -291,7 +300,9 @@ def test_api_defaults_and_subtitle_artifact_downloads(tmp_path: Path) -> None:
         defaults_resp = client.get("/api/config/defaults")
         assert defaults_resp.status_code == 200
         defaults = defaults_resp.json()
-        assert defaults["default_options"]["translator"] == "local_qwen3_1_7b"
+        assert defaults["default_options"]["translator"] == "local_qwen3_4b"
+        assert defaults["default_options"]["stem_model"] == "bs_roformer"
+        assert defaults["default_options"]["voice_strategy"] == "bootstrap_cbvc_qwen3_icl"
         assert defaults["default_options"]["enable_subtitles"] is True
         assert defaults["default_options"]["burn_subtitles"] is False
         assert defaults["subtitles"]["enable_subtitles"] is True

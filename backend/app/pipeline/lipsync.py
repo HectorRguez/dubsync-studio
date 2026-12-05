@@ -227,16 +227,27 @@ def run_lipsync(
     guidance_scale: float,
     face_sr: str,
     settings: Settings,
+    lipsync_audio_wav: Path | None = None,
     subtitle_srt: Path | None = None,
     burn_subtitles: bool = False,
     subtitle_lang: str = "und",
     log_cb: Callable[[str], None] | None = None,
 ) -> LipSyncResult:
-    """Run 512x512 lip-sync and remux 44.1 kHz stereo 192k AAC mastered audio."""
+    """Run 512x512 lip-sync driven by dry dubbed vocals and remux full mixed 44.1 kHz stereo audio.
+
+    `lipsync_audio_wav` (typically `dubbed_vocals_dry.wav`) drives LatentSync / MuseTalk so
+    background drums, music, and SFX never cause lip jitter, while `dubbed_audio_wav` (full mix
+    of dubbed vocals + preserved BS-RoFormer Music+SFX) is remuxed into `final_dubbed.mp4`.
+    """
     lipsync_dir = job_dir / "lipsync"
     lipsync_dir.mkdir(parents=True, exist_ok=True)
     final_mp4 = job_dir / "final_dubbed.mp4"
     fp16_patched = False
+    driving_audio_wav = (
+        lipsync_audio_wav
+        if (lipsync_audio_wav is not None and lipsync_audio_wav.exists())
+        else dubbed_audio_wav
+    )
 
     if lipsync_engine == "none":
         if log_cb:
@@ -276,7 +287,8 @@ def run_lipsync(
         if log_cb:
             log_cb(
                 f"Running LatentSync v1.6 (512x512, steps={inference_steps}, "
-                f"guidance={guidance_scale}, cc>=7 FP16 patch={fp16_patched})..."
+                f"guidance={guidance_scale}, cc>=7 FP16 patch={fp16_patched}, "
+                f"driving_audio={driving_audio_wav.name})..."
             )
         run_in_venv(
             settings.venv_python("lipsync"),
@@ -284,7 +296,7 @@ def run_lipsync(
             {
                 "repo_dir": str(settings.latentsync_repo_dir),
                 "video_in": str(source_video),
-                "audio_in": str(dubbed_audio_wav),
+                "audio_in": str(driving_audio_wav),
                 "raw_out": str(raw_synced_mp4),
                 "inference_steps": inference_steps,
                 "guidance_scale": guidance_scale,
@@ -299,14 +311,16 @@ def run_lipsync(
                 "Clone MuseTalk v1.5 or switch to `latentsync_v16`."
             )
         if log_cb:
-            log_cb("Running MuseTalk v1.5 lip-sync fallback...")
+            log_cb(
+                f"Running MuseTalk v1.5 lip-sync fallback (driving_audio={driving_audio_wav.name})..."
+            )
         run_in_venv(
             settings.venv_python("lipsync"),
             _MUSETALK_WORKER,
             {
                 "repo_dir": str(settings.musetalk_repo_dir),
                 "video_in": str(source_video),
-                "audio_in": str(dubbed_audio_wav),
+                "audio_in": str(driving_audio_wav),
                 "raw_out": str(raw_synced_mp4),
             },
             log_cb=log_cb,

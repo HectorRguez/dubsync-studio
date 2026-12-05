@@ -1,8 +1,8 @@
-"""Stage 1: Stem Separation using Mel-Band RoFormer (ep_3005) or BS-RoFormer (ep_317).
+"""Stage 1: Stem Separation using BS-RoFormer (ep_317) or Mel-Band RoFormer (ep_3005).
 
 Runs inside the isolated `stems` Python 3.11 uv environment via `audio-separator`.
-Mel-Band RoFormer (ep_3005) is the default because empirical benchmarks show zero vocal bleed
-into the background/room-tone stem, preserving natural ambience during dubbed speech pauses.
+BS-RoFormer (`bs_roformer`, ep_317, MIT) is the default: +5.1 dB better Music+SFX preservation
+(18.2 dB BG / 29.3 dB Vocals SI-SNR) and 2x faster than Mel-Band RoFormer (`mel_roformer`, ep_3005).
 """
 
 from __future__ import annotations
@@ -16,8 +16,11 @@ from app.pipeline.audio_utils import extract_audio_wav
 from app.pipeline.subprocess_utils import PipelineStageError, run_in_venv
 
 STEM_MODEL_CHECKPOINTS: dict[str, str] = {
-    "mel_band_roformer_ep3005": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
+    "bs_roformer": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "mel_roformer": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
+    # Backward-compatible aliases
     "bs_roformer_ep317": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "mel_band_roformer_ep3005": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
 }
 
 _STEMS_WORKER_SCRIPT = r"""

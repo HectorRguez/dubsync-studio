@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -335,6 +336,7 @@ def assemble_timeline_and_mix(
     *,
     total_duration_s: float,
     output_wav: Path,
+    dry_vocals_out: Path | None = None,
     bg_stem_wav: Path | None = None,
     mix_room_tone: bool = True,
     target_lufs: float = -16.0,
@@ -343,13 +345,21 @@ def assemble_timeline_and_mix(
 ) -> Path:
     """Place aligned speech clips on the master timeline, normalize to -16 LUFS, and mix room tone.
 
-    Mixing back the Mel-Band RoFormer background/room-tone stem ensures pauses between
-    clauses remain natural room ambience rather than dropping to digital zero silence.
+    When `dry_vocals_out` is provided, writes the normalized DRY dubbed vocals track there
+    before mixing with the preserved BS-RoFormer Music+SFX/room-tone stem. Stage 5 lip-sync
+    is driven strictly by dry dubbed vocals so drums/SFX never trigger lip jitter, while the
+    final MP4 remux receives the full mixed `output_wav`.
     """
     output_wav.parent.mkdir(parents=True, exist_ok=True)
+    if dry_vocals_out is not None:
+        dry_vocals_out.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.5, total_duration_s)
 
-    vocals_track_wav = output_wav.with_name(f"{output_wav.stem}_vocals_norm.wav")
+    vocals_track_wav = (
+        dry_vocals_out
+        if dry_vocals_out is not None
+        else output_wav.with_name(f"{output_wav.stem}_vocals_norm.wav")
+    )
 
     if not clips:
         # Generate silent stereo track if no speech clips exist
@@ -418,7 +428,7 @@ def assemble_timeline_and_mix(
         )
 
     if mix_room_tone and bg_stem_wav and bg_stem_wav.exists():
-        # Mix normalized dubbed vocals with Mel-Band RoFormer background/room-tone stem
+        # Mix normalized dubbed vocals with preserved BS-RoFormer Music+SFX / room-tone stem
         filter_complex = (
             f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[vox];"
             f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
@@ -447,9 +457,14 @@ def assemble_timeline_and_mix(
             ],
             ffmpeg_bin=ffmpeg_bin,
         )
-        vocals_track_wav.unlink(missing_ok=True)
+        if dry_vocals_out is None:
+            vocals_track_wav.unlink(missing_ok=True)
     else:
-        vocals_track_wav.replace(output_wav)
+        if dry_vocals_out is not None:
+            if vocals_track_wav.resolve() != output_wav.resolve():
+                shutil.copy2(vocals_track_wav, output_wav)
+        else:
+            vocals_track_wav.replace(output_wav)
 
     return output_wav
 

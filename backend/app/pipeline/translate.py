@@ -2,9 +2,10 @@
 
 Supports lightweight local models that fit comfortably on a single 12-16 GB GPU as well
 as external OpenAI-compatible endpoints and deterministic JSON overrides:
-  1. `local_qwen3_1_7b` (Default): `Qwen/Qwen3-1.7B` (Apache 2.0, ~3.5 GB FP16,
-     non-thinking mode `enable_thinking=False` for crisp JSON output).
-  2. `local_qwen3_4b`: `Qwen/Qwen3-4B-Instruct-2507` (Apache 2.0, ~8 GB FP16).
+  1. `local_qwen3_4b` (Default): `Qwen/Qwen3-4B-Instruct-2507` (Apache 2.0, ~8.1 GB FP16 —
+     best commercial-safe small local translator with strong regional dialect/idiom fidelity).
+  2. `local_qwen3_1_7b`: `Qwen/Qwen3-1.7B` (Apache 2.0, ~3.5 GB FP16, non-thinking mode
+     `enable_thinking=False` for ultra-low-VRAM GPUs).
   3. `local_hy_mt_1_8b`: `tencent/HY-MT1.5-1.8B` (1.8B MT specialist;
      Tencent HY Community License).
   4. `openai_compatible`: OpenAI-compatible HTTP API (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`).
@@ -139,6 +140,7 @@ def main() -> None:
     model_id = cfg["model_id"]
     target_language = cfg["target_language"]
     accent = cfg["accent"]
+    accent_style_prompt = str(cfg.get("accent_style_prompt") or "").strip()
     items = cfg["segments"]
 
     dtype = _select_dtype()
@@ -150,12 +152,13 @@ def main() -> None:
         device_map="auto",
     )
 
+    style_clause = f" Delivery & dialect guidance: {accent_style_prompt}." if accent_style_prompt else ""
     translated_items = []
     for seg in items:
         prompt = (
             f"Translate the following spoken segment into natural {target_language} "
             f"({accent}), matching a spoken length of roughly {seg['target_chars_budget']} "
-            f"characters, without additional explanation.\n\n{seg['source_text']}"
+            f"characters, without additional explanation.{style_clause}\n\n{seg['source_text']}"
         )
         messages = [{"role": "user", "content": prompt}]
         text = tokenizer.apply_chat_template(
@@ -196,10 +199,10 @@ def resolve_local_translator_model(provider: str, settings: Settings | None = No
     if provider in LOCAL_TRANSLATOR_MODELS:
         return LOCAL_TRANSLATOR_MODELS[provider]
     if provider == "local_qwen25":
-        return LOCAL_TRANSLATOR_MODELS["local_qwen3_1_7b"]
+        return LOCAL_TRANSLATOR_MODELS["local_qwen3_4b"]
     if settings is not None and settings.local_llm_model:
         return settings.local_llm_model
-    return LOCAL_TRANSLATOR_MODELS["local_qwen3_1_7b"]
+    return LOCAL_TRANSLATOR_MODELS["local_qwen3_4b"]
 
 
 def build_translation_prompts(
@@ -208,8 +211,16 @@ def build_translation_prompts(
     source_lang: str,
     target_lang: str,
     accent: str,
+    accent_style_prompt: str = "",
 ) -> tuple[str, str]:
     """Construct duration-aware dubbing prompts preserving clause-by-clause speech cadence."""
+    cleaned_style = accent_style_prompt.strip()
+    style_constraint = (
+        f"4. Follow this dialect, idiom, and delivery guidance closely: {cleaned_style}\n"
+        '5. Output ONLY valid JSON: {"segments": [{"index": 0, "translated_text": "..."}, ...]}.'
+        if cleaned_style
+        else '4. Output ONLY valid JSON: {"segments": [{"index": 0, "translated_text": "..."}, ...]}.'
+    )
     system_prompt = (
         "You are an expert audiovisual dubbing adaptor. Translate each timed speech clause "
         f"from {source_lang} into natural, idiomatic {target_lang} tailored for {accent}. "
@@ -217,13 +228,14 @@ def build_translation_prompts(
         "1. Preserve exact segment indices and count.\n"
         "2. Match the target duration of each clause closely (roughly 13-16 characters per second "
         "for natural speech) so lip-sync and pause alignment remain effortless without heavy speed-up.\n"
-        "3. Use natural spoken phrasing for the specified regional accent.\n"
-        '4. Output ONLY valid JSON: {"segments": [{"index": 0, "translated_text": "..."}, ...]}.'
+        "3. Use natural spoken phrasing, pronouns, and regional vocabulary for the specified accent.\n"
+        f"{style_constraint}"
     )
 
     payload = [
         {
             "index": seg.index,
+            "speaker_id": seg.speaker_id,
             "start_s": round(seg.start, 2),
             "end_s": round(seg.end, 2),
             "duration_s": round(seg.duration, 2),
@@ -232,13 +244,16 @@ def build_translation_prompts(
         }
         for seg in segments
     ]
+    user_body: dict[str, object] = {
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "accent": accent,
+    }
+    if cleaned_style:
+        user_body["accent_style_prompt"] = cleaned_style
+    user_body["segments"] = payload
     user_prompt = json.dumps(
-        {
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "accent": accent,
-            "segments": payload,
-        },
+        user_body,
         ensure_ascii=False,
         indent=2,
     )
@@ -290,6 +305,7 @@ def apply_segments_override(overrides: Sequence[SegmentOverride]) -> list[Speech
             start=round(item.start, 3),
             end=round(item.end, 3),
             text=item.source_text or item.text,
+            speaker_id=item.speaker_id,
             translated_text=item.text.strip(),
         )
         for idx, item in enumerate(overrides)
@@ -336,6 +352,7 @@ def run_translation(
     provider: str,
     segments_override: Sequence[SegmentOverride] | None,
     settings: Settings,
+    accent_style_prompt: str = "",
     log_cb: Callable[[str], None] | None = None,
 ) -> list[SpeechSegment]:
     """Produce duration-aware translated segments."""
@@ -370,6 +387,7 @@ def run_translation(
         source_lang=source_lang,
         target_lang=target_lang,
         accent=accent,
+        accent_style_prompt=accent_style_prompt,
     )
 
     if provider in ("local_qwen3_1_7b", "local_qwen3_4b", "local_qwen25"):
@@ -415,6 +433,7 @@ def run_translation(
                 "model_id": model_id,
                 "target_language": target_language_name,
                 "accent": accent,
+                "accent_style_prompt": accent_style_prompt,
                 "segments": mt_segments,
             },
             log_cb=log_cb,

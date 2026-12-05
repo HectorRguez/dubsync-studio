@@ -184,6 +184,23 @@ export function UploadCard({
         </div>
       </div>
 
+      {/* Accent & Delivery Guidance */}
+      <div className="mt-3">
+        <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-300">
+          <span>Accent &amp; Delivery Guidance (Optional)</span>
+          <span className="text-[10px] font-normal text-slate-500">
+            Passed to both Stage 3 dialect translation &amp; Stage 4 VoiceDesign
+          </span>
+        </label>
+        <input
+          type="text"
+          value={options.accent_style_prompt}
+          onChange={(e) => onChangeOptions({ accent_style_prompt: e.target.value })}
+          placeholder="e.g. Warm Madrid broadcaster, natural Castilian idioms, relaxed conversational pace"
+          className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 outline-none focus:border-indigo-500"
+        />
+      </div>
+
       {/* Action Button */}
       <div className="mt-5 flex items-center justify-between gap-3">
         <p className="text-xs text-slate-500">

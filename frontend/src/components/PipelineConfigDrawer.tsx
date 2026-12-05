@@ -9,22 +9,22 @@ import type {
 
 const FALLBACK_TRANSLATORS: TranslatorOption[] = [
   {
+    id: "local_qwen3_4b",
+    label: "Qwen3-4B-Instruct (Apache 2.0, ~8.1GB)",
+    model_id: "Qwen/Qwen3-4B-Instruct-2507",
+    params: "4B",
+    vram_gb: "~8.1 GB FP16",
+    license: "Apache 2.0",
+    description: "Default commercial-safe small local translator with strong regional dialect control.",
+  },
+  {
     id: "local_qwen3_1_7b",
     label: "Qwen3-1.7B (Apache 2.0, ~3.5GB)",
     model_id: "Qwen/Qwen3-1.7B",
     params: "1.7B",
     vram_gb: "~3.5 GB FP16",
     license: "Apache 2.0",
-    description: "Default ultra-lightweight local translator (non-thinking mode for crisp JSON).",
-  },
-  {
-    id: "local_qwen3_4b",
-    label: "Qwen3-4B-Instruct (Apache 2.0, ~8GB)",
-    model_id: "Qwen/Qwen3-4B-Instruct-2507",
-    params: "4B",
-    vram_gb: "~8 GB FP16",
-    license: "Apache 2.0",
-    description: "Higher-quality small local translator fitting on a single 12-16 GB GPU.",
+    description: "Ultra-lightweight local translator (non-thinking mode for crisp JSON).",
   },
   {
     id: "local_hy_mt_1_8b",
@@ -209,6 +209,11 @@ export function PipelineConfigDrawer({
                   </option>
                 ))}
               </select>
+              {options.voice_strategy === "bootstrap_seedvc_qwen3_icl" && (
+                <p className="mt-1 text-[10px] text-amber-300">
+                  Optional GPL-3.0 Seed-VC runs in an isolated subprocess venv. Default uses MIT ChatterboxVC.
+                </p>
+              )}
             </div>
 
             {/* Stage 5: Lip-Sync Engine */}
@@ -413,6 +418,45 @@ export function PipelineConfigDrawer({
                 className="h-4 w-4 shrink-0 accent-indigo-500"
               />
             </label>
+          </div>
+
+          {/* Dialect Anchor Path & Multi-Speaker Scaffold */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Optional 5s Native Dialect Anchor Path
+              </label>
+              <input
+                type="text"
+                value={options.dialect_anchor_path ?? ""}
+                onChange={(e) =>
+                  onChangeOptions({
+                    dialect_anchor_path: e.target.value.trim() ? e.target.value : null,
+                  })
+                }
+                placeholder="/path/to/native_5s_anchor.wav (replaces VoiceDesign)"
+                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-600 outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="flex items-start sm:pt-5">
+              <label className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2">
+                <div className="pr-3">
+                  <span className="block text-xs font-medium text-slate-200">
+                    Multi-Speaker Mode
+                  </span>
+                  <span className="block text-[10px] text-slate-400">
+                    Diarization (pyannote-3.1) + per-speaker solo ref &amp; ASD face routing
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={options.multi_speaker}
+                  onChange={(e) => onChangeOptions({ multi_speaker: e.target.checked })}
+                  className="h-4 w-4 shrink-0 accent-indigo-500"
+                />
+              </label>
+            </div>
           </div>
 
           {/* Optional deterministic segments_override */}

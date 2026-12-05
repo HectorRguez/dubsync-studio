@@ -37,27 +37,27 @@ class Settings(BaseSettings):
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
 
-    # Stage 1: Stems
-    stem_default_model: str = Field(default="mel_band_roformer_ep3005", alias="STEM_DEFAULT_MODEL")
+    # Stage 1: Stems (BS-RoFormer ep_317 default: +5.1 dB Music+SFX preservation & 2x faster)
+    stem_default_model: str = Field(default="bs_roformer", alias="STEM_DEFAULT_MODEL")
 
     # Stage 2: ASR
     asr_default_engine: str = Field(default="parakeet_qwen3_aligned", alias="ASR_DEFAULT_ENGINE")
     asr_pause_threshold_s: float = Field(default=0.35, alias="ASR_PAUSE_THRESHOLD_S")
 
-    # Stage 3: Translation (lightweight small local models by default)
-    llm_provider: str = Field(default="local_qwen3_1_7b", alias="LLM_PROVIDER")
+    # Stage 3: Translation (Qwen3-4B-Instruct-2507 Apache 2.0 default, ~8.1 GB FP16)
+    llm_provider: str = Field(default="local_qwen3_4b", alias="LLM_PROVIDER")
     llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
     llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
-    local_llm_model: str = Field(default="Qwen/Qwen3-1.7B", alias="LOCAL_LLM_MODEL")
+    local_llm_model: str = Field(default="Qwen/Qwen3-4B-Instruct-2507", alias="LOCAL_LLM_MODEL")
 
     # Zero-cost subtitles
     enable_subtitles_default: bool = Field(default=True, alias="ENABLE_SUBTITLES_DEFAULT")
     burn_subtitles_default: bool = Field(default=False, alias="BURN_SUBTITLES_DEFAULT")
 
-    # Stage 4: Voice & Audio Mastering
+    # Stage 4: Voice & Audio Mastering (Apache 2.0 + MIT zero-GPL default)
     voice_default_strategy: str = Field(
-        default="bootstrap_seedvc_qwen3_icl",
+        default="bootstrap_cbvc_qwen3_icl",
         alias="VOICE_DEFAULT_STRATEGY",
     )
     audio_target_lufs: float = Field(default=-16.0, alias="AUDIO_TARGET_LUFS")

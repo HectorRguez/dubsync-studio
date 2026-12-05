@@ -28,6 +28,7 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "source.mp4": "video/mp4",
     "vocals_stem.wav": "audio/wav",
     "bg_stem.wav": "audio/wav",
+    "dubbed_vocals_dry.wav": "audio/wav",
     "dubbed_audio.wav": "audio/wav",
     "final_dubbed.mp4": "video/mp4",
     "subtitles_target.srt": "application/x-subrip",
@@ -106,6 +107,8 @@ class JobManager:
         filename: str,
         source_bytes: bytes,
         options: PipelineOptions,
+        dialect_anchor_bytes: bytes | None = None,
+        dialect_anchor_filename: str | None = None,
     ) -> JobRecord:
         job_id = uuid.uuid4().hex[:12]
         job_dir = self._job_dir(job_id)
@@ -114,13 +117,22 @@ class JobManager:
         source_path = job_dir / "source.mp4"
         source_path.write_bytes(source_bytes)
 
+        effective_options = options
+        if dialect_anchor_bytes:
+            suffix = Path(dialect_anchor_filename or "dialect_anchor.wav").suffix or ".wav"
+            anchor_path = job_dir / f"dialect_anchor{suffix}"
+            anchor_path.write_bytes(dialect_anchor_bytes)
+            effective_options = options.model_copy(
+                update={"dialect_anchor_path": str(anchor_path)}
+            )
+
         job = JobRecord(
             id=job_id,
             filename=filename or "source.mp4",
             status=JobStatus.QUEUED,
             progress=0.0,
             mock_mode=self.settings.mock_pipeline,
-            options=options,
+            options=effective_options,
             stages=initial_stages(),
         )
         self._refresh_artifacts(job)

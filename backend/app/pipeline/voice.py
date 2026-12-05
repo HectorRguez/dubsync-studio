@@ -1,20 +1,25 @@
 """Stage 4: Zero-Accent-Bleed Voice Synthesis & Studio Audio Mastering.
 
-Supports three permissive-license strategies:
-  1. `bootstrap_seedvc_qwen3_icl` (Default, Apache 2.0):
-     Generates a ~5s native target-language bootstrap clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign
-     (with configurable regional accent), converts only that 5s clip to the original speaker's
-     timbre via Seed-VC, caches the target-language speaker prompt, and synthesizes all clauses
-     via Qwen3-TTS-12Hz-1.7B-Base (ICL). Zero source-language accent bleed.
-  2. `native_chatterboxvc` (MIT):
+Supports four strategies:
+  1. `bootstrap_cbvc_qwen3_icl` (Default, Apache 2.0 + MIT — Zero GPL):
+     Generates a ~5s native target-language anchor clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign
+     (or uses a user-supplied 5s native human `dialect_anchor_path`), converts only that 5s clip
+     to the original speaker's timbre via MIT ChatterboxVC (with `PerthImplicitWatermarker` guard),
+     caches the target-language speaker prompt, and synthesizes all clauses via
+     Qwen3-TTS-12Hz-1.7B-Base (ICL). Zero source-language accent bleed and zero GPL-3.0 code.
+  2. `bootstrap_seedvc_qwen3_icl` (Optional GPL-3.0 isolated subprocess):
+     Same 5s native anchor bootstrap + Qwen3-TTS-Base ICL, using Seed-VC (GPL-3.0) inside an
+     isolated CLI subprocess venv for the 5s timbre conversion.
+  3. `native_chatterboxvc` (MIT):
      Generates native target-language speech via Qwen3-TTS-VoiceDesign, then applies ChatterboxVC
-     with a `perth.PerthImplicitWatermarker` no-op guard for timbre conversion.
-  3. `qwen3_direct_icl` (Apache 2.0):
+     with a `perth.PerthImplicitWatermarker` no-op guard to every clause.
+  4. `qwen3_direct_icl` (Apache 2.0):
      Direct zero-shot ICL via Qwen3-TTS-12Hz-1.7B-Base using the source speaker clip.
 
 Every synthesized clause has leading/trailing TTS silence trimmed, is tightly aligned to its
-original speech window via bounded `atempo` [0.88, 1.15], loudness-normalized to -16 LUFS,
-and mixed back with the Mel-Band RoFormer room-tone stem so pauses never drop to digital zero.
+original speech window via bounded `atempo` [0.88, 1.15], loudness-normalized to -16 LUFS into
+`dubbed_vocals_dry.wav` (which drives Stage 5 lip-sync without drum/SFX jitter), and mixed back
+with the BS-RoFormer Music+SFX/room-tone stem into `dubbed_audio.wav` for final MP4 remux.
 """
 
 from __future__ import annotations
@@ -64,17 +69,25 @@ LANG_CODE_TO_QTTS_NAME: dict[str, str] = {
 }
 
 
-def build_voice_design_instruction(accent: str, gender_hint: str = "auto") -> str:
+def build_voice_design_instruction(
+    accent: str,
+    gender_hint: str = "auto",
+    accent_style_prompt: str = "",
+) -> str:
     """Build natural VoiceDesign style instruction for native accent bootstrap."""
     gender_clause = ""
     if gender_hint == "male":
         gender_clause = "adult male speaker, "
     elif gender_hint == "female":
         gender_clause = "adult female speaker, "
-    return (
+    base = (
         f"Clear, natural studio narration by a native {gender_clause}{accent} speaker, "
         "warm conversational cadence, crisp articulation, zero foreign accent, studio microphone."
     )
+    extra = accent_style_prompt.strip()
+    if extra:
+        return f"{base} Additional style & delivery guidance: {extra}"
+    return base
 
 
 _QTTS_VOICEDESIGN_WORKER = r"""
@@ -142,17 +155,23 @@ def main() -> None:
     )
 
     ref_audio = cfg["ref_audio"]
-    ref_text = cfg["ref_text"]
+    ref_text = str(cfg.get("ref_text") or "").strip()
     language_name = cfg["language_name"]
+    x_vector_only = bool(cfg.get("x_vector_only_mode", not bool(ref_text)))
 
     prompt_items = None
     if hasattr(model, "create_voice_clone_prompt"):
-        print("Building reusable ICL voice-clone prompt from cached target-language reference...", flush=True)
-        prompt_items = model.create_voice_clone_prompt(
-            ref_audio=ref_audio,
-            ref_text=ref_text,
-            x_vector_only_mode=False,
+        print(
+            f"Building reusable ICL voice-clone prompt (x_vector_only_mode={x_vector_only})...",
+            flush=True,
         )
+        prompt_kwargs = {
+            "ref_audio": ref_audio,
+            "x_vector_only_mode": x_vector_only,
+        }
+        if ref_text and not x_vector_only:
+            prompt_kwargs["ref_text"] = ref_text
+        prompt_items = model.create_voice_clone_prompt(**prompt_kwargs)
 
     outputs = []
     for item in cfg["items"]:
@@ -166,12 +185,16 @@ def main() -> None:
                 voice_clone_prompt=prompt_items,
             )
         else:
-            wavs, sr = model.generate_voice_clone(
-                text=item["text"],
-                language=language_name,
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-            )
+            clone_kwargs = {
+                "text": item["text"],
+                "language": language_name,
+                "ref_audio": ref_audio,
+            }
+            if ref_text and not x_vector_only:
+                clone_kwargs["ref_text"] = ref_text
+            else:
+                clone_kwargs["x_vector_only_mode"] = True
+            wavs, sr = model.generate_voice_clone(**clone_kwargs)
         sf.write(str(out_path), wavs[0], sr)
         outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(sr)})
 
@@ -298,16 +321,79 @@ if __name__ == "__main__":
 @dataclass(frozen=True)
 class VoiceResult:
     dubbed_audio_wav: Path
+    dubbed_vocals_dry_wav: Path
     speaker_prompt_wav: Path
     prompt_cache_hit: bool
     aligned_clips: list[AlignedClip]
 
 
-def _prompt_cache_key(ref_wav: Path, target_lang: str, accent: str, gender_hint: str) -> str:
+def _prompt_cache_key(
+    ref_wav: Path,
+    target_lang: str,
+    accent: str,
+    gender_hint: str,
+    *,
+    voice_strategy: str = "bootstrap_cbvc_qwen3_icl",
+    accent_style_prompt: str = "",
+    dialect_anchor_path: Path | None = None,
+) -> str:
     h = hashlib.sha256()
     h.update(ref_wav.read_bytes())
-    h.update(f"|{target_lang}|{accent}|{gender_hint}|v1".encode("utf-8"))
+    h.update(
+        f"|{voice_strategy}|{target_lang}|{accent}|{gender_hint}|{accent_style_prompt.strip()}|v2".encode(
+            "utf-8"
+        )
+    )
+    if dialect_anchor_path is not None and dialect_anchor_path.exists():
+        h.update(b"|anchor|")
+        h.update(dialect_anchor_path.read_bytes())
     return h.hexdigest()[:16]
+
+
+def _prepare_native_bootstrap_clip(
+    voice_dir: Path,
+    *,
+    target_lang: str,
+    language_name: str,
+    accent: str,
+    instruct: str,
+    dialect_anchor_path: str | None,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> tuple[Path, str]:
+    """Return a ~5s native target-language anchor WAV and its transcript (empty for custom anchor)."""
+    native_boot_wav = voice_dir / "native_bootstrap_5s.wav"
+    if dialect_anchor_path:
+        anchor = Path(dialect_anchor_path)
+        if not anchor.exists() or not anchor.is_file():
+            raise PipelineStageError(
+                f"Specified dialect_anchor_path does not exist: {dialect_anchor_path}"
+            )
+        if log_cb:
+            log_cb(f"Using user-supplied 5s native dialect anchor clip: {anchor.name}")
+        shutil.copy2(anchor, native_boot_wav)
+        return native_boot_wav, ""
+
+    bootstrap_text = NATIVE_BOOTSTRAP_SENTENCES.get(
+        target_lang.lower(),
+        NATIVE_BOOTSTRAP_SENTENCES["es"],
+    )
+    if log_cb:
+        log_cb(
+            f"Generating 5s native {accent} anchor clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign..."
+        )
+    run_in_venv(
+        settings.venv_python("qtts"),
+        _QTTS_VOICEDESIGN_WORKER,
+        {
+            "language_name": language_name,
+            "instruct": instruct,
+            "items": [{"index": 0, "text": bootstrap_text, "output_wav": str(native_boot_wav)}],
+        },
+        log_cb=log_cb,
+        stage_label="qtts_bootstrap",
+    )
+    return native_boot_wav, bootstrap_text
 
 
 def run_voice_synthesis(
@@ -324,6 +410,8 @@ def run_voice_synthesis(
     speaker_gender_hint: str,
     total_duration_s: float | None,
     settings: Settings,
+    accent_style_prompt: str = "",
+    dialect_anchor_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
     """Synthesize translated segments, align to active speech windows, and master final track."""
@@ -335,7 +423,11 @@ def run_voice_synthesis(
 
     duration_s = total_duration_s or probe_media_duration(vocals_wav, ffprobe_bin=settings.ffprobe_bin)
     language_name = LANG_CODE_TO_QTTS_NAME.get(target_lang.lower(), "Spanish")
-    instruct = build_voice_design_instruction(accent, speaker_gender_hint)
+    instruct = build_voice_design_instruction(
+        accent,
+        speaker_gender_hint,
+        accent_style_prompt=accent_style_prompt,
+    )
 
     # Extract 6s clean reference clip from original speaker vocals
     speaker_ref_wav = voice_dir / "original_speaker_ref.wav"
@@ -348,19 +440,31 @@ def run_voice_synthesis(
         ffprobe_bin=settings.ffprobe_bin,
     )
 
+    anchor_path_obj = Path(dialect_anchor_path) if dialect_anchor_path else None
     prompt_cache_hit = False
     active_prompt_wav = speaker_ref_wav
     raw_segment_wavs: dict[int, Path] = {}
 
-    if voice_strategy == "bootstrap_seedvc_qwen3_icl":
+    if voice_strategy in ("bootstrap_cbvc_qwen3_icl", "bootstrap_seedvc_qwen3_icl"):
+        use_cbvc = voice_strategy == "bootstrap_cbvc_qwen3_icl"
+        vc_label = "ChatterboxVC (MIT)" if use_cbvc else "Seed-VC (optional GPL-3.0 subprocess)"
         cache_dir = settings.cache_dir / "speaker_prompts"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = _prompt_cache_key(speaker_ref_wav, target_lang, accent, speaker_gender_hint)
+        cache_key = _prompt_cache_key(
+            speaker_ref_wav,
+            target_lang,
+            accent,
+            speaker_gender_hint,
+            voice_strategy=voice_strategy,
+            accent_style_prompt=accent_style_prompt,
+            dialect_anchor_path=anchor_path_obj,
+        )
         cached_prompt_wav = cache_dir / f"{cache_key}.wav"
         cached_meta_json = cache_dir / f"{cache_key}.json"
-        bootstrap_text = NATIVE_BOOTSTRAP_SENTENCES.get(
-            target_lang.lower(),
-            NATIVE_BOOTSTRAP_SENTENCES["es"],
+        bootstrap_text = (
+            ""
+            if dialect_anchor_path
+            else NATIVE_BOOTSTRAP_SENTENCES.get(target_lang.lower(), NATIVE_BOOTSTRAP_SENTENCES["es"])
         )
 
         if cached_prompt_wav.exists() and cached_meta_json.exists():
@@ -369,45 +473,71 @@ def run_voice_synthesis(
                 "bootstrap_text", bootstrap_text
             )
             if log_cb:
-                log_cb(f"Speaker prompt cache HIT ({cache_key}); skipping 5s Seed-VC bootstrap.")
-        else:
-            native_boot_wav = voice_dir / "native_bootstrap_5s.wav"
-            if log_cb:
                 log_cb(
-                    f"Generating 5s native {accent} bootstrap clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign..."
+                    f"Speaker prompt cache HIT ({cache_key}); skipping 5s {vc_label} bootstrap."
                 )
-            run_in_venv(
-                settings.venv_python("qtts"),
-                _QTTS_VOICEDESIGN_WORKER,
-                {
-                    "language_name": language_name,
-                    "instruct": instruct,
-                    "items": [{"index": 0, "text": bootstrap_text, "output_wav": str(native_boot_wav)}],
-                },
+        else:
+            native_boot_wav, bootstrap_text = _prepare_native_bootstrap_clip(
+                voice_dir,
+                target_lang=target_lang,
+                language_name=language_name,
+                accent=accent,
+                instruct=instruct,
+                dialect_anchor_path=dialect_anchor_path,
+                settings=settings,
                 log_cb=log_cb,
-                stage_label="qtts_bootstrap",
             )
 
-            if log_cb:
-                log_cb("Converting 5s bootstrap clip to original speaker timbre via Seed-VC...")
-            run_in_venv(
-                settings.venv_python("seedvc"),
-                _SEEDVC_WORKER,
-                {
-                    "seedvc_repo": str(settings.seedvc_repo_dir),
-                    "source_wav": str(native_boot_wav),
-                    "target_wav": str(speaker_ref_wav),
-                    "output_wav": str(cached_prompt_wav),
-                    "diffusion_steps": 25,
-                },
-                log_cb=log_cb,
-                stage_label="seedvc",
-            )
+            if use_cbvc:
+                if log_cb:
+                    log_cb(
+                        "Converting 5s native anchor clip to original speaker timbre via "
+                        "ChatterboxVC (MIT, PerthImplicitWatermarker guard)..."
+                    )
+                run_in_venv(
+                    settings.venv_python("cbvc"),
+                    _CHATTERBOX_VC_WORKER,
+                    {
+                        "target_voice_wav": str(speaker_ref_wav),
+                        "items": [
+                            {
+                                "index": 0,
+                                "source_wav": str(native_boot_wav),
+                                "output_wav": str(cached_prompt_wav),
+                            }
+                        ],
+                    },
+                    log_cb=log_cb,
+                    stage_label="cbvc_bootstrap",
+                )
+            else:
+                if log_cb:
+                    log_cb(
+                        "Converting 5s native anchor clip to original speaker timbre via "
+                        "Seed-VC (optional GPL-3.0 isolated subprocess)..."
+                    )
+                run_in_venv(
+                    settings.venv_python("seedvc"),
+                    _SEEDVC_WORKER,
+                    {
+                        "seedvc_repo": str(settings.seedvc_repo_dir),
+                        "source_wav": str(native_boot_wav),
+                        "target_wav": str(speaker_ref_wav),
+                        "output_wav": str(cached_prompt_wav),
+                        "diffusion_steps": 25,
+                    },
+                    log_cb=log_cb,
+                    stage_label="seedvc",
+                )
+
             cached_meta_json.write_text(
                 json.dumps(
                     {
+                        "voice_strategy": voice_strategy,
                         "target_lang": target_lang,
                         "accent": accent,
+                        "accent_style_prompt": accent_style_prompt,
+                        "dialect_anchor_used": bool(dialect_anchor_path),
                         "bootstrap_text": bootstrap_text,
                     },
                     ensure_ascii=False,
@@ -421,7 +551,8 @@ def run_voice_synthesis(
 
         if log_cb:
             log_cb(
-                f"Synthesizing {len(segments)} clauses via Qwen3-TTS-12Hz-1.7B-Base (Zero-Accent-Bleed ICL)..."
+                f"Synthesizing {len(segments)} clauses via Qwen3-TTS-12Hz-1.7B-Base "
+                f"(Zero-Accent-Bleed ICL, {vc_label} bootstrap)..."
             )
         icl_items = [
             {
@@ -438,6 +569,7 @@ def run_voice_synthesis(
                 "language_name": language_name,
                 "ref_audio": str(active_prompt_wav),
                 "ref_text": bootstrap_text,
+                "x_vector_only_mode": not bool(bootstrap_text),
                 "items": icl_items,
             },
             log_cb=log_cb,
@@ -555,14 +687,19 @@ def run_voice_synthesis(
             )
 
     dubbed_audio_wav = job_dir / "dubbed_audio.wav"
+    dubbed_vocals_dry_wav = job_dir / "dubbed_vocals_dry.wav"
     if log_cb:
-        mix_msg = "with Mel-Band RoFormer room-tone stem" if (mix_room_tone and bg_stem_wav) else "vocals only"
-        log_cb(f"Mastering timeline to {target_lufs:.1f} LUFS ({mix_msg})...")
+        mix_msg = "with preserved BS-RoFormer Music+SFX/room-tone stem" if (mix_room_tone and bg_stem_wav) else "vocals only"
+        log_cb(
+            f"Mastering timeline to {target_lufs:.1f} LUFS "
+            f"(dry vocals -> {dubbed_vocals_dry_wav.name}, master mix {mix_msg})..."
+        )
 
     assemble_timeline_and_mix(
         aligned_clips,
         total_duration_s=duration_s,
         output_wav=dubbed_audio_wav,
+        dry_vocals_out=dubbed_vocals_dry_wav,
         bg_stem_wav=bg_stem_wav,
         mix_room_tone=mix_room_tone,
         target_lufs=target_lufs,
@@ -572,6 +709,7 @@ def run_voice_synthesis(
 
     return VoiceResult(
         dubbed_audio_wav=dubbed_audio_wav,
+        dubbed_vocals_dry_wav=dubbed_vocals_dry_wav,
         speaker_prompt_wav=active_prompt_wav,
         prompt_cache_hit=prompt_cache_hit,
         aligned_clips=aligned_clips,
