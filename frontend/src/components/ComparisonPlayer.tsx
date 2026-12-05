@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Captions,
   Columns2,
   Download,
+  FileText,
   Music2,
   Pause,
   Play,
@@ -35,6 +37,7 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
   const [activeTrack, setActiveTrack] = useState<ActiveTrack>("dubbed");
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
@@ -42,6 +45,19 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
   const dubbedPath = job.artifacts["final_dubbed.mp4"];
   const dubbedAudioPath = job.artifacts["dubbed_audio.wav"];
   const bgStemPath = job.artifacts["bg_stem.wav"];
+  const targetSrtPath = job.artifacts["subtitles_target.srt"];
+  const targetVttPath = job.artifacts["subtitles_target.vtt"];
+  const sourceSrtPath = job.artifacts["subtitles_source.srt"];
+  const sourceVttPath = job.artifacts["subtitles_source.vtt"];
+
+  const syncCaptionTracks = (enabled: boolean) => {
+    for (const el of [dubbedRef.current, originalRef.current]) {
+      if (!el?.textTracks) continue;
+      for (let i = 0; i < el.textTracks.length; i += 1) {
+        el.textTracks[i].mode = enabled ? "showing" : "hidden";
+      }
+    }
+  };
 
   // Reset player state when switching jobs
   useEffect(() => {
@@ -49,7 +65,13 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
     setCurrentTime(0);
     setDuration(0);
     setActiveTrack("dubbed");
-  }, [job.id]);
+    setCaptionsEnabled(Boolean(targetVttPath));
+  }, [job.id, targetVttPath]);
+
+  // Keep WebVTT caption visibility synchronized with the CC toggle button
+  useEffect(() => {
+    syncCaptionTracks(captionsEnabled);
+  }, [captionsEnabled, targetVttPath, sourceVttPath, viewMode]);
 
   // Keep mute state synced so only the active audio track is audible (never double audio)
   useEffect(() => {
@@ -200,11 +222,22 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           <video
             ref={originalRef}
             src={artifactUrl(sourcePath)}
+            crossOrigin="anonymous"
             playsInline
             preload="metadata"
             onClick={togglePlay}
+            onLoadedMetadata={() => syncCaptionTracks(captionsEnabled)}
             className="aspect-video w-full cursor-pointer object-contain bg-black"
-          />
+          >
+            {sourceVttPath && (
+              <track
+                kind="subtitles"
+                src={artifactUrl(sourceVttPath)}
+                srcLang={job.options.source_lang}
+                label={`Source (${job.options.source_lang.toUpperCase()})`}
+              />
+            )}
+          </video>
         </div>
 
         {/* Dubbed Video */}
@@ -222,14 +255,28 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           <video
             ref={dubbedRef}
             src={artifactUrl(dubbedPath)}
+            crossOrigin="anonymous"
             playsInline
             preload="metadata"
             onClick={togglePlay}
-            onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+            onLoadedMetadata={(e) => {
+              setDuration(e.currentTarget.duration || 0);
+              syncCaptionTracks(captionsEnabled);
+            }}
             onTimeUpdate={handleTimeUpdate}
             onEnded={() => setPlaying(false)}
             className="aspect-video w-full cursor-pointer object-contain bg-black"
-          />
+          >
+            {targetVttPath && (
+              <track
+                kind="subtitles"
+                src={artifactUrl(targetVttPath)}
+                srcLang={job.options.target_lang}
+                label={`Dubbed (${job.options.target_lang.toUpperCase()})`}
+                default
+              />
+            )}
+          </video>
         </div>
       </div>
 
@@ -271,6 +318,23 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           {formatTime(duration)}
         </span>
 
+        {targetVttPath && (
+          <button
+            type="button"
+            onClick={() => setCaptionsEnabled((prev) => !prev)}
+            aria-pressed={captionsEnabled}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition ${
+              captionsEnabled
+                ? "bg-indigo-600 text-white hover:bg-indigo-500"
+                : "border border-studio-border bg-studio-elevated text-slate-400 hover:text-white"
+            }`}
+            title={captionsEnabled ? "Hide WebVTT Subtitles (CC)" : "Show WebVTT Subtitles (CC)"}
+          >
+            <Captions className="h-3.5 w-3.5" />
+            CC
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setMuted((m) => !m)}
@@ -311,6 +375,39 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
               className="inline-flex items-center gap-2 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs font-medium text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
             >
               Room-Tone Stem
+            </a>
+          )}
+
+          {targetSrtPath && (
+            <a
+              href={artifactUrl(targetSrtPath)}
+              download={`dubsync_${job.id}_${job.options.target_lang}.srt`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:border-indigo-400 hover:text-white"
+            >
+              <FileText className="h-3.5 w-3.5 text-indigo-400" />
+              Target .srt
+            </a>
+          )}
+
+          {targetVttPath && (
+            <a
+              href={artifactUrl(targetVttPath)}
+              download={`dubsync_${job.id}_${job.options.target_lang}.vtt`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:border-indigo-400 hover:text-white"
+            >
+              <FileText className="h-3.5 w-3.5 text-indigo-400" />
+              Target .vtt
+            </a>
+          )}
+
+          {sourceSrtPath && (
+            <a
+              href={artifactUrl(sourceSrtPath)}
+              download={`dubsync_${job.id}_${job.options.source_lang}_source.srt`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-white"
+            >
+              <FileText className="h-3.5 w-3.5 text-slate-400" />
+              Source .srt
             </a>
           )}
         </div>

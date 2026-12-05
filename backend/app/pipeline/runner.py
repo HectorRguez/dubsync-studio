@@ -20,6 +20,7 @@ from app.pipeline.audio_utils import (
 )
 from app.pipeline.lipsync import run_lipsync
 from app.pipeline.stems import run_stem_separation
+from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
 from app.pipeline.translate import apply_segments_override, run_translation
 from app.pipeline.voice import run_voice_synthesis
 from app.schemas import PipelineOptions, SpeechSegment, StageName, StageStatus
@@ -37,6 +38,39 @@ class PipelineArtifacts:
     dubbed_audio_wav: Path
     final_dubbed_mp4: Path
     segments: list[SpeechSegment]
+    subtitles_target_srt: Path | None = None
+    subtitles_target_vtt: Path | None = None
+    subtitles_source_srt: Path | None = None
+    subtitles_source_vtt: Path | None = None
+
+
+def _attach_placed_timestamps(
+    segments: list[SpeechSegment],
+    aligned_clips: list[AlignedClip],
+) -> list[SpeechSegment]:
+    by_idx = {clip.index: clip for clip in aligned_clips}
+    updated: list[SpeechSegment] = []
+    for seg in segments:
+        clip = by_idx.get(seg.index)
+        if clip is not None:
+            updated.append(
+                seg.model_copy(
+                    update={
+                        "placed_start": round(clip.start_s, 3),
+                        "placed_end": round(clip.end_s, 3),
+                    }
+                )
+            )
+        else:
+            updated.append(
+                seg.model_copy(
+                    update={
+                        "placed_start": round(seg.start, 3),
+                        "placed_end": round(seg.end, 3),
+                    }
+                )
+            )
+    return updated
 
 
 def _ffmpeg_available(ffmpeg_bin: str) -> bool:
@@ -127,9 +161,9 @@ def _run_mock_pipeline(
         StageName.TRANSLATE,
         StageStatus.RUNNING,
         30.0,
-        f"[MOCK] Translating {options.source_lang} -> {options.target_lang} ({options.accent})",
+        f"[MOCK] Translating {options.source_lang} -> {options.target_lang} ({options.translator})",
     )
-    log_cb(f"[MOCK] Stage 3: Adapting clause lengths for {options.accent}...")
+    log_cb(f"[MOCK] Stage 3: Adapting clause lengths for {options.accent} via {options.translator}...")
     time.sleep(0.15)
     if options.segments_override:
         segments = apply_segments_override(options.segments_override)
@@ -178,20 +212,21 @@ def _run_mock_pipeline(
         f"(room-tone mix={options.mix_room_tone})..."
     )
     time.sleep(0.15)
+    mock_clips: list[AlignedClip] = []
     if has_ffmpeg:
         try:
             clip_dir = job_dir / "voice" / "mock_clips"
             clip_dir.mkdir(parents=True, exist_ok=True)
-            clips: list[AlignedClip] = []
             for seg in segments:
                 clip_wav = clip_dir / f"seg_{seg.index:04d}.wav"
                 freq = 330 + seg.index * 110
+                clip_dur = max(0.25, seg.duration)
                 run_ffmpeg(
                     [
                         "-f",
                         "lavfi",
                         "-i",
-                        f"sine=frequency={freq}:duration={max(0.25, seg.duration):.3f}:sample_rate=44100",
+                        f"sine=frequency={freq}:duration={clip_dur:.3f}:sample_rate=44100",
                         "-af",
                         "volume=-14dB,afade=t=in:d=0.02,afade=t=out:st=0.2:d=0.05",
                         "-ac",
@@ -202,11 +237,17 @@ def _run_mock_pipeline(
                     ],
                     ffmpeg_bin=settings.ffmpeg_bin,
                 )
-                clips.append(
-                    AlignedClip(index=seg.index, start_s=seg.start, end_s=seg.end, audio_path=clip_wav)
+                placed_end = round(min(duration_s, seg.start + clip_dur), 3)
+                mock_clips.append(
+                    AlignedClip(
+                        index=seg.index,
+                        start_s=seg.start,
+                        end_s=max(round(seg.start + 0.05, 3), placed_end),
+                        audio_path=clip_wav,
+                    )
                 )
             assemble_timeline_and_mix(
-                clips,
+                mock_clips,
                 total_duration_s=duration_s,
                 output_wav=dubbed_wav,
                 bg_stem_wav=bg_wav,
@@ -220,20 +261,50 @@ def _run_mock_pipeline(
     else:
         shutil.copy2(vocals_wav, dubbed_wav)
 
+    segments = _attach_placed_timestamps(segments, mock_clips)
+    segments_cb(segments)
+
+    sub_artifacts: SubtitleArtifacts | None = None
+    if options.enable_subtitles:
+        sub_artifacts = generate_subtitle_files(
+            segments,
+            job_dir,
+            aligned_clips=mock_clips or None,
+        )
+        log_cb(
+            "[MOCK] Generated 4 zero-cost subtitle tracks "
+            "(subtitles_target.srt/.vtt, subtitles_source.srt/.vtt) with zero extra GPU compute."
+        )
+
     stage_cb(StageName.VOICE, StageStatus.COMPLETED, 100.0, "[MOCK] Mastered 44.1 kHz dubbed audio")
 
     # Stage 5: Lip-Sync & Remux
+    sub_mode = (
+        " + burned-in captions"
+        if (sub_artifacts and options.burn_subtitles)
+        else (" + mov_text soft-mux" if sub_artifacts else "")
+    )
     stage_cb(
         StageName.LIPSYNC,
         StageStatus.RUNNING,
         40.0,
-        f"[MOCK] {options.lipsync_engine} ({options.inference_steps} steps) + 44.1kHz stereo AAC remux",
+        f"[MOCK] {options.lipsync_engine} ({options.inference_steps} steps) + 44.1kHz stereo AAC{sub_mode}",
     )
-    log_cb("[MOCK] Stage 5: Remuxing video (-c:v copy) with 44.1 kHz stereo 192k AAC dubbed audio...")
+    log_cb(
+        f"[MOCK] Stage 5: Remuxing video with 44.1 kHz stereo 192k AAC dubbed audio{sub_mode}..."
+    )
     time.sleep(0.15)
     if has_ffmpeg:
         try:
-            remux_high_quality_audio(source_video, dubbed_wav, final_mp4, ffmpeg_bin=settings.ffmpeg_bin)
+            remux_high_quality_audio(
+                source_video,
+                dubbed_wav,
+                final_mp4,
+                subtitle_srt=sub_artifacts.target_srt if sub_artifacts else None,
+                burn_subtitles=options.burn_subtitles,
+                subtitle_lang=options.target_lang,
+                ffmpeg_bin=settings.ffmpeg_bin,
+            )
         except Exception:
             shutil.copy2(source_video, final_mp4)
     else:
@@ -248,6 +319,10 @@ def _run_mock_pipeline(
         dubbed_audio_wav=dubbed_wav,
         final_dubbed_mp4=final_mp4,
         segments=segments,
+        subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
+        subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
+        subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,
+        subtitles_source_vtt=sub_artifacts.source_vtt if sub_artifacts else None,
     )
 
 
@@ -303,7 +378,7 @@ def run_dubbing_pipeline(
     # Stage 2: Pause-Aligned ASR
     _stage(StageName.ASR, StageStatus.RUNNING, 10.0, f"Transcribing & aligning ({options.asr_engine})")
     try:
-        if options.segments_override and options.translation_provider == "override_only":
+        if options.segments_override and options.translator == "segments_override":
             segments = apply_segments_override(options.segments_override)
             _segs(segments)
             _stage(
@@ -339,7 +414,7 @@ def run_dubbing_pipeline(
         StageName.TRANSLATE,
         StageStatus.RUNNING,
         15.0,
-        f"Translating {options.source_lang} -> {options.target_lang} ({options.accent})",
+        f"Translating {options.source_lang} -> {options.target_lang} ({options.translator})",
     )
     try:
         translated_segments = run_translation(
@@ -348,7 +423,7 @@ def run_dubbing_pipeline(
             source_lang=options.source_lang,
             target_lang=options.target_lang,
             accent=options.accent,
-            provider=options.translation_provider,
+            provider=options.translator,
             segments_override=options.segments_override,
             settings=settings,
             log_cb=_log,
@@ -371,6 +446,7 @@ def run_dubbing_pipeline(
         10.0,
         f"Synthesizing voice ({options.voice_strategy})",
     )
+    sub_artifacts: SubtitleArtifacts | None = None
     try:
         voice_res = run_voice_synthesis(
             translated_segments,
@@ -387,6 +463,20 @@ def run_dubbing_pipeline(
             settings=settings,
             log_cb=_log,
         )
+        translated_segments = _attach_placed_timestamps(translated_segments, voice_res.aligned_clips)
+        _segs(translated_segments)
+
+        if options.enable_subtitles:
+            sub_artifacts = generate_subtitle_files(
+                translated_segments,
+                job_dir,
+                aligned_clips=voice_res.aligned_clips,
+            )
+            _log(
+                "Generated 4 zero-cost subtitle files (subtitles_target.srt/.vtt, "
+                "subtitles_source.srt/.vtt) from Stage 2 & Stage 4 timestamps."
+            )
+
         cache_note = " (prompt cache HIT)" if voice_res.prompt_cache_hit else ""
         _stage(
             StageName.VOICE,
@@ -415,6 +505,9 @@ def run_dubbing_pipeline(
             guidance_scale=options.guidance_scale,
             face_sr=options.face_sr,
             settings=settings,
+            subtitle_srt=sub_artifacts.target_srt if sub_artifacts else None,
+            burn_subtitles=options.burn_subtitles,
+            subtitle_lang=options.target_lang,
             log_cb=_log,
         )
         _stage(
@@ -434,4 +527,8 @@ def run_dubbing_pipeline(
         dubbed_audio_wav=voice_res.dubbed_audio_wav,
         final_dubbed_mp4=lipsync_res.final_video_mp4,
         segments=translated_segments,
+        subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
+        subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
+        subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,
+        subtitles_source_vtt=sub_artifacts.source_vtt if sub_artifacts else None,
     )

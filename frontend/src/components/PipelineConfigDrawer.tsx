@@ -1,6 +1,59 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, FlaskConical, SlidersHorizontal } from "lucide-react";
-import type { ConfigDefaultsResponse, PipelineOptions, SegmentOverride } from "../types";
+import type {
+  ConfigDefaultsResponse,
+  PipelineOptions,
+  SegmentOverride,
+  TranslatorOption,
+} from "../types";
+
+const FALLBACK_TRANSLATORS: TranslatorOption[] = [
+  {
+    id: "local_qwen3_1_7b",
+    label: "Qwen3-1.7B (Apache 2.0, ~3.5GB)",
+    model_id: "Qwen/Qwen3-1.7B",
+    params: "1.7B",
+    vram_gb: "~3.5 GB FP16",
+    license: "Apache 2.0",
+    description: "Default ultra-lightweight local translator (non-thinking mode for crisp JSON).",
+  },
+  {
+    id: "local_qwen3_4b",
+    label: "Qwen3-4B-Instruct (Apache 2.0, ~8GB)",
+    model_id: "Qwen/Qwen3-4B-Instruct-2507",
+    params: "4B",
+    vram_gb: "~8 GB FP16",
+    license: "Apache 2.0",
+    description: "Higher-quality small local translator fitting on a single 12-16 GB GPU.",
+  },
+  {
+    id: "local_hy_mt_1_8b",
+    label: "HY-MT1.5-1.8B (MT Specialist)",
+    model_id: "tencent/HY-MT1.5-1.8B",
+    params: "1.8B",
+    vram_gb: "~3.8 GB FP16",
+    license: "Tencent HY Community License",
+    description: "Dedicated 1.8B MT specialist (Tencent HY Community License).",
+  },
+  {
+    id: "openai_compatible",
+    label: "OpenAI-Compatible API",
+    model_id: null,
+    params: "Remote / Custom",
+    vram_gb: "0 GB local",
+    license: "External API",
+    description: "External OpenAI-compatible HTTP endpoint configured in backend/.env.",
+  },
+  {
+    id: "segments_override",
+    label: "Manual JSON Override",
+    model_id: null,
+    params: "Deterministic",
+    vram_gb: "0 GB local",
+    license: "MIT",
+    description: "Bypass LLM translation using segments_override JSON.",
+  },
+];
 
 interface PipelineConfigDrawerProps {
   defaults: ConfigDefaultsResponse | null;
@@ -40,6 +93,12 @@ export function PipelineConfigDrawer({
     }
   };
 
+  const translators =
+    defaults?.translators && defaults.translators.length > 0
+      ? defaults.translators
+      : FALLBACK_TRANSLATORS;
+  const activeTranslator = translators.find((t) => t.id === options.translator);
+
   return (
     <section className="studio-card overflow-hidden">
       <button
@@ -51,8 +110,12 @@ export function PipelineConfigDrawer({
           <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
           <span className="text-sm font-semibold text-white">Pipeline Configuration</span>
           <span className="hidden rounded-md bg-studio-elevated px-2 py-0.5 font-mono text-[11px] text-slate-400 sm:inline">
-            {options.stem_model} &middot; {options.inference_steps} steps &middot;{" "}
-            {options.mix_room_tone ? "room-tone ON" : "room-tone OFF"}
+            {options.translator} &middot; {options.inference_steps} steps &middot;{" "}
+            {options.enable_subtitles
+              ? options.burn_subtitles
+                ? "subs BURN"
+                : "subs ON"
+              : "subs OFF"}
           </span>
         </div>
         {open ? (
@@ -231,22 +294,35 @@ export function PipelineConfigDrawer({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Translator Backend
+                Stage 3 &middot; Translator Model
               </label>
               <select
-                value={options.translation_provider}
+                value={options.translator}
                 onChange={(e) =>
                   onChangeOptions({
-                    translation_provider: e.target
-                      .value as PipelineOptions["translation_provider"],
+                    translator: e.target.value as PipelineOptions["translator"],
                   })
                 }
                 className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
               >
-                <option value="openai_compatible">OpenAI-Compatible API (backend/.env)</option>
-                <option value="local_qwen25">Local Qwen2.5-7B-Instruct</option>
-                <option value="override_only">Manual JSON Override Only</option>
+                {translators.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
               </select>
+              {activeTranslator && (
+                <p
+                  className={`mt-1 text-[10px] ${
+                    activeTranslator.id === "local_hy_mt_1_8b"
+                      ? "text-amber-300"
+                      : "text-slate-400"
+                  }`}
+                >
+                  {activeTranslator.params} &middot; {activeTranslator.vram_gb} &middot;{" "}
+                  {activeTranslator.license}
+                </p>
+              )}
             </div>
 
             <div>
@@ -271,7 +347,7 @@ export function PipelineConfigDrawer({
             </div>
 
             {/* Room Tone Mix Toggle */}
-            <div className="flex items-end">
+            <div className="flex items-start sm:pt-5">
               <label className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3 py-2">
                 <div>
                   <span className="block text-xs font-medium text-slate-200">
@@ -289,6 +365,54 @@ export function PipelineConfigDrawer({
                 />
               </label>
             </div>
+          </div>
+
+          {/* Zero-Cost Subtitles & Burn-In Toggles */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2.5">
+              <div className="pr-3">
+                <span className="block text-xs font-medium text-slate-200">
+                  Generate Subtitles (SRT + VTT, zero extra GPU cost)
+                </span>
+                <span className="block text-[10px] text-slate-400">
+                  Exports synced source &amp; target .srt/.vtt + soft-muxes MP4 mov_text track
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={options.enable_subtitles}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  onChangeOptions({
+                    enable_subtitles: enabled,
+                    ...(enabled ? {} : { burn_subtitles: false }),
+                  });
+                }}
+                className="h-4 w-4 shrink-0 accent-indigo-500"
+              />
+            </label>
+
+            <label
+              className={`flex items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2.5 ${
+                options.enable_subtitles ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+              }`}
+            >
+              <div className="pr-3">
+                <span className="block text-xs font-medium text-slate-200">
+                  Burn-in Captions
+                </span>
+                <span className="block text-[10px] text-slate-400">
+                  Hardcode styled target subtitles into video frames (re-encodes video)
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                disabled={!options.enable_subtitles}
+                checked={options.enable_subtitles && options.burn_subtitles}
+                onChange={(e) => onChangeOptions({ burn_subtitles: e.target.checked })}
+                className="h-4 w-4 shrink-0 accent-indigo-500"
+              />
+            </label>
           </div>
 
           {/* Optional deterministic segments_override */}

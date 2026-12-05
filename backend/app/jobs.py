@@ -30,6 +30,10 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "bg_stem.wav": "audio/wav",
     "dubbed_audio.wav": "audio/wav",
     "final_dubbed.mp4": "video/mp4",
+    "subtitles_target.srt": "application/x-subrip",
+    "subtitles_target.vtt": "text/vtt",
+    "subtitles_source.srt": "application/x-subrip",
+    "subtitles_source.vtt": "text/vtt",
 }
 
 STAGE_ORDER = [

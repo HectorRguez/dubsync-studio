@@ -6,7 +6,25 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+TranslatorPreset = Literal[
+    "local_qwen3_1_7b",
+    "local_qwen3_4b",
+    "local_hy_mt_1_8b",
+    "openai_compatible",
+    "segments_override",
+]
+
+_LEGACY_TRANSLATION_PROVIDER_MAP: dict[str, str] = {
+    "local_qwen25": "local_qwen3_1_7b",
+    "override_only": "segments_override",
+    "openai_compatible": "openai_compatible",
+    "local_qwen3_1_7b": "local_qwen3_1_7b",
+    "local_qwen3_4b": "local_qwen3_4b",
+    "local_hy_mt_1_8b": "local_hy_mt_1_8b",
+    "segments_override": "segments_override",
+}
 
 
 class JobStatus(str, Enum):
@@ -44,6 +62,8 @@ class SpeechSegment(BaseModel):
     end: float
     text: str
     translated_text: str | None = None
+    placed_start: float | None = None
+    placed_end: float | None = None
     words: list[WordTimestamp] = Field(default_factory=list)
 
     @property
@@ -72,9 +92,7 @@ class PipelineOptions(BaseModel):
         default="parakeet_qwen3_aligned"
     )
     pause_threshold_s: float = Field(default=0.35, ge=0.15, le=1.5)
-    translation_provider: Literal["openai_compatible", "local_qwen25", "override_only"] = Field(
-        default="openai_compatible"
-    )
+    translator: TranslatorPreset = Field(default="local_qwen3_1_7b")
     voice_strategy: Literal[
         "bootstrap_seedvc_qwen3_icl",
         "native_chatterboxvc",
@@ -89,7 +107,21 @@ class PipelineOptions(BaseModel):
     mix_room_tone: bool = Field(default=True)
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     speaker_gender_hint: Literal["auto", "male", "female"] = Field(default="auto")
+    enable_subtitles: bool = Field(default=True)
+    burn_subtitles: bool = Field(default=False)
     segments_override: list[SegmentOverride] | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "translator" not in data and "translation_provider" in data:
+            legacy = str(data.get("translation_provider", ""))
+            migrated = _LEGACY_TRANSLATION_PROVIDER_MAP.get(legacy, "local_qwen3_1_7b")
+            data = {**data, "translator": migrated}
+        return data
+
+
+DubbingOptions = PipelineOptions
 
 
 class StageState(BaseModel):
@@ -143,13 +175,33 @@ class ModelOption(BaseModel):
     description: str
 
 
+class TranslatorOption(BaseModel):
+    id: TranslatorPreset
+    label: str
+    model_id: str | None = None
+    params: str
+    vram_gb: str
+    license: str
+    description: str
+
+
+class SubtitleDefaults(BaseModel):
+    enable_subtitles: bool = True
+    burn_subtitles: bool = False
+    max_chars_per_line: int = 42
+    max_lines: int = 2
+    formats: list[str] = Field(default_factory=lambda: ["srt", "vtt"])
+
+
 class ConfigDefaultsResponse(BaseModel):
     languages: list[LanguageOption]
     stem_models: list[ModelOption]
     asr_engines: list[ModelOption]
+    translators: list[TranslatorOption]
     voice_strategies: list[ModelOption]
     lipsync_engines: list[ModelOption]
     face_sr_options: list[ModelOption]
+    subtitles: SubtitleDefaults
     default_options: PipelineOptions
     mock_pipeline: bool
 

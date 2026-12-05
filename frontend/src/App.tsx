@@ -41,7 +41,7 @@ const INITIAL_OPTIONS: PipelineOptions = {
   stem_model: "mel_band_roformer_ep3005",
   asr_engine: "parakeet_qwen3_aligned",
   pause_threshold_s: 0.35,
-  translation_provider: "openai_compatible",
+  translator: "local_qwen3_1_7b",
   voice_strategy: "bootstrap_seedvc_qwen3_icl",
   lipsync_engine: "latentsync_v16",
   inference_steps: 20,
@@ -50,6 +50,8 @@ const INITIAL_OPTIONS: PipelineOptions = {
   mix_room_tone: true,
   target_lufs: -16.0,
   speaker_gender_hint: "auto",
+  enable_subtitles: true,
+  burn_subtitles: false,
   segments_override: null,
 };
 

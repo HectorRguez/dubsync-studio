@@ -44,12 +44,16 @@ class Settings(BaseSettings):
     asr_default_engine: str = Field(default="parakeet_qwen3_aligned", alias="ASR_DEFAULT_ENGINE")
     asr_pause_threshold_s: float = Field(default=0.35, alias="ASR_PAUSE_THRESHOLD_S")
 
-    # Stage 3: Translation
-    llm_provider: str = Field(default="openai_compatible", alias="LLM_PROVIDER")
+    # Stage 3: Translation (lightweight small local models by default)
+    llm_provider: str = Field(default="local_qwen3_1_7b", alias="LLM_PROVIDER")
     llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
     llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
-    local_llm_model: str = Field(default="Qwen/Qwen2.5-7B-Instruct", alias="LOCAL_LLM_MODEL")
+    local_llm_model: str = Field(default="Qwen/Qwen3-1.7B", alias="LOCAL_LLM_MODEL")
+
+    # Zero-cost subtitles
+    enable_subtitles_default: bool = Field(default=True, alias="ENABLE_SUBTITLES_DEFAULT")
+    burn_subtitles_default: bool = Field(default=False, alias="BURN_SUBTITLES_DEFAULT")
 
     # Stage 4: Voice & Audio Mastering
     voice_default_strategy: str = Field(

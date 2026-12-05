@@ -1,6 +1,12 @@
 export type JobStatus = "queued" | "running" | "completed" | "failed";
 export type StageName = "stems" | "asr" | "translate" | "voice" | "lipsync";
 export type StageStatus = "pending" | "running" | "completed" | "skipped" | "failed";
+export type TranslatorPreset =
+  | "local_qwen3_1_7b"
+  | "local_qwen3_4b"
+  | "local_hy_mt_1_8b"
+  | "openai_compatible"
+  | "segments_override";
 
 export interface SpeechSegment {
   index: number;
@@ -8,6 +14,8 @@ export interface SpeechSegment {
   end: number;
   text: string;
   translated_text?: string | null;
+  placed_start?: number | null;
+  placed_end?: number | null;
 }
 
 export interface SegmentOverride {
@@ -24,7 +32,7 @@ export interface PipelineOptions {
   stem_model: "mel_band_roformer_ep3005" | "bs_roformer_ep317";
   asr_engine: "parakeet_qwen3_aligned" | "parakeet_onnx" | "qwen3_asr_aligned";
   pause_threshold_s: number;
-  translation_provider: "openai_compatible" | "local_qwen25" | "override_only";
+  translator: TranslatorPreset;
   voice_strategy:
     | "bootstrap_seedvc_qwen3_icl"
     | "native_chatterboxvc"
@@ -36,6 +44,8 @@ export interface PipelineOptions {
   mix_room_tone: boolean;
   target_lufs: number;
   speaker_gender_hint: "auto" | "male" | "female";
+  enable_subtitles: boolean;
+  burn_subtitles: boolean;
   segments_override?: SegmentOverride[] | null;
 }
 
@@ -90,13 +100,33 @@ export interface ModelOption {
   description: string;
 }
 
+export interface TranslatorOption {
+  id: TranslatorPreset;
+  label: string;
+  model_id?: string | null;
+  params: string;
+  vram_gb: string;
+  license: string;
+  description: string;
+}
+
+export interface SubtitleDefaults {
+  enable_subtitles: boolean;
+  burn_subtitles: boolean;
+  max_chars_per_line: number;
+  max_lines: number;
+  formats: string[];
+}
+
 export interface ConfigDefaultsResponse {
   languages: LanguageOption[];
   stem_models: ModelOption[];
   asr_engines: ModelOption[];
+  translators: TranslatorOption[];
   voice_strategies: ModelOption[];
   lipsync_engines: ModelOption[];
   face_sr_options: ModelOption[];
+  subtitles: SubtitleDefaults;
   default_options: PipelineOptions;
   mock_pipeline: boolean;
 }

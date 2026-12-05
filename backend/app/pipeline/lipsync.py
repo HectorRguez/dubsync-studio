@@ -227,6 +227,9 @@ def run_lipsync(
     guidance_scale: float,
     face_sr: str,
     settings: Settings,
+    subtitle_srt: Path | None = None,
+    burn_subtitles: bool = False,
+    subtitle_lang: str = "und",
     log_cb: Callable[[str], None] | None = None,
 ) -> LipSyncResult:
     """Run 512x512 lip-sync and remux 44.1 kHz stereo 192k AAC mastered audio."""
@@ -237,11 +240,21 @@ def run_lipsync(
 
     if lipsync_engine == "none":
         if log_cb:
-            log_cb("Lip-sync disabled (`none`); remuxing original video with 44.1 kHz stereo AAC...")
+            sub_note = (
+                " + burned-in captions"
+                if (subtitle_srt and burn_subtitles)
+                else (" + soft-mux mov_text captions" if subtitle_srt else "")
+            )
+            log_cb(
+                f"Lip-sync disabled (`none`); remuxing original video with 44.1 kHz stereo AAC{sub_note}..."
+            )
         remux_high_quality_audio(
             source_video,
             dubbed_audio_wav,
             final_mp4,
+            subtitle_srt=subtitle_srt,
+            burn_subtitles=burn_subtitles,
+            subtitle_lang=subtitle_lang,
             ffmpeg_bin=settings.ffmpeg_bin,
         )
         return LipSyncResult(
@@ -321,11 +334,22 @@ def run_lipsync(
         video_for_remux = enhanced_mp4
 
     if log_cb:
-        log_cb("Remuxing lip-synced video (-c:v copy) with 44.1 kHz stereo 192k AAC mastered audio...")
+        if subtitle_srt and burn_subtitles:
+            log_cb("Burning styled subtitles and remuxing 44.1 kHz stereo 192k AAC mastered audio...")
+        elif subtitle_srt:
+            log_cb(
+                "Remuxing lip-synced video (-c:v copy) with 44.1 kHz stereo 192k AAC audio "
+                "and soft-mux mov_text subtitle track..."
+            )
+        else:
+            log_cb("Remuxing lip-synced video (-c:v copy) with 44.1 kHz stereo 192k AAC mastered audio...")
     remux_high_quality_audio(
         video_for_remux,
         dubbed_audio_wav,
         final_mp4,
+        subtitle_srt=subtitle_srt,
+        burn_subtitles=burn_subtitles,
+        subtitle_lang=subtitle_lang,
         ffmpeg_bin=settings.ffmpeg_bin,
     )
 

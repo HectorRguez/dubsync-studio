@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import Settings, get_settings
-from app.jobs import JobManager
+from app.jobs import ALLOWED_ARTIFACTS, JobManager
 from app.schemas import (
     ConfigDefaultsResponse,
     HealthResponse,
@@ -22,6 +22,8 @@ from app.schemas import (
     LanguageOption,
     ModelOption,
     PipelineOptions,
+    SubtitleDefaults,
+    TranslatorOption,
 )
 
 RANGE_HEADER_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -119,6 +121,60 @@ ASR_ENGINES: list[ModelOption] = [
         label="NVIDIA Parakeet-TDT-0.6B-v3 (ONNX)",
         license="Apache 2.0",
         description="Lightweight CPU/GPU ONNX transcription with built-in token timestamps.",
+    ),
+]
+
+TRANSLATOR_PRESETS: list[TranslatorOption] = [
+    TranslatorOption(
+        id="local_qwen3_1_7b",
+        label="Qwen3-1.7B (Apache 2.0, ~3.5GB)",
+        model_id="Qwen/Qwen3-1.7B",
+        params="1.7B",
+        vram_gb="~3.5 GB FP16",
+        license="Apache 2.0",
+        description=(
+            "Default ultra-lightweight local translator running in non-thinking mode "
+            "(enable_thinking=False) for crisp duration-aware JSON output on any 12-16 GB GPU."
+        ),
+    ),
+    TranslatorOption(
+        id="local_qwen3_4b",
+        label="Qwen3-4B-Instruct (Apache 2.0, ~8GB)",
+        model_id="Qwen/Qwen3-4B-Instruct-2507",
+        params="4B",
+        vram_gb="~8 GB FP16",
+        license="Apache 2.0",
+        description="Higher-quality small local instruction translator fitting comfortably on a single 12-16 GB GPU.",
+    ),
+    TranslatorOption(
+        id="local_hy_mt_1_8b",
+        label="HY-MT1.5-1.8B (MT Specialist)",
+        model_id="tencent/HY-MT1.5-1.8B",
+        params="1.8B",
+        vram_gb="~3.8 GB FP16",
+        license="Tencent HY Community License",
+        description=(
+            "Dedicated 1.8B machine translation specialist. Licensed under Tencent HY Community "
+            "License (non-Apache/MIT)."
+        ),
+    ),
+    TranslatorOption(
+        id="openai_compatible",
+        label="OpenAI-Compatible API",
+        model_id=None,
+        params="Remote / Custom",
+        vram_gb="0 GB local",
+        license="External API",
+        description="Use any OpenAI-compatible HTTP endpoint configured via LLM_BASE_URL / LLM_API_KEY in backend/.env.",
+    ),
+    TranslatorOption(
+        id="segments_override",
+        label="Manual JSON Override",
+        model_id=None,
+        params="Deterministic",
+        vram_gb="0 GB local",
+        license="MIT",
+        description="Bypass LLM translation and use exact pre-timed clauses supplied in segments_override JSON.",
     ),
 ]
 
@@ -246,25 +302,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/config/defaults", response_model=ConfigDefaultsResponse)
     async def config_defaults() -> ConfigDefaultsResponse:
-        default_opts = PipelineOptions(
-            stem_model=cfg.stem_default_model,  # type: ignore[arg-type]
-            asr_engine=cfg.asr_default_engine,  # type: ignore[arg-type]
-            pause_threshold_s=cfg.asr_pause_threshold_s,
-            translation_provider=cfg.llm_provider,  # type: ignore[arg-type]
-            voice_strategy=cfg.voice_default_strategy,  # type: ignore[arg-type]
-            lipsync_engine=cfg.lipsync_default_engine,  # type: ignore[arg-type]
-            inference_steps=cfg.lipsync_inference_steps,
-            guidance_scale=cfg.lipsync_guidance_scale,
-            face_sr=cfg.lipsync_face_sr,  # type: ignore[arg-type]
-            target_lufs=cfg.audio_target_lufs,
+        default_opts = PipelineOptions.model_validate(
+            {
+                "stem_model": cfg.stem_default_model,
+                "asr_engine": cfg.asr_default_engine,
+                "pause_threshold_s": cfg.asr_pause_threshold_s,
+                "translation_provider": cfg.llm_provider,
+                "voice_strategy": cfg.voice_default_strategy,
+                "lipsync_engine": cfg.lipsync_default_engine,
+                "inference_steps": cfg.lipsync_inference_steps,
+                "guidance_scale": cfg.lipsync_guidance_scale,
+                "face_sr": cfg.lipsync_face_sr,
+                "target_lufs": cfg.audio_target_lufs,
+                "enable_subtitles": cfg.enable_subtitles_default,
+                "burn_subtitles": cfg.burn_subtitles_default,
+            }
         )
         return ConfigDefaultsResponse(
             languages=SUPPORTED_LANGUAGES,
             stem_models=STEM_MODELS,
             asr_engines=ASR_ENGINES,
+            translators=TRANSLATOR_PRESETS,
             voice_strategies=VOICE_STRATEGIES,
             lipsync_engines=LIPSYNC_ENGINES,
             face_sr_options=FACE_SR_OPTIONS,
+            subtitles=SubtitleDefaults(
+                enable_subtitles=cfg.enable_subtitles_default,
+                burn_subtitles=cfg.burn_subtitles_default,
+            ),
             default_options=default_opts,
             mock_pipeline=cfg.mock_pipeline,
         )

@@ -537,18 +537,20 @@ def run_voice_synthesis(
             ffmpeg_bin=settings.ffmpeg_bin,
             ffprobe_bin=settings.ffprobe_bin,
         )
+        aligned_dur = probe_media_duration(aligned_wav, ffprobe_bin=settings.ffprobe_bin)
+        placed_end_s = round(min(duration_s, seg.start + max(0.05, aligned_dur)), 3)
         aligned_clips.append(
             AlignedClip(
                 index=seg.index,
                 start_s=seg.start,
-                end_s=seg.end,
+                end_s=max(round(seg.start + 0.05, 3), placed_end_s),
                 audio_path=aligned_wav,
                 applied_atempo=ratio,
             )
         )
         if log_cb:
             log_cb(
-                f"Clause #{seg.index} [{seg.start:.2f}s-{seg.end:.2f}s]: "
+                f"Clause #{seg.index} [{seg.start:.2f}s-{placed_end_s:.2f}s]: "
                 f"silence trimmed, bounded atempo={ratio:.3f}x"
             )
 

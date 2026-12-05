@@ -43,9 +43,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--pause-threshold", type=float, default=0.35, help="Pause split gap in seconds")
     parser.add_argument(
-        "--translation-provider",
-        choices=["openai_compatible", "local_qwen25", "override_only"],
-        default="openai_compatible",
+        "--translator",
+        choices=[
+            "local_qwen3_1_7b",
+            "local_qwen3_4b",
+            "local_hy_mt_1_8b",
+            "openai_compatible",
+            "segments_override",
+        ],
+        default="local_qwen3_1_7b",
+        help="Translation preset (default: local_qwen3_1_7b -> Qwen/Qwen3-1.7B)",
     )
     parser.add_argument(
         "--segments-override-json",
@@ -69,6 +76,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-room-tone", action="store_true", help="Disable Mel-Band RoFormer BG mix")
     parser.add_argument("--target-lufs", type=float, default=-16.0)
     parser.add_argument("--gender-hint", choices=["auto", "male", "female"], default="auto")
+    parser.add_argument("--no-subtitles", action="store_true", help="Disable zero-cost SRT/VTT subtitle generation")
+    parser.add_argument("--burn-subtitles", action="store_true", help="Burn styled target subtitles into video frames")
     parser.add_argument("--mock", action="store_true", help="Run deterministic CPU mock pipeline")
     return parser.parse_args()
 
@@ -95,7 +104,7 @@ def main() -> int:
         stem_model=args.stem_model,
         asr_engine=args.asr_engine,
         pause_threshold_s=args.pause_threshold,
-        translation_provider=args.translation_provider,
+        translator=args.translator,
         voice_strategy=args.voice_strategy,
         lipsync_engine=args.lipsync_engine,
         inference_steps=args.inference_steps,
@@ -104,6 +113,8 @@ def main() -> int:
         mix_room_tone=not args.no_room_tone,
         target_lufs=args.target_lufs,
         speaker_gender_hint=args.gender_hint,
+        enable_subtitles=not args.no_subtitles,
+        burn_subtitles=args.burn_subtitles,
         segments_override=overrides,
     )
 
@@ -133,6 +144,11 @@ def main() -> int:
     print(f"  Dubbed WAV  : {artifacts.dubbed_audio_wav}")
     print(f"  Vocals stem : {artifacts.vocals_stem_wav}")
     print(f"  Room tone   : {artifacts.bg_stem_wav}")
+    if artifacts.subtitles_target_srt:
+        print(f"  Target SRT  : {artifacts.subtitles_target_srt}")
+        print(f"  Target VTT  : {artifacts.subtitles_target_vtt}")
+        print(f"  Source SRT  : {artifacts.subtitles_source_srt}")
+        print(f"  Source VTT  : {artifacts.subtitles_source_vtt}")
     return 0
 
 
