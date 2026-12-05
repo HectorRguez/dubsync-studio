@@ -109,7 +109,9 @@ uv pip install --python "$VENV_ROOT/seedvc/bin/python" \
   "pyyaml" \
   "hf-xet"
 if [[ -f "$REPOS_DIR/seed-vc/requirements.txt" ]]; then
-  uv pip install --python "$VENV_ROOT/seedvc/bin/python" -r "$REPOS_DIR/seed-vc/requirements.txt" || true
+  grep -Ev '^\s*(--|torch|torchaudio|torchvision)' "$REPOS_DIR/seed-vc/requirements.txt" > /tmp/seedvc_req_clean.txt || true
+  uv pip install --python "$VENV_ROOT/seedvc/bin/python" -r /tmp/seedvc_req_clean.txt || true
+  rm -f /tmp/seedvc_req_clean.txt
 fi
 
 # 5. Stage 4c: ChatterboxVC (MIT fallback)
@@ -132,18 +134,29 @@ log "Installing LatentSync dependencies into 'lipsync'..."
 uv pip install --python "$VENV_ROOT/lipsync/bin/python" \
   "diffusers==0.32.2" \
   "transformers==4.48.0" \
-  "accelerate" \
-  "decord" \
-  "einops" \
-  "omegaconf" \
+  "accelerate==0.26.1" \
+  "decord==0.6.0" \
+  "einops==0.7.0" \
+  "omegaconf==2.3.0" \
   "opencv-python-headless" \
-  "mediapipe" \
-  "insightface" \
-  "onnxruntime-gpu" \
+  "mediapipe>=0.10.11,<0.10.30" \
+  "protobuf==4.25.9" \
+  "onnx==1.17.0" \
+  "numpy==1.26.4" \
+  "insightface==0.7.3" \
+  "onnxruntime-gpu==1.21.0" \
   "imageio[ffmpeg]" \
   "scikit-image" \
-  "face-alignment" \
-  "kornia" \
+  "face-alignment==1.4.1" \
+  "kornia==0.7.3" \
+  "DeepCache==0.1.1" \
+  "python_speech_features==0.6" \
+  "librosa==0.10.1" \
+  "scenedetect==0.6.1" \
+  "ffmpeg-python==0.2.0" \
+  "lpips==0.1.4" \
+  "soundfile" \
+  "av" \
   "huggingface-hub"
 
 log "Applying LatentSync FP16 T4/Volta+ patch (compute capability >= 7)..."
@@ -154,10 +167,12 @@ from pathlib import Path
 p = Path(sys.argv[1])
 if p.exists():
     text = p.read_text(encoding="utf-8")
-    old = "torch.cuda.get_device_capability()[0] >= 8"
     new = "torch.cuda.get_device_capability()[0] >= 7"
-    if old in text:
-        p.write_text(text.replace(old, new), encoding="utf-8")
+    updated = text.replace("torch.cuda.get_device_capability()[0] > 7", new).replace(
+        "torch.cuda.get_device_capability()[0] >= 8", new
+    )
+    if updated != text:
+        p.write_text(updated, encoding="utf-8")
         print(f"Patched {p}: enabled FP16 for cc >= 7 (T4/Volta+).")
     else:
         print(f"{p} already patched or uses updated FP16 logic.")

@@ -36,19 +36,19 @@ def ensure_latentsync_fp16_patch(latentsync_repo: Path) -> bool:
         return False
 
     content = inference_py.read_text(encoding="utf-8")
-    original_pattern = "torch.cuda.get_device_capability()[0] >= 8"
     patched_pattern = "torch.cuda.get_device_capability()[0] >= 7"
-    if original_pattern in content:
-        inference_py.write_text(
-            content.replace(original_pattern, patched_pattern),
-            encoding="utf-8",
-        )
+    updated = content.replace("torch.cuda.get_device_capability()[0] > 7", patched_pattern).replace(
+        "torch.cuda.get_device_capability()[0] >= 8", patched_pattern
+    )
+    if updated != content:
+        inference_py.write_text(updated, encoding="utf-8")
         return True
     return patched_pattern in content
 
 
 _LATENTSYNC_WORKER = r"""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -61,6 +61,7 @@ def main() -> None:
     audio_in = Path(cfg["audio_in"])
     raw_out = Path(cfg["raw_out"])
     raw_out.parent.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "MPLBACKEND": "Agg"}
 
     unet_config = repo_dir / "configs" / "unet" / "stage2_512.yaml"
     ckpt_path = repo_dir / "checkpoints" / "latentsync_unet.pt"
@@ -89,19 +90,23 @@ def main() -> None:
         str(raw_out),
     ]
 
-    # Enable --vae_slicing when supported by this LatentSync checkout to prevent VRAM spikes
+    # Enable --vae_slicing and --enable_deepcache when supported by this LatentSync checkout
     help_proc = subprocess.run(
         [sys.executable, "-m", "scripts.inference", "--help"],
         cwd=str(repo_dir),
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    if "--vae_slicing" in (help_proc.stdout + help_proc.stderr):
+    help_text = help_proc.stdout + help_proc.stderr
+    if "--vae_slicing" in help_text:
         cmd.append("--vae_slicing")
+    if "--enable_deepcache" in help_text:
+        cmd.append("--enable_deepcache")
 
     print(f"Launching LatentSync v1.6 (512x512): {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=str(repo_dir), check=True)
+    subprocess.run(cmd, cwd=str(repo_dir), env=env, check=True)
 
     if not raw_out.exists():
         raise RuntimeError(f"LatentSync did not produce expected output video: {raw_out}")
