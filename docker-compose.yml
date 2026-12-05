@@ -1,0 +1,46 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dubsync-backend
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    env_file:
+      - ./backend/.env.example
+    environment:
+      - DUBSYNC_DATA_DIR=/data/jobs
+      - DUBSYNC_CACHE_DIR=/data/cache
+      - DUBSYNC_VENV_ROOT=/opt/dubsync/venvs
+      - CORS_ORIGINS=http://localhost:3000,http://localhost:5173
+    volumes:
+      - dubsync_data:/data
+      - dubsync_venvs:/opt/dubsync
+      - hf_cache:/root/.cache/huggingface
+    # Uncomment for NVIDIA GPU passthrough (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    container_name: dubsync-frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  dubsync_data:
+  dubsync_venvs:
+  hf_cache:

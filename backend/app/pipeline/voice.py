@@ -1,0 +1,576 @@
+"""Stage 4: Zero-Accent-Bleed Voice Synthesis & Studio Audio Mastering.
+
+Supports three permissive-license strategies:
+  1. `bootstrap_seedvc_qwen3_icl` (Default, Apache 2.0):
+     Generates a ~5s native target-language bootstrap clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign
+     (with configurable regional accent), converts only that 5s clip to the original speaker's
+     timbre via Seed-VC, caches the target-language speaker prompt, and synthesizes all clauses
+     via Qwen3-TTS-12Hz-1.7B-Base (ICL). Zero source-language accent bleed.
+  2. `native_chatterboxvc` (MIT):
+     Generates native target-language speech via Qwen3-TTS-VoiceDesign, then applies ChatterboxVC
+     with a `perth.PerthImplicitWatermarker` no-op guard for timbre conversion.
+  3. `qwen3_direct_icl` (Apache 2.0):
+     Direct zero-shot ICL via Qwen3-TTS-12Hz-1.7B-Base using the source speaker clip.
+
+Every synthesized clause has leading/trailing TTS silence trimmed, is tightly aligned to its
+original speech window via bounded `atempo` [0.88, 1.15], loudness-normalized to -16 LUFS,
+and mixed back with the Mel-Band RoFormer room-tone stem so pauses never drop to digital zero.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+from app.config import Settings
+from app.pipeline.audio_utils import (
+    AlignedClip,
+    assemble_timeline_and_mix,
+    extract_clean_reference_clip,
+    fit_segment_to_window,
+    probe_media_duration,
+)
+from app.pipeline.subprocess_utils import PipelineStageError, run_in_venv
+from app.schemas import SpeechSegment
+
+# ~5-second native phonetically rich bootstrap utterances per target language
+NATIVE_BOOTSTRAP_SENTENCES: dict[str, str] = {
+    "es": "Hola, hoy vamos a repasar cada detalle con calma para que todo quede claro y natural.",
+    "en": "Hello, today we are going to walk through every detail clearly so everything sounds completely natural.",
+    "fr": "Bonjour, aujourd'hui nous allons parcourir chaque detail calmement pour que tout reste naturel et clair.",
+    "de": "Hallo, heute gehen wir jedes Detail ganz entspannt durch, damit alles vollkommen klar und natuerlich klingt.",
+    "it": "Ciao, oggi vedremo ogni singolo dettaglio con calma affinche tutto risulti chiaro e naturale.",
+    "pt": "Ola, hoje vamos revisar cada detalhe com calma para que tudo fique bem claro e natural.",
+    "ja": "Konnichiwa, kyou wa subete no shousai o wakariyasuku shizen ni go-setsumei shimasu.",
+    "ko": "Annyeonghaseyo, oneureun modeun naeyongeul jayeonseureopgo myeonghwakhage seolmyeonghae deurigesseumnida.",
+    "zh": "Ni hao, jintian women hui qingxi ziran de jiangjie mei yi ge xijie.",
+}
+
+LANG_CODE_TO_QTTS_NAME: dict[str, str] = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "ru": "Russian",
+}
+
+
+def build_voice_design_instruction(accent: str, gender_hint: str = "auto") -> str:
+    """Build natural VoiceDesign style instruction for native accent bootstrap."""
+    gender_clause = ""
+    if gender_hint == "male":
+        gender_clause = "adult male speaker, "
+    elif gender_hint == "female":
+        gender_clause = "adult female speaker, "
+    return (
+        f"Clear, natural studio narration by a native {gender_clause}{accent} speaker, "
+        "warm conversational cadence, crisp articulation, zero foreign accent, studio microphone."
+    )
+
+
+_QTTS_VOICEDESIGN_WORKER = r"""
+import json
+import sys
+from pathlib import Path
+
+import soundfile as sf
+import torch
+from qwen_tts import Qwen3TTSModel
+
+
+def main() -> None:
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+
+    print("Loading Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign...", flush=True)
+    model = Qwen3TTSModel.from_pretrained(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        device_map=device,
+        dtype=dtype,
+    )
+
+    outputs = []
+    for item in cfg["items"]:
+        out_path = Path(item["output_wav"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Synthesizing VoiceDesign clip -> {out_path.name}", flush=True)
+        wavs, sr = model.generate_voice_design(
+            text=item["text"],
+            language=cfg["language_name"],
+            instruct=cfg["instruct"],
+        )
+        sf.write(str(out_path), wavs[0], sr)
+        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(sr)})
+
+    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_QTTS_ICL_WORKER = r"""
+import json
+import sys
+from pathlib import Path
+
+import soundfile as sf
+import torch
+from qwen_tts import Qwen3TTSModel
+
+
+def main() -> None:
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+
+    print("Loading Qwen/Qwen3-TTS-12Hz-1.7B-Base (ICL)...", flush=True)
+    model = Qwen3TTSModel.from_pretrained(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        device_map=device,
+        dtype=dtype,
+    )
+
+    ref_audio = cfg["ref_audio"]
+    ref_text = cfg["ref_text"]
+    language_name = cfg["language_name"]
+
+    prompt_items = None
+    if hasattr(model, "create_voice_clone_prompt"):
+        print("Building reusable ICL voice-clone prompt from cached target-language reference...", flush=True)
+        prompt_items = model.create_voice_clone_prompt(
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            x_vector_only_mode=False,
+        )
+
+    outputs = []
+    for item in cfg["items"]:
+        out_path = Path(item["output_wav"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Synthesizing segment {item['index']} ({len(item['text'])} chars)...", flush=True)
+        if prompt_items is not None:
+            wavs, sr = model.generate_voice_clone(
+                text=item["text"],
+                language=language_name,
+                voice_clone_prompt=prompt_items,
+            )
+        else:
+            wavs, sr = model.generate_voice_clone(
+                text=item["text"],
+                language=language_name,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+            )
+        sf.write(str(out_path), wavs[0], sr)
+        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(sr)})
+
+    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_SEEDVC_WORKER = r"""
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> None:
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    seedvc_repo = Path(cfg["seedvc_repo"])
+    source_wav = Path(cfg["source_wav"])
+    target_wav = Path(cfg["target_wav"])
+    output_wav = Path(cfg["output_wav"])
+    out_dir = output_wav.parent / "seedvc_raw"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    inference_py = seedvc_repo / "inference.py"
+    if not inference_py.exists():
+        raise FileNotFoundError(f"Seed-VC inference.py not found at {inference_py}")
+
+    cmd = [
+        sys.executable,
+        str(inference_py),
+        "--source",
+        str(source_wav),
+        "--target",
+        str(target_wav),
+        "--output",
+        str(out_dir),
+        "--diffusion-steps",
+        str(cfg.get("diffusion_steps", 25)),
+        "--length-adjust",
+        "1.0",
+        "--inference-cfg-rate",
+        "0.7",
+        "--f0-condition",
+        "False",
+        "--fp16",
+        "True",
+    ]
+    print(f"Running Seed-VC timbre conversion: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(seedvc_repo), check=True)
+
+    produced = sorted(out_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not produced:
+        raise RuntimeError(f"Seed-VC finished without writing a .wav in {out_dir}")
+
+    shutil.copy2(produced[0], output_wav)
+    Path(sys.argv[2]).write_text(json.dumps({"converted_wav": str(output_wav)}), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_CHATTERBOX_VC_WORKER = r"""
+import json
+import sys
+from pathlib import Path
+
+# Guard against perth.PerthImplicitWatermarker returning None in environments where
+# the optional implicit watermarker asset is unavailable.
+try:
+    import perth
+
+    if getattr(perth, "PerthImplicitWatermarker", None) is None:
+        class _NoOpWatermarker:
+            def apply_watermark(self, wav, sample_rate=None, *args, **kwargs):
+                return wav
+
+        perth.PerthImplicitWatermarker = _NoOpWatermarker
+except Exception:
+    import types
+
+    class _NoOpWatermarker:
+        def apply_watermark(self, wav, sample_rate=None, *args, **kwargs):
+            return wav
+
+    perth_mod = types.ModuleType("perth")
+    perth_mod.PerthImplicitWatermarker = _NoOpWatermarker
+    sys.modules["perth"] = perth_mod
+
+import soundfile as sf
+import torch
+from chatterbox.vc import ChatterboxVC
+
+
+def main() -> None:
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Loading ChatterboxVC on {device} (with PerthImplicitWatermarker guard)...", flush=True)
+    model = ChatterboxVC.from_pretrained(device=device)
+
+    target_voice_path = cfg["target_voice_wav"]
+    outputs = []
+    for item in cfg["items"]:
+        out_path = Path(item["output_wav"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Converting segment {item['index']} via ChatterboxVC...", flush=True)
+        wav = model.generate(audio=item["source_wav"], target_voice_path=target_voice_path)
+        wav_np = wav.squeeze().detach().cpu().numpy()
+        sf.write(str(out_path), wav_np, model.sr)
+        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(model.sr)})
+
+    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+@dataclass(frozen=True)
+class VoiceResult:
+    dubbed_audio_wav: Path
+    speaker_prompt_wav: Path
+    prompt_cache_hit: bool
+    aligned_clips: list[AlignedClip]
+
+
+def _prompt_cache_key(ref_wav: Path, target_lang: str, accent: str, gender_hint: str) -> str:
+    h = hashlib.sha256()
+    h.update(ref_wav.read_bytes())
+    h.update(f"|{target_lang}|{accent}|{gender_hint}|v1".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def run_voice_synthesis(
+    segments: Sequence[SpeechSegment],
+    vocals_wav: Path,
+    bg_stem_wav: Path | None,
+    job_dir: Path,
+    *,
+    target_lang: str,
+    accent: str,
+    voice_strategy: str,
+    mix_room_tone: bool,
+    target_lufs: float,
+    speaker_gender_hint: str,
+    total_duration_s: float | None,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> VoiceResult:
+    """Synthesize translated segments, align to active speech windows, and master final track."""
+    voice_dir = job_dir / "voice"
+    raw_dir = voice_dir / "raw_segments"
+    aligned_dir = voice_dir / "aligned_segments"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    aligned_dir.mkdir(parents=True, exist_ok=True)
+
+    duration_s = total_duration_s or probe_media_duration(vocals_wav, ffprobe_bin=settings.ffprobe_bin)
+    language_name = LANG_CODE_TO_QTTS_NAME.get(target_lang.lower(), "Spanish")
+    instruct = build_voice_design_instruction(accent, speaker_gender_hint)
+
+    # Extract 6s clean reference clip from original speaker vocals
+    speaker_ref_wav = voice_dir / "original_speaker_ref.wav"
+    extract_clean_reference_clip(
+        vocals_wav,
+        segments,
+        speaker_ref_wav,
+        target_duration_s=6.0,
+        ffmpeg_bin=settings.ffmpeg_bin,
+        ffprobe_bin=settings.ffprobe_bin,
+    )
+
+    prompt_cache_hit = False
+    active_prompt_wav = speaker_ref_wav
+    raw_segment_wavs: dict[int, Path] = {}
+
+    if voice_strategy == "bootstrap_seedvc_qwen3_icl":
+        cache_dir = settings.cache_dir / "speaker_prompts"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = _prompt_cache_key(speaker_ref_wav, target_lang, accent, speaker_gender_hint)
+        cached_prompt_wav = cache_dir / f"{cache_key}.wav"
+        cached_meta_json = cache_dir / f"{cache_key}.json"
+        bootstrap_text = NATIVE_BOOTSTRAP_SENTENCES.get(
+            target_lang.lower(),
+            NATIVE_BOOTSTRAP_SENTENCES["es"],
+        )
+
+        if cached_prompt_wav.exists() and cached_meta_json.exists():
+            prompt_cache_hit = True
+            bootstrap_text = json.loads(cached_meta_json.read_text(encoding="utf-8")).get(
+                "bootstrap_text", bootstrap_text
+            )
+            if log_cb:
+                log_cb(f"Speaker prompt cache HIT ({cache_key}); skipping 5s Seed-VC bootstrap.")
+        else:
+            native_boot_wav = voice_dir / "native_bootstrap_5s.wav"
+            if log_cb:
+                log_cb(
+                    f"Generating 5s native {accent} bootstrap clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign..."
+                )
+            run_in_venv(
+                settings.venv_python("qtts"),
+                _QTTS_VOICEDESIGN_WORKER,
+                {
+                    "language_name": language_name,
+                    "instruct": instruct,
+                    "items": [{"index": 0, "text": bootstrap_text, "output_wav": str(native_boot_wav)}],
+                },
+                log_cb=log_cb,
+                stage_label="qtts_bootstrap",
+            )
+
+            if log_cb:
+                log_cb("Converting 5s bootstrap clip to original speaker timbre via Seed-VC...")
+            run_in_venv(
+                settings.venv_python("seedvc"),
+                _SEEDVC_WORKER,
+                {
+                    "seedvc_repo": str(settings.seedvc_repo_dir),
+                    "source_wav": str(native_boot_wav),
+                    "target_wav": str(speaker_ref_wav),
+                    "output_wav": str(cached_prompt_wav),
+                    "diffusion_steps": 25,
+                },
+                log_cb=log_cb,
+                stage_label="seedvc",
+            )
+            cached_meta_json.write_text(
+                json.dumps(
+                    {
+                        "target_lang": target_lang,
+                        "accent": accent,
+                        "bootstrap_text": bootstrap_text,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+        active_prompt_wav = voice_dir / "target_lang_speaker_prompt.wav"
+        shutil.copy2(cached_prompt_wav, active_prompt_wav)
+
+        if log_cb:
+            log_cb(
+                f"Synthesizing {len(segments)} clauses via Qwen3-TTS-12Hz-1.7B-Base (Zero-Accent-Bleed ICL)..."
+            )
+        icl_items = [
+            {
+                "index": seg.index,
+                "text": (seg.translated_text or seg.text).strip(),
+                "output_wav": str(raw_dir / f"seg_{seg.index:04d}.wav"),
+            }
+            for seg in segments
+        ]
+        run_in_venv(
+            settings.venv_python("qtts"),
+            _QTTS_ICL_WORKER,
+            {
+                "language_name": language_name,
+                "ref_audio": str(active_prompt_wav),
+                "ref_text": bootstrap_text,
+                "items": icl_items,
+            },
+            log_cb=log_cb,
+            stage_label="qtts_icl",
+        )
+        for item in icl_items:
+            raw_segment_wavs[item["index"]] = Path(item["output_wav"])
+
+    elif voice_strategy == "native_chatterboxvc":
+        native_dir = voice_dir / "native_tts"
+        native_dir.mkdir(parents=True, exist_ok=True)
+        vd_items = [
+            {
+                "index": seg.index,
+                "text": (seg.translated_text or seg.text).strip(),
+                "output_wav": str(native_dir / f"seg_{seg.index:04d}.wav"),
+            }
+            for seg in segments
+        ]
+        if log_cb:
+            log_cb(f"Generating {len(segments)} native {accent} clauses via Qwen3-TTS-VoiceDesign...")
+        run_in_venv(
+            settings.venv_python("qtts"),
+            _QTTS_VOICEDESIGN_WORKER,
+            {
+                "language_name": language_name,
+                "instruct": instruct,
+                "items": vd_items,
+            },
+            log_cb=log_cb,
+            stage_label="qtts_native",
+        )
+
+        cb_items = [
+            {
+                "index": item["index"],
+                "source_wav": item["output_wav"],
+                "output_wav": str(raw_dir / f"seg_{item['index']:04d}.wav"),
+            }
+            for item in vd_items
+        ]
+        if log_cb:
+            log_cb("Applying ChatterboxVC (MIT) timbre conversion with Perth watermarker guard...")
+        run_in_venv(
+            settings.venv_python("cbvc"),
+            _CHATTERBOX_VC_WORKER,
+            {
+                "target_voice_wav": str(speaker_ref_wav),
+                "items": cb_items,
+            },
+            log_cb=log_cb,
+            stage_label="chatterboxvc",
+        )
+        for item in cb_items:
+            raw_segment_wavs[item["index"]] = Path(item["output_wav"])
+
+    elif voice_strategy == "qwen3_direct_icl":
+        ref_text = " ".join(s.text for s in segments[:2]).strip() or "Hello."
+        icl_items = [
+            {
+                "index": seg.index,
+                "text": (seg.translated_text or seg.text).strip(),
+                "output_wav": str(raw_dir / f"seg_{seg.index:04d}.wav"),
+            }
+            for seg in segments
+        ]
+        if log_cb:
+            log_cb(f"Synthesizing {len(segments)} clauses directly via Qwen3-TTS-12Hz-1.7B-Base ICL...")
+        run_in_venv(
+            settings.venv_python("qtts"),
+            _QTTS_ICL_WORKER,
+            {
+                "language_name": language_name,
+                "ref_audio": str(speaker_ref_wav),
+                "ref_text": ref_text,
+                "items": icl_items,
+            },
+            log_cb=log_cb,
+            stage_label="qtts_direct_icl",
+        )
+        for item in icl_items:
+            raw_segment_wavs[item["index"]] = Path(item["output_wav"])
+    else:
+        raise PipelineStageError(f"Unsupported voice_strategy: {voice_strategy}")
+
+    # Align every synthesized clause tightly to its original active speech window
+    aligned_clips: list[AlignedClip] = []
+    for seg in segments:
+        raw_wav = raw_segment_wavs[seg.index]
+        aligned_wav = aligned_dir / f"aligned_{seg.index:04d}.wav"
+        _, ratio = fit_segment_to_window(
+            raw_wav,
+            aligned_wav,
+            target_duration_s=max(0.25, seg.duration),
+            min_atempo=settings.audio_atempo_min,
+            max_atempo=settings.audio_atempo_max,
+            ffmpeg_bin=settings.ffmpeg_bin,
+            ffprobe_bin=settings.ffprobe_bin,
+        )
+        aligned_clips.append(
+            AlignedClip(
+                index=seg.index,
+                start_s=seg.start,
+                end_s=seg.end,
+                audio_path=aligned_wav,
+                applied_atempo=ratio,
+            )
+        )
+        if log_cb:
+            log_cb(
+                f"Clause #{seg.index} [{seg.start:.2f}s-{seg.end:.2f}s]: "
+                f"silence trimmed, bounded atempo={ratio:.3f}x"
+            )
+
+    dubbed_audio_wav = job_dir / "dubbed_audio.wav"
+    if log_cb:
+        mix_msg = "with Mel-Band RoFormer room-tone stem" if (mix_room_tone and bg_stem_wav) else "vocals only"
+        log_cb(f"Mastering timeline to {target_lufs:.1f} LUFS ({mix_msg})...")
+
+    assemble_timeline_and_mix(
+        aligned_clips,
+        total_duration_s=duration_s,
+        output_wav=dubbed_audio_wav,
+        bg_stem_wav=bg_stem_wav,
+        mix_room_tone=mix_room_tone,
+        target_lufs=target_lufs,
+        bg_gain_db=settings.audio_bg_gain_db,
+        ffmpeg_bin=settings.ffmpeg_bin,
+    )
+
+    return VoiceResult(
+        dubbed_audio_wav=dubbed_audio_wav,
+        speaker_prompt_wav=active_prompt_wav,
+        prompt_cache_hit=prompt_cache_hit,
+        aligned_clips=aligned_clips,
+    )

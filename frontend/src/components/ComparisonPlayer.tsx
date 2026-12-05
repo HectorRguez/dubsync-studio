@@ -1,0 +1,320 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Columns2,
+  Download,
+  Music2,
+  Pause,
+  Play,
+  RotateCcw,
+  SplitSquareHorizontal,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { artifactUrl } from "../api";
+import type { JobRecord } from "../types";
+
+interface ComparisonPlayerProps {
+  job: JobRecord;
+}
+
+type ViewMode = "side-by-side" | "ab";
+type ActiveTrack = "dubbed" | "original";
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
+  const originalRef = useRef<HTMLVideoElement | null>(null);
+  const dubbedRef = useRef<HTMLVideoElement | null>(null);
+
+  const [viewMode, setViewMode] = useState<ViewMode>("side-by-side");
+  const [activeTrack, setActiveTrack] = useState<ActiveTrack>("dubbed");
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  const sourcePath = job.artifacts["source.mp4"];
+  const dubbedPath = job.artifacts["final_dubbed.mp4"];
+  const dubbedAudioPath = job.artifacts["dubbed_audio.wav"];
+  const bgStemPath = job.artifacts["bg_stem.wav"];
+
+  // Reset player state when switching jobs
+  useEffect(() => {
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setActiveTrack("dubbed");
+  }, [job.id]);
+
+  // Keep mute state synced so only the active audio track is audible (never double audio)
+  useEffect(() => {
+    if (originalRef.current) {
+      originalRef.current.muted = muted || activeTrack !== "original";
+    }
+    if (dubbedRef.current) {
+      dubbedRef.current.muted = muted || activeTrack !== "dubbed";
+    }
+  }, [muted, activeTrack, viewMode]);
+
+  if (!sourcePath || !dubbedPath) {
+    return null;
+  }
+
+  const togglePlay = async () => {
+    const v1 = originalRef.current;
+    const v2 = dubbedRef.current;
+    if (!v1 || !v2) return;
+
+    if (playing) {
+      v1.pause();
+      v2.pause();
+      setPlaying(false);
+    } else {
+      // Align playheads before starting playback
+      const t = v2.currentTime;
+      if (Math.abs(v1.currentTime - t) > 0.05) {
+        v1.currentTime = t;
+      }
+      try {
+        await Promise.all([v1.play(), v2.play()]);
+        setPlaying(true);
+      } catch {
+        setPlaying(false);
+      }
+    }
+  };
+
+  const handleSeek = (nextTime: number) => {
+    setCurrentTime(nextTime);
+    if (originalRef.current) originalRef.current.currentTime = nextTime;
+    if (dubbedRef.current) dubbedRef.current.currentTime = nextTime;
+  };
+
+  const handleRestart = () => {
+    handleSeek(0);
+  };
+
+  const handleTimeUpdate = () => {
+    const leader = dubbedRef.current;
+    const follower = originalRef.current;
+    if (!leader) return;
+    setCurrentTime(leader.currentTime);
+    if (follower && Math.abs(follower.currentTime - leader.currentTime) > 0.12) {
+      follower.currentTime = leader.currentTime;
+    }
+  };
+
+  return (
+    <section className="studio-card p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-white">
+            Original vs. Dubbed Comparison
+          </h2>
+          <p className="text-xs text-slate-400">
+            Frame-synced playback &middot; Instant A/B audio &amp; lip-sync inspection
+          </p>
+        </div>
+
+        {/* View Mode + Audio Track Switcher */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-studio-border bg-studio-bg p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setViewMode("side-by-side")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                viewMode === "side-by-side"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              Side-by-Side
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("ab")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                viewMode === "ab"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <SplitSquareHorizontal className="h-3.5 w-3.5" />
+              A/B Toggle
+            </button>
+          </div>
+
+          <div className="inline-flex rounded-lg border border-studio-border bg-studio-bg p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTrack("original")}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                activeTrack === "original"
+                  ? "bg-slate-700 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              A: Original
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTrack("dubbed")}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                activeTrack === "dubbed"
+                  ? "bg-emerald-600 text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              B: Dubbed ({job.options.target_lang.toUpperCase()})
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Video Viewports */}
+      <div
+        className={
+          viewMode === "side-by-side"
+            ? "grid grid-cols-1 gap-3 md:grid-cols-2"
+            : "relative"
+        }
+      >
+        {/* Original Video */}
+        <div
+          className={`relative overflow-hidden rounded-xl border bg-black ${
+            activeTrack === "original"
+              ? "border-indigo-400/70 ring-1 ring-indigo-500/30"
+              : "border-studio-border"
+          } ${viewMode === "ab" && activeTrack !== "original" ? "hidden" : "block"}`}
+        >
+          <span className="absolute left-3 top-3 z-10 rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-medium text-slate-200 backdrop-blur">
+            Original ({job.options.source_lang.toUpperCase()})
+            {activeTrack === "original" && " · Audio Active"}
+          </span>
+          <video
+            ref={originalRef}
+            src={artifactUrl(sourcePath)}
+            playsInline
+            preload="metadata"
+            onClick={togglePlay}
+            className="aspect-video w-full cursor-pointer object-contain bg-black"
+          />
+        </div>
+
+        {/* Dubbed Video */}
+        <div
+          className={`relative overflow-hidden rounded-xl border bg-black ${
+            activeTrack === "dubbed"
+              ? "border-emerald-500/70 ring-1 ring-emerald-500/30"
+              : "border-studio-border"
+          } ${viewMode === "ab" && activeTrack !== "dubbed" ? "hidden" : "block"}`}
+        >
+          <span className="absolute left-3 top-3 z-10 rounded-md bg-emerald-950/80 px-2 py-0.5 text-[11px] font-medium text-emerald-200 backdrop-blur">
+            Dubbed ({job.options.target_lang.toUpperCase()})
+            {activeTrack === "dubbed" && " · Audio Active"}
+          </span>
+          <video
+            ref={dubbedRef}
+            src={artifactUrl(dubbedPath)}
+            playsInline
+            preload="metadata"
+            onClick={togglePlay}
+            onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+            onTimeUpdate={handleTimeUpdate}
+            onEnded={() => setPlaying(false)}
+            className="aspect-video w-full cursor-pointer object-contain bg-black"
+          />
+        </div>
+      </div>
+
+      {/* Synced Transport Bar */}
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-studio-border bg-studio-bg px-3.5 py-2.5">
+        <button
+          type="button"
+          onClick={togglePlay}
+          className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white transition hover:bg-indigo-500"
+          title={playing ? "Pause" : "Play"}
+        >
+          {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleRestart}
+          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-studio-elevated hover:text-white"
+          title="Restart from 0:00"
+        >
+          <RotateCcw className="h-4 w-4" />
+        </button>
+
+        <span className="font-mono text-xs text-slate-300">
+          {formatTime(currentTime)}
+        </span>
+
+        <input
+          type="range"
+          min={0}
+          max={duration || 1}
+          step={0.05}
+          value={Math.min(currentTime, duration || 1)}
+          onChange={(e) => handleSeek(Number(e.target.value))}
+          className="h-1.5 flex-1 accent-indigo-500"
+        />
+
+        <span className="font-mono text-xs text-slate-500">
+          {formatTime(duration)}
+        </span>
+
+        <button
+          type="button"
+          onClick={() => setMuted((m) => !m)}
+          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-studio-elevated hover:text-white"
+          title={muted ? "Unmute" : "Mute"}
+        >
+          {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+        </button>
+      </div>
+
+      {/* Downloads */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={artifactUrl(dubbedPath)}
+            download={`dubsync_${job.id}_${job.options.target_lang}.mp4`}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download Final MP4 (44.1 kHz Stereo)
+          </a>
+
+          {dubbedAudioPath && (
+            <a
+              href={artifactUrl(dubbedAudioPath)}
+              download={`dubsync_${job.id}_dubbed_audio.wav`}
+              className="inline-flex items-center gap-2 rounded-lg border border-studio-border bg-studio-elevated px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white"
+            >
+              <Music2 className="h-3.5 w-3.5 text-indigo-400" />
+              Dubbed Audio WAV
+            </a>
+          )}
+
+          {bgStemPath && (
+            <a
+              href={artifactUrl(bgStemPath)}
+              download={`dubsync_${job.id}_room_tone.wav`}
+              className="inline-flex items-center gap-2 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs font-medium text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+            >
+              Room-Tone Stem
+            </a>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

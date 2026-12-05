@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# DubSync Studio — Isolated Python 3.11 uv Virtual Environments Installer
+#
+# Creates six collision-free Python 3.11 environments under VENV_ROOT (default /opt/dubsync/venvs):
+#   - stems   : audio-separator (Mel-Band RoFormer ep_3005 & BS-RoFormer ep_317)
+#   - asr     : onnx-asr (Parakeet-TDT-0.6B-v3) + qwen-asr (Qwen3-ASR-1.7B & ForcedAligner-0.6B)
+#   - qtts    : qwen-tts (Qwen3-TTS-12Hz-1.7B-VoiceDesign & Base ICL)
+#   - seedvc  : Seed-VC + descript-audio-codec + torch==2.6.0+cu124
+#   - cbvc    : chatterbox-tts (ChatterboxVC MIT fallback)
+#   - lipsync : LatentSync v1.6 (512x512) with automatic cc >= 7 FP16 T4/Volta+ patch
+#
+# Usage:
+#   VENV_ROOT=/opt/dubsync/venvs REPOS_DIR=/opt/dubsync/repos bash backend/scripts/setup_venvs.sh
+
+set -euo pipefail
+
+VENV_ROOT="${VENV_ROOT:-/opt/dubsync/venvs}"
+REPOS_DIR="${REPOS_DIR:-/opt/dubsync/repos}"
+MODELS_DIR="${MODELS_DIR:-/opt/dubsync/models}"
+PYTHON_VERSION="${PYTHON_VERSION:-3.11}"
+TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu124}"
+TORCH_VERSION="${TORCH_VERSION:-2.6.0+cu124}"
+TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.21.0+cu124}"
+TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.6.0+cu124}"
+
+log() {
+  echo -e "\n\033[1;36m[DubSync setup]\033[0m $*"
+}
+
+if ! command -v uv >/dev/null 2>&1; then
+  log "Installing uv package manager..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+fi
+
+mkdir -p "$VENV_ROOT" "$REPOS_DIR" "$MODELS_DIR"
+
+create_venv() {
+  local name="$1"
+  local env_dir="$VENV_ROOT/$name"
+  if [[ ! -x "$env_dir/bin/python" ]]; then
+    log "Creating isolated Python ${PYTHON_VERSION} venv: $env_dir"
+    uv venv --python "$PYTHON_VERSION" "$env_dir"
+  else
+    log "Reusing existing venv: $env_dir"
+  fi
+}
+
+install_torch() {
+  local name="$1"
+  local py="$VENV_ROOT/$name/bin/python"
+  log "Installing torch==${TORCH_VERSION} (CUDA 12.4) into '$name'..."
+  uv pip install --python "$py" \
+    --index-url "$TORCH_INDEX_URL" \
+    --extra-index-url https://pypi.org/simple \
+    "torch==${TORCH_VERSION}" \
+    "torchvision==${TORCHVISION_VERSION}" \
+    "torchaudio==${TORCHAUDIO_VERSION}"
+}
+
+# 1. Stage 1: Stems (Mel-Band RoFormer ep_3005 / BS-RoFormer ep_317)
+create_venv "stems"
+install_torch "stems"
+log "Installing audio-separator[gpu] into 'stems'..."
+uv pip install --python "$VENV_ROOT/stems/bin/python" \
+  "audio-separator[gpu]" \
+  "onnxruntime-gpu" \
+  "soundfile"
+
+# 2. Stage 2 & Local Stage 3: ASR (Parakeet-TDT-0.6B-v3 ONNX + Qwen3-ASR + ForcedAligner)
+create_venv "asr"
+install_torch "asr"
+log "Installing onnx-asr, qwen-asr, and transformers into 'asr'..."
+uv pip install --python "$VENV_ROOT/asr/bin/python" \
+  "onnx-asr[gpu]" \
+  "qwen-asr" \
+  "transformers>=4.49.0" \
+  "accelerate" \
+  "soundfile"
+
+# 3. Stage 4a: Qwen3-TTS (VoiceDesign + Base ICL)
+create_venv "qtts"
+install_torch "qtts"
+log "Installing qwen-tts into 'qtts'..."
+uv pip install --python "$VENV_ROOT/qtts/bin/python" \
+  "qwen-tts" \
+  "soundfile" \
+  "librosa" \
+  "einops"
+
+# 4. Stage 4b: Seed-VC (5s zero-accent-bleed speaker timbre bootstrap)
+create_venv "seedvc"
+install_torch "seedvc"
+if [[ ! -d "$REPOS_DIR/seed-vc/.git" ]]; then
+  log "Cloning Seed-VC into $REPOS_DIR/seed-vc..."
+  git clone --depth 1 https://github.com/Plachtaa/seed-vc.git "$REPOS_DIR/seed-vc"
+fi
+log "Installing Seed-VC dependencies + descript-audio-codec into 'seedvc'..."
+uv pip install --python "$VENV_ROOT/seedvc/bin/python" \
+  "descript-audio-codec" \
+  "munch" \
+  "pydub" \
+  "librosa" \
+  "soundfile" \
+  "huggingface-hub" \
+  "transformers>=4.45.0" \
+  "einops" \
+  "scipy" \
+  "pyyaml" \
+  "hf-xet"
+if [[ -f "$REPOS_DIR/seed-vc/requirements.txt" ]]; then
+  uv pip install --python "$VENV_ROOT/seedvc/bin/python" -r "$REPOS_DIR/seed-vc/requirements.txt" || true
+fi
+
+# 5. Stage 4c: ChatterboxVC (MIT fallback)
+create_venv "cbvc"
+install_torch "cbvc"
+log "Installing chatterbox-tts into 'cbvc'..."
+uv pip install --python "$VENV_ROOT/cbvc/bin/python" \
+  "chatterbox-tts" \
+  "soundfile" \
+  "librosa"
+
+# 6. Stage 5: LatentSync v1.6 (512x512) + T4/Volta+ cc >= 7 FP16 patch
+create_venv "lipsync"
+install_torch "lipsync"
+if [[ ! -d "$REPOS_DIR/LatentSync/.git" ]]; then
+  log "Cloning LatentSync into $REPOS_DIR/LatentSync..."
+  git clone --depth 1 https://github.com/bytedance/LatentSync.git "$REPOS_DIR/LatentSync"
+fi
+log "Installing LatentSync dependencies into 'lipsync'..."
+uv pip install --python "$VENV_ROOT/lipsync/bin/python" \
+  "diffusers==0.32.2" \
+  "transformers==4.48.0" \
+  "accelerate" \
+  "decord" \
+  "einops" \
+  "omegaconf" \
+  "opencv-python-headless" \
+  "mediapipe" \
+  "insightface" \
+  "onnxruntime-gpu" \
+  "imageio[ffmpeg]" \
+  "scikit-image" \
+  "face-alignment" \
+  "kornia" \
+  "huggingface-hub"
+
+log "Applying LatentSync FP16 T4/Volta+ patch (compute capability >= 7)..."
+"$VENV_ROOT/lipsync/bin/python" - "$REPOS_DIR/LatentSync/scripts/inference.py" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if p.exists():
+    text = p.read_text(encoding="utf-8")
+    old = "torch.cuda.get_device_capability()[0] >= 8"
+    new = "torch.cuda.get_device_capability()[0] >= 7"
+    if old in text:
+        p.write_text(text.replace(old, new), encoding="utf-8")
+        print(f"Patched {p}: enabled FP16 for cc >= 7 (T4/Volta+).")
+    else:
+        print(f"{p} already patched or uses updated FP16 logic.")
+else:
+    print(f"Warning: {p} not found; patch skipped.")
+PY
+
+log "Downloading LatentSync v1.6 (512x512) checkpoints..."
+"$VENV_ROOT/lipsync/bin/python" - "$REPOS_DIR/LatentSync/checkpoints" <<'PY'
+import sys
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+ckpt_dir = Path(sys.argv[1])
+ckpt_dir.mkdir(parents=True, exist_ok=True)
+snapshot_download(
+    repo_id="ByteDance/LatentSync-1.6",
+    local_dir=str(ckpt_dir),
+    allow_patterns=["latentsync_unet.pt", "whisper/tiny.pt", "*.yaml", "*.json"],
+)
+print(f"Downloaded LatentSync v1.6 checkpoints to {ckpt_dir}")
+PY
+
+log "All 6 isolated DubSync Studio Python 3.11 venvs are ready under $VENV_ROOT!"
