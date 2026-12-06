@@ -34,6 +34,12 @@ Built as **one single, 100% commercial-safe stack** with zero GPL ML models, zer
 dubsync-studio/
 ├── assets/               # Dual-theme dark/light architecture diagrams (SVG)
 ├── LICENSES.md           # 100% commercial-safe model & dependency license audit
+├── cpp_engine/           # 100% Zero-PyTorch C++20/CUDA/TensorRT production engine (see cpp_engine/README.md)
+│   ├── include/dubsync/  # Multilingual syllable isochrony, audio DSP + dry-room gate, SRT/VTT, GPU cost model
+│   ├── src/              # dubsync_stems, dubsync_audio_tools, dubsync_director, dubsync_lipsync + ddim_kernels.cu, dubsync_cli
+│   ├── export/           # Offline ONNX exporters + TensorRT 11 .plan builder (never loaded at runtime)
+│   ├── scripts/          # Multi-GPU automated Colab/cloud benchmark harness
+│   └── tests/            # Standalone C++20 core unit tests
 ├── backend/              # FastAPI API + 5-stage isolated-venv ML pipeline + CLI + pytest suite
 │   ├── app/
 │   │   ├── config.py     # Pydantic settings loaded from backend/.env
