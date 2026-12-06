@@ -18,23 +18,44 @@ Built as **one single, 100% commercial-safe stack** with zero GPL ML models, zer
 
 ## Samples (Before → After)
 
-All samples below were rendered end-to-end by DubSync Studio's **Zero-PyTorch C++20/CUDA/TensorRT** engine (BS-RoFormer TRT FP16 → `whisper.cpp` + WavLM-SV ORT → Gemma 4 12B `llama.cpp` with per-turn prosody/mood tags → `qwentts.cpp` multi-mood ICL → LatentSync v1.6 512×512 TRT FP16 + Apache-2.0 BlazeFace/FaceMesh). Hosted via the [`v0.1.0-samples`](https://github.com/HectorRguez/dubsync-studio/releases/tag/v0.1.0-samples) release assets:
+All samples below were rendered end-to-end by DubSync Studio's **Zero-PyTorch C++20/CUDA/TensorRT** engine (BS-RoFormer TRT FP16 → `whisper.cpp` + WavLM-SV ORT → Gemma 4 12B `llama.cpp` with per-turn prosody/mood tags → `qwentts.cpp` multi-mood ICL → LatentSync v1.6 512×512 TRT FP16 + Apache-2.0 BlazeFace/FaceMesh).
 
 ### 1. Two-Speaker Studio Podcast (`EN → es-ES` Castilian & `EN → es-AR` Rioplatense Voseo)
 *25s · 1280×720 · 2-speaker WavLM diarization + 2-pass `left → right` LatentSync lip-sync + Gemma 4 per-turn prosody & mood casting*
 
-[![2-Speaker Studio Podcast Before vs After](assets/samples/sample1_podcast_es.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_es.mp4)
+**Before — Original English**
 
-- **Before (Original English):** [sample1_podcast_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_before_en.mp4) *(8.9 MB)*
-- **After — Castilian Spanish (`es-ES`):** [sample1_podcast_after_es_es.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_es.mp4) *(7.0 MB)*
-- **After — Argentine Rioplatense (`es-AR`, voseo):** [sample1_podcast_after_es_ar.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_ar.mp4) *(7.0 MB)*
+https://github.com/user-attachments/assets/7da6bbb4-00de-47a4-b27e-ba28a263cef1
 
-### 2. Hard-Mode Music + 4 Layered SFX (`EN → es-MX` CDMX) & Close-Up Metal Braces (`EN → fr-FR`)
+**After — Castilian Spanish (`es-ES`)**
 
-| Hard-Mode Music + 4 SFX (`EN → es-MX`, 20s) | Close-Up Metal Braces (`EN → fr-FR`, 9s) |
-| :---: | :---: |
-| [![Hard-Mode Music+SFX Before vs After](assets/samples/sample2_hardmode_es_mx.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_after_es_mx.mp4) | [![Close-Up Metal Braces Before vs After](assets/samples/sample3_braces_fr.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_after_fr.mp4) |
-| **Before (EN):** [sample2_hardmode_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_before_en.mp4) *(8.1 MB)*<br>**After (`es-MX`):** [sample2_hardmode_after_es_mx.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_after_es_mx.mp4) *(7.4 MB)* | **Before (EN):** [sample3_braces_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_before_en.mp4) *(4.7 MB)*<br>**After (`fr-FR`):** [sample3_braces_after_fr.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_after_fr.mp4) *(3.4 MB)* |
+https://github.com/user-attachments/assets/5a914590-64e2-4083-ac2d-4d3d902df121
+
+**After — Argentine Rioplatense Spanish (`es-AR`, voseo)**
+
+https://github.com/user-attachments/assets/a6b05860-184c-4575-8fb4-2aa135729762
+
+### 2. Hard-Mode Music + 4 Layered SFX (`EN → es-MX` CDMX)
+*20s · 1080×1920 · BS-RoFormer Music+SFX stems preserved under the dubbed vocals*
+
+**Before — Original English**
+
+https://github.com/user-attachments/assets/9b8a21cf-7a35-404a-a36f-9aebcb374d8f
+
+**After — Mexican Spanish (`es-MX`, CDMX)**
+
+https://github.com/user-attachments/assets/df5d213b-c40a-46fe-a35d-534a747e60c1
+
+### 3. Close-Up Metal Braces (`EN → fr-FR`)
+*9s · 1080×1920 · extreme close-up lip-sync with metal braces preserved*
+
+**Before — Original English**
+
+https://github.com/user-attachments/assets/da934654-b894-4fbc-b7ab-d18b6f1ae16b
+
+**After — Parisian French (`fr-FR`)**
+
+https://github.com/user-attachments/assets/a4c3c40b-44bd-448d-a5e8-393c48bff43b
 
 ---
 
