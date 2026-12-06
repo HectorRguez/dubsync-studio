@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -46,15 +47,26 @@ inline void write_subtitles(
     vtt << "WEBVTT\n\n";
 
     int idx = 1;
-    for (const auto& c : cues) {
+    for (size_t i = 0; i < cues.size(); ++i) {
+        const auto& c = cues[i];
         if (c.text.empty()) continue;
+        // Clamp cue end cleanly before the next cue starts so burned subtitles never overlap
+        double end_s = c.end_s;
+        for (size_t j = i + 1; j < cues.size(); ++j) {
+            if (!cues[j].text.empty()) {
+                if (cues[j].start_s > c.start_s + 0.20) {
+                    end_s = std::min(end_s, cues[j].start_s - 0.04);
+                }
+                break;
+            }
+        }
         std::string line = (include_speaker_labels && !c.speaker_label.empty())
                                ? ("[" + c.speaker_label + "] " + c.text)
                                : c.text;
         srt << idx << "\n"
-            << fmt_srt_time(c.start_s) << " --> " << fmt_srt_time(c.end_s) << "\n"
+            << fmt_srt_time(c.start_s) << " --> " << fmt_srt_time(end_s) << "\n"
             << line << "\n\n";
-        vtt << fmt_vtt_time(c.start_s) << " --> " << fmt_vtt_time(c.end_s) << "\n"
+        vtt << fmt_vtt_time(c.start_s) << " --> " << fmt_vtt_time(end_s) << "\n"
             << line << "\n\n";
         idx++;
     }

@@ -378,9 +378,11 @@ int cmd_mix(int argc, char** argv) {
         if (dry_by_slot.find(slot) == dry_by_slot.end()) {
             dry_by_slot[slot] = {sr, 1, std::vector<float>(total_frames, 0.0f)};
         }
+        float energy_db = std::clamp(s.value("energy_offset_db", 0.0f), -4.0f, 3.0f);
+        float mix_gain = std::pow(10.0f, energy_db / 20.0f);
         auto clip_mono = dubsync::to_mono(clip);
         dubsync::mix_into_timeline(dry_by_slot[slot], clip_mono, placed_start, 1.0f);
-        dubsync::mix_into_timeline(master, clip_mono, placed_start, 1.0f);
+        dubsync::mix_into_timeline(master, clip_mono, placed_start, mix_gain);
         slot_cursor[slot] = placed_start + clip.duration_s() + 0.04;
 
         cues.push_back({placed_start, std::min(duration_s, placed_start + clip.duration_s()), spk, txt});

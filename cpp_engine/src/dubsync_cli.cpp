@@ -257,43 +257,67 @@ int main(int argc, char** argv) {
         std::string anchor_txt_path = clips_dir + "/anchor_text.txt";
         { std::ofstream f(anchor_txt_path); f << anchor_text << "\n"; }
 
-        std::map<std::string, std::string> spk_file, rvq_file;
+        // 4a. Lock each speaker's original voice timbre (.spk) once
+        std::map<std::string, std::string> spk_file;
+        std::map<std::string, std::string> base_casting;
         for (const auto& spk : speakers) {
             std::string instruct = "Natural adult native " + accent + " speaker, clear conversational tone";
             if (plan.contains("speaker_casting") && plan["speaker_casting"].contains(spk)) {
                 instruct = plan["speaker_casting"][spk].get<std::string>();
             }
-            // 4a. Generate 5s native-accent anchor with VoiceDesign-1.7B GGUF
-            std::string vd_wav = clips_dir + "/vd_" + spk + ".wav";
-            must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + vd_model + "\" --codec \"" + codec_model +
-                     "\" --instruct \"" + instruct + "\" --lang " + qlang + " -o \"" + vd_wav + "\" < \"" +
-                     anchor_txt_path + "\"", "stage4_voicedesign_" + spk);
-
-            // 4b. Pre-encode native RVQ accent/prosody from vd_wav AND speaker timbre .spk from original voice!
-            must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
-                     "\" -i \"" + vd_wav + "\"", "stage4_codec_vd_" + spk);
+            base_casting[spk] = instruct;
             std::string orig_ref = ref_dir + "/ref_" + spk + ".wav";
             if (fs::exists(orig_ref)) {
                 must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
                          "\" -i \"" + orig_ref + "\"", "stage4_codec_orig_" + spk);
                 spk_file[spk] = ref_dir + "/ref_" + spk + ".spk";
-            } else {
-                spk_file[spk] = clips_dir + "/vd_" + spk + ".spk";
             }
-            rvq_file[spk] = clips_dir + "/vd_" + spk + ".rvq";
         }
 
-        // 4c. Synthesize every translated segment via Base-1.7B ICL (original timbre .spk + native accent .rvq!)
+        // 4b. Cache one VoiceDesign native-accent .rvq anchor per distinct (speaker_id, delivery_mood)
+        //     so each turn gets dynamic prosody/emphasis while keeping the exact locked original .spk timbre!
+        std::map<std::string, std::string> mood_rvq_file;
+        for (const auto& seg : plan.at("segments")) {
+            std::string spk = seg.value("speaker_id", "SPEAKER_00");
+            std::string mood = seg.value("delivery_mood", "conversational");
+            std::string key = spk + "__" + mood;
+            if (mood_rvq_file.count(key)) continue;
+
+            std::string instruct = base_casting[spk];
+            std::string turn_cue = seg.value("delivery_instruct", "");
+            if (!turn_cue.empty()) {
+                instruct += " Delivery mood (" + mood + "): " + turn_cue;
+            } else if (mood != "conversational") {
+                instruct += " Delivery mood: " + mood + ".";
+            }
+            // Strip embedded double quotes so CLI arg stays clean
+            for (char& ch : instruct) if (ch == '"') ch = '\'';
+
+            std::string vd_wav = clips_dir + "/vd_" + key + ".wav";
+            must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + vd_model + "\" --codec \"" + codec_model +
+                     "\" --instruct \"" + instruct + "\" --lang " + qlang + " -o \"" + vd_wav + "\" < \"" +
+                     anchor_txt_path + "\"", "stage4_voicedesign_" + key);
+            must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
+                     "\" -i \"" + vd_wav + "\"", "stage4_codec_vd_" + key);
+            mood_rvq_file[key] = clips_dir + "/vd_" + key + ".rvq";
+            if (spk_file.find(spk) == spk_file.end()) {
+                spk_file[spk] = clips_dir + "/vd_" + key + ".spk";
+            }
+        }
+
+        // 4c. Synthesize every translated segment via Base-1.7B ICL (locked .spk + mood-matched .rvq!)
         for (const auto& seg : plan.at("segments")) {
             int idx = seg.value("index", 0);
             std::string spk = seg.value("speaker_id", "SPEAKER_00");
+            std::string mood = seg.value("delivery_mood", "conversational");
+            std::string key = spk + "__" + mood;
             std::string txt = seg.value("translated_text", "");
             if (txt.empty()) continue;
             std::string seg_txt = clips_dir + "/seg_" + std::to_string(idx) + ".txt";
             std::string seg_wav = clips_dir + "/seg_" + std::to_string(idx) + ".wav";
             { std::ofstream f(seg_txt); f << txt << "\n"; }
             must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + base_model + "\" --codec \"" + codec_model +
-                     "\" --ref-spk \"" + spk_file[spk] + "\" --ref-rvq \"" + rvq_file[spk] +
+                     "\" --ref-spk \"" + spk_file[spk] + "\" --ref-rvq \"" + mood_rvq_file[key] +
                      "\" --ref-text \"" + anchor_txt_path + "\" --lang " + qlang + " -o \"" + seg_wav +
                      "\" < \"" + seg_txt + "\"", "stage4_tts_seg_" + std::to_string(idx));
         }
@@ -360,8 +384,8 @@ int main(int argc, char** argv) {
             if (pos != std::string::npos) sub_out.insert(pos, "_subtitled");
             else sub_out += "_subtitled.mp4";
             must_run("ffmpeg -y -v error -i \"" + out_video + "\" -vf \"subtitles='" + audio_out_dir +
-                     "/subtitles.srt':force_style='FontName=Liberation Sans,FontSize=20,PrimaryColour=&H00FFFFFF,"
-                     "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=1,MarginV=24'\" "
+                     "/subtitles.srt':force_style='FontName=Liberation Sans,FontSize=18,PrimaryColour=&H00FFFFFF,"
+                     "OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=1,MarginV=20'\" "
                      "-c:v libx264 -preset fast -crf 18 -c:a copy \"" + sub_out + "\"", "burn_subtitles");
         }
         timings.push_back({"Stage 6: Final Mux", "FFmpeg", now_s() - t0, 0.0});

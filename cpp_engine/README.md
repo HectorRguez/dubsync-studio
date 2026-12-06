@@ -88,17 +88,16 @@ python3 cpp_engine/export/build_trt_engines.py --onnx-dir ./onnx_models --out-di
 
 ```bash
 ./cpp_engine/build/dubsync_cli \
-  --input podcast_2spk.mp4 \
-  --output-dir ./out_es \
+  --video podcast_2spk.mp4 \
+  --work-dir ./work_es \
+  --out ./out_es/podcast_es.mp4 \
   --source-lang en --target-lang es \
   --accent "Argentine Rioplatense Spanish (Buenos Aires, voseo)" \
   --max-speakers 2 \
   --steps 15 \
   --skip-silent-chunks \
-  --burn-subtitles \
   --trt-dir ./trt_engines \
-  --onnx-dir ./onnx_models \
-  --gguf-dir ./gguf_models
+  --models-dir ./models_cpp
 ```
 
 ### 4. Local Core Unit Tests (CPU, No GPU Required)

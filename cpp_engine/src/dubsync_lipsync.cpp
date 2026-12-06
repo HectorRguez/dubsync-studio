@@ -427,12 +427,18 @@ struct OrtFaceMeshDetector {
         return true;
     }
 
-    // Track face across frames using initial BlazeFace or slot ROI + tight rolling tracker box
-    std::vector<std::array<cv::Point2f, 3>> detect_video(
+    struct FaceDetection {
+        bool valid = false;
+        std::array<cv::Point2f, 3> pts{};
+    };
+
+    // Track face across frames using BlazeFace Short-Range + 468-pt MediaPipe FaceMesh.
+    // Frames without a valid detection remain valid=false and pass through untouched.
+    std::vector<FaceDetection> detect_video(
         const std::vector<cv::Mat>& frames_rgb,
         const std::string& face_slot) {
-        std::vector<std::array<cv::Point2f, 3>> all_pts(frames_rgb.size());
-        if (frames_rgb.empty()) return all_pts;
+        std::vector<FaceDetection> all_dets(frames_rgb.size());
+        if (frames_rgb.empty()) return all_dets;
 
         int W = frames_rgb[0].cols;
         int H = frames_rgb[0].rows;
@@ -513,11 +519,12 @@ struct OrtFaceMeshDetector {
             return true;
         };
 
+        // Clean non-overlapping half-frame upper-body ROIs for two-speaker seated shots
         cv::Rect search_roi(0, 0, W, H);
         if (face_slot == "left") {
-            search_roi = cv::Rect(int(W * 0.18), int(H * 0.18), int(W * 0.36), int(H * 0.64));
+            search_roi = cv::Rect(0, int(H * 0.05), W / 2, int(H * 0.72));
         } else if (face_slot == "right") {
-            search_roi = cv::Rect(int(W * 0.46), int(H * 0.18), int(W * 0.36), int(H * 0.64));
+            search_roi = cv::Rect(W / 2, int(H * 0.05), W - W / 2, int(H * 0.72));
         }
 
         cv::Rect cur_roi;
@@ -544,20 +551,14 @@ struct OrtFaceMeshDetector {
                 int cy = static_cast<int>(pts[2].y);
                 cur_roi = cv::Rect(cx - box_side / 2, cy - box_side / 2, box_side, box_side) &
                           cv::Rect(0, 0, W, H);
-                all_pts[i] = prev_pts;
+                all_dets[i] = {true, prev_pts};
             } else if (have_prev) {
-                all_pts[i] = prev_pts;
-            } else {
-                all_pts[i] = {
-                    cv::Point2f(search_roi.x + search_roi.width * 0.35f, search_roi.y + search_roi.height * 0.40f),
-                    cv::Point2f(search_roi.x + search_roi.width * 0.65f, search_roi.y + search_roi.height * 0.40f),
-                    cv::Point2f(search_roi.x + search_roi.width * 0.50f, search_roi.y + search_roi.height * 0.55f),
-                };
+                all_dets[i] = {true, prev_pts};
             }
         }
-        std::cout << "[dubsync_lipsync] ORT Apache-2.0 FaceMesh detected " << detected << "/"
+        std::cout << "[dubsync_lipsync] ORT Apache-2.0 BlazeFace+FaceMesh detected " << detected << "/"
                   << frames_rgb.size() << " frames (slot=" << face_slot << ")" << std::endl;
-        return all_pts;
+        return all_dets;
     }
 };
 
@@ -726,30 +727,35 @@ int main(int argc, char** argv) {
     int total_frames = static_cast<int>(video_frames.size());
     double whisper_s = now_s() - t_wh0;
 
-    // 5. Face Alignment (3-point Apache-2.0 FaceMesh ONNX or precomputed JSON)
+    // 5. Face Alignment (3-point Apache-2.0 BlazeFace+FaceMesh ONNX or precomputed JSON)
     double t_al0 = now_s();
-    std::vector<std::array<cv::Point2f, 3>> all_pts;
+    std::vector<OrtFaceMeshDetector::FaceDetection> all_dets;
     if (!landmarks_json_path.empty()) {
         json lj = json::parse(std::ifstream(landmarks_json_path));
-        all_pts.resize(total_frames);
+        all_dets.resize(total_frames);
         for (int i = 0; i < total_frames; ++i) {
             const auto& arr = lj[std::min<size_t>(i, lj.size() - 1)];
+            all_dets[i].valid = true;
             for (int k = 0; k < 3; ++k) {
-                all_pts[i][k] = cv::Point2f(arr[k][0].get<float>(), arr[k][1].get<float>());
+                all_dets[i].pts[k] = cv::Point2f(arr[k][0].get<float>(), arr[k][1].get<float>());
             }
         }
     } else {
         OrtFaceMeshDetector det;
         det.load(aux_dir + "/mediapipe_blazeface_short.onnx", aux_dir + "/mediapipe_facemesh.onnx");
-        all_pts = det.detect_video(video_frames, face_slot);
+        all_dets = det.detect_video(video_frames, face_slot);
     }
 
     FaceAligner3Pt aligner(RES);
     std::vector<cv::Mat> aligned_faces(total_frames);
     std::vector<cv::Mat> affine_mats(total_frames);
+    int first_valid_face = -1;
     for (int i = 0; i < total_frames; ++i) {
-        affine_mats[i] = aligner.compute_affine(all_pts[i].data(), true);
-        aligned_faces[i] = aligner.warp_crop_512(video_frames[i], affine_mats[i]);
+        if (all_dets[i].valid) {
+            if (first_valid_face < 0) first_valid_face = i;
+            affine_mats[i] = aligner.compute_affine(all_dets[i].pts.data(), true);
+            aligned_faces[i] = aligner.warp_crop_512(video_frames[i], affine_mats[i]);
+        }
     }
     double align_s = now_s() - t_al0;
 
@@ -854,7 +860,17 @@ int main(int argc, char** argv) {
         int f1 = std::min(total_frames, f0 + NUM_FRAMES);
         int valid = f1 - f0;
 
-        if (chunk_is_silent(f0, f1)) {
+        bool any_face_in_chunk = false;
+        int chunk_fallback_face = first_valid_face;
+        for (int k = 0; k < valid; ++k) {
+            if (all_dets[f0 + k].valid) {
+                any_face_in_chunk = true;
+                chunk_fallback_face = f0 + k;
+                break;
+            }
+        }
+
+        if (!any_face_in_chunk || chunk_is_silent(f0, f1)) {
             chunks_skipped++;
             for (int k = 0; k < valid; ++k) {
                 fwrite(video_frames[f0 + k].data, 1, static_cast<size_t>(vid_w) * vid_h * 3, ff_pipe);
@@ -866,7 +882,8 @@ int main(int argc, char** argv) {
         // Build ref [NUM_FRAMES, 3, RES, RES] and masked [NUM_FRAMES, 3, RES, RES] in [-1, 1] in parallel
 #pragma omp parallel for schedule(static)
         for (int k = 0; k < NUM_FRAMES; ++k) {
-            const cv::Mat& face = aligned_faces[std::min(f0 + k, total_frames - 1)];
+            int fi = std::min(f0 + k, total_frames - 1);
+            const cv::Mat& face = all_dets[fi].valid ? aligned_faces[fi] : aligned_faces[chunk_fallback_face];
             for (int y = 0; y < RES; ++y) {
                 const uint8_t* row = face.ptr<uint8_t>(y);
                 for (int x = 0; x < RES; ++x) {
@@ -971,6 +988,10 @@ int main(int argc, char** argv) {
         double tr0 = now_s();
 #pragma omp parallel for schedule(static)
         for (int k = 0; k < valid; ++k) {
+            if (!all_dets[f0 + k].valid) {
+                restored_batch[k] = video_frames[f0 + k];
+                continue;
+            }
             cv::Mat gen_rgb(RES, RES, CV_8UC3);
             for (int y = 0; y < RES; ++y) {
                 uint8_t* dst_row = gen_rgb.ptr<uint8_t>(y);

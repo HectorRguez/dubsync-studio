@@ -1,6 +1,7 @@
 // DubSync Studio — Stage 3: Zero-PyTorch C++20 Multimodal Director + Explicit Isochrony
 // Drives google/gemma-4-12B-it-qat-q4_0-gguf via C++ llama-server (Apache 2.0, native audio + vision + text).
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -252,17 +253,26 @@ int main(int argc, char** argv) {
             << "Keep speaker_id='SPEAKER_00' and speaker_slot='auto'.\n";
     }
     sys << "2. Provide `speaker_casting`: a concise English VoiceDesign description per speaker_id "
-        << "(age range, gender, vocal timbre, energy, native " << accent << " delivery).\n"
+        << "(age range, gender, vocal timbre, baseline energy, native " << accent << " delivery).\n"
         << "3. STRICT SYLLABLE-MATCHED ISOCHRONY: Every segment gives `source_syllables` and "
         << "`[target_syllables_min, target_syllables_max]`. Paraphrase and compress naturally "
         << "(use crisp everyday " << accent << " idioms, avoid wordy literal translations) so EVERY "
         << "`translated_text` fits INSIDE `[target_syllables_min, target_syllables_max]` syllables!\n"
-        << "4. Preserve exact segment indices and count.\n";
+        << "4. PER-TURN PROSODY & EMPHASIS DIRECTION (CRITICAL FOR NATURAL TTS):\n"
+        << "   - Mirror the speaker's actual vocal tone, hesitations, and stress from the 16 kHz audio.\n"
+        << "   - Use TTS-native punctuation inside `translated_text` (`...` for natural pauses/breaths, "
+        << "`—` for pivots/interruptions, `¡!`/`¿?` for emphasis/rising intonation). NEVER put XML/SSML "
+        << "or bracketed stage tags like `[laugh]` or `<emphasis>` inside `translated_text`.\n"
+        << "   - For each segment, emit:\n"
+        << "     * `delivery_mood`: one of `conversational`, `emphatic`, `amused`, `questioning`, `quiet`\n"
+        << "     * `delivery_instruct`: 5-12 word English vocal direction (e.g., `warm amused chuckle, stressed punchline, relaxed pace`)\n"
+        << "     * `energy_offset_db`: float in `[-4.0, 3.0]` matching original loudness (`0.0` normal, `-2.5` quiet aside, `+2.0` emphatic)\n"
+        << "5. Preserve exact segment indices and count.\n";
     if (!style_prompt.empty()) {
-        sys << "5. Follow this custom dialect/style guidance: " << style_prompt << "\n";
+        sys << "6. Follow this custom dialect/style guidance: " << style_prompt << "\n";
     }
     sys << "Output ONLY valid JSON matching:\n"
-        << R"({"speaker_casting":{"SPEAKER_00":"..."},"segments":[{"index":0,"speaker_id":"SPEAKER_00","speaker_slot":"left","translated_text":"..."}]})";
+        << R"({"speaker_casting":{"SPEAKER_00":"..."},"segments":[{"index":0,"speaker_id":"SPEAKER_00","speaker_slot":"left","delivery_mood":"conversational","delivery_instruct":"...","energy_offset_db":0.0,"translated_text":"..."}]})";
 
     json user_content = json::array();
     if (!video_path.empty()) {
@@ -306,10 +316,13 @@ int main(int argc, char** argv) {
     std::string content = resp_json.at("choices").at(0).at("message").at("content").get<std::string>();
     json plan = extract_json_from_llm(content);
 
-    // Map translated texts & run deterministic C++ syllable isochrony audit!
+    // Map translated texts, prosody tags & run deterministic C++ syllable isochrony audit!
     std::vector<std::string> translations(seg_array.size());
     std::vector<std::string> spk_ids(seg_array.size());
     std::vector<std::string> spk_slots(seg_array.size());
+    std::vector<std::string> moods(seg_array.size(), "conversational");
+    std::vector<std::string> instructs(seg_array.size());
+    std::vector<double> energy_dbs(seg_array.size(), 0.0);
     for (size_t i = 0; i < seg_array.size(); ++i) {
         spk_ids[i] = seg_array[i].value("speaker_id", seg_array[i].value("speaker", "SPEAKER_00"));
         spk_slots[i] = seg_array[i].value("speaker_slot", multi_speaker ? "left" : "auto");
@@ -320,6 +333,18 @@ int main(int argc, char** argv) {
             translations[idx] = item.value("translated_text", item.value("text", ""));
             if (item.contains("speaker_id")) spk_ids[idx] = item["speaker_id"].get<std::string>();
             if (item.contains("speaker_slot")) spk_slots[idx] = item["speaker_slot"].get<std::string>();
+            if (item.contains("delivery_mood") && item["delivery_mood"].is_string()) {
+                std::string m = item["delivery_mood"].get<std::string>();
+                if (m == "conversational" || m == "emphatic" || m == "amused" || m == "questioning" || m == "quiet") {
+                    moods[idx] = m;
+                }
+            }
+            if (item.contains("delivery_instruct") && item["delivery_instruct"].is_string()) {
+                instructs[idx] = item["delivery_instruct"].get<std::string>();
+            }
+            if (item.contains("energy_offset_db") && item["energy_offset_db"].is_number()) {
+                energy_dbs[idx] = std::clamp(item["energy_offset_db"].get<double>(), -4.0, 3.0);
+            }
         }
     }
 
@@ -400,6 +425,9 @@ int main(int argc, char** argv) {
             {"end", seg_array[i].value("end", 1.0)},
             {"source_text", payload_segs[i]["source_text"]},
             {"translated_text", translations[i]},
+            {"delivery_mood", moods[i]},
+            {"delivery_instruct", instructs[i]},
+            {"energy_offset_db", std::round(energy_dbs[i] * 100.0) / 100.0},
             {"source_syllables", budgets[i].source_syllables},
             {"target_syllables", budgets[i].target_syllables},
             {"actual_syllables", actual_syl},
