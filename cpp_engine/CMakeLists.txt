@@ -47,7 +47,9 @@ set_target_properties(dubsync_stems PROPERTIES BUILD_RPATH "${TENSORRT_LIB_DIR}"
 
 # Stage 5: LatentSync v1.6 (512x512) TensorRT + CUDA DDIM Kernels + ORT Apache-2.0 FaceMesh Lip-Sync Engine
 add_executable(dubsync_lipsync src/dubsync_lipsync.cpp src/ddim_kernels.cu)
-set_target_properties(dubsync_lipsync PROPERTIES CUDA_ARCHITECTURES "native")
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set_target_properties(dubsync_lipsync PROPERTIES CUDA_ARCHITECTURES "native")
+endif()
 target_include_directories(dubsync_lipsync PRIVATE
     include
     ${TENSORRT_INCLUDE_DIR}

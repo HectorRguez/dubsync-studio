@@ -12,7 +12,29 @@ DubSync Studio is a clean, opinionated, production-ready web application and CLI
   </picture>
 </p>
 
-Built as **one single, 100% commercial-safe stack** with zero GPL ML models, zero gated HF tokens, and zero non-commercial face-detection weights — running inside 6 isolated Python 3.11 `uv` virtual environments so ML dependencies never collide. See [LICENSES.md](LICENSES.md) for the complete license audit.
+Built as **one single, 100% commercial-safe stack** with zero GPL ML models, zero gated HF tokens, and zero non-commercial face-detection weights — running inside 6 isolated Python 3.11 `uv` virtual environments (or our **Zero-PyTorch C++20/CUDA/TensorRT** engine in [`cpp_engine/`](cpp_engine/README.md)) so ML dependencies never collide. See [LICENSES.md](LICENSES.md) for the complete license audit.
+
+---
+
+## Samples (Before → After)
+
+All samples below were rendered end-to-end by DubSync Studio's **Zero-PyTorch C++20/CUDA/TensorRT** engine (BS-RoFormer TRT FP16 → `whisper.cpp` + WavLM-SV ORT → Gemma 4 12B `llama.cpp` with per-turn prosody/mood tags → `qwentts.cpp` multi-mood ICL → LatentSync v1.6 512×512 TRT FP16 + Apache-2.0 BlazeFace/FaceMesh). Hosted via the [`v0.1.0-samples`](https://github.com/HectorRguez/dubsync-studio/releases/tag/v0.1.0-samples) release assets:
+
+### 1. Two-Speaker Studio Podcast (`EN → es-ES` Castilian & `EN → es-AR` Rioplatense Voseo)
+*25s · 1280×720 · 2-speaker WavLM diarization + 2-pass `left → right` LatentSync lip-sync + Gemma 4 per-turn prosody & mood casting*
+
+[![2-Speaker Studio Podcast Before vs After](assets/samples/sample1_podcast_es.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_es.mp4)
+
+- **Before (Original English):** [sample1_podcast_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_before_en.mp4) *(8.9 MB)*
+- **After — Castilian Spanish (`es-ES`):** [sample1_podcast_after_es_es.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_es.mp4) *(7.0 MB)*
+- **After — Argentine Rioplatense (`es-AR`, voseo):** [sample1_podcast_after_es_ar.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample1_podcast_after_es_ar.mp4) *(7.0 MB)*
+
+### 2. Hard-Mode Music + 4 Layered SFX (`EN → es-MX` CDMX) & Close-Up Metal Braces (`EN → fr-FR`)
+
+| Hard-Mode Music + 4 SFX (`EN → es-MX`, 20s) | Close-Up Metal Braces (`EN → fr-FR`, 9s) |
+| :---: | :---: |
+| [![Hard-Mode Music+SFX Before vs After](assets/samples/sample2_hardmode_es_mx.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_after_es_mx.mp4) | [![Close-Up Metal Braces Before vs After](assets/samples/sample3_braces_fr.jpg)](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_after_fr.mp4) |
+| **Before (EN):** [sample2_hardmode_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_before_en.mp4) *(8.1 MB)*<br>**After (`es-MX`):** [sample2_hardmode_after_es_mx.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample2_hardmode_after_es_mx.mp4) *(7.4 MB)* | **Before (EN):** [sample3_braces_before_en.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_before_en.mp4) *(4.7 MB)*<br>**After (`fr-FR`):** [sample3_braces_after_fr.mp4](https://github.com/HectorRguez/dubsync-studio/releases/download/v0.1.0-samples/sample3_braces_after_fr.mp4) *(3.4 MB)* |
 
 ---
 

@@ -348,9 +348,13 @@ struct OrtFaceMeshDetector {
         loaded = true;
     }
 
-    // Run 192x192 MediaPipe FaceMesh directly on a tight face ROI and extract the 3 LatentSync anchors:
-    // Left brow arch [52,65,55,70,63], Right brow arch [282,295,285,300,293], Nose center [1,2,98,327]
-    bool infer_mesh_3pt(const cv::Mat& rgb, const cv::Rect& roi, cv::Point2f out_pts[3], float& out_score) {
+    // Run 192x192 MediaPipe FaceMesh directly on a tight face ROI, compute the full 468-landmark
+    // bounding box for pose-invariant tracking, and extract the 3 LatentSync anchors:
+    // Left brow arch [52,65,55,70,63], Right brow arch [282,295,285,300,293], Nose center [1,2,98,327].
+    // Extreme side profiles (yaw_ratio < 0.62) remain tracked via out_bbox but set out_alignable=false.
+    bool infer_mesh_3pt(const cv::Mat& rgb, const cv::Rect& roi, cv::Point2f out_pts[3],
+                        cv::Rect& out_bbox, float& out_score, bool& out_alignable) {
+        out_alignable = false;
         cv::Rect clipped = roi & cv::Rect(0, 0, rgb.cols, rgb.rows);
         if (clipped.width < 16 || clipped.height < 16) return false;
 
@@ -420,10 +424,45 @@ struct OrtFaceMeshDetector {
             return acc * (1.0f / static_cast<float>(ids.size()));
         };
 
-        // Exact MediaPipe 468 -> LatentSync 3-point anchor mapping (proven 45.47 dB PSNR vs InsightFace!)
-        out_pts[0] = mean_pts({52, 65, 55, 70, 63});
-        out_pts[1] = mean_pts({282, 295, 285, 300, 293});
-        out_pts[2] = mean_pts({1, 2, 98, 327});
+        // Compute pose-invariant full-face bounding box from all 468 landmarks for next-frame tracking
+        float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+        for (int idx = 0; idx < 468; ++idx) {
+            cv::Point2f p = get_pt(idx);
+            min_x = std::min(min_x, p.x);
+            max_x = std::max(max_x, p.x);
+            min_y = std::min(min_y, p.y);
+            max_y = std::max(max_y, p.y);
+        }
+        float face_span = std::max(max_x - min_x, max_y - min_y);
+        int pad_side = std::max(64, static_cast<int>(face_span * 1.65f));
+        int bcx = static_cast<int>(0.5f * (min_x + max_x));
+        int bcy = static_cast<int>(0.5f * (min_y + max_y));
+        out_bbox = cv::Rect(bcx - pad_side / 2, bcy - pad_side / 2, pad_side, pad_side) &
+                   cv::Rect(0, 0, rgb.cols, rgb.rows);
+
+        // Exact MediaPipe 468 -> LatentSync 3-point anchor mapping (proven 45.47 dB PSNR vs InsightFace)
+        cv::Point2f lb = mean_pts({52, 65, 55, 70, 63});
+        cv::Point2f rb = mean_pts({282, 295, 285, 300, 293});
+        cv::Point2f nose = mean_pts({1, 2, 98, 327});
+        cv::Point2f mouth_c = mean_pts({13, 14});
+        cv::Point2f brow_mid = 0.5f * (lb + rb);
+        cv::Point2f v_bm = mouth_c - brow_mid;
+        float d_bm = static_cast<float>(cv::norm(v_bm));
+        if (d_bm < 4.0f) return false;
+
+        float brow_w = static_cast<float>(cv::norm(rb - lb));
+        float yaw_ratio = brow_w / d_bm;  // ~1.25 frontal, ~0.80 3/4 profile, <0.62 extreme profile
+
+        if (yaw_ratio < 0.62f) {
+            // Extreme side profile: keep tracking via out_bbox, but skip 2D frontal mouth warp
+            out_alignable = false;
+            return true;
+        }
+
+        out_pts[0] = lb;
+        out_pts[1] = rb;
+        out_pts[2] = nose;
+        out_alignable = true;
         return true;
     }
 
@@ -531,32 +570,42 @@ struct OrtFaceMeshDetector {
         bool has_roi = detect_blazeface_roi(frames_rgb[0], search_roi, cur_roi);
         bool have_prev = false;
         std::array<cv::Point2f, 3> prev_pts{};
+        int miss_streak = 0;
         int detected = 0;
+        int alignable_count = 0;
 
         for (size_t i = 0; i < frames_rgb.size(); ++i) {
             cv::Point2f pts[3];
+            cv::Rect next_roi;
             float score = 0.0f;
-            bool ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, score);
+            bool alignable = false;
+            bool ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, alignable);
             if (!ok) {
                 has_roi = detect_blazeface_roi(frames_rgb[i], search_roi, cur_roi);
-                if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, score);
+                if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, alignable);
             }
             if (ok) {
-                prev_pts = {pts[0], pts[1], pts[2]};
-                have_prev = true;
                 detected++;
-                float eye_dist = static_cast<float>(cv::norm(pts[1] - pts[0]));
-                int box_side = std::max(64, static_cast<int>(eye_dist * 3.8f));
-                int cx = static_cast<int>((pts[0].x + pts[1].x + pts[2].x) / 3.0f);
-                int cy = static_cast<int>(pts[2].y);
-                cur_roi = cv::Rect(cx - box_side / 2, cy - box_side / 2, box_side, box_side) &
-                          cv::Rect(0, 0, W, H);
-                all_dets[i] = {true, prev_pts};
-            } else if (have_prev) {
+                cur_roi = next_roi;
+                has_roi = true;
+                if (alignable) {
+                    prev_pts = {pts[0], pts[1], pts[2]};
+                    have_prev = true;
+                    miss_streak = 0;
+                    alignable_count++;
+                    all_dets[i] = {true, prev_pts};
+                } else {
+                    // Tracked head is in extreme side profile: do not carry stale frontal pose across it
+                    have_prev = false;
+                    miss_streak = 0;
+                }
+            } else if (have_prev && miss_streak < 4) {
+                miss_streak++;
                 all_dets[i] = {true, prev_pts};
             }
         }
-        std::cout << "[dubsync_lipsync] ORT Apache-2.0 BlazeFace+FaceMesh detected " << detected << "/"
+        std::cout << "[dubsync_lipsync] ORT Apache-2.0 BlazeFace+FaceMesh tracked " << detected
+                  << " (" << alignable_count << " alignable)/"
                   << frames_rgb.size() << " frames (slot=" << face_slot << ")" << std::endl;
         return all_dets;
     }
