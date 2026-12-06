@@ -138,6 +138,11 @@ export function ProgressStepper({ job }: ProgressStepperProps) {
               >
                 <span className="font-mono text-[11px] text-indigo-300 md:col-span-2">
                   {seg.start.toFixed(2)}s &ndash; {seg.end.toFixed(2)}s
+                  {seg.speaker_slot && seg.speaker_slot !== "auto" && (
+                    <span className="ml-1.5 rounded bg-emerald-500/15 px-1 py-0.5 text-[9px] font-semibold uppercase text-emerald-300">
+                      {seg.speaker_slot}
+                    </span>
+                  )}
                 </span>
                 <span className="text-slate-400 md:col-span-5">{seg.text}</span>
                 <span className="text-slate-100 md:col-span-5">

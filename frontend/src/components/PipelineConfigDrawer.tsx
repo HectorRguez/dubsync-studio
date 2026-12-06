@@ -1,64 +1,25 @@
-import { useState } from "react";
-import { ChevronDown, ChevronUp, FlaskConical, SlidersHorizontal } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  FlaskConical,
+  ShieldCheck,
+  SlidersHorizontal,
+  Upload,
+  X,
+} from "lucide-react";
 import type {
   ConfigDefaultsResponse,
   PipelineOptions,
   SegmentOverride,
-  TranslatorOption,
 } from "../types";
-
-const FALLBACK_TRANSLATORS: TranslatorOption[] = [
-  {
-    id: "local_qwen3_4b",
-    label: "Qwen3-4B-Instruct (Apache 2.0, ~8.1GB)",
-    model_id: "Qwen/Qwen3-4B-Instruct-2507",
-    params: "4B",
-    vram_gb: "~8.1 GB FP16",
-    license: "Apache 2.0",
-    description: "Default commercial-safe small local translator with strong regional dialect control.",
-  },
-  {
-    id: "local_qwen3_1_7b",
-    label: "Qwen3-1.7B (Apache 2.0, ~3.5GB)",
-    model_id: "Qwen/Qwen3-1.7B",
-    params: "1.7B",
-    vram_gb: "~3.5 GB FP16",
-    license: "Apache 2.0",
-    description: "Ultra-lightweight local translator (non-thinking mode for crisp JSON).",
-  },
-  {
-    id: "local_hy_mt_1_8b",
-    label: "HY-MT1.5-1.8B (MT Specialist)",
-    model_id: "tencent/HY-MT1.5-1.8B",
-    params: "1.8B",
-    vram_gb: "~3.8 GB FP16",
-    license: "Tencent HY Community License",
-    description: "Dedicated 1.8B MT specialist (Tencent HY Community License).",
-  },
-  {
-    id: "openai_compatible",
-    label: "OpenAI-Compatible API",
-    model_id: null,
-    params: "Remote / Custom",
-    vram_gb: "0 GB local",
-    license: "External API",
-    description: "External OpenAI-compatible HTTP endpoint configured in backend/.env.",
-  },
-  {
-    id: "segments_override",
-    label: "Manual JSON Override",
-    model_id: null,
-    params: "Deterministic",
-    vram_gb: "0 GB local",
-    license: "MIT",
-    description: "Bypass LLM translation using segments_override JSON.",
-  },
-];
 
 interface PipelineConfigDrawerProps {
   defaults: ConfigDefaultsResponse | null;
   options: PipelineOptions;
   onChangeOptions: (patch: Partial<PipelineOptions>) => void;
+  dialectAnchorFile: File | null;
+  onSelectDialectAnchorFile: (file: File | null) => void;
   mockMode: boolean;
 }
 
@@ -66,11 +27,14 @@ export function PipelineConfigDrawer({
   defaults,
   options,
   onChangeOptions,
+  dialectAnchorFile,
+  onSelectDialectAnchorFile,
   mockMode,
 }: PipelineConfigDrawerProps) {
   const [open, setOpen] = useState(false);
   const [overrideText, setOverrideText] = useState("");
   const [overrideError, setOverrideError] = useState<string | null>(null);
+  const anchorInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleOverrideChange = (raw: string) => {
     setOverrideText(raw);
@@ -93,12 +57,6 @@ export function PipelineConfigDrawer({
     }
   };
 
-  const translators =
-    defaults?.translators && defaults.translators.length > 0
-      ? defaults.translators
-      : FALLBACK_TRANSLATORS;
-  const activeTranslator = translators.find((t) => t.id === options.translator);
-
   return (
     <section className="studio-card overflow-hidden">
       <button
@@ -108,13 +66,14 @@ export function PipelineConfigDrawer({
       >
         <div className="flex items-center gap-2.5">
           <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
-          <span className="text-sm font-semibold text-white">Pipeline Configuration</span>
+          <span className="text-sm font-semibold text-white">Studio Options</span>
           <span className="hidden rounded-md bg-studio-elevated px-2 py-0.5 font-mono text-[11px] text-slate-400 sm:inline">
-            {options.translator} &middot; {options.inference_steps} steps &middot;{" "}
+            {options.multi_speaker ? "2-pass podcast" : "single speaker"} &middot;{" "}
+            {options.inference_steps} steps &middot;{" "}
             {options.enable_subtitles
               ? options.burn_subtitles
                 ? "subs BURN"
-                : "subs ON"
+                : "subs mov_text"
               : "subs OFF"}
           </span>
         </div>
@@ -144,106 +103,39 @@ export function PipelineConfigDrawer({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {/* Stage 1: Stem Separator */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Stage 1 &middot; Stem Separator
-              </label>
-              <select
-                value={options.stem_model}
-                onChange={(e) =>
-                  onChangeOptions({
-                    stem_model: e.target.value as PipelineOptions["stem_model"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {(defaults?.stem_models ?? []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} [{m.license}]
-                  </option>
+          {/* Read-only Commercial-Safe Single Stack Summary */}
+          {defaults?.stack && defaults.stack.length > 0 && (
+            <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                100% Commercial-Safe Stack (Apache 2.0 / MIT / OpenRAIL++-M &middot; Zero GPL)
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+                {defaults.stack.map((item, idx) => (
+                  <div
+                    key={item.stage}
+                    className="rounded-md border border-studio-border/80 bg-studio-bg/70 px-2.5 py-2"
+                  >
+                    <p className="font-mono text-[10px] text-slate-500">
+                      Stage {idx + 1} &middot; {item.license}
+                    </p>
+                    <p className="mt-0.5 text-[11px] font-semibold text-slate-200 leading-tight">
+                      {item.name}
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-slate-400 leading-snug">
+                      {item.model}
+                    </p>
+                  </div>
                 ))}
-              </select>
+              </div>
             </div>
+          )}
 
-            {/* Stage 2: ASR */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Stage 2 &middot; ASR &amp; Forced Alignment
-              </label>
-              <select
-                value={options.asr_engine}
-                onChange={(e) =>
-                  onChangeOptions({
-                    asr_engine: e.target.value as PipelineOptions["asr_engine"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {(defaults?.asr_engines ?? []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} [{m.license}]
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Stage 4: Voice Strategy */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Stage 4 &middot; Voice Strategy
-              </label>
-              <select
-                value={options.voice_strategy}
-                onChange={(e) =>
-                  onChangeOptions({
-                    voice_strategy: e.target.value as PipelineOptions["voice_strategy"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {(defaults?.voice_strategies ?? []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} [{m.license}]
-                  </option>
-                ))}
-              </select>
-              {options.voice_strategy === "bootstrap_seedvc_qwen3_icl" && (
-                <p className="mt-1 text-[10px] text-amber-300">
-                  Optional GPL-3.0 Seed-VC runs in an isolated subprocess venv. Default uses MIT ChatterboxVC.
-                </p>
-              )}
-            </div>
-
-            {/* Stage 5: Lip-Sync Engine */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Stage 5 &middot; Lip-Sync Engine
-              </label>
-              <select
-                value={options.lipsync_engine}
-                onChange={(e) =>
-                  onChangeOptions({
-                    lipsync_engine: e.target.value as PipelineOptions["lipsync_engine"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {(defaults?.lipsync_engines ?? []).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} [{m.license}]
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
+          {/* Lip-Sync & Timing Controls */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            {/* Diffusion Steps */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-300">Diffusion Steps</span>
+                <span className="font-medium text-slate-300">Lip-Sync Steps</span>
                 <span className="font-mono text-indigo-300">{options.inference_steps}</span>
               </div>
               <input
@@ -257,7 +149,6 @@ export function PipelineConfigDrawer({
               />
             </div>
 
-            {/* Guidance Scale */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-300">Guidance Scale</span>
@@ -276,7 +167,6 @@ export function PipelineConfigDrawer({
               />
             </div>
 
-            {/* Pause Split Gap */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-300">Pause Split Gap</span>
@@ -296,91 +186,15 @@ export function PipelineConfigDrawer({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Stage 3 &middot; Translator Model
-              </label>
-              <select
-                value={options.translator}
-                onChange={(e) =>
-                  onChangeOptions({
-                    translator: e.target.value as PipelineOptions["translator"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {translators.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-              {activeTranslator && (
-                <p
-                  className={`mt-1 text-[10px] ${
-                    activeTranslator.id === "local_hy_mt_1_8b"
-                      ? "text-amber-300"
-                      : "text-slate-400"
-                  }`}
-                >
-                  {activeTranslator.params} &middot; {activeTranslator.vram_gb} &middot;{" "}
-                  {activeTranslator.license}
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Face Super-Resolution Hook
-              </label>
-              <select
-                value={options.face_sr}
-                onChange={(e) =>
-                  onChangeOptions({
-                    face_sr: e.target.value as PipelineOptions["face_sr"],
-                  })
-                }
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 outline-none focus:border-indigo-500"
-              >
-                {(defaults?.face_sr_options ?? []).map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Room Tone Mix Toggle */}
-            <div className="flex items-start sm:pt-5">
-              <label className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3 py-2">
-                <div>
-                  <span className="block text-xs font-medium text-slate-200">
-                    Mix Room-Tone Stem
-                  </span>
-                  <span className="block text-[10px] text-slate-500">
-                    Prevents digital zero pauses
-                  </span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={options.mix_room_tone}
-                  onChange={(e) => onChangeOptions({ mix_room_tone: e.target.checked })}
-                  className="h-4 w-4 accent-indigo-500"
-                />
-              </label>
-            </div>
-          </div>
-
-          {/* Zero-Cost Subtitles & Burn-In Toggles */}
+          {/* Subtitles (Soft-Mux & Burn-In) */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="flex cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2.5">
               <div className="pr-3">
                 <span className="block text-xs font-medium text-slate-200">
-                  Generate Subtitles (SRT + VTT, zero extra GPU cost)
+                  Subtitles (SRT + VTT, soft-mux mov_text)
                 </span>
                 <span className="block text-[10px] text-slate-400">
-                  Exports synced source &amp; target .srt/.vtt + soft-muxes MP4 mov_text track
+                  Zero extra GPU cost &middot; speaker-labeled in multi-speaker mode
                 </span>
               </div>
               <input
@@ -420,50 +234,86 @@ export function PipelineConfigDrawer({
             </label>
           </div>
 
-          {/* Dialect Anchor Path & Multi-Speaker Scaffold */}
+          {/* Audio Mixing & 5s Native Dialect Anchor */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2.5">
+              <div className="pr-3">
+                <span className="block text-xs font-medium text-slate-200">
+                  Preserve Music + SFX / Room Tone
+                </span>
+                <span className="block text-[10px] text-slate-400">
+                  Mixes BS-RoFormer background stem (-16 LUFS master)
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={options.mix_room_tone}
+                onChange={(e) => onChangeOptions({ mix_room_tone: e.target.checked })}
+                className="h-4 w-4 shrink-0 accent-indigo-500"
+              />
+            </label>
+
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Optional 5s Native Dialect Anchor Path
+                Optional 5s Native Dialect Anchor (.wav)
               </label>
-              <input
-                type="text"
-                value={options.dialect_anchor_path ?? ""}
-                onChange={(e) =>
-                  onChangeOptions({
-                    dialect_anchor_path: e.target.value.trim() ? e.target.value : null,
-                  })
-                }
-                placeholder="/path/to/native_5s_anchor.wav (replaces VoiceDesign)"
-                className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-600 outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <div className="flex items-start sm:pt-5">
-              <label className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3.5 py-2">
-                <div className="pr-3">
-                  <span className="block text-xs font-medium text-slate-200">
-                    Multi-Speaker Mode
-                  </span>
-                  <span className="block text-[10px] text-slate-400">
-                    Diarization (pyannote-3.1) + per-speaker solo ref &amp; ASD face routing
-                  </span>
-                </div>
+              <div className="flex items-center gap-2">
                 <input
-                  type="checkbox"
-                  checked={options.multi_speaker}
-                  onChange={(e) => onChangeOptions({ multi_speaker: e.target.checked })}
-                  className="h-4 w-4 shrink-0 accent-indigo-500"
+                  ref={anchorInputRef}
+                  type="file"
+                  accept="audio/wav,audio/mpeg,audio/flac,.wav,.mp3,.flac"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    onSelectDialectAnchorFile(f);
+                    if (f) onChangeOptions({ dialect_anchor_path: null });
+                  }}
                 />
-              </label>
+                {dialectAnchorFile ? (
+                  <div className="flex flex-1 items-center justify-between rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+                    <span className="truncate">{dialectAnchorFile.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectDialectAnchorFile(null)}
+                      className="ml-2 text-emerald-300 hover:text-white"
+                      title="Remove anchor file"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      value={options.dialect_anchor_path ?? ""}
+                      onChange={(e) =>
+                        onChangeOptions({
+                          dialect_anchor_path: e.target.value.trim() ? e.target.value : null,
+                        })
+                      }
+                      placeholder="/path/to/native_5s.wav or upload"
+                      className="min-w-0 flex-1 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-600 outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => anchorInputRef.current?.click()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-studio-border bg-studio-elevated px-2.5 py-2 text-xs font-medium text-slate-200 transition hover:border-indigo-500/50 hover:text-white"
+                      title="Upload 5s native human dialect WAV"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      WAV
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Optional deterministic segments_override */}
+          {/* Optional human-in-the-loop segments_override */}
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-300">
               Optional <code className="font-mono text-indigo-300">segments_override</code> JSON
-              (deterministic script reproduction)
+              (human-in-the-loop edited turns)
             </label>
             <textarea
               rows={2}

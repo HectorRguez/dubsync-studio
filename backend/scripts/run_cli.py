@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless CLI runner for the DubSync Studio 5-stage dubbing pipeline."""
+"""Headless CLI runner for DubSync Studio's single commercial-safe 5-stage pipeline."""
 
 from __future__ import annotations
 
@@ -20,16 +20,16 @@ from app.schemas import PipelineOptions, SegmentOverride, StageName, StageStatus
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="DubSync Studio CLI — 100% Apache 2.0 / MIT AI Video Dubbing & Lip-Sync",
+        description="DubSync Studio CLI — 100% Commercial-Safe 5-Stage Video Dubbing & 512x512 Lip-Sync",
     )
     parser.add_argument("--input", "-i", required=True, type=Path, help="Input video file (.mp4/.mov/.mkv)")
     parser.add_argument("--output-dir", "-o", required=True, type=Path, help="Output job directory")
-    parser.add_argument("--source-lang", default="en", help="Source ISO language code (default: en)")
-    parser.add_argument("--target-lang", default="es", help="Target ISO language code (default: es)")
+    parser.add_argument("--source-lang", default="en", help="Source ISO-639-1 language code (default: en)")
+    parser.add_argument("--target-lang", default="es", help="Target ISO-639-1 language code (default: es)")
     parser.add_argument(
         "--accent",
         default="Spain (Castilian Madrid)",
-        help="Target regional accent preset for VoiceDesign bootstrap & dialect translation",
+        help="Target regional accent preset for Gemma 4 direction & VoiceDesign bootstrap",
     )
     parser.add_argument(
         "--accent-style-prompt",
@@ -43,62 +43,24 @@ def parse_args() -> argparse.Namespace:
         help="Optional path to a ~5s native human dialect anchor WAV clip",
     )
     parser.add_argument(
-        "--stem-model",
-        "--stem-separator",
-        dest="stem_model",
-        choices=["bs_roformer", "mel_roformer", "bs_roformer_ep317", "mel_band_roformer_ep3005"],
-        default="bs_roformer",
-        help="Stage 1 stem separator (default: bs_roformer -> BS-RoFormer ep_317, MIT)",
-    )
-    parser.add_argument(
-        "--asr-engine",
-        choices=["parakeet_qwen3_aligned", "parakeet_onnx", "qwen3_asr_aligned"],
-        default="parakeet_qwen3_aligned",
+        "--multi-speaker",
+        action="store_true",
+        help="Enable Multi-Speaker Podcast Mode (WavLM-SV + MediaPipe + Gemma 4 + 2-pass LatentSync)",
     )
     parser.add_argument("--pause-threshold", type=float, default=0.35, help="Pause split gap in seconds")
-    parser.add_argument(
-        "--translator",
-        choices=[
-            "local_qwen3_4b",
-            "local_qwen3_1_7b",
-            "local_hy_mt_1_8b",
-            "openai_compatible",
-            "segments_override",
-        ],
-        default="local_qwen3_4b",
-        help="Translation preset (default: local_qwen3_4b -> Qwen/Qwen3-4B-Instruct-2507)",
-    )
+    parser.add_argument("--inference-steps", type=int, default=20, help="LatentSync diffusion steps")
+    parser.add_argument("--guidance-scale", type=float, default=1.5, help="LatentSync guidance scale")
+    parser.add_argument("--no-room-tone", action="store_true", help="Disable BS-RoFormer Music+SFX/room-tone mix")
+    parser.add_argument("--target-lufs", type=float, default=-16.0, help="Target vocal mastering loudness (LUFS)")
+    parser.add_argument("--gender-hint", choices=["auto", "male", "female"], default="auto")
+    parser.add_argument("--no-subtitles", action="store_true", help="Disable zero-cost SRT/VTT subtitle generation")
+    parser.add_argument("--burn-subtitles", action="store_true", help="Burn styled target subtitles into video frames")
     parser.add_argument(
         "--segments-override-json",
         type=Path,
         default=None,
-        help="Optional JSON file containing [{start, end, text, source_text?}, ...]",
+        help="Optional JSON file containing human-edited [{start, end, text, source_text?, speaker_id?, speaker_slot?}, ...]",
     )
-    parser.add_argument(
-        "--voice-strategy",
-        choices=[
-            "bootstrap_cbvc_qwen3_icl",
-            "bootstrap_seedvc_qwen3_icl",
-            "native_chatterboxvc",
-            "qwen3_direct_icl",
-        ],
-        default="bootstrap_cbvc_qwen3_icl",
-        help="Stage 4 voice strategy (default: bootstrap_cbvc_qwen3_icl, Apache 2.0 + MIT)",
-    )
-    parser.add_argument(
-        "--lipsync-engine",
-        choices=["latentsync_v16", "musetalk_v15", "none"],
-        default="latentsync_v16",
-    )
-    parser.add_argument("--inference-steps", type=int, default=20, help="LatentSync diffusion steps")
-    parser.add_argument("--guidance-scale", type=float, default=1.5, help="LatentSync guidance scale")
-    parser.add_argument("--face-sr", choices=["none", "codeformer", "gpen"], default="none")
-    parser.add_argument("--no-room-tone", action="store_true", help="Disable BS-RoFormer BG mix")
-    parser.add_argument("--target-lufs", type=float, default=-16.0)
-    parser.add_argument("--gender-hint", choices=["auto", "male", "female"], default="auto")
-    parser.add_argument("--multi-speaker", action="store_true", help="Enable multi-speaker diarization/ASD scaffold")
-    parser.add_argument("--no-subtitles", action="store_true", help="Disable zero-cost SRT/VTT subtitle generation")
-    parser.add_argument("--burn-subtitles", action="store_true", help="Burn styled target subtitles into video frames")
     parser.add_argument("--mock", action="store_true", help="Run deterministic CPU mock pipeline")
     return parser.parse_args()
 
@@ -124,19 +86,13 @@ def main() -> int:
         accent=args.accent,
         accent_style_prompt=args.accent_style_prompt,
         dialect_anchor_path=str(args.dialect_anchor.resolve()) if args.dialect_anchor else None,
-        stem_model=args.stem_model,
-        asr_engine=args.asr_engine,
+        multi_speaker=args.multi_speaker,
         pause_threshold_s=args.pause_threshold,
-        translator=args.translator,
-        voice_strategy=args.voice_strategy,
-        lipsync_engine=args.lipsync_engine,
         inference_steps=args.inference_steps,
         guidance_scale=args.guidance_scale,
-        face_sr=args.face_sr,
         mix_room_tone=not args.no_room_tone,
         target_lufs=args.target_lufs,
         speaker_gender_hint=args.gender_hint,
-        multi_speaker=args.multi_speaker,
         enable_subtitles=not args.no_subtitles,
         burn_subtitles=args.burn_subtitles,
         segments_override=overrides,
@@ -166,8 +122,11 @@ def main() -> int:
     print("\nPipeline complete!")
     print(f"  Final video : {artifacts.final_dubbed_mp4}")
     print(f"  Dubbed WAV  : {artifacts.dubbed_audio_wav}")
+    print(f"  Dry vocals  : {artifacts.dubbed_vocals_dry_wav}")
     print(f"  Vocals stem : {artifacts.vocals_stem_wav}")
-    print(f"  Room tone   : {artifacts.bg_stem_wav}")
+    print(f"  BG stem     : {artifacts.bg_stem_wav}")
+    for slot_key, track_path in sorted(artifacts.speaker_dry_tracks.items()):
+        print(f"  Speaker {slot_key:<5s}: {track_path}")
     if artifacts.subtitles_target_srt:
         print(f"  Target SRT  : {artifacts.subtitles_target_srt}")
         print(f"  Target VTT  : {artifacts.subtitles_target_vtt}")

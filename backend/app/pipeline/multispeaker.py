@@ -1,14 +1,18 @@
-"""Multi-speaker dubbing architecture & core scaffold.
+"""Multi-speaker acoustic clustering (WavLM-SV, MIT) & MediaPipe FaceMesh (Apache 2.0) tracking.
 
-Provides clean data models, solo reference clip selection, per-speaker audio track isolation
-(so each speaker's on-screen face receives ONLY that speaker's dubbed vocals during lip-sync),
-and isolated-subprocess hooks for:
-  - Speaker diarization: `pyannote/speaker-diarization-3.1` (MIT)
-  - Active Speaker Detection (ASD): `TalkNet-ASD` / `Light-ASD` (MIT)
+Zero gated Hugging Face tokens and zero InsightFace dependencies:
+  - Acoustic speaker clustering: `microsoft/wavlm-base-plus-sv` (MIT) cosine clustering on
+    pause-split clauses inside the `asr` venv.
+  - Visual multi-face tracking: Google `MediaPipe FaceMesh` (Apache 2.0) with 2x upscaled
+    half-frame ROI support for wide two-speaker podcast shots.
+  - Per-speaker solo reference selection & isolated dry vocal track generation (`speaker_left_dry.wav`,
+    `speaker_right_dry.wav`) so 2-pass LatentSync moves each speaker's lips strictly with their
+    own dubbed voice.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
@@ -16,12 +20,14 @@ from typing import Callable, Sequence
 from app.config import Settings
 from app.pipeline.audio_utils import AlignedClip, assemble_timeline_and_mix
 from app.pipeline.subprocess_utils import run_in_venv
-from app.schemas import SpeechSegment
+from app.schemas import FaceSlot, SpeechSegment
+
+WAVLM_SV_MODEL_ID = "microsoft/wavlm-base-plus-sv"
 
 
 @dataclass(frozen=True)
 class DiarizationTurn:
-    """A single speaker activity span produced by diarization (e.g. pyannote-3.1)."""
+    """A single speaker activity span produced by acoustic speaker clustering."""
 
     start_s: float
     end_s: float
@@ -34,40 +40,133 @@ class DiarizationTurn:
 
 @dataclass
 class SpeakerProfile:
-    """Per-speaker vocal metadata and reference clip selection for multi-speaker dubbing."""
+    """Per-speaker vocal metadata, slot assignment, and solo reference clip selection."""
 
     speaker_id: str
+    speaker_slot: FaceSlot = "auto"
     segment_indices: list[int] = field(default_factory=list)
     total_speech_s: float = 0.0
     solo_reference_window: tuple[float, float] | None = None
     reference_wav: Path | None = None
     target_prompt_wav: Path | None = None
-    gender_hint: str = "auto"
-    accent_override: str | None = None
+    casting_instruction: str | None = None
 
 
 @dataclass(frozen=True)
 class FaceTrack:
-    """Tracked face window produced by MediaPipe / Active Speaker Detection."""
+    """Tracked face window produced by MediaPipe FaceMesh (with half-frame ROI support)."""
 
     track_id: str
+    slot: FaceSlot
     start_s: float
     end_s: float
     bbox_xyxy: tuple[float, float, float, float] | None = None
-    asd_scores_by_speaker: dict[str, float] = field(default_factory=dict)
+    scores_by_speaker: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class FaceTrackAssociation:
-    """Binding between a tracked on-screen face and its active speaker for Stage 5 routing."""
+    """Binding between a tracked on-screen face and its active speaker for Stage 5 2-pass routing."""
 
     track_id: str
+    slot: FaceSlot
     speaker_id: str
     start_s: float
     end_s: float
     bbox_xyxy: tuple[float, float, float, float] | None = None
     active_speaking_score: float = 0.0
     overlap_ratio: float = 0.0
+
+
+def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """Compute cosine similarity between two embedding vectors."""
+    if not vec_a or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
+    norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
+    if norm_a <= 1e-12 or norm_b <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def _l2_normalize(vec: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if norm <= 1e-12:
+        return [0.0 for _ in vec]
+    return [float(x) / norm for x in vec]
+
+
+def cluster_speaker_embeddings_cosine(
+    embeddings: Sequence[Sequence[float]],
+    *,
+    num_speakers: int = 2,
+    min_separation_distance: float = 0.12,
+    max_iters: int = 20,
+) -> list[str]:
+    """Deterministic cosine clustering on pause-split clause embeddings (zero gated tokens).
+
+    - Initializes centroids with the farthest cosine pair (deterministic, order-invariant).
+    - Collapses to a single speaker (`SPEAKER_00`) if the maximum pairwise cosine distance is
+      below `min_separation_distance`, preventing false splits on solo monologues.
+    - Renumbers clusters chronologically so the first clause is always `SPEAKER_00`.
+    """
+    n = len(embeddings)
+    if n == 0:
+        return []
+    if n == 1 or num_speakers <= 1:
+        return ["SPEAKER_00"] * n
+
+    normed = [_l2_normalize(v) for v in embeddings]
+    dim = len(normed[0])
+
+    # Check if all clauses belong to a single speaker
+    max_dist = -1.0
+    seed_i, seed_j = 0, 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dist = 1.0 - cosine_similarity(normed[i], normed[j])
+            if dist > max_dist:
+                max_dist = dist
+                seed_i, seed_j = i, j
+
+    if max_dist < min_separation_distance:
+        return ["SPEAKER_00"] * n
+
+    k = min(num_speakers, n)
+    centroids: list[list[float]] = [normed[seed_i], normed[seed_j]]
+    while len(centroids) < k:
+        # Farthest-first traversal for k > 2
+        best_idx = max(
+            range(n),
+            key=lambda idx: min(1.0 - cosine_similarity(normed[idx], c) for c in centroids),
+        )
+        centroids.append(normed[best_idx])
+
+    labels = [0] * n
+    for _ in range(max_iters):
+        new_labels = [
+            max(range(len(centroids)), key=lambda c_idx: cosine_similarity(vec, centroids[c_idx]))
+            for vec in normed
+        ]
+        if new_labels == labels:
+            break
+        labels = new_labels
+        for c_idx in range(len(centroids)):
+            members = [normed[i] for i, lbl in enumerate(labels) if lbl == c_idx]
+            if not members:
+                continue
+            mean_vec = [sum(m[d] for m in members) / len(members) for d in range(dim)]
+            centroids[c_idx] = _l2_normalize(mean_vec)
+
+    # Relabel chronologically so earliest appearance is SPEAKER_00, next is SPEAKER_01, ...
+    remap: dict[int, str] = {}
+    out: list[str] = []
+    for lbl in labels:
+        if lbl not in remap:
+            remap[lbl] = f"SPEAKER_{len(remap):02d}"
+        out.append(remap[lbl])
+    return out
 
 
 def group_segments_by_speaker(
@@ -145,17 +244,14 @@ def select_solo_reference_window(
     target_duration_s: float = 6.0,
     min_duration_s: float = 1.0,
 ) -> tuple[float, float] | None:
-    """Select the cleanest non-overlapping (solo) reference window for timbre cloning.
-
-    Excludes any temporal spans where other speakers overlap so voice conversion / ICL
-    reference clips are never contaminated by crosstalk. Falls back to the longest raw
-    segment for the speaker if every segment is fully overlapped.
-    """
+    """Select the cleanest non-overlapping (solo) reference window for timbre cloning."""
     spk_segments = [s for s in all_segments if s.speaker_id == speaker_id and s.end > s.start]
     if not spk_segments:
         return None
 
-    other_spans = [(s.start, s.end) for s in all_segments if s.speaker_id != speaker_id and s.end > s.start]
+    other_spans = [
+        (s.start, s.end) for s in all_segments if s.speaker_id != speaker_id and s.end > s.start
+    ]
 
     solo_candidates: list[tuple[float, float]] = []
     for seg in spk_segments:
@@ -164,7 +260,6 @@ def select_solo_reference_window(
                 solo_candidates.append((s_start, s_end))
 
     if solo_candidates:
-        # Prefer solo spans >= min_duration_s closest to target_duration_s (capped at target_duration_s)
         qualifying = [c for c in solo_candidates if (c[1] - c[0]) >= min_duration_s]
         pool = qualifying if qualifying else solo_candidates
         best_start, best_end = max(
@@ -174,28 +269,53 @@ def select_solo_reference_window(
         chosen_end = min(best_end, best_start + target_duration_s)
         return (round(best_start, 3), round(chosen_end, 3))
 
-    # Fallback: all segments fully overlapped — pick the longest segment capped at target_duration_s
     longest = max(spk_segments, key=lambda s: s.duration)
     return (round(longest.start, 3), round(min(longest.end, longest.start + target_duration_s), 3))
+
+
+def resolve_speaker_slot(speaker_id: str, spk_segments: Sequence[SpeechSegment], fallback_index: int) -> FaceSlot:
+    """Determine canonical face slot ('left', 'right', or 'auto') for a speaker."""
+    votes: dict[str, int] = {}
+    for seg in spk_segments:
+        if seg.speaker_slot in ("left", "right"):
+            votes[seg.speaker_slot] = votes.get(seg.speaker_slot, 0) + 1
+    if votes:
+        winner = max(votes.items(), key=lambda kv: kv[1])[0]
+        return "left" if winner == "left" else "right"
+
+    upper = speaker_id.upper()
+    if "LEFT" in upper:
+        return "left"
+    if "RIGHT" in upper:
+        return "right"
+    if fallback_index == 0:
+        return "left"
+    if fallback_index == 1:
+        return "right"
+    return "auto"
 
 
 def build_speaker_profiles(
     segments: Sequence[SpeechSegment],
     *,
     target_ref_duration_s: float = 6.0,
+    multi_speaker: bool = False,
 ) -> dict[str, SpeakerProfile]:
-    """Build per-speaker profiles with segment indices, total speech time, and solo ref windows."""
+    """Build per-speaker profiles with segment indices, face slots, total speech time, and solo refs."""
     grouped = group_segments_by_speaker(segments)
     profiles: dict[str, SpeakerProfile] = {}
-    for spk_id, spk_segs in grouped.items():
+    is_multi = multi_speaker or len(grouped) > 1
+    for idx, (spk_id, spk_segs) in enumerate(grouped.items()):
         total_s = round(sum(s.duration for s in spk_segs), 3)
         solo_win = select_solo_reference_window(
             spk_id,
             segments,
             target_duration_s=target_ref_duration_s,
         )
+        slot: FaceSlot = resolve_speaker_slot(spk_id, spk_segs, idx) if is_multi else "auto"
         profiles[spk_id] = SpeakerProfile(
             speaker_id=spk_id,
+            speaker_slot=slot,
             segment_indices=[s.index for s in spk_segs],
             total_speech_s=total_s,
             solo_reference_window=solo_win,
@@ -209,7 +329,7 @@ def assign_speakers_from_diarization(
     *,
     default_speaker: str = "SPEAKER_00",
 ) -> list[SpeechSegment]:
-    """Assign each speech segment to the diarization speaker with maximum temporal overlap."""
+    """Assign each speech segment to the speaker turn with maximum temporal overlap."""
     if not turns:
         return [seg.model_copy(update={"speaker_id": seg.speaker_id or default_speaker}) for seg in segments]
 
@@ -235,12 +355,7 @@ def build_speaker_audio_mask_intervals(
     total_duration_s: float | None = None,
     pad_s: float = 0.04,
 ) -> list[tuple[float, float]]:
-    """Build merged active speech intervals for one speaker so other speakers stay muted.
-
-    Used to mask/isolate per-speaker dubbed vocal tracks prior to Stage 5 per-face lip-sync,
-    preventing Speaker B's dialogue from causing lip movement on Speaker A's face track.
-    Uses `placed_start`/`placed_end` when Stage 4 placement timestamps are present.
-    """
+    """Build merged active speech intervals for one speaker so other speakers stay muted."""
     raw_spans: list[tuple[float, float]] = []
     for seg in segments:
         if seg.speaker_id != speaker_id:
@@ -268,11 +383,7 @@ def isolate_speaker_audio_track(
     target_lufs: float = -16.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Assemble a DRY dubbed vocal track containing ONLY `speaker_id`'s aligned clips.
-
-    All other speakers' segments are omitted (digital silence outside this speaker's active
-    windows), ensuring Stage 5 lip-sync moves only the active speaker's face track.
-    """
+    """Assemble a DRY dubbed vocal track containing ONLY `speaker_id`'s aligned clips."""
     allowed_indices = {seg.index for seg in segments if seg.speaker_id == speaker_id}
     speaker_clips = [clip for clip in aligned_clips if clip.index in allowed_indices]
     return assemble_timeline_and_mix(
@@ -292,82 +403,184 @@ def associate_speakers_to_face_tracks(
     *,
     min_overlap_s: float = 0.1,
 ) -> list[FaceTrackAssociation]:
-    """Associate tracked faces with their active speaker via ASD scores and temporal overlap."""
+    """Associate MediaPipe tracked faces with their active speaker via slot & overlap scores."""
     associations: list[FaceTrackAssociation] = []
     for track in face_tracks:
         track_dur = max(1e-6, track.end_s - track.start_s)
         overlap_by_spk: dict[str, float] = {}
+        slot_matches: dict[str, float] = {}
         for seg in segments:
             ov = min(track.end_s, seg.end) - max(track.start_s, seg.start)
             if ov > 0.0:
                 overlap_by_spk[seg.speaker_id] = overlap_by_spk.get(seg.speaker_id, 0.0) + ov
+                if track.slot in ("left", "right") and seg.speaker_slot == track.slot:
+                    slot_matches[seg.speaker_id] = slot_matches.get(seg.speaker_id, 0.0) + ov
 
-        candidate_speakers = set(overlap_by_spk.keys()) | set(track.asd_scores_by_speaker.keys())
+        candidate_speakers = (
+            set(overlap_by_spk.keys()) | set(track.scores_by_speaker.keys()) | set(slot_matches.keys())
+        )
         best_spk: str | None = None
         best_combined = -1.0
-        best_asd = 0.0
+        best_score = 0.0
         best_overlap = 0.0
 
         for spk in candidate_speakers:
             ov_s = overlap_by_spk.get(spk, 0.0)
-            asd_score = float(track.asd_scores_by_speaker.get(spk, 0.0))
-            if ov_s < min_overlap_s and asd_score <= 0.0:
+            explicit_score = float(track.scores_by_speaker.get(spk, 0.0))
+            slot_bonus = 1.0 if slot_matches.get(spk, 0.0) > 0.0 else 0.0
+            if ov_s < min_overlap_s and explicit_score <= 0.0 and slot_bonus <= 0.0:
                 continue
             ov_ratio = min(1.0, ov_s / track_dur)
-            combined = (0.7 * asd_score + 0.3 * ov_ratio) if track.asd_scores_by_speaker else ov_ratio
+            if track.scores_by_speaker:
+                combined = 0.7 * explicit_score + 0.3 * ov_ratio + 0.5 * slot_bonus
+            else:
+                combined = ov_ratio + 1.0 * slot_bonus
             if combined > best_combined:
                 best_combined = combined
                 best_spk = spk
-                best_asd = asd_score
+                best_score = explicit_score if track.scores_by_speaker else slot_bonus
                 best_overlap = ov_ratio
 
         if best_spk is not None:
             associations.append(
                 FaceTrackAssociation(
                     track_id=track.track_id,
+                    slot=track.slot,
                     speaker_id=best_spk,
                     start_s=round(track.start_s, 3),
                     end_s=round(track.end_s, 3),
                     bbox_xyxy=track.bbox_xyxy,
-                    active_speaking_score=round(best_asd, 4),
+                    active_speaking_score=round(best_score, 4),
                     overlap_ratio=round(best_overlap, 4),
                 )
             )
     return associations
 
 
-_PYANNOTE_DIARIZATION_WORKER = r"""
+_WAVLM_CLUSTERING_WORKER = r"""
 import json
-import os
 import sys
 from pathlib import Path
+
+import librosa
+import numpy as np
+import torch
+from transformers import AutoFeatureExtractor, WavLMForXVector
 
 
 def main() -> None:
     cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     audio_wav = cfg["audio_wav"]
-    model_id = cfg.get("model_id", "pyannote/speaker-diarization-3.1")
-    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
+    model_id = cfg["model_id"]
+    segments = cfg["segments"]
 
-    import torch
-    from pyannote.audio import Pipeline
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Loading {model_id} (MIT, zero HF token) on {device}...", flush=True)
+    feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
+    model = WavLMForXVector.from_pretrained(model_id).to(device)
+    model.eval()
 
-    print(f"Loading diarization pipeline: {model_id} (MIT)...", flush=True)
-    pipeline = Pipeline.from_pretrained(model_id, use_auth_token=hf_token)
-    if torch.cuda.is_available():
-        pipeline.to(torch.device("cuda"))
+    wav, sr = librosa.load(audio_wav, sr=16000, mono=True)
+    embeddings = []
+    for seg in segments:
+        s_idx = max(0, int(round(float(seg["start"]) * sr)))
+        e_idx = min(len(wav), int(round(float(seg["end"]) * sr)))
+        chunk = wav[s_idx:e_idx]
+        if len(chunk) < int(0.25 * sr):
+            pad = np.zeros(max(1, int(0.25 * sr) - len(chunk)), dtype=np.float32)
+            chunk = np.concatenate([chunk, pad])
+        inputs = feature_extractor(chunk, sampling_rate=sr, return_tensors="pt", padding=True)
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        with torch.inference_mode():
+            emb = model(**inputs).embeddings[0].detach().cpu().float().numpy()
+        embeddings.append(emb.tolist())
 
-    diarization = pipeline(audio_wav)
-    turns = []
-    for turn, _, speaker in diarization.itertracks(yield_label=True):
-        turns.append(
-            {
-                "start_s": round(float(turn.start), 3),
-                "end_s": round(float(turn.end), 3),
-                "speaker_id": str(speaker),
-            }
-        )
-    Path(sys.argv[2]).write_text(json.dumps({"turns": turns}, indent=2), encoding="utf-8")
+    Path(sys.argv[2]).write_text(json.dumps({"embeddings": embeddings}), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_MEDIAPIPE_TRACKING_WORKER = r"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import cv2
+
+
+def main() -> None:
+    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    video_path = cfg["video_path"]
+    detector_path = Path(cfg["detector_path"])
+    sample_times = cfg["sample_times"]
+
+    spec = importlib.util.spec_from_file_location("dubsync_mp_detector", str(detector_path))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    detector = mod.FaceDetector(device="cpu", max_num_faces=4)
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration_s = total_frames / fps if fps > 0 else 0.0
+
+    left_boxes = []
+    right_boxes = []
+    for t in sample_times:
+        frame_idx = min(max(0, int(round(float(t) * fps))), max(0, total_frames - 1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame_bgr = cap.read()
+        if not ok or frame_bgr is None:
+            continue
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        faces = detector.detect_all_faces(frame_rgb, use_half_frame_roi_fallback=True)
+        for bbox, _lmk in faces:
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+            cx = 0.5 * (x1 + x2)
+            if width > 0 and cx < width * 0.5:
+                left_boxes.append((x1, y1, x2, y2))
+            else:
+                right_boxes.append((x1, y1, x2, y2))
+
+    cap.release()
+    detector.close()
+
+    def _avg_box(boxes):
+        if not boxes:
+            return None
+        return [
+            round(sum(b[i] for b in boxes) / len(boxes), 2)
+            for i in range(4)
+        ]
+
+    tracks = []
+    if left_boxes:
+        tracks.append({
+            "track_id": "face_left",
+            "slot": "left",
+            "start_s": 0.0,
+            "end_s": round(duration_s, 3),
+            "bbox_xyxy": _avg_box(left_boxes),
+        })
+    if right_boxes:
+        tracks.append({
+            "track_id": "face_right",
+            "slot": "right",
+            "start_s": 0.0,
+            "end_s": round(duration_s, 3),
+            "bbox_xyxy": _avg_box(right_boxes),
+        })
+
+    Path(sys.argv[2]).write_text(
+        json.dumps({"tracks": tracks, "width": width, "height": height, "duration_s": duration_s}),
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":
@@ -375,75 +588,105 @@ if __name__ == "__main__":
 """
 
 
-def run_speaker_diarization_hook(
-    vocals_wav: Path,
+def run_wavlm_speaker_clustering(
+    vocals_16k_wav: Path,
     segments: Sequence[SpeechSegment],
     *,
     settings: Settings,
-    model_id: str = "pyannote/speaker-diarization-3.1",
+    num_speakers: int = 2,
     log_cb: Callable[[str], None] | None = None,
 ) -> list[SpeechSegment]:
-    """Optional hook for `pyannote/speaker-diarization-3.1` (MIT) inside the isolated `asr` venv.
+    """Cluster pause-split clauses via `microsoft/wavlm-base-plus-sv` (MIT) cosine clustering."""
+    if len(segments) <= 1:
+        return list(segments)
 
-    Falls back gracefully to existing `speaker_id` tags if `pyannote.audio` is not installed
-    or `HF_TOKEN` is absent, keeping single-speaker and mock pipelines zero-friction.
-    """
     asr_python = settings.venv_python("asr")
     if not asr_python.exists():
         if log_cb:
-            log_cb(
-                "Multi-speaker diarization hook: `asr` venv not present; "
-                "preserving existing speaker_id labels."
-            )
+            log_cb("WavLM-SV clustering: `asr` venv not present; preserving existing speaker labels.")
         return list(segments)
 
-    try:
-        if log_cb:
-            log_cb(f"Running speaker diarization hook ({model_id}, MIT)...")
-        res = run_in_venv(
-            asr_python,
-            _PYANNOTE_DIARIZATION_WORKER,
-            {"audio_wav": str(vocals_wav), "model_id": model_id},
-            log_cb=log_cb,
-            stage_label="diarization",
-        )
-        turns = [
-            DiarizationTurn(
-                start_s=float(t["start_s"]),
-                end_s=float(t["end_s"]),
-                speaker_id=str(t["speaker_id"]),
-            )
-            for t in res.get("turns", [])
-        ]
-        return assign_speakers_from_diarization(segments, turns)
-    except Exception as exc:
-        if log_cb:
-            log_cb(
-                f"Diarization hook ({model_id}) skipped ({exc}); "
-                "falling back to existing speaker_id labels."
-            )
-        return list(segments)
-
-
-def run_active_speaker_detection_hook(
-    video_path: Path,
-    segments: Sequence[SpeechSegment],
-    *,
-    asd_engine: str = "talknet_asd",
-    face_tracks: Sequence[FaceTrack] | None = None,
-    log_cb: Callable[[str], None] | None = None,
-) -> list[FaceTrackAssociation]:
-    """Optional hook for `TalkNet-ASD` / `Light-ASD` (MIT) active speaker-to-face routing.
-
-    When external ASD face tracks are supplied (e.g. from TalkNet-ASD or Light-ASD + MediaPipe
-    face tracking), associates each face track to its speaking `speaker_id` so Stage 5 lip-sync
-    drives each face crop strictly with that speaker's isolated dry vocal track.
-    """
     if log_cb:
         log_cb(
-            f"Active Speaker Detection hook ({asd_engine}, MIT) inspecting "
-            f"{video_path.name} ({len(face_tracks or [])} face tracks)..."
+            f"Running acoustic speaker clustering via {WAVLM_SV_MODEL_ID} (MIT, zero HF token) "
+            f"across {len(segments)} clauses..."
         )
-    if not face_tracks:
+    res = run_in_venv(
+        asr_python,
+        _WAVLM_CLUSTERING_WORKER,
+        {
+            "audio_wav": str(vocals_16k_wav),
+            "model_id": WAVLM_SV_MODEL_ID,
+            "segments": [{"index": s.index, "start": s.start, "end": s.end} for s in segments],
+        },
+        log_cb=log_cb,
+        stage_label="wavlm_sv",
+    )
+    embeddings = res.get("embeddings", [])
+    if len(embeddings) != len(segments):
+        return list(segments)
+
+    labels = cluster_speaker_embeddings_cosine(embeddings, num_speakers=num_speakers)
+    clustered = [
+        seg.model_copy(
+            update={
+                "speaker_id": lbl,
+                "speaker_slot": "left" if lbl == "SPEAKER_00" else "right",
+            }
+        )
+        for seg, lbl in zip(segments, labels)
+    ]
+    if log_cb:
+        unique = sorted({s.speaker_id for s in clustered})
+        log_cb(f"WavLM-SV cosine clustering identified {len(unique)} speaker(s): {', '.join(unique)}")
+    return clustered
+
+
+def run_mediapipe_multiface_tracking(
+    video_path: Path,
+    *,
+    total_duration_s: float,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> list[FaceTrack]:
+    """Track left/right faces via Apache-2.0 MediaPipe FaceMesh with half-frame upscaled ROI."""
+    lipsync_python = settings.venv_python("lipsync")
+    if not lipsync_python.exists():
+        if log_cb:
+            log_cb("MediaPipe FaceMesh tracking: `lipsync` venv not present; skipping visual pre-scan.")
         return []
-    return associate_speakers_to_face_tracks(face_tracks, segments)
+
+    detector_path = Path(__file__).resolve().parent / "mediapipe_face_detector.py"
+    sample_times = [round(max(0.05, total_duration_s * frac), 3) for frac in (0.15, 0.40, 0.65, 0.85)]
+
+    if log_cb:
+        log_cb("Scanning video with MediaPipe FaceMesh (Apache 2.0, half-frame ROI enabled)...")
+    try:
+        res = run_in_venv(
+            lipsync_python,
+            _MEDIAPIPE_TRACKING_WORKER,
+            {
+                "video_path": str(video_path),
+                "detector_path": str(detector_path),
+                "sample_times": sample_times,
+            },
+            log_cb=log_cb,
+            stage_label="mediapipe_faces",
+        )
+        tracks = [
+            FaceTrack(
+                track_id=str(t["track_id"]),
+                slot="left" if t.get("slot") == "left" else "right",
+                start_s=float(t.get("start_s", 0.0)),
+                end_s=float(t.get("end_s", total_duration_s)),
+                bbox_xyxy=tuple(t["bbox_xyxy"]) if t.get("bbox_xyxy") else None,
+            )
+            for t in res.get("tracks", [])
+        ]
+        if log_cb:
+            log_cb(f"MediaPipe FaceMesh detected {len(tracks)} face track(s): {[t.slot for t in tracks]}")
+        return tracks
+    except Exception as exc:
+        if log_cb:
+            log_cb(f"MediaPipe multi-face pre-scan skipped ({exc}); Gemma 4 will infer [LEFT]/[RIGHT] directly.")
+        return []

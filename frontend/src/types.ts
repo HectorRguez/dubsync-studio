@@ -1,18 +1,7 @@
 export type JobStatus = "queued" | "running" | "completed" | "failed";
 export type StageName = "stems" | "asr" | "translate" | "voice" | "lipsync";
 export type StageStatus = "pending" | "running" | "completed" | "skipped" | "failed";
-export type StemSeparatorPreset = "bs_roformer" | "mel_roformer";
-export type TranslatorPreset =
-  | "local_qwen3_4b"
-  | "local_qwen3_1_7b"
-  | "local_hy_mt_1_8b"
-  | "openai_compatible"
-  | "segments_override";
-export type VoiceStrategyPreset =
-  | "bootstrap_cbvc_qwen3_icl"
-  | "bootstrap_seedvc_qwen3_icl"
-  | "native_chatterboxvc"
-  | "qwen3_direct_icl";
+export type FaceSlot = "auto" | "left" | "right";
 
 export interface SpeechSegment {
   index: number;
@@ -20,6 +9,7 @@ export interface SpeechSegment {
   end: number;
   text: string;
   speaker_id?: string;
+  speaker_slot?: FaceSlot;
   translated_text?: string | null;
   placed_start?: number | null;
   placed_end?: number | null;
@@ -31,6 +21,7 @@ export interface SegmentOverride {
   text: string;
   source_text?: string;
   speaker_id?: string;
+  speaker_slot?: FaceSlot;
 }
 
 export interface PipelineOptions {
@@ -39,19 +30,13 @@ export interface PipelineOptions {
   accent: string;
   accent_style_prompt: string;
   dialect_anchor_path?: string | null;
-  stem_model: StemSeparatorPreset;
-  asr_engine: "parakeet_qwen3_aligned" | "parakeet_onnx" | "qwen3_asr_aligned";
+  multi_speaker: boolean;
+  speaker_gender_hint: "auto" | "male" | "female";
   pause_threshold_s: number;
-  translator: TranslatorPreset;
-  voice_strategy: VoiceStrategyPreset;
-  lipsync_engine: "latentsync_v16" | "musetalk_v15" | "none";
   inference_steps: number;
   guidance_scale: number;
-  face_sr: "none" | "codeformer" | "gpen";
   mix_room_tone: boolean;
   target_lufs: number;
-  speaker_gender_hint: "auto" | "male" | "female";
-  multi_speaker: boolean;
   enable_subtitles: boolean;
   burn_subtitles: boolean;
   segments_override?: SegmentOverride[] | null;
@@ -101,19 +86,10 @@ export interface LanguageOption {
   accents: string[];
 }
 
-export interface ModelOption {
-  id: string;
-  label: string;
-  license: string;
-  description: string;
-}
-
-export interface TranslatorOption {
-  id: TranslatorPreset;
-  label: string;
-  model_id?: string | null;
-  params: string;
-  vram_gb: string;
+export interface StackComponentInfo {
+  stage: StageName;
+  name: string;
+  model: string;
   license: string;
   description: string;
 }
@@ -128,12 +104,7 @@ export interface SubtitleDefaults {
 
 export interface ConfigDefaultsResponse {
   languages: LanguageOption[];
-  stem_models: ModelOption[];
-  asr_engines: ModelOption[];
-  translators: TranslatorOption[];
-  voice_strategies: ModelOption[];
-  lipsync_engines: ModelOption[];
-  face_sr_options: ModelOption[];
+  stack: StackComponentInfo[];
   subtitles: SubtitleDefaults;
   default_options: PipelineOptions;
   mock_pipeline: boolean;

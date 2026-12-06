@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Film, Globe2, Sparkles, UploadCloud, X } from "lucide-react";
+import { Film, Globe2, Sparkles, UploadCloud, Users, X } from "lucide-react";
 import type { LanguageOption, PipelineOptions } from "../types";
 
 interface UploadCardProps {
@@ -52,7 +52,7 @@ export function UploadCard({
         <div>
           <h2 className="text-sm font-semibold text-white">New Dubbing Job</h2>
           <p className="text-xs text-slate-400">
-            Upload a clip, select target language &amp; native accent, then launch the 5-stage pipeline.
+            Upload a clip, choose target language &amp; regional accent, then run the commercial-safe 5-stage stack.
           </p>
         </div>
       </div>
@@ -121,7 +121,7 @@ export function UploadCard({
               Drop a video here or <span className="text-indigo-400">browse files</span>
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              MP4, MOV, MKV, or WebM &middot; Preserves original room tone &amp; 44.1 kHz stereo audio
+              MP4, MOV, MKV, or WebM &middot; Preserves BS-RoFormer Music+SFX &amp; 44.1 kHz stereo audio
             </p>
           </>
         )}
@@ -184,30 +184,51 @@ export function UploadCard({
         </div>
       </div>
 
-      {/* Accent & Delivery Guidance */}
-      <div className="mt-3">
-        <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-300">
-          <span>Accent &amp; Delivery Guidance (Optional)</span>
-          <span className="text-[10px] font-normal text-slate-500">
-            Passed to both Stage 3 dialect translation &amp; Stage 4 VoiceDesign
-          </span>
-        </label>
-        <input
-          type="text"
-          value={options.accent_style_prompt}
-          onChange={(e) => onChangeOptions({ accent_style_prompt: e.target.value })}
-          placeholder="e.g. Warm Madrid broadcaster, natural Castilian idioms, relaxed conversational pace"
-          className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 outline-none focus:border-indigo-500"
-        />
+      {/* Accent Guidance & Multi-Speaker Podcast Mode */}
+      <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-12">
+        <div className="md:col-span-8">
+          <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-300">
+            <span>Accent &amp; Delivery Guidance (Optional)</span>
+            <span className="text-[10px] font-normal text-slate-500">
+              Guides Gemma 4 Director &amp; VoiceDesign
+            </span>
+          </label>
+          <input
+            type="text"
+            value={options.accent_style_prompt}
+            onChange={(e) => onChangeOptions({ accent_style_prompt: e.target.value })}
+            placeholder="e.g. Warm Madrid broadcaster, natural Castilian idioms, relaxed conversational pace"
+            className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600 outline-none focus:border-indigo-500"
+          />
+        </div>
+
+        <div className="flex items-end md:col-span-4">
+          <label className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-studio-border bg-studio-bg px-3 py-2 transition hover:border-indigo-500/40">
+            <div className="flex items-center gap-2 pr-2">
+              <Users className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <div>
+                <span className="block text-xs font-medium text-slate-200">
+                  Multi-Speaker Podcast
+                </span>
+                <span className="block text-[10px] text-slate-500">
+                  2-pass [LEFT] &rarr; [RIGHT] sync
+                </span>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={options.multi_speaker}
+              onChange={(e) => onChangeOptions({ multi_speaker: e.target.checked })}
+              className="h-4 w-4 shrink-0 accent-indigo-500"
+            />
+          </label>
+        </div>
       </div>
 
       {/* Action Button */}
-      <div className="mt-5 flex items-center justify-between gap-3">
-        <p className="text-xs text-slate-500">
-          Strategy:{" "}
-          <span className="font-mono text-slate-300">{options.voice_strategy}</span>
-          {" · "}
-          <span className="font-mono text-slate-300">{options.lipsync_engine}</span>
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+        <p className="font-mono text-[11px] text-slate-500">
+          BS-RoFormer &middot; Qwen3-ASR &middot; Gemma 4 E4B &middot; ChatterboxVC+Qwen3-TTS &middot; LatentSync 512px (MediaPipe)
         </p>
         <button
           type="button"

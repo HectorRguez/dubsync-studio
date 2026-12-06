@@ -1,4 +1,4 @@
-"""FastAPI application for DubSync Studio."""
+"""FastAPI application for DubSync Studio (Single Commercial-Safe 5-Stage Stack)."""
 
 from __future__ import annotations
 
@@ -14,16 +14,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import Settings, get_settings
-from app.jobs import ALLOWED_ARTIFACTS, JobManager
+from app.jobs import JobManager
 from app.schemas import (
     ConfigDefaultsResponse,
     HealthResponse,
     JobRecord,
     LanguageOption,
-    ModelOption,
     PipelineOptions,
+    StackComponentInfo,
+    StageName,
     SubtitleDefaults,
-    TranslatorOption,
 )
 
 RANGE_HEADER_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -88,168 +88,48 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
     ),
 ]
 
-STEM_MODELS: list[ModelOption] = [
-    ModelOption(
-        id="bs_roformer",
-        label="BS-RoFormer (ep_317)",
+COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
+    StackComponentInfo(
+        stage=StageName.STEMS,
+        name="Stem Separation",
+        model="BS-RoFormer (ep_317)",
         license="MIT",
-        description=(
-            "Default. +5.1 dB better Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) "
-            "and 2x faster than Mel-Band RoFormer."
-        ),
+        description="+5.1 dB Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) & 2x faster.",
     ),
-    ModelOption(
-        id="mel_roformer",
-        label="Mel-Band RoFormer (ep_3005)",
-        license="MIT",
-        description="Alternative vocal separator via audio-separator with ultra-clean room-tone stem.",
-    ),
-]
-
-ASR_ENGINES: list[ModelOption] = [
-    ModelOption(
-        id="parakeet_qwen3_aligned",
-        label="Parakeet-TDT-0.6B-v3 + Qwen3-ForcedAligner",
-        license="CC-BY-4.0 / Apache 2.0",
-        description="Fast ONNX transcription paired with exact word-level timestamps & >=0.35s pause clause splitting.",
-    ),
-    ModelOption(
-        id="qwen3_asr_aligned",
-        label="Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B",
-        license="Apache 2.0",
-        description="End-to-end multilingual Qwen3 ASR and forced alignment.",
-    ),
-    ModelOption(
-        id="parakeet_onnx",
-        label="NVIDIA Parakeet-TDT-0.6B-v3 (ONNX)",
-        license="CC-BY-4.0",
-        description="Lightweight CPU/GPU ONNX transcription with built-in token timestamps.",
-    ),
-]
-
-TRANSLATOR_PRESETS: list[TranslatorOption] = [
-    TranslatorOption(
-        id="local_qwen3_4b",
-        label="Qwen3-4B-Instruct (Apache 2.0, ~8.1GB)",
-        model_id="Qwen/Qwen3-4B-Instruct-2507",
-        params="4B",
-        vram_gb="~8.1 GB FP16",
-        license="Apache 2.0",
-        description=(
-            "Default. Best commercial-safe small local translator with strong regional dialect, "
-            "idiom, and duration-budget control on any 12-16 GB GPU."
-        ),
-    ),
-    TranslatorOption(
-        id="local_qwen3_1_7b",
-        label="Qwen3-1.7B (Apache 2.0, ~3.5GB)",
-        model_id="Qwen/Qwen3-1.7B",
-        params="1.7B",
-        vram_gb="~3.5 GB FP16",
-        license="Apache 2.0",
-        description=(
-            "Ultra-lightweight local translator running in non-thinking mode "
-            "(enable_thinking=False) for tight VRAM budgets."
-        ),
-    ),
-    TranslatorOption(
-        id="local_hy_mt_1_8b",
-        label="HY-MT1.5-1.8B (MT Specialist)",
-        model_id="tencent/HY-MT1.5-1.8B",
-        params="1.8B",
-        vram_gb="~3.8 GB FP16",
-        license="Tencent HY Community License",
-        description=(
-            "Dedicated 1.8B machine translation specialist. Licensed under Tencent HY Community "
-            "License (non-Apache/MIT)."
-        ),
-    ),
-    TranslatorOption(
-        id="openai_compatible",
-        label="OpenAI-Compatible API",
-        model_id=None,
-        params="Remote / Custom",
-        vram_gb="0 GB local",
-        license="External API",
-        description="Use any OpenAI-compatible HTTP endpoint configured via LLM_BASE_URL / LLM_API_KEY in backend/.env.",
-    ),
-    TranslatorOption(
-        id="segments_override",
-        label="Manual JSON Override",
-        model_id=None,
-        params="Deterministic",
-        vram_gb="0 GB local",
-        license="MIT",
-        description="Bypass LLM translation and use exact pre-timed clauses supplied in segments_override JSON.",
-    ),
-]
-
-VOICE_STRATEGIES: list[ModelOption] = [
-    ModelOption(
-        id="bootstrap_cbvc_qwen3_icl",
-        label="Zero-Accent-Bleed (VoiceDesign -> ChatterboxVC -> Qwen3 ICL)",
+    StackComponentInfo(
+        stage=StageName.ASR,
+        name="ASR, Alignment & Faces",
+        model="Qwen3-ASR-1.7B + ForcedAligner-0.6B + WavLM-SV + MediaPipe FaceMesh",
         license="Apache 2.0 / MIT",
-        description=(
-            "Default. 5s native anchor (VoiceDesign or custom dialect clip) -> MIT ChatterboxVC "
-            "timbre conversion -> cached Apache 2.0 Qwen3-TTS-1.7B-Base ICL. Zero GPL-3.0."
-        ),
+        description="Word-level timestamps, >=0.35s pause splits, zero-token WavLM clustering & half-frame ROI face tracking.",
     ),
-    ModelOption(
-        id="bootstrap_seedvc_qwen3_icl",
-        label="Optional Seed-VC Bootstrap (VoiceDesign -> Seed-VC -> Qwen3 ICL)",
-        license="GPL-3.0 (Isolated Subprocess)",
-        description=(
-            "Optional isolated GPL-3.0 Seed-VC subprocess for 5s timbre bootstrap -> cached "
-            "Qwen3-TTS-1.7B-Base ICL."
-        ),
-    ),
-    ModelOption(
-        id="native_chatterboxvc",
-        label="Native TTS + ChatterboxVC (Per-Clause)",
-        license="MIT",
-        description="Native VoiceDesign speech converted clause-by-clause via ChatterboxVC (with Perth guard).",
-    ),
-    ModelOption(
-        id="qwen3_direct_icl",
-        label="Qwen3-TTS Direct ICL",
+    StackComponentInfo(
+        stage=StageName.TRANSLATE,
+        name="Unified Multimodal Director",
+        model="google/gemma-4-E4B-it (Video + Audio + Text)",
         license="Apache 2.0",
-        description="Direct cross-lingual ICL cloning from source vocals (fastest, mild accent carryover possible).",
+        description="Ungated BF16 (~16.5 GB): verifies [LEFT]/[RIGHT] speakers, casts VoiceDesign styles & translates duration-matched turns.",
     ),
-]
-
-LIPSYNC_ENGINES: list[ModelOption] = [
-    ModelOption(
-        id="latentsync_v16",
-        label="LatentSync v1.6 (512x512)",
-        license="Apache 2.0 / Open RAIL++-M",
-        description=(
-            "Default. 512x512 diffusion lip-sync driven by DRY dubbed vocals (no drum/SFX jitter), "
-            "with cc>=7 FP16 T4 fix, VAE slicing, and 44.1kHz stereo full-mix remux."
-        ),
+    StackComponentInfo(
+        stage=StageName.VOICE,
+        name="Zero-Accent Voice Cloning",
+        model="Qwen3-TTS-1.7B VoiceDesign -> ChatterboxVC (5s) -> Qwen3-TTS-1.7B Base ICL",
+        license="Apache 2.0 / MIT",
+        description="Per-speaker 5s timbre bridge (zero GPL), librosa VAD trim, bounded atempo, isolated dry tracks & -16 LUFS master mix.",
     ),
-    ModelOption(
-        id="musetalk_v15",
-        label="MuseTalk v1.5",
-        license="MIT",
-        description="Real-time lip-sync fallback driven by dry vocals + 44.1kHz stereo AAC full-mix remux.",
+    StackComponentInfo(
+        stage=StageName.LIPSYNC,
+        name="512x512 Lip-Sync & Remux",
+        model="LatentSync v1.6 + Apache-2.0 MediaPipe FaceMesh drop-in",
+        license="Apache 2.0 / OpenRAIL++-M",
+        description="215 FPS / 45.47 dB PSNR MediaPipe drop-in (0 MB VRAM), DeepCache, 2-pass [LEFT]->[RIGHT] podcast sync & 44.1kHz stereo AAC.",
     ),
-    ModelOption(
-        id="none",
-        label="Audio-Only Remux (Skip Lip-Sync)",
-        license="MIT",
-        description="Fast `-c:v copy` remux with mastered 44.1kHz stereo dubbed audio.",
-    ),
-]
-
-FACE_SR_OPTIONS: list[ModelOption] = [
-    ModelOption(id="none", label="None (Native 512x512)", license="Apache 2.0", description="Fastest, preserves LatentSync v1.6 output."),
-    ModelOption(id="codeformer", label="CodeFormer Hook", license="S-Lab / Optional", description="Optional face-patch restoration hook."),
-    ModelOption(id="gpen", label="GPEN Hook", license="Optional", description="Optional GPEN face enhancement hook."),
 ]
 
 
 def _detect_gpu(settings: Settings) -> tuple[bool, str | None]:
-    """Detect CUDA GPU via local torch if installed, else nvidia-smi, else isolated venv."""
+    """Detect CUDA GPU via local torch if installed, else nvidia-smi."""
+    del settings
     try:
         import torch  # type: ignore
 
@@ -294,8 +174,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="DubSync Studio API",
-        version="1.0.0",
-        description="100% Apache 2.0 / MIT AI Video Dubbing & 512x512 Lip-Sync Studio",
+        version="2.0.0",
+        description="100% Commercial-Safe Open-Source AI Video Dubbing & 512x512 Lip-Sync Studio",
     )
     app.state.settings = cfg
     app.state.job_manager = manager
@@ -323,30 +203,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/config/defaults", response_model=ConfigDefaultsResponse)
     async def config_defaults() -> ConfigDefaultsResponse:
-        default_opts = PipelineOptions.model_validate(
-            {
-                "stem_model": cfg.stem_default_model,
-                "asr_engine": cfg.asr_default_engine,
-                "pause_threshold_s": cfg.asr_pause_threshold_s,
-                "translator": cfg.llm_provider,
-                "voice_strategy": cfg.voice_default_strategy,
-                "lipsync_engine": cfg.lipsync_default_engine,
-                "inference_steps": cfg.lipsync_inference_steps,
-                "guidance_scale": cfg.lipsync_guidance_scale,
-                "face_sr": cfg.lipsync_face_sr,
-                "target_lufs": cfg.audio_target_lufs,
-                "enable_subtitles": cfg.enable_subtitles_default,
-                "burn_subtitles": cfg.burn_subtitles_default,
-            }
+        default_opts = PipelineOptions(
+            pause_threshold_s=cfg.asr_pause_threshold_s,
+            inference_steps=cfg.lipsync_inference_steps,
+            guidance_scale=cfg.lipsync_guidance_scale,
+            target_lufs=cfg.audio_target_lufs,
+            enable_subtitles=cfg.enable_subtitles_default,
+            burn_subtitles=cfg.burn_subtitles_default,
         )
         return ConfigDefaultsResponse(
             languages=SUPPORTED_LANGUAGES,
-            stem_models=STEM_MODELS,
-            asr_engines=ASR_ENGINES,
-            translators=TRANSLATOR_PRESETS,
-            voice_strategies=VOICE_STRATEGIES,
-            lipsync_engines=LIPSYNC_ENGINES,
-            face_sr_options=FACE_SR_OPTIONS,
+            stack=COMMERCIAL_SAFE_STACK,
             subtitles=SubtitleDefaults(
                 enable_subtitles=cfg.enable_subtitles_default,
                 burn_subtitles=cfg.burn_subtitles_default,

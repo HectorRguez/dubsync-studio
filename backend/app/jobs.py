@@ -29,6 +29,8 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "vocals_stem.wav": "audio/wav",
     "bg_stem.wav": "audio/wav",
     "dubbed_vocals_dry.wav": "audio/wav",
+    "speaker_left_dry.wav": "audio/wav",
+    "speaker_right_dry.wav": "audio/wav",
     "dubbed_audio.wav": "audio/wav",
     "final_dubbed.mp4": "video/mp4",
     "subtitles_target.srt": "application/x-subrip",

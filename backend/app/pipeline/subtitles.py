@@ -173,11 +173,19 @@ def _split_text_into_cue_chunks(
     return chunks
 
 
+def _speaker_label_prefix(seg: SpeechSegment) -> str:
+    if seg.speaker_slot in ("left", "right"):
+        return f"[{seg.speaker_slot.upper()}] "
+    spk = (seg.speaker_id or "").strip()
+    return f"[{spk}] " if spk else ""
+
+
 def build_subtitle_cues(
     segments: Sequence[SpeechSegment],
     *,
     use_translated: bool,
     aligned_clips: Sequence[AlignedClip] | None = None,
+    include_speaker_labels: bool = False,
     max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
     max_lines: int = DEFAULT_MAX_LINES,
 ) -> list[SubtitleCue]:
@@ -190,6 +198,8 @@ def build_subtitle_cues(
         cleaned = _clean_text(text)
         if not cleaned:
             continue
+        if include_speaker_labels:
+            cleaned = f"{_speaker_label_prefix(seg)}{cleaned}"
 
         if use_translated:
             clip = clip_by_index.get(seg.index)
@@ -280,6 +290,7 @@ def generate_subtitle_files(
     job_dir: Path,
     *,
     aligned_clips: Sequence[AlignedClip] | None = None,
+    include_speaker_labels: bool | None = None,
     max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
     max_lines: int = DEFAULT_MAX_LINES,
 ) -> SubtitleArtifacts:
@@ -289,13 +300,19 @@ def generate_subtitle_files(
       so captions stay 100% synced with the mastered dubbed audio.
     - ``subtitles_source.srt`` & ``subtitles_source.vtt`` use the original Stage 2 ASR
       timestamps.
+    - Automatically prefixes speaker labels (e.g. ``[LEFT]`` / ``[RIGHT]``) when multiple
+      speakers are present or ``include_speaker_labels=True``.
     """
     job_dir.mkdir(parents=True, exist_ok=True)
+    if include_speaker_labels is None:
+        unique_speakers = {s.speaker_id for s in segments if s.speaker_id}
+        include_speaker_labels = len(unique_speakers) > 1
 
     target_cues = build_subtitle_cues(
         segments,
         use_translated=True,
         aligned_clips=aligned_clips,
+        include_speaker_labels=include_speaker_labels,
         max_chars_per_line=max_chars_per_line,
         max_lines=max_lines,
     )
@@ -303,6 +320,7 @@ def generate_subtitle_files(
         segments,
         use_translated=False,
         aligned_clips=None,
+        include_speaker_labels=include_speaker_labels,
         max_chars_per_line=max_chars_per_line,
         max_lines=max_lines,
     )

@@ -27,7 +27,7 @@ class Settings(BaseSettings):
         alias="CORS_ORIGINS",
     )
 
-    # Paths & Isolated Venvs
+    # Paths & Isolated Python 3.11 uv Venvs
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
     venv_root: Path = Field(default=Path("/opt/dubsync/venvs"), alias="DUBSYNC_VENV_ROOT")
@@ -37,50 +37,28 @@ class Settings(BaseSettings):
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
 
-    # Stage 1: Stems (BS-RoFormer ep_317 default: +5.1 dB Music+SFX preservation & 2x faster)
-    stem_default_model: str = Field(default="bs_roformer", alias="STEM_DEFAULT_MODEL")
-
-    # Stage 2: ASR
-    asr_default_engine: str = Field(default="parakeet_qwen3_aligned", alias="ASR_DEFAULT_ENGINE")
+    # Stage 2: Qwen3-ASR + ForcedAligner pause splitting
     asr_pause_threshold_s: float = Field(default=0.35, alias="ASR_PAUSE_THRESHOLD_S")
 
-    # Stage 3: Translation (Qwen3-4B-Instruct-2507 Apache 2.0 default, ~8.1 GB FP16)
-    llm_provider: str = Field(default="local_qwen3_4b", alias="LLM_PROVIDER")
-    llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
-    llm_api_key: str = Field(default="", alias="LLM_API_KEY")
-    llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
-    local_llm_model: str = Field(default="Qwen/Qwen3-4B-Instruct-2507", alias="LOCAL_LLM_MODEL")
+    # Stage 3: Unified Multimodal Director (google/gemma-4-E4B-it, Apache 2.0)
+    gemma4_model_id: str = Field(default="google/gemma-4-E4B-it", alias="GEMMA4_MODEL_ID")
 
-    # Zero-cost subtitles
+    # Zero-cost Subtitles
     enable_subtitles_default: bool = Field(default=True, alias="ENABLE_SUBTITLES_DEFAULT")
     burn_subtitles_default: bool = Field(default=False, alias="BURN_SUBTITLES_DEFAULT")
 
-    # Stage 4: Voice & Audio Mastering (Apache 2.0 + MIT zero-GPL default)
-    voice_default_strategy: str = Field(
-        default="bootstrap_cbvc_qwen3_icl",
-        alias="VOICE_DEFAULT_STRATEGY",
-    )
+    # Stage 4: Voice & Audio Mastering (VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL)
     audio_target_lufs: float = Field(default=-16.0, alias="AUDIO_TARGET_LUFS")
     audio_atempo_min: float = Field(default=0.88, alias="AUDIO_ATEMPO_MIN")
     audio_atempo_max: float = Field(default=1.15, alias="AUDIO_ATEMPO_MAX")
     audio_bg_gain_db: float = Field(default=-2.0, alias="AUDIO_BG_GAIN_DB")
 
-    # Stage 5: Lip-Sync
-    lipsync_default_engine: str = Field(default="latentsync_v16", alias="LIPSYNC_DEFAULT_ENGINE")
+    # Stage 5: LatentSync v1.6 (512x512) + MediaPipe FaceMesh drop-in
     lipsync_inference_steps: int = Field(default=20, alias="LIPSYNC_INFERENCE_STEPS")
     lipsync_guidance_scale: float = Field(default=1.5, alias="LIPSYNC_GUIDANCE_SCALE")
-    lipsync_face_sr: str = Field(default="none", alias="LIPSYNC_FACE_SR")
     latentsync_repo_dir: Path = Field(
         default=Path("/opt/dubsync/repos/LatentSync"),
         alias="LATENTSYNC_REPO_DIR",
-    )
-    musetalk_repo_dir: Path = Field(
-        default=Path("/opt/dubsync/repos/MuseTalk"),
-        alias="MUSETALK_REPO_DIR",
-    )
-    seedvc_repo_dir: Path = Field(
-        default=Path("/opt/dubsync/repos/seed-vc"),
-        alias="SEEDVC_REPO_DIR",
     )
 
     # Binaries
@@ -95,7 +73,7 @@ class Settings(BaseSettings):
         return self.venv_root / env_name / "bin" / "python"
 
     def venv_readiness(self) -> dict[str, bool]:
-        envs = ["stems", "asr", "qtts", "seedvc", "cbvc", "lipsync"]
+        envs = ["stems", "asr", "gemma4", "qtts", "cbvc", "lipsync"]
         return {name: self.venv_python(name).exists() for name in envs}
 
     def ensure_dirs(self) -> None:

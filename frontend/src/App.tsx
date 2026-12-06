@@ -46,19 +46,13 @@ const INITIAL_OPTIONS: PipelineOptions = {
   accent: "Spain (Castilian Madrid)",
   accent_style_prompt: "",
   dialect_anchor_path: null,
-  stem_model: "bs_roformer",
-  asr_engine: "parakeet_qwen3_aligned",
+  multi_speaker: false,
+  speaker_gender_hint: "auto",
   pause_threshold_s: 0.35,
-  translator: "local_qwen3_4b",
-  voice_strategy: "bootstrap_cbvc_qwen3_icl",
-  lipsync_engine: "latentsync_v16",
   inference_steps: 20,
   guidance_scale: 1.5,
-  face_sr: "none",
   mix_room_tone: true,
   target_lufs: -16.0,
-  speaker_gender_hint: "auto",
-  multi_speaker: false,
   enable_subtitles: true,
   burn_subtitles: false,
   segments_override: null,
@@ -69,6 +63,7 @@ export default function App() {
   const [defaults, setDefaults] = useState<ConfigDefaultsResponse | null>(null);
   const [options, setOptions] = useState<PipelineOptions>(INITIAL_OPTIONS);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dialectAnchorFile, setDialectAnchorFile] = useState<File | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -145,10 +140,11 @@ export default function App() {
     setSubmitting(true);
     setActionError(null);
     try {
-      const created = await createJob(selectedFile, options);
+      const created = await createJob(selectedFile, options, dialectAnchorFile);
       upsertJob(created);
       setActiveJobId(created.id);
       setSelectedFile(null);
+      setDialectAnchorFile(null);
     } catch (err) {
       setActionError((err as Error).message || "Failed to create dubbing job");
     } finally {
@@ -207,6 +203,8 @@ export default function App() {
               defaults={defaults}
               options={options}
               onChangeOptions={handleChangeOptions}
+              dialectAnchorFile={dialectAnchorFile}
+              onSelectDialectAnchorFile={setDialectAnchorFile}
               mockMode={mockMode}
             />
 

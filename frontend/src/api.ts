@@ -42,10 +42,17 @@ export async function getJob(jobId: string): Promise<JobRecord> {
   return parseJson<JobRecord>(res);
 }
 
-export async function createJob(file: File, options: PipelineOptions): Promise<JobRecord> {
+export async function createJob(
+  file: File,
+  options: PipelineOptions,
+  dialectAnchorFile?: File | null,
+): Promise<JobRecord> {
   const form = new FormData();
   form.append("file", file);
   form.append("options", JSON.stringify(options));
+  if (dialectAnchorFile) {
+    form.append("dialect_anchor", dialectAnchorFile);
+  }
 
   const res = await fetch(apiUrl("/api/jobs"), {
     method: "POST",

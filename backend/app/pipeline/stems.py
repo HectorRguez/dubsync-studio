@@ -1,8 +1,8 @@
-"""Stage 1: Stem Separation using BS-RoFormer (ep_317) or Mel-Band RoFormer (ep_3005).
+"""Stage 1: Stem Separation using BS-RoFormer (ep_317, MIT).
 
-Runs inside the isolated `stems` Python 3.11 uv environment via `audio-separator`.
-BS-RoFormer (`bs_roformer`, ep_317, MIT) is the default: +5.1 dB better Music+SFX preservation
-(18.2 dB BG / 29.3 dB Vocals SI-SNR) and 2x faster than Mel-Band RoFormer (`mel_roformer`, ep_3005).
+Single commercial-safe engine running inside the isolated `stems` Python 3.11 uv venv via
+`audio-separator`: `model_bs_roformer_ep_317_sdr_12.9755.ckpt` (MIT, +5.1 dB better Music+SFX
+preservation — 18.2 dB BG / 29.3 dB Vocals SI-SNR — and 2x faster separation).
 """
 
 from __future__ import annotations
@@ -13,15 +13,9 @@ from typing import Callable
 
 from app.config import Settings
 from app.pipeline.audio_utils import extract_audio_wav
-from app.pipeline.subprocess_utils import PipelineStageError, run_in_venv
+from app.pipeline.subprocess_utils import run_in_venv
 
-STEM_MODEL_CHECKPOINTS: dict[str, str] = {
-    "bs_roformer": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-    "mel_roformer": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
-    # Backward-compatible aliases
-    "bs_roformer_ep317": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-    "mel_band_roformer_ep3005": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
-}
+BS_ROFORMER_CHECKPOINT = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 
 _STEMS_WORKER_SCRIPT = r"""
 import json
@@ -43,7 +37,7 @@ def main() -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
     model_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Loading audio-separator model: {model_filename}", flush=True)
+    print(f"Loading BS-RoFormer (MIT): {model_filename}", flush=True)
     separator = Separator(
         output_dir=str(work_dir),
         output_format="WAV",
@@ -61,7 +55,9 @@ def main() -> None:
         if not p.is_absolute():
             p = work_dir / p
         lower = p.name.lower()
-        if "(vocals)" in lower or "vocal" in lower and "instrumental" not in lower and "no_vocals" not in lower:
+        if "(vocals)" in lower or (
+            "vocal" in lower and "instrumental" not in lower and "no_vocals" not in lower
+        ):
             vocals_src = p
         else:
             bg_src = p
@@ -94,25 +90,17 @@ class StemResult:
     source_wav: Path
     vocals_wav: Path
     bg_wav: Path
-    model_filename: str
+    model_filename: str = BS_ROFORMER_CHECKPOINT
 
 
 def run_stem_separation(
     source_video: Path,
     job_dir: Path,
     *,
-    stem_model: str,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> StemResult:
-    """Extract clean vocals + room-tone/background stems from source video."""
-    model_filename = STEM_MODEL_CHECKPOINTS.get(stem_model)
-    if not model_filename:
-        raise PipelineStageError(
-            f"Unsupported stem model '{stem_model}'. "
-            f"Choose from: {', '.join(STEM_MODEL_CHECKPOINTS.keys())}"
-        )
-
+    """Extract clean vocals + Music/SFX/room-tone stems via BS-RoFormer (ep_317, MIT)."""
     stems_dir = job_dir / "stems"
     stems_dir.mkdir(parents=True, exist_ok=True)
     source_wav = stems_dir / "source_audio.wav"
@@ -130,7 +118,7 @@ def run_stem_separation(
     )
 
     if log_cb:
-        log_cb(f"Separating stems with {stem_model} ({model_filename})...")
+        log_cb(f"Separating stems with BS-RoFormer MIT ({BS_ROFORMER_CHECKPOINT})...")
 
     run_in_venv(
         settings.venv_python("stems"),
@@ -140,7 +128,7 @@ def run_stem_separation(
             "work_dir": str(stems_dir / "raw"),
             "vocals_out": str(vocals_out),
             "bg_out": str(bg_out),
-            "model_filename": model_filename,
+            "model_filename": BS_ROFORMER_CHECKPOINT,
             "model_dir": str(settings.models_dir / "audio_separator"),
         },
         log_cb=log_cb,
@@ -151,5 +139,5 @@ def run_stem_separation(
         source_wav=source_wav,
         vocals_wav=vocals_out,
         bg_wav=bg_out,
-        model_filename=model_filename,
+        model_filename=BS_ROFORMER_CHECKPOINT,
     )

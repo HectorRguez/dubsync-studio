@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dubsync-studio-backend"
-version = "1.0.0"
-description = "DubSync Studio FastAPI backend and 5-stage Apache 2.0 / MIT video dubbing pipeline"
+version = "2.0.0"
+description = "DubSync Studio FastAPI backend and 100% commercial-safe 5-stage video dubbing pipeline"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [

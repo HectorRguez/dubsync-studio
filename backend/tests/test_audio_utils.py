@@ -1,4 +1,4 @@
-"""Unit tests for pause splitting, bounded atempo clamping, FFmpeg chains, and patching."""
+"""Unit tests for pause splitting, bounded atempo clamping, MediaPipe FaceMesh drop-in, and patching."""
 
 from __future__ import annotations
 
@@ -17,7 +17,14 @@ from app.pipeline.audio_utils import (
     run_ffmpeg,
     split_words_on_pauses,
 )
-from app.pipeline.lipsync import ensure_latentsync_fp16_patch
+from app.pipeline.lipsync import ensure_latentsync_fp16_patch, ensure_mediapipe_face_detector
+from app.pipeline.mediapipe_face_detector import (
+    DUBSYNC_MEDIAPIPE_DETECTOR_MARKER,
+    build_106_landmarks_from_mediapipe,
+    compute_half_frame_roi,
+    normalize_face_slot,
+    select_face_for_slot,
+)
 from app.pipeline.translate import parse_llm_translation_json
 from app.schemas import WordTimestamp
 
@@ -26,7 +33,6 @@ def test_split_words_on_pauses_splits_at_035s_gap() -> None:
     words = [
         WordTimestamp(word="Hello", start=0.10, end=0.45),
         WordTimestamp(word="world", start=0.50, end=0.90),
-        # 0.45s acoustic pause (>= 0.35s) -> must split here
         WordTimestamp(word="this", start=1.35, end=1.60),
         WordTimestamp(word="is", start=1.65, end=1.80),
         WordTimestamp(word="clear", start=1.85, end=2.25),
@@ -58,15 +64,10 @@ def test_split_words_on_pauses_handles_empty_input() -> None:
 
 
 def test_compute_bounded_atempo_clamps_to_088_115() -> None:
-    # Actual 2.0s vs target 1.0s -> raw 2.0x, must clamp to 1.15x
     assert compute_bounded_atempo(2.0, 1.0) == pytest.approx(1.15)
-    # Actual 0.5s vs target 1.0s -> raw 0.5x, must clamp to 0.88x
     assert compute_bounded_atempo(0.5, 1.0) == pytest.approx(0.88)
-    # Within deadband (1.01x) -> 1.0
     assert compute_bounded_atempo(1.01, 1.0) == pytest.approx(1.0)
-    # In-range (1.10x) -> exact
     assert compute_bounded_atempo(1.10, 1.0) == pytest.approx(1.10)
-    # Zero/negative safety
     assert compute_bounded_atempo(0.0, 1.0) == pytest.approx(1.0)
 
 
@@ -92,7 +93,7 @@ def test_parse_llm_translation_json_handles_fenced_response() -> None:
     assert parsed == {0: "Hola mundo.", 1: "Sin acento extranjero."}
 
 
-def test_ensure_latentsync_fp16_patch(tmp_path: Path) -> None:
+def test_ensure_latentsync_fp16_patch_and_mediapipe_dropin(tmp_path: Path) -> None:
     repo = tmp_path / "LatentSync"
     inf = repo / "scripts" / "inference.py"
     inf.parent.mkdir(parents=True)
@@ -103,10 +104,52 @@ def test_ensure_latentsync_fp16_patch(tmp_path: Path) -> None:
     assert ensure_latentsync_fp16_patch(repo) is True
     assert "get_device_capability()[0] >= 7" in inf.read_text(encoding="utf-8")
 
+    # Simulate upstream InsightFace file being replaced cleanly by our Apache-2.0 MediaPipe drop-in
+    upstream_fd = repo / "latentsync" / "utils" / "face_detector.py"
+    upstream_fd.parent.mkdir(parents=True, exist_ok=True)
+    upstream_fd.write_text("from insightface.app import FaceAnalysis\n", encoding="utf-8")
+
+    assert ensure_mediapipe_face_detector(repo) is True
+    replaced = upstream_fd.read_text(encoding="utf-8")
+    assert DUBSYNC_MEDIAPIPE_DETECTOR_MARKER in replaced
+    assert "from insightface" not in replaced
+
+
+def test_mediapipe_face_detector_106_mapping_roi_and_slot_selection() -> None:
+    # 468 synthetic landmarks with distinct eye positions
+    pts = [(float(i), float(i * 2)) for i in range(468)]
+    pts[33] = (100.0, 200.0)
+    pts[133] = (140.0, 200.0)
+    pts[159] = (120.0, 190.0)
+    pts[145] = (120.0, 210.0)
+    pts[362] = (260.0, 200.0)
+    pts[263] = (300.0, 200.0)
+    pts[386] = (280.0, 190.0)
+    pts[374] = (280.0, 210.0)
+
+    lmk106 = build_106_landmarks_from_mediapipe(pts)
+    assert len(lmk106) == 106
+    assert lmk106[38] == pytest.approx((120.0, 200.0))  # Viewer's left eye center
+    assert lmk106[88] == pytest.approx((280.0, 200.0))  # Viewer's right eye center
+
+    # Half-frame ROIs for 1920x1080 wide podcast shot include slight overlap across center
+    assert compute_half_frame_roi(1920, 1080, "left") == (0, 0, 1114, 1080)
+    assert compute_half_frame_roi(1920, 1080, "right") == (806, 0, 1920, 1080)
+    assert compute_half_frame_roi(1920, 1080, "auto") == (0, 0, 1920, 1080)
+    assert normalize_face_slot("LEFT") == "left"
+    assert normalize_face_slot("speaker_right") == "right"
+    assert normalize_face_slot("unknown") == "auto"
+
+    # Slot selection picks left speaker, right speaker, or largest face in auto mode
+    left_face = ((180.0, 120.0, 380.0, 360.0), "L")
+    right_face = ((1320.0, 100.0, 1620.0, 420.0), "R")  # Larger bbox area
+    assert select_face_for_slot([left_face, right_face], 1920, "left")[1] == "L"
+    assert select_face_for_slot([left_face, right_face], 1920, "right")[1] == "R"
+    assert select_face_for_slot([left_face, right_face], 1920, "auto")[1] == "R"
+
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 def test_fit_segment_and_room_tone_mix_with_real_ffmpeg(tmp_path: Path) -> None:
-    # Create a 1.0s tone padded with 0.3s leading + 0.3s trailing silence (total 1.6s)
     raw_tts = tmp_path / "raw_tts.wav"
     run_ffmpeg(
         [
@@ -129,7 +172,6 @@ def test_fit_segment_and_room_tone_mix_with_real_ffmpeg(tmp_path: Path) -> None:
     assert out_wav.exists()
     assert 0.88 <= ratio <= 1.15
     trimmed_dur = probe_media_duration(out_wav)
-    # Silence was trimmed so duration is tightly aligned around ~0.90s (well below 1.6s)
     assert 0.70 <= trimmed_dur <= 1.15
 
     bg_stem = tmp_path / "bg_stem.wav"

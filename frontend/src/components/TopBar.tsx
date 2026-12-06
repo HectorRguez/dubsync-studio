@@ -26,11 +26,11 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
                 DubSync Studio
               </h1>
               <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-emerald-300">
-                Apache 2.0 / MIT
+                100% Commercial-Safe
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Zero-Accent-Bleed Dubbing &middot; 512&times;512 Lip-Sync
+              Gemma 4 Multimodal Director &middot; Zero-Accent Dubbing &middot; 512&times;512 Lip-Sync
             </p>
           </div>
         </div>

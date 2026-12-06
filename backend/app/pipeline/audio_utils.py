@@ -293,14 +293,18 @@ def extract_clean_reference_clip(
     output_wav: Path,
     *,
     target_duration_s: float = 6.0,
+    window: tuple[float, float] | None = None,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> Path:
-    """Extract a clean speaker vocal reference clip (5-8s) for timbre cloning / Seed-VC."""
+    """Extract a clean speaker vocal reference clip (5-8s) for ChatterboxVC timbre bridging."""
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     total_dur = probe_media_duration(vocals_wav, ffprobe_bin=ffprobe_bin)
 
-    if segments:
+    if window is not None and window[1] > window[0]:
+        start_s = max(0.0, float(window[0]))
+        dur_s = min(max(0.5, float(window[1] - window[0])), 8.0)
+    elif segments:
         # Pick the longest segment near target_duration_s, or start of first speech segment
         best = max(segments, key=lambda s: min(s.duration, target_duration_s))
         start_s = max(0.0, best.start)
