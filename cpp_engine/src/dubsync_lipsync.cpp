@@ -440,10 +440,17 @@ struct OrtFaceMeshDetector {
         out_bbox = cv::Rect(bcx - pad_side / 2, bcy - pad_side / 2, pad_side, pad_side) &
                    cv::Rect(0, 0, rgb.cols, rgb.rows);
 
-        // Exact MediaPipe 468 -> LatentSync 3-point anchor mapping (proven 45.47 dB PSNR vs InsightFace)
-        cv::Point2f lb = mean_pts({52, 65, 55, 70, 63});
-        cv::Point2f rb = mean_pts({282, 295, 285, 300, 293});
-        cv::Point2f nose = mean_pts({1, 2, 98, 327});
+        // Exact MediaPipe 468 -> LatentSync 3-point anchor mapping matching InsightFace 2d106det:
+        //   pt_left_eye  = mean([43, 48, 49, 51, 50]) -> MP {70, 55, 65, 52, 53}
+        //   pt_right_eye = mean([101..105])           -> MP {300, 285, 295, 282, 283}
+        //   pt_nose      = mean([74, 77, 83, 86])     -> MP mid-bridge (197), lower-bridge (4),
+        //                                                symmetric nostril base mid (98, 327), nose tip (1)
+        // Keeping the nose anchor on bridge-to-tip (not subnasale) aligns the fixed mask.png nose notch
+        // within ~1-2 px of InsightFace buffalo_l and prevents lower-face/beard mask shift.
+        cv::Point2f lb = mean_pts({70, 55, 65, 52, 53});
+        cv::Point2f rb = mean_pts({300, 285, 295, 282, 283});
+        cv::Point2f nostril_mid = 0.5f * (get_pt(98) + get_pt(327));
+        cv::Point2f nose = 0.25f * (get_pt(197) + get_pt(4) + nostril_mid + get_pt(1));
         cv::Point2f mouth_c = mean_pts({13, 14});
         cv::Point2f brow_mid = 0.5f * (lb + rb);
         cv::Point2f v_bm = mouth_c - brow_mid;
