@@ -12,16 +12,16 @@ DubSync Studio is a clean, opinionated, production-ready web application and CLI
   </picture>
 </p>
 
-Built as **one single, 100% commercial-safe stack** with zero GPL ML models, zero gated HF tokens, and zero non-commercial face-detection weights — running inside 6 isolated Python 3.11 `uv` virtual environments (or our **Zero-PyTorch C++20/CUDA/TensorRT** engine in [`cpp_engine/`](cpp_engine/README.md)) so ML dependencies never collide. See [LICENSES.md](LICENSES.md) for the complete license audit.
+Built as a **lean, commercial-safe 4-stage production stack** with zero GPL ML models, zero gated HF tokens, and zero non-commercial face-detection weights — pairing **Gemini 4 Hydrogen** (Vertex AI native video+audio director) with our **Zero-PyTorch C++20/CUDA/TensorRT** GPU worker in [`cpp_engine/`](cpp_engine/README.md) (with an optional 100% offline local fallback and Python FastAPI web studio). See [LICENSES.md](LICENSES.md) for the complete license audit.
 
 ---
 
 ## Samples (Before → After)
 
-All samples below were rendered end-to-end by DubSync Studio's **Zero-PyTorch C++20/CUDA/TensorRT** engine (BS-RoFormer TRT FP16 → `whisper.cpp` + WavLM-SV ORT → Gemma 4 12B `llama.cpp` with per-turn prosody/mood tags → `qwentts.cpp` multi-mood ICL → LatentSync v1.6 512×512 TRT FP16 + Apache-2.0 BlazeFace/FaceMesh).
+All samples below were rendered end-to-end by DubSync Studio's **Zero-PyTorch C++20/CUDA/TensorRT** engine (**Gemini 4 Hydrogen** native video+audio director → **BS-RoFormer TRT FP16** → **Self-Consistent Locked Qwen3-TTS 1.7B** in `qwentts.cpp` → **LatentSync v1.6 512×512 TRT FP16** + Apache-2.0 BlazeFace/FaceMesh).
 
 ### 1. Two-Speaker Studio Podcast (`EN → es-ES` Castilian & `EN → es-AR` Rioplatense Voseo)
-*25s · 1280×720 · 2-speaker WavLM diarization + 2-pass `left → right` LatentSync lip-sync + Gemma 4 per-turn prosody & mood casting*
+*25s · 1280×720 · Gemini 4 Hydrogen native 2-speaker diarization & translation + single-locked voice anchors + 2-pass `left → right` LatentSync lip-sync (`7.8× RTF` on A100)*
 
 **Before — Original English**
 
@@ -59,15 +59,14 @@ https://github.com/user-attachments/assets/a4c3c40b-44bd-448d-a5e8-393c48bff43b
 
 ---
 
-## The Single Commercial-Safe 5-Stage Stack
+## The Lean 4-Stage Production Stack
 
-| Stage | Module | Engine | License | Key Engineering Details |
+| Stage | Runtime | Engine | License | Key Engineering Details |
 |---|---|---|---|---|
-| **1. Stem Separation** | `stems.py` | **BS-RoFormer (`ep_317`)** | **MIT** | +5.1 dB better Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) and 2× faster; preserves original Music+SFX/room tone cleanly |
-| **2. ASR, Alignment & Multi-Face Tracking** | `asr.py` + `multispeaker.py` | **Qwen3-ASR-1.7B** + **Qwen3-ForcedAligner-0.6B** + **WavLM-SV** + **MediaPipe FaceMesh** | **Apache 2.0 / MIT** | Exact word-level timestamps & ≥0.35s pause splits; ungated `microsoft/wavlm-base-plus-sv` cosine clustering (zero HF token) + MediaPipe FaceMesh with 2× upscaled half-frame ROI for wide podcast two-shots |
-| **3. Unified Multimodal Director** | `translate.py` | **`google/gemma-4-E4B-it`** (`transformers>=5.x`) | **Apache 2.0** | Ungated native Video + Audio + Text (~16.5 GB BF16): ingests 4 `[LEFT]`/`[RIGHT]` annotated keyframes + 16 kHz WAV audio + pre-segmented turns → outputs verified speaker attribution, per-speaker VoiceDesign casting, and visually grounded duration-matched translations in ONE call (optional human-in-the-loop `segments_override` JSON supported) |
-| **4. Zero-Accent Per-Speaker Voice Cloning** | `voice.py` | **Qwen3-TTS-1.7B VoiceDesign** → **5s ChatterboxVC** → **Qwen3-TTS-1.7B Base (ICL)** | **Apache 2.0 / MIT** | Per-speaker 5s native anchor (guided by Gemma 4 casting + accent or user-supplied 5s `dialect_anchor_path`) → 1-time MIT ChatterboxVC timbre bridge (with `PerthImplicitWatermarker` guard) → cached Qwen3-TTS ICL + `librosa.effects.trim` VAD trim + bounded `atempo` `[0.88, 1.15]` → isolated `speaker_<slot>_dry.wav` tracks + `-16 LUFS` master mix + zero-cost speaker-labeled `.srt`/`.vtt` |
-| **5. 512×512 Commercial-Safe Lip-Sync** | `lipsync.py` + `mediapipe_face_detector.py` | **LatentSync v1.6 (512×512)** + **MediaPipe FaceMesh drop-in** | **Apache 2.0 / OpenRAIL++-M** | Verified Apache-2.0 MediaPipe FaceMesh `face_detector.py` drop-in (**215 FPS**, **45.47 dB PSNR**, **0 MB VRAM**, `DUBSYNC_FACE_SLOT=auto\|left\|right` with upscaled half-frame ROI), `DeepCache`, `--vae_slicing`, `cc>=7` FP16 patch, `MPLBACKEND=Agg`. In Multi-Speaker Podcast Mode, chains **Pass 1 (`left`) → Pass 2 (`right`)** onto the same original frames before remuxing 44.1 kHz stereo 192k AAC + `mov_text` subtitles |
+| **1. Native Video+Audio Director** | Vertex AI API (`dubsync_director --backend vertex`, **0 MB GPU VRAM**) | **`gemini-4-hydrogen`** *(optional offline fallback: Whisper + WavLM + Gemma 4)* | Google Cloud / Apache 2.0 fallback | Ingests a compact 480p MP4 proxy in **1 API call (~`$0.04–$0.06`/min)** → exact chronological ASR, 2-speaker visual+audio diarization (`left`/`right`), per-speaker voice casting, and duration-matched idiomatic translation. Drops **~9.1 GB** of local models (`Whisper`, `WavLM-SV`, `Gemma 4`) from the GPU worker and supports decoupled `--director-plan <json>` CPU→GPU workers |
+| **2. Stem Separation** | C++20 + TensorRT FP16 (`dubsync_stems`) / `stems.py` | **BS-RoFormer (`ep_317`)** | **MIT** | Exact FFTW3 STFT/iSTFT (`2.6s` on A100, ~1.5 GB VRAM); +5.1 dB better Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) + automatic dry-room bleed gating |
+| **3. Locked Zero-Accent Voice Cloning** | C++20 + GGML CUDA (`qwentts.cpp` + `dubsync_audio_tools`) / `voice.py` | **Qwen3-TTS-1.7B** (`VoiceDesign` + `Base ICL` + `qwen-codec`) | **Apache 2.0** | Extracts clean solo original speaker `.spk` from 44.1 kHz vocals, generates **1×** regional-accent `VoiceDesign` anchor, bootstraps **1× coherent `locked_<SPK>.wav`**, and extracts **both `locked.spk` + `locked.rvq`** from that same WAV + deterministic seed & tight `--sub-temp 0.40` + `-18 dBFS` RMS normalization — **zero English accent bleed and zero clip-to-clip voice drift**; emits isolated `dry_<slot>.wav` tracks + zero-cost `.srt`/`.vtt` |
+| **4. 512×512 Commercial-Safe Lip-Sync** | C++20 + TensorRT FP16 + CUDA (`dubsync_lipsync`) / `lipsync.py` | **LatentSync v1.6 (512×512)** + **MediaPipe BlazeFace & FaceMesh** | **Apache 2.0 / OpenRAIL++-M** | GPU-resident CUDA DDIM/CFG kernels, 468-landmark full-face ROI tracking + extreme side-profile passthrough (`yaw_ratio < 0.62`), `--skip-silent-chunks` multi-speaker pass skipping (`7.8× RTF` 2-speaker on A100). Chains **Pass 1 (`left`) → Pass 2 (`right`)** onto original frames before lossless `-c:v copy` + 44.1 kHz stereo AAC + `mov_text`/burned subtitles |
 
 ---
 
@@ -115,14 +114,13 @@ dubsync-studio/
 
 ## Key Capabilities
 
-- **Regional Accents + Custom Guidance + 5s Dialect Anchor:** Choose regional accents (`Spain (Castilian Madrid)`, `Mexico (CDMX)`, `Colombia (Bogotá)`, `Argentina (Rioplatense)`, `Latin America (Neutral)`, etc.), add optional free-form delivery guidance for Gemma 4 & VoiceDesign, or upload your own ~5s native human dialect WAV clip.
-- **Multi-Speaker Podcast Mode (`multi_speaker=true` / `--multi-speaker`):**
-  1. `microsoft/wavlm-base-plus-sv` (MIT) clusters pause-split clauses acoustically with zero gated HF tokens.
-  2. `MediaPipe FaceMesh` (Apache 2.0) tracks faces with 2× upscaled half-frame ROIs for wide podcast two-shots.
-  3. `google/gemma-4-E4B-it` inspects 4 `[LEFT]`/`[RIGHT]` annotated keyframes + 16 kHz audio to verify speaker attribution, generate per-speaker VoiceDesign casting, and translate duration-matched dialogue.
-  4. Stage 4 synthesizes each speaker independently from overlap-free solo reference windows and exports isolated `speaker_left_dry.wav` & `speaker_right_dry.wav` tracks plus speaker-labeled `.srt`/`.vtt` captions.
-  5. Stage 5 automatically chains **Pass 1 (`DUBSYNC_FACE_SLOT=left`) → Pass 2 (`DUBSYNC_FACE_SLOT=right`)**, compositing both synced faces onto the same original frames before remuxing the 44.1 kHz stereo 192k AAC master mix.
-- **Zero-Cost Subtitles (SRT + WebVTT):** Emits `subtitles_target.srt/.vtt` (Stage 4 placed timestamps) and `subtitles_source.srt/.vtt` (Stage 2 timestamps) with zero extra GPU compute, soft-muxed into MP4 as selectable `mov_text` (or optionally burned into frames via `burn_subtitles=true`).
+- **Regional Accents + Custom Guidance + Locked Single-Voice Anchors:** Choose regional accents (`Spain (Castilian Madrid)`, `Mexico (CDMX)`, `Colombia (Bogotá)`, `Argentina (Rioplatense)`, `Latin America (Neutral)`, `France (Parisian)`, etc.), add optional free-form delivery guidance, or upload a 5s native dialect WAV. Each speaker is locked to **one self-consistent `(.spk, .rvq)` voice anchor** extracted from a single target-language WAV — eliminating clip-to-clip voice drift.
+- **Multi-Speaker Podcast Mode (`--max-speakers 2` / `--multi-speaker`):**
+  1. **Gemini 4 Hydrogen** (`--director vertex`, Vertex AI) watches and listens to a compact 480p proxy MP4 in one call to produce exact chronological turns, visual+audio `left`/`right` speaker attribution (including rapid backchannels), per-speaker voice casting, and duration-matched translations *(optional 100% offline fallback uses `whisper.cpp` + sliding-window `WavLM-SV` + `Gemma 4 12B`)*.
+  2. **BS-RoFormer TRT FP16** separates 44.1 kHz vocals from Music+SFX (with automatic dry-room bleed gating).
+  3. **Locked Qwen3-TTS 1.7B (`qwentts.cpp`)** synthesizes each speaker independently from pure solo references, trims silence, normalizes speech RMS to `-18 dBFS`, and exports isolated `dry_left.wav` & `dry_right.wav` tracks plus speaker-labeled `.srt`/`.vtt` captions.
+  4. **LatentSync v1.6 TRT FP16 + MediaPipe FaceMesh** chains **Pass 1 (`left`) → Pass 2 (`right`)** with 468-landmark full-face tracking, extreme side-profile passthrough (`yaw_ratio < 0.62`), and `--skip-silent-chunks` before remuxing lossless video + 44.1 kHz stereo 192k AAC + subtitles.
+- **Zero-Cost Subtitles (SRT + WebVTT):** Emits speaker-labeled `.srt`/`.vtt` captions with zero extra GPU compute, soft-muxed as selectable `mov_text` (or optionally burned into frames).
 
 ---
 

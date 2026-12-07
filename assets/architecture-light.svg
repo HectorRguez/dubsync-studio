@@ -1,217 +1,134 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 342" width="980" height="342" role="img" aria-label="DubSync Studio 100% commercial-safe end-to-end zero-accent video dubbing and 512x512 lip-sync architecture.">
-  <title>DubSync Studio Architecture: BS-RoFormer, Qwen3-ASR + WavLM-SV + MediaPipe, Google Gemma 4 E4B Multimodal Director, ChatterboxVC + Qwen3-TTS ICL, MediaPipe FaceMesh + LatentSync v1.6, and FFmpeg Master Mux</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 286" width="960" height="286" role="img" aria-label="DubSync Studio conceptual 4-stage video dubbing and lip-sync architecture.">
+  <title>DubSync Studio Architecture: Gemini 4 Hydrogen Director, BS-RoFormer Stem Separation, Locked Qwen3-TTS Voice Cloning, LatentSync Lip-Sync, and FFmpeg Master Mux</title>
   <defs>
-    <marker id="arr-light" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+    <marker id="arr-l" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#59636e" />
     </marker>
-    <marker id="arr-g-light" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+    <marker id="arr-gl" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#1a7f37" />
+    </marker>
+    <marker id="arr-bl" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#1a73e8" />
     </marker>
   </defs>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace; }
   </style>
 
-  <!-- Main GPU Container -->
-  <rect x="132" y="10" width="702" height="278" rx="10" fill="#edfbf2" stroke="#2da44e" stroke-width="1.35" />
-  <text x="146" y="29" font-size="11" font-weight="800" fill="#1a7f37" letter-spacing="0.7">GPU · 100% COMMERCIAL-SAFE PYTHON 3.11 PIPELINE (BF16 / FP16 · ZERO GPL)</text>
+  <!-- GPU Studio Container -->
+  <rect x="308" y="10" width="504" height="222" rx="12" fill="#edfbf2" stroke="#2da44e" stroke-width="1.35" />
+  <text x="326" y="31" font-size="10.5" font-weight="700" fill="#1a7f37" letter-spacing="0.8">GPU WORKER · ZERO-PYTORCH C++ / CUDA</text>
 
-  <!-- CPU Column Labels -->
-  <text x="2" y="48" font-size="10.8" font-weight="800" fill="#59636e" letter-spacing="0.7">CPU · INGEST</text>
-  <text x="852" y="48" font-size="10.8" font-weight="800" fill="#59636e" letter-spacing="0.7">CPU · MASTER</text>
+  <!-- Subtle Column Headers -->
+  <text x="8" y="31" font-size="10" font-weight="700" fill="#59636e" letter-spacing="0.8">INPUT</text>
+  <text x="130" y="31" font-size="10" font-weight="700" fill="#1a73e8" letter-spacing="0.8">CLOUD API</text>
+  <text x="836" y="31" font-size="10" font-weight="700" fill="#59636e" letter-spacing="0.8">OUTPUT</text>
 
-  <!-- Left CPU Input Card -->
-  <rect x="0" y="58" width="114" height="196" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <text x="57" y="83" text-anchor="middle" font-size="12.2" font-weight="700" fill="#1f2328">Inputs</text>
-  <text x="57" y="104" text-anchor="middle" font-size="10.2" fill="#59636e">Source Video</text>
-  <text x="57" y="118" text-anchor="middle" font-size="9.5" fill="#59636e">1080p / 4K · 25fps</text>
-  <line x1="16" y1="130" x2="98" y2="130" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="57" y="148" text-anchor="middle" font-size="10.2" fill="#59636e">Target Lang</text>
-  <text x="57" y="162" text-anchor="middle" font-size="9.5" fill="#59636e">&amp; Regional Accent</text>
-  <line x1="16" y1="174" x2="98" y2="174" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="57" y="192" text-anchor="middle" font-size="9.6" font-weight="600" fill="#1a7f37">Music + SFX</text>
-  <text x="57" y="206" text-anchor="middle" font-size="9.6" font-weight="600" fill="#1a7f37">2-Pass Podcast</text>
-  <text x="57" y="220" text-anchor="middle" font-size="9.6" font-weight="600" fill="#1a7f37">Auto Subtitles</text>
-  <text x="57" y="242" text-anchor="middle" font-size="8.8" class="mono" fill="#59636e">FastAPI · CLI</text>
+  <!-- Input Card -->
+  <rect x="6" y="46" width="98" height="162" rx="9" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2" />
+  <text x="55" y="88" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f2328">Source</text>
+  <text x="55" y="106" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f2328">Video</text>
+  <line x1="24" y1="122" x2="86" y2="122" stroke="#d0d7de" stroke-width="1" />
+  <text x="55" y="144" text-anchor="middle" font-size="10.2" fill="#59636e">Video &amp; Audio</text>
+  <text x="55" y="164" text-anchor="middle" font-size="10.2" fill="#1a7f37">Target Accent</text>
 
-  <!-- Stage 1: Stem Separation (ByteDance BS-RoFormer) -->
-  <rect x="148" y="46" width="142" height="90" rx="6" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <g transform="translate(157,55) scale(0.95)">
-      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
-      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
-      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
-      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
-    </g>
-  <text x="174" y="65" font-size="11.3" font-weight="700" fill="#1f2328">1. BS-RoFormer</text>
-  <text x="157" y="83" font-size="9.6" fill="#59636e">ep_317 · MIT</text>
-  <text x="157" y="98" font-size="9.6" fill="#59636e">Vocals: 29.3 dB SI-SNR</text>
-  <text x="157" y="113" font-size="9.6" fill="#1a7f37">BG Music+SFX: 18.2 dB</text>
-  <text x="157" y="128" font-size="8.8" class="mono" fill="#59636e">ByteDance · audio-sep</text>
+  <!-- Stage 1: Multimodal Director (API) -->
+  <rect x="128" y="46" width="154" height="106" rx="9" fill="#eef5ff" stroke="#1a73e8" stroke-width="1.4" />
+  <g transform="translate(141,60) scale(0.95)">
+    <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117"/>
+    <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
+    <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
+    <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
+    <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
+  </g>
+  <text x="160" y="70" font-size="11.8" font-weight="700" fill="#1f2328">1. Director</text>
+  <text x="141" y="92" font-size="10.5" font-weight="600" fill="#1a73e8">Gemini 4 Hydrogen</text>
+  <text x="141" y="112" font-size="10.0" fill="#1f2328">Speakers &amp; Timing</text>
+  <text x="141" y="129" font-size="10.0" fill="#59636e">Casting &amp; Translation</text>
 
-  <!-- Stage 2: Qwen3-ASR + ForcedAligner + WavLM-SV + MediaPipe -->
-  <rect x="308" y="46" width="154" height="90" rx="6" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <g transform="translate(317,55) scale(0.95)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
-      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
-    </g>
-  <g transform="translate(333,55) scale(0.95)">
-      <rect x="0" y="0" width="5.8" height="5.5" fill="#f25022"/>
-      <rect x="6.8" y="0" width="5.8" height="5.5" fill="#7fba00"/>
-      <rect x="0" y="6.5" width="5.8" height="5.5" fill="#00a4ef"/>
-      <rect x="6.8" y="6.5" width="5.8" height="5.5" fill="#ffb900"/>
-    </g>
-  <text x="351" y="65" font-size="11.1" font-weight="700" fill="#1f2328">2. ASR &amp; Faces</text>
-  <text x="317" y="83" font-size="9.4" fill="#59636e">Qwen3-ASR 1.7B + Aligner</text>
-  <text x="317" y="98" font-size="9.4" fill="#59636e">WavLM-SV + MediaPipe ROI</text>
-  <text x="317" y="113" font-size="9.4" fill="#1a7f37">≥0.35s pauses + free SRT/VTT</text>
-  <text x="317" y="128" font-size="8.6" class="mono" fill="#59636e">Qwen Ap2 · MS MIT · MP Ap2</text>
+  <!-- Subtle Offline Fallback Note -->
+  <rect x="128" y="166" width="154" height="42" rx="7" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2" />
+  <text x="205" y="184" text-anchor="middle" font-size="9.5" font-weight="600" fill="#59636e">Offline Fallback</text>
+  <text x="205" y="199" text-anchor="middle" font-size="9.0" fill="#6e7681">Whisper · WavLM · Gemma 4</text>
 
-  <!-- Stage 3: Unified Multimodal Director (Google Gemma 4 E4B) -->
-  <rect x="480" y="46" width="142" height="90" rx="6" fill="#f6f8fa" stroke="#1a73e8" stroke-width="1.35" />
-  <g transform="translate(489,55) scale(0.95)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117" opacity="0.92"/>
-      <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
-      <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
-      <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
-      <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
-    </g>
-  <text x="506" y="65" font-size="11.0" font-weight="700" fill="#1f2328">3. Gemma 4 E4B</text>
-  <text x="489" y="83" font-size="9.4" fill="#59636e">Video + Audio + Text</text>
-  <text x="489" y="98" font-size="9.4" fill="#59636e">4 frames · 16k WAV · BF16</text>
-  <text x="489" y="113" font-size="9.4" fill="#1a7f37">Speakers + casting + MT</text>
-  <text x="489" y="128" font-size="8.8" class="mono" fill="#59636e">Google · Apache 2.0</text>
+  <!-- Stage 2: Stem Separation -->
+  <rect x="326" y="48" width="170" height="82" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2" />
+  <g transform="translate(339,60) scale(0.95)">
+    <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
+    <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
+    <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
+    <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
+  </g>
+  <text x="358" y="70" font-size="11.8" font-weight="700" fill="#1f2328">2. Stems</text>
+  <text x="339" y="92" font-size="10.2" font-weight="600" fill="#1f2328">BS-RoFormer</text>
+  <text x="339" y="111" font-size="9.8" fill="#59636e">Vocals vs. Music &amp; SFX</text>
 
-  <!-- Stage 4: Zero-Accent Voice Cloning (HERO EMERALD) -->
-  <rect x="640" y="46" width="180" height="106" rx="6" fill="#2da44e" />
-  <g transform="translate(649,55) scale(0.95)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
-      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
-    </g>
-  <g transform="translate(665,55) scale(0.95)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117"/>
-      <path d="M2.2,7.5 L4.2,3.5 L6.2,8.8 L8.4,2.8 L10.6,7.0" fill="none" stroke="#38bdf8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-    </g>
-  <text x="683" y="65" font-size="11.5" font-weight="800" fill="#ffffff">4. Zero-Accent Voice</text>
-  <text x="649" y="83" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.95">Per-Spk VoiceDesign (Gemma)</text>
-  <text x="649" y="98" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.95">→ ChatterboxVC (MIT) · 5s</text>
-  <text x="649" y="113" font-size="9.4" font-weight="700" fill="#ffffff">→ Qwen3-TTS 1.7B (ICL)</text>
-  <text x="649" y="128" font-size="9.0" font-weight="500" fill="#ffffff" opacity="0.92">librosa trim · spk dry WAVs</text>
-  <text x="649" y="143" font-size="8.5" class="mono" font-weight="600" fill="#ffffff" opacity="0.90">Apache 2.0 + MIT · 0% bleed</text>
+  <!-- Stage 3: Locked Voice Cloning (Emerald Hero) -->
+  <rect x="524" y="48" width="270" height="82" rx="8" fill="#2da44e" />
+  <g transform="translate(537,60) scale(0.95)">
+    <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
+    <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
+  </g>
+  <text x="556" y="70" font-size="12.0" font-weight="800" fill="#ffffff">3. Locked Voice Cloning</text>
+  <text x="537" y="92" font-size="10.3" font-weight="700" fill="#ffffff">Qwen3-TTS 1.7B · Zero Accent</text>
+  <text x="537" y="111" font-size="9.9" font-weight="500" fill="#ffffff" opacity="0.93">Consistent voice per speaker · Dry tracks</text>
 
-  <!-- Stage 5: 512x512 Lip-Sync (HERO AMBER) -->
-  <rect x="444" y="170" width="376" height="80" rx="6" fill="#bf8700" />
-  <g transform="translate(454,179) scale(0.95)">
-      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
-      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
-      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
-      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
-    </g>
-  <g transform="translate(471,179) scale(0.95)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117" opacity="0.88"/>
-      <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
-      <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
-      <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
-      <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
-    </g>
-  <text x="490" y="189" font-size="11.2" font-weight="800" fill="#ffffff">5. LatentSync v1.6 (512×512) + MediaPipe FaceMesh</text>
-  <text x="454" y="207" font-size="9.3" font-weight="600" fill="#ffffff" opacity="0.94">MediaPipe drop-in (215 FPS · 45.47 dB · 0 MB VRAM) · DeepCache + VAE</text>
-  <text x="454" y="222" font-size="9.3" font-weight="600" fill="#ffffff" opacity="0.94">DRY vocals only · Multi-speaker: 2-pass [LEFT] → [RIGHT] compositing</text>
-  <text x="454" y="238" font-size="8.4" class="mono" font-weight="600" fill="#ffffff" opacity="0.90">ByteDance OpenRAIL++-M · Code Apache 2.0 · MediaPipe Apache 2.0</text>
+  <!-- Stage 4: Lip-Sync (Amber Hero) -->
+  <rect x="524" y="148" width="270" height="68" rx="8" fill="#bf8700" />
+  <g transform="translate(537,160) scale(0.95)">
+    <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
+    <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
+    <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
+    <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
+  </g>
+  <text x="556" y="170" font-size="12.0" font-weight="800" fill="#ffffff">4. 512×512 Lip-Sync</text>
+  <text x="537" y="191" font-size="10.2" font-weight="700" fill="#ffffff">LatentSync v1.6 + MediaPipe</text>
+  <text x="537" y="207" font-size="9.6" font-weight="500" fill="#ffffff" opacity="0.93">Multi-speaker face sync on dry vocals</text>
 
-  <!-- Preserved BG Music + SFX Bypass Bus (Bottom of GPU box) -->
-  <rect x="148" y="170" width="276" height="44" rx="5" fill="#e4f7ea" stroke="#2da44e" stroke-width="1.1" stroke-dasharray="4,2" />
-  <text x="286" y="189" text-anchor="middle" font-size="10.0" font-weight="700" fill="#1a7f37">Preserved Music + SFX + Room Tone Bus</text>
-  <text x="286" y="204" text-anchor="middle" font-size="9.0" fill="#59636e">44.1 kHz stereo stem bypasses Lip-Sync → Master Mix</text>
+  <!-- Music + SFX Preserved Bus -->
+  <rect x="326" y="148" width="170" height="36" rx="6" fill="#e4f7ea" stroke="#2da44e" stroke-width="1.1" stroke-dasharray="4,2" />
+  <text x="411" y="170" text-anchor="middle" font-size="10.0" font-weight="600" fill="#1a7f37">Music + SFX Preserved</text>
 
-  <!-- Video Frames Direct Passthrough Pill -->
-  <rect x="148" y="226" width="276" height="24" rx="4" fill="#f6f8fa" stroke="#8c959f" stroke-width="0.9" />
-  <text x="286" y="242" text-anchor="middle" font-size="9.3" fill="#59636e">1080p / 4K Frames (512×512 face patches updated)</text>
+  <!-- Video Frames Passthrough -->
+  <rect x="326" y="192" width="170" height="24" rx="5" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+  <text x="411" y="208" text-anchor="middle" font-size="9.5" fill="#59636e">Original Video Frames</text>
 
-  <!-- Zero-cost Subtitles Note -->
-  <text x="385" y="274" text-anchor="middle" font-size="9.3" font-weight="600" fill="#1a7f37">Stage 2 + Stage 4 timestamps emit speaker-labeled Target &amp; Source SRT/VTT at 0.0 s GPU cost</text>
+  <!-- Output Card -->
+  <rect x="834" y="46" width="120" height="162" rx="9" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2" />
+  <g transform="translate(848,60) scale(0.95)">
+    <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#007808"/>
+    <path d="M2.3,3.0 L5.5,3.0 L2.3,6.4 L7.5,3.0 L10.5,3.0 L3.5,9.2 L10.5,5.6 L10.5,9.2 L7.2,9.2" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="867" y="70" font-size="11.8" font-weight="700" fill="#1f2328">Master</text>
+  <text x="894" y="96" text-anchor="middle" font-size="10.2" fill="#1f2328">Synced Video</text>
+  <text x="894" y="114" text-anchor="middle" font-size="10.2" fill="#1a7f37">+ Music &amp; SFX</text>
+  <text x="894" y="132" text-anchor="middle" font-size="10.2" fill="#59636e">+ Subtitles</text>
+  <line x1="850" y1="148" x2="938" y2="148" stroke="#d0d7de" stroke-width="1" />
+  <text x="894" y="173" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1a7f37">Dubbed MP4</text>
+  <text x="894" y="191" text-anchor="middle" font-size="9.4" fill="#59636e">FFmpeg Mux</text>
 
-  <!-- Right CPU Output Card (FFmpeg) -->
-  <rect x="850" y="58" width="130" height="196" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <g transform="translate(861,70) scale(0.98)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#007808"/>
-      <path d="M2.3,3.0 L5.5,3.0 L2.3,6.4 L7.5,3.0 L10.5,3.0 L3.5,9.2 L10.5,5.6 L10.5,9.2 L7.2,9.2" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
-    </g>
-  <text x="879" y="81" font-size="11.8" font-weight="700" fill="#1f2328">FFmpeg Mux</text>
-  <text x="915" y="104" text-anchor="middle" font-size="9.8" fill="#59636e">Dub Vox (-16 LUFS)</text>
-  <text x="915" y="118" text-anchor="middle" font-size="9.8" fill="#1a7f37">+ Preserved Music/SFX</text>
-  <line x1="864" y1="130" x2="966" y2="130" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="915" y="148" text-anchor="middle" font-size="9.8" fill="#59636e">-c:v copy (1080p/4K)</text>
-  <text x="915" y="162" text-anchor="middle" font-size="9.8" fill="#59636e">44.1 kHz Stereo AAC</text>
-  <text x="915" y="176" text-anchor="middle" font-size="9.8" fill="#59636e">+ mov_text SRT / VTT</text>
-  <line x1="864" y1="188" x2="966" y2="188" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="915" y="210" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1a7f37">→ Dubbed MP4</text>
-  <text x="915" y="226" text-anchor="middle" font-size="9.2" fill="#59636e">+ .srt · .vtt · stems</text>
-  <text x="915" y="243" text-anchor="middle" font-size="8.6" class="mono" fill="#59636e">LGPL/GPL CLI</text>
+  <!-- Clean Routing Arrows -->
+  <path d="M104,99 L124,99" fill="none" stroke="#1a73e8" stroke-width="1.6" marker-end="url(#arr-bl)" />
+  <path d="M104,204 L322,204" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arr-l)" />
+  <path d="M294,204 L294,89 L322,89" fill="none" stroke="#59636e" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#arr-l)" />
+  <path d="M282,72 L300,72 L300,38 L659,38 L659,44" fill="none" stroke="#1a73e8" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arr-bl)" />
+  <path d="M496,89 L520,89" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-l)" />
+  <path d="M411,130 L411,144" fill="none" stroke="#1a7f37" stroke-width="1.5" marker-end="url(#arr-gl)" />
+  <path d="M659,130 L659,144" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-l)" />
+  <path d="M496,204 L520,204" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-l)" />
+  <path d="M794,89 L830,89" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-l)" />
+  <path d="M794,182 L830,182" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-l)" />
+  <path d="M496,166 L510,166 L510,224 L821,224 L821,110 L830,110" fill="none" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="4,2" stroke-linejoin="round" marker-end="url(#arr-gl)" />
 
-  <!-- ARROWS -->
-  <path d="M114,91 L144,91" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M114,238 L144,238" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M290,91 L304,91" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M219,136 L219,166" fill="none" stroke="#1a7f37" stroke-width="1.5" marker-end="url(#arr-g-light)" />
-  <path d="M462,91 L476,91" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M622,91 L636,91" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M730,152 L730,166" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-light)" />
-  <path d="M820,99 L846,99" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M424,238 L440,238" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <path d="M820,210 L846,210" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-light)" />
-  <path d="M424,192 L434,192 L434,260 L838,260 L838,118 L846,118" fill="none" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="4,2" stroke-linejoin="round" marker-end="url(#arr-g-light)" />
-
-  <!-- Bottom Company & License Legend Bar -->
-  <g transform="translate(0, 302)">
-    <rect x="0" y="0" width="980" height="34" rx="6" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
-    <g transform="translate(14,11) scale(0.9)">
-      <rect x="0" y="3" width="2.4" height="9" rx="1" fill="#325ab4"/>
-      <rect x="3.4" y="5.5" width="2.4" height="6.5" rx="1" fill="#3c8cff"/>
-      <rect x="6.8" y="2" width="2.4" height="10" rx="1" fill="#00c8d7"/>
-      <rect x="10.2" y="0" width="2.4" height="12" rx="1" fill="#5ce1e6"/>
-    </g>
-    <text x="32" y="21" font-size="10" font-weight="600" fill="#1f2328">ByteDance</text>
-    <text x="90" y="21" font-size="8.8" fill="#59636e">BS-RoFormer · LatentSync</text>
-
-    <g transform="translate(216,11) scale(0.9)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#615ced"/>
-      <path d="M6.5,2.0 L7.8,4.9 L10.8,6.0 L7.8,7.1 L6.5,10.0 L5.2,7.1 L2.2,6.0 L5.2,4.9 Z" fill="#ffffff"/>
-    </g>
-    <text x="234" y="21" font-size="10" font-weight="600" fill="#1f2328">Qwen</text>
-    <text x="266" y="21" font-size="8.8" fill="#59636e">ASR · Aligner · TTS</text>
-
-    <g transform="translate(362,11) scale(0.9)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0d1117" opacity="0.88"/>
-      <circle cx="6.5" cy="3.0" r="1.6" fill="#4285f4"/>
-      <circle cx="10.0" cy="6.0" r="1.6" fill="#ea4335"/>
-      <circle cx="6.5" cy="9.0" r="1.6" fill="#34a853"/>
-      <circle cx="3.0" cy="6.0" r="1.6" fill="#fbbc05"/>
-    </g>
-    <text x="380" y="21" font-size="10" font-weight="600" fill="#1f2328">Google</text>
-    <text x="418" y="21" font-size="8.8" fill="#59636e">Gemma 4 E4B · MediaPipe</text>
-
-    <g transform="translate(544,11) scale(0.9)">
-      <rect x="0" y="0" width="5.8" height="5.5" fill="#f25022"/>
-      <rect x="6.8" y="0" width="5.8" height="5.5" fill="#7fba00"/>
-      <rect x="0" y="6.5" width="5.8" height="5.5" fill="#00a4ef"/>
-      <rect x="6.8" y="6.5" width="5.8" height="5.5" fill="#ffb900"/>
-    </g>
-    <text x="562" y="21" font-size="10" font-weight="600" fill="#1f2328">Microsoft</text>
-    <text x="614" y="21" font-size="8.8" fill="#59636e">WavLM-SV</text>
-
-    <g transform="translate(678,11) scale(0.9)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#0ea5e9"/>
-      <path d="M2.2,7.5 L4.2,3.5 L6.2,8.8 L8.4,2.8 L10.6,7.0" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-    </g>
-    <text x="696" y="21" font-size="10" font-weight="600" fill="#1f2328">Resemble AI</text>
-    <text x="762" y="21" font-size="8.8" fill="#59636e">ChatterboxVC</text>
-
-    <g transform="translate(840,11) scale(0.9)">
-      <rect x="0" y="0" width="13" height="12" rx="2.5" fill="#007808"/>
-      <path d="M2.3,3.0 L5.5,3.0 L2.3,6.4 L7.5,3.0 L10.5,3.0 L3.5,9.2 L10.5,5.6 L10.5,9.2 L7.2,9.2" fill="none" stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
-    </g>
-    <text x="858" y="21" font-size="10" font-weight="600" fill="#1f2328">FFmpeg</text>
-    <text x="902" y="21" font-size="8.8" fill="#59636e">Master Mux</text>
+  <!-- Minimal Partner Legend -->
+  <g transform="translate(6, 246)">
+    <rect x="0" y="0" width="948" height="32" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="474" y="20" text-anchor="middle" font-size="10.0" fill="#59636e">
+      <tspan font-weight="600" fill="#1f2328">Google</tspan> Gemini 4 Hydrogen · MediaPipe
+      <tspan dx="22" font-weight="600" fill="#1f2328">ByteDance</tspan> BS-RoFormer · LatentSync
+      <tspan dx="22" font-weight="600" fill="#1f2328">Qwen</tspan> Qwen3-TTS
+      <tspan dx="22" font-weight="600" fill="#1f2328">NVIDIA</tspan> TensorRT · CUDA
+      <tspan dx="22" font-weight="600" fill="#1f2328">FFmpeg</tspan> Mux
+    </text>
   </g>
 </svg>
