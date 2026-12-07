@@ -21,6 +21,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -198,8 +199,9 @@ struct FaceAligner3Pt {
     cv::Mat compute_affine(const cv::Point2f pts[3], bool smooth = true) {
         cv::Mat p1(3, 2, CV_64F), p2(3, 2, CV_64F);
         for (int i = 0; i < 3; ++i) {
-            p1.at<double>(i, 0) = std::round(pts[i].x);
-            p1.at<double>(i, 1) = std::round(pts[i].y);
+            // Keep full sub-pixel precision (no integer rounding) to prevent 3-4px jitter on moving faces
+            p1.at<double>(i, 0) = static_cast<double>(pts[i].x);
+            p1.at<double>(i, 1) = static_cast<double>(pts[i].y);
             p2.at<double>(i, 0) = tmpl[i].x;
             p2.at<double>(i, 1) = tmpl[i].y;
         }
@@ -267,7 +269,47 @@ struct FaceAligner3Pt {
         return resized;
     }
 
-    cv::Mat restore_face(const cv::Mat& orig_rgb, const cv::Mat& gen_rgb_512, const cv::Mat& M) const {
+    // Build a feathered mouth-only compositing mask (in face_size space) from LatentSync's mask_512
+    // so upper face, eyes, glasses, nose bridge, hair, and background stay pixel-exact originals.
+    cv::Mat build_mouth_restore_mask(const cv::Mat& mask_512_keep) const {
+        cv::Mat inpaint_512(mask_512_keep.size(), CV_32F);
+        bool top_is_keep = (mask_512_keep.at<float>(0, 0) > 0.5f);
+        for (int y = 0; y < mask_512_keep.rows; ++y) {
+            const float* src = mask_512_keep.ptr<float>(y);
+            float* dst = inpaint_512.ptr<float>(y);
+            for (int x = 0; x < mask_512_keep.cols; ++x) {
+                float keep = top_is_keep ? src[x] : (1.0f - src[x]);
+                dst[x] = std::clamp(1.0f - keep, 0.0f, 1.0f);
+            }
+        }
+        cv::Mat mouth_face;
+        cv::resize(inpaint_512, mouth_face, face_size, 0, 0, cv::INTER_LINEAR);
+
+        // Trim outer perimeter slightly so inverted warp never samples border fill pixels
+        int border = std::max(4, face_size.width / 28);
+        mouth_face(cv::Rect(0, 0, face_size.width, border)).setTo(0.0f);
+        mouth_face(cv::Rect(0, face_size.height - border, face_size.width, border)).setTo(0.0f);
+        mouth_face(cv::Rect(0, 0, border, face_size.height)).setTo(0.0f);
+        mouth_face(cv::Rect(face_size.width - border, 0, border, face_size.height)).setTo(0.0f);
+
+        int k_erode = std::max(5, (face_size.width / 22) | 1);
+        cv::Mat eroded;
+        cv::erode(mouth_face, eroded, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k_erode, k_erode)));
+
+        int k_blur = std::max(15, (face_size.width / 10) | 1);
+        cv::Mat feathered;
+        cv::GaussianBlur(eroded, feathered, cv::Size(k_blur, k_blur), 0.0, 0.0);
+        return feathered;
+    }
+
+    cv::Mat restore_face(
+        const cv::Mat& orig_rgb,
+        const cv::Mat& gen_rgb_512,
+        const cv::Mat& M,
+        const cv::Mat& mouth_mask_face,
+        float blend_alpha = 1.0f) const {
+        if (blend_alpha <= 0.005f) return orig_rgb.clone();
+
         cv::Mat gen_face;
         cv::resize(gen_rgb_512, gen_face, face_size, 0, 0, cv::INTER_CUBIC);
 
@@ -276,42 +318,30 @@ struct FaceAligner3Pt {
 
         cv::Mat inv_face;
         cv::warpAffine(gen_face, inv_face, invM, orig_rgb.size(), cv::INTER_LINEAR,
-                       cv::BORDER_CONSTANT, cv::Scalar(127, 127, 127));
+                       cv::BORDER_REPLICATE);
 
-        cv::Mat ones_mask(face_size, CV_32F, cv::Scalar(1.0f));
+        // Warp ONLY the feathered lower-mouth mask into frame space (upper face stays 100% original!)
         cv::Mat inv_mask;
-        cv::warpAffine(ones_mask, inv_mask, invM, orig_rgb.size(), cv::INTER_LINEAR,
+        cv::warpAffine(mouth_mask_face, inv_mask, invM, orig_rgb.size(), cv::INTER_LINEAR,
                        cv::BORDER_CONSTANT, cv::Scalar(0.0f));
-
-        cv::Mat inv_mask_eroded;
-        cv::erode(inv_mask, inv_mask_eroded, cv::Mat::ones(2, 2, CV_8U));
-        double total_area = cv::sum(inv_mask_eroded)[0];
-        int w_edge = std::max(1, static_cast<int>(std::sqrt(std::max(1.0, total_area))) / 20);
-        int erosion_radius = std::max(1, w_edge * 2);
-
-        cv::Mat inv_mask_center;
-        cv::erode(inv_mask_eroded, inv_mask_center,
-                  cv::Mat::ones(erosion_radius, erosion_radius, CV_8U));
-
-        int blur_size = w_edge * 2 + 1;
-        double sigma = 0.3 * ((blur_size - 1) * 0.5 - 1.0) + 0.8;
-        cv::Mat soft_mask;
-        cv::GaussianBlur(inv_mask_center, soft_mask, cv::Size(blur_size, blur_size), sigma, sigma);
 
         cv::Mat out(orig_rgb.size(), CV_8UC3);
         for (int y = 0; y < orig_rgb.rows; ++y) {
             const uint8_t* o_row = orig_rgb.ptr<uint8_t>(y);
             const uint8_t* f_row = inv_face.ptr<uint8_t>(y);
-            const float* m_row = soft_mask.ptr<float>(y);
-            const float* e_row = inv_mask_eroded.ptr<float>(y);
+            const float* m_row = inv_mask.ptr<float>(y);
             uint8_t* d_row = out.ptr<uint8_t>(y);
             for (int x = 0; x < orig_rgb.cols; ++x) {
-                float a = std::clamp(m_row[x], 0.0f, 1.0f);
-                float e = std::clamp(e_row[x], 0.0f, 1.0f);
-                for (int c = 0; c < 3; ++c) {
-                    float pasted = f_row[x * 3 + c] * e;
-                    float v = a * pasted + (1.0f - a) * o_row[x * 3 + c];
-                    d_row[x * 3 + c] = static_cast<uint8_t>(std::clamp(std::lrintf(v), 0L, 255L));
+                float a = std::clamp(m_row[x] * blend_alpha, 0.0f, 1.0f);
+                if (a <= 0.001f) {
+                    d_row[x * 3 + 0] = o_row[x * 3 + 0];
+                    d_row[x * 3 + 1] = o_row[x * 3 + 1];
+                    d_row[x * 3 + 2] = o_row[x * 3 + 2];
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        float v = a * f_row[x * 3 + c] + (1.0f - a) * o_row[x * 3 + c];
+                        d_row[x * 3 + c] = static_cast<uint8_t>(std::clamp(std::lrintf(v), 0L, 255L));
+                    }
                 }
             }
         }
@@ -320,32 +350,149 @@ struct FaceAligner3Pt {
 };
 
 // -----------------------------------------------------------------------------
-// Apache-2.0 MediaPipe FaceMesh ONNX Detector in Pure C++ ONNX Runtime
-// Supports full-frame auto OR seated-zone left/right ROI (1.8x upscale)
+// Commercial-Safe MIT OpenCV YuNet + Apache-2.0 MediaPipe FaceMesh in Pure C++ ORT
+// Runs YuNet per frame (zero recursive t-1 ROI drift!) + proximity-locked speaker selection
+// and feeds a tight 1.45x face crop into 192x192 MediaPipe FaceMesh.
+// Falls back cleanly to BlazeFace Short-Range if face_detection_yunet_2023mar.onnx is absent.
 // -----------------------------------------------------------------------------
 struct OrtFaceMeshDetector {
     Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "dubsync_facemesh"};
+    std::unique_ptr<Ort::Session> yunet_sess;
     std::unique_ptr<Ort::Session> det_sess;
     std::unique_ptr<Ort::Session> mesh_sess;
-    std::string det_in_name, mesh_in_name;
-    std::vector<std::string> det_out_names, mesh_out_names;
+    std::string yunet_in_name, det_in_name, mesh_in_name;
+    std::vector<std::string> yunet_out_names, det_out_names, mesh_out_names;
+    bool use_yunet = false;
     bool loaded = false;
 
-    void load(const std::string& blazeface_onnx, const std::string& facemesh_onnx) {
+    void load(const std::string& aux_dir) {
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(4);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        det_sess = std::make_unique<Ort::Session>(env, blazeface_onnx.c_str(), opts);
-        mesh_sess = std::make_unique<Ort::Session>(env, facemesh_onnx.c_str(), opts);
-
         Ort::AllocatorWithDefaultOptions alloc;
-        det_in_name = det_sess->GetInputNameAllocated(0, alloc).get();
+
+        const std::string yunet_path = aux_dir + "/face_detection_yunet_2023mar.onnx";
+        const std::string blazeface_path = aux_dir + "/mediapipe_blazeface_short.onnx";
+        const std::string facemesh_path = aux_dir + "/mediapipe_facemesh.onnx";
+
+        if (fs::exists(yunet_path)) {
+            yunet_sess = std::make_unique<Ort::Session>(env, yunet_path.c_str(), opts);
+            yunet_in_name = yunet_sess->GetInputNameAllocated(0, alloc).get();
+            for (size_t i = 0; i < yunet_sess->GetOutputCount(); ++i)
+                yunet_out_names.push_back(yunet_sess->GetOutputNameAllocated(i, alloc).get());
+            use_yunet = true;
+        } else {
+            det_sess = std::make_unique<Ort::Session>(env, blazeface_path.c_str(), opts);
+            det_in_name = det_sess->GetInputNameAllocated(0, alloc).get();
+            for (size_t i = 0; i < det_sess->GetOutputCount(); ++i)
+                det_out_names.push_back(det_sess->GetOutputNameAllocated(i, alloc).get());
+        }
+
+        mesh_sess = std::make_unique<Ort::Session>(env, facemesh_path.c_str(), opts);
         mesh_in_name = mesh_sess->GetInputNameAllocated(0, alloc).get();
-        for (size_t i = 0; i < det_sess->GetOutputCount(); ++i)
-            det_out_names.push_back(det_sess->GetOutputNameAllocated(i, alloc).get());
         for (size_t i = 0; i < mesh_sess->GetOutputCount(); ++i)
             mesh_out_names.push_back(mesh_sess->GetOutputNameAllocated(i, alloc).get());
         loaded = true;
+    }
+
+    // Run MIT YuNet (2023mar) natively in ONNX Runtime on the slot's half-frame (padded to mult of 32),
+    // returning a tight 1.45x face crop locked by proximity to the speaker's previous center.
+    bool detect_yunet_roi(const cv::Mat& rgb, const cv::Rect& search_roi,
+                          bool has_prev_center, cv::Point2f prev_center, float prev_span,
+                          cv::Rect& out_box, cv::Point2f& out_center, float& out_span) {
+        cv::Rect sr = search_roi & cv::Rect(0, 0, rgb.cols, rgb.rows);
+        if (sr.width < 32 || sr.height < 32) return false;
+
+        int sw = sr.width, sh = sr.height;
+        constexpr int PW = 640, PH = 640;
+        float scale = std::min(static_cast<float>(PW) / sw, static_cast<float>(PH) / sh);
+        int rw = std::max(1, static_cast<int>(std::round(sw * scale)));
+        int rh = std::max(1, static_cast<int>(std::round(sh * scale)));
+        cv::Mat resized;
+        cv::resize(rgb(sr), resized, cv::Size(rw, rh), 0, 0, cv::INTER_LINEAR);
+
+        // YuNet expects fixed [1, 3, 640, 640] NCHW float32 BGR in [0, 255]
+        std::vector<float> inp(static_cast<size_t>(3) * PH * PW, 0.0f);
+        for (int y = 0; y < rh; ++y) {
+            const uint8_t* p = resized.ptr<uint8_t>(y);
+            for (int x = 0; x < rw; ++x) {
+                inp[(0 * PH + y) * PW + x] = static_cast<float>(p[x * 3 + 2]);  // B
+                inp[(1 * PH + y) * PW + x] = static_cast<float>(p[x * 3 + 1]);  // G
+                inp[(2 * PH + y) * PW + x] = static_cast<float>(p[x * 3 + 0]);  // R
+            }
+        }
+
+        auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        std::vector<int64_t> dims = {1, 3, PH, PW};
+        auto in_t = Ort::Value::CreateTensor<float>(mem, inp.data(), inp.size(), dims.data(), 4);
+        const char* ins[] = {yunet_in_name.c_str()};
+        std::vector<const char*> outs_n;
+        for (const auto& s : yunet_out_names) outs_n.push_back(s.c_str());
+        auto outs = yunet_sess->Run(Ort::RunOptions{nullptr}, ins, &in_t, 1, outs_n.data(), outs_n.size());
+
+        std::unordered_map<std::string, const float*> out_map;
+        for (size_t i = 0; i < yunet_out_names.size(); ++i) {
+            out_map[yunet_out_names[i]] = outs[i].GetTensorData<float>();
+        }
+
+        struct Cand { float cx, cy, bw, bh, score; };
+        Cand best{};
+        float best_rank = -1.0f;
+        const int strides[3] = {8, 16, 32};
+        for (int s : strides) {
+            std::string ks = std::to_string(s);
+            auto ic = out_map.find("cls_" + ks);
+            auto io = out_map.find("obj_" + ks);
+            auto ib = out_map.find("bbox_" + ks);
+            if (ic == out_map.end() || io == out_map.end() || ib == out_map.end()) continue;
+            const float* cls = ic->second;
+            const float* obj = io->second;
+            const float* bb = ib->second;
+            int cols = PW / s;
+            int rows = PH / s;
+            int n = cols * rows;
+            for (int idx = 0; idx < n; ++idx) {
+                float cval = std::clamp(cls[idx], 0.0f, 1.0f);
+                float oval = std::clamp(obj[idx], 0.0f, 1.0f);
+                float sc = std::sqrt(cval * oval);
+                if (sc < 0.42f) continue;
+                int r = idx / cols;
+                int col = idx % cols;
+                float cx = sr.x + ((col + bb[idx * 4 + 0]) * s) / scale;
+                float cy = sr.y + ((r + bb[idx * 4 + 1]) * s) / scale;
+                float bw = (std::exp(bb[idx * 4 + 2]) * s) / scale;
+                float bh = (std::exp(bb[idx * 4 + 3]) * s) / scale;
+                if (bw < 24.0f || bh < 24.0f) continue;
+                float area = bw * bh;
+                float prox = 1.0f;
+                if (has_prev_center) {
+                    float d = std::hypot(cx - prev_center.x, cy - prev_center.y);
+                    // Strong proximity lock prevents background passersby from hijacking the speaker slot
+                    prox = std::exp(-d / std::max(40.0f, prev_span * 1.1f));
+                }
+                float rank = area * sc * prox;
+                if (rank > best_rank) {
+                    best_rank = rank;
+                    best = {cx, cy, bw, bh, sc};
+                }
+            }
+        }
+        if (best_rank <= 0.0f) return false;
+        // Reject impossible single-frame teleports (> 1.4x face span) to a background face
+        if (has_prev_center) {
+            float d = std::hypot(best.cx - prev_center.x, best.cy - prev_center.y);
+            if (d > std::max(90.0f, prev_span * 1.4f)) return false;
+        }
+        float span = std::max(best.bw, best.bh);
+        int side = std::max(48, static_cast<int>(std::round(span * 1.45f)));
+        int x1 = std::max(0, static_cast<int>(std::round(best.cx - side * 0.5f)));
+        int y1 = std::max(0, static_cast<int>(std::round(best.cy - side * 0.5f)));
+        int x2 = std::min(rgb.cols, static_cast<int>(std::round(best.cx + side * 0.5f)));
+        int y2 = std::min(rgb.rows, static_cast<int>(std::round(best.cy + side * 0.5f)));
+        out_box = cv::Rect(x1, y1, std::max(16, x2 - x1), std::max(16, y2 - y1));
+        out_center = cv::Point2f(best.cx, best.cy);
+        out_span = span;
+        return true;
     }
 
     // Run 192x192 MediaPipe FaceMesh directly on a tight face ROI, compute the full 468-landmark
@@ -353,8 +500,8 @@ struct OrtFaceMeshDetector {
     // Left brow arch [52,65,55,70,63], Right brow arch [282,295,285,300,293], Nose center [1,2,98,327].
     // Extreme side profiles (yaw_ratio < 0.62) remain tracked via out_bbox but set out_alignable=false.
     bool infer_mesh_3pt(const cv::Mat& rgb, const cv::Rect& roi, cv::Point2f out_pts[3],
-                        cv::Rect& out_bbox, float& out_score, bool& out_alignable) {
-        out_alignable = false;
+                        cv::Rect& out_bbox, float& out_score, float& out_yaw_alpha) {
+        out_yaw_alpha = 0.0f;
         cv::Rect clipped = roi & cv::Rect(0, 0, rgb.cols, rgb.rows);
         if (clipped.width < 16 || clipped.height < 16) return false;
 
@@ -434,7 +581,8 @@ struct OrtFaceMeshDetector {
             max_y = std::max(max_y, p.y);
         }
         float face_span = std::max(max_x - min_x, max_y - min_y);
-        int pad_side = std::max(64, static_cast<int>(face_span * 1.65f));
+        // Tight 1.48x tracking ROI matches MediaPipe FaceMesh's training crop distribution
+        int pad_side = std::max(64, static_cast<int>(face_span * 1.48f));
         int bcx = static_cast<int>(0.5f * (min_x + max_x));
         int bcy = static_cast<int>(0.5f * (min_y + max_y));
         out_bbox = cv::Rect(bcx - pad_side / 2, bcy - pad_side / 2, pad_side, pad_side) &
@@ -460,26 +608,25 @@ struct OrtFaceMeshDetector {
         float brow_w = static_cast<float>(cv::norm(rb - lb));
         float yaw_ratio = brow_w / d_bm;  // ~1.25 frontal, ~0.80 3/4 profile, <0.62 extreme profile
 
-        if (yaw_ratio < 0.62f) {
-            // Extreme side profile: keep tracking via out_bbox, but skip 2D frontal mouth warp
-            out_alignable = false;
-            return true;
-        }
+        // Smooth yaw confidence ramp [0.62 -> 0.78] prevents both profile smears and abrupt on/off snaps
+        float t = std::clamp((yaw_ratio - 0.62f) / (0.78f - 0.62f), 0.0f, 1.0f);
+        out_yaw_alpha = t * t * (3.0f - 2.0f * t);
 
         out_pts[0] = lb;
         out_pts[1] = rb;
         out_pts[2] = nose;
-        out_alignable = true;
         return true;
     }
 
     struct FaceDetection {
         bool valid = false;
+        float yaw_alpha = 1.0f;
         std::array<cv::Point2f, 3> pts{};
     };
 
-    // Track face across frames using BlazeFace Short-Range + 468-pt MediaPipe FaceMesh.
-    // Frames without a valid detection remain valid=false and pass through untouched.
+    // Track face across every frame using BlazeFace Short-Range + 468-pt MediaPipe FaceMesh.
+    // Short 1-2 frame motion-blur dropouts are linearly interpolated bidirectionally (never holding stale poses);
+    // longer dropouts or extreme side profiles remain valid=false and pass through untouched.
     std::vector<FaceDetection> detect_video(
         const std::vector<cv::Mat>& frames_rgb,
         const std::string& face_slot) {
@@ -556,7 +703,7 @@ struct OrtFaceMeshDetector {
             float bh = r[3] / 128.0f;
             float cx_img = sr.x + (xc * side - ox);
             float cy_img = sr.y + (yc * side - oy);
-            float bsize = std::max(bw, bh) * side * 1.55f;
+            float bsize = std::max(bw, bh) * side * 1.75f;
             int x1 = std::max(0, static_cast<int>(cx_img - bsize * 0.5f));
             int y1 = std::max(0, static_cast<int>(cy_img - bsize * 0.5f));
             int x2 = std::min(rgb.cols, static_cast<int>(cx_img + bsize * 0.5f));
@@ -565,54 +712,101 @@ struct OrtFaceMeshDetector {
             return true;
         };
 
-        // Clean non-overlapping half-frame upper-body ROIs for two-speaker seated shots
+        // Clean half-frame ROIs for two-speaker seated shots (with slight 4% center overlap for YuNet)
         cv::Rect search_roi(0, 0, W, H);
         if (face_slot == "left") {
-            search_roi = cv::Rect(0, int(H * 0.05), W / 2, int(H * 0.72));
+            search_roi = cv::Rect(0, 0, use_yunet ? static_cast<int>(W * 0.54) : W / 2, H);
         } else if (face_slot == "right") {
-            search_roi = cv::Rect(W / 2, int(H * 0.05), W - W / 2, int(H * 0.72));
+            int sx = use_yunet ? static_cast<int>(W * 0.46) : W / 2;
+            search_roi = cv::Rect(sx, 0, W - sx, H);
         }
 
         cv::Rect cur_roi;
-        bool has_roi = detect_blazeface_roi(frames_rgb[0], search_roi, cur_roi);
-        bool have_prev = false;
-        std::array<cv::Point2f, 3> prev_pts{};
-        int miss_streak = 0;
+        bool has_roi = false;
+        bool has_prev_center = false;
+        cv::Point2f prev_center{0.0f, 0.0f};
+        float prev_span = 100.0f;
+        if (!use_yunet) {
+            has_roi = detect_blazeface_roi(frames_rgb[0], search_roi, cur_roi);
+        }
         int detected = 0;
         int alignable_count = 0;
+        int interpolated_count = 0;
 
         for (size_t i = 0; i < frames_rgb.size(); ++i) {
             cv::Point2f pts[3];
             cv::Rect next_roi;
             float score = 0.0f;
-            bool alignable = false;
-            bool ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, alignable);
-            if (!ok) {
-                has_roi = detect_blazeface_roi(frames_rgb[i], search_roi, cur_roi);
-                if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, alignable);
+            float yaw_alpha = 0.0f;
+            bool ok = false;
+            if (use_yunet) {
+                // Run MIT YuNet on EVERY frame -> zero recursive t-1 ROI drift!
+                cv::Rect ybox;
+                cv::Point2f ycenter;
+                float yspan = 0.0f;
+                if (detect_yunet_roi(frames_rgb[i], search_roi, has_prev_center, prev_center, prev_span,
+                                     ybox, ycenter, yspan)) {
+                    ok = infer_mesh_3pt(frames_rgb[i], ybox, pts, next_roi, score, yaw_alpha);
+                    if (ok) {
+                        prev_center = ycenter;
+                        prev_span = yspan;
+                        has_prev_center = true;
+                    }
+                }
+            } else {
+                ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, yaw_alpha);
+                if (!ok) {
+                    has_roi = detect_blazeface_roi(frames_rgb[i], search_roi, cur_roi);
+                    if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, yaw_alpha);
+                }
+                if (ok) {
+                    cur_roi = next_roi;
+                    has_roi = true;
+                }
             }
             if (ok) {
                 detected++;
-                cur_roi = next_roi;
-                has_roi = true;
-                if (alignable) {
-                    prev_pts = {pts[0], pts[1], pts[2]};
-                    have_prev = true;
-                    miss_streak = 0;
+                if (yaw_alpha > 0.01f) {
                     alignable_count++;
-                    all_dets[i] = {true, prev_pts};
-                } else {
-                    // Tracked head is in extreme side profile: do not carry stale frontal pose across it
-                    have_prev = false;
-                    miss_streak = 0;
+                    all_dets[i] = {true, yaw_alpha, {pts[0], pts[1], pts[2]}};
                 }
-            } else if (have_prev && miss_streak < 4) {
-                miss_streak++;
-                all_dets[i] = {true, prev_pts};
             }
         }
-        std::cout << "[dubsync_lipsync] ORT Apache-2.0 BlazeFace+FaceMesh tracked " << detected
-                  << " (" << alignable_count << " alignable)/"
+
+        // Bidirectional linear interpolation ONLY across short 1-2 frame motion-blur dropouts
+        // (never extrapolating stale poses onto a moving head!)
+        constexpr size_t MAX_INTERP_GAP = 2;
+        size_t i = 0;
+        while (i < all_dets.size()) {
+            if (!all_dets[i].valid) {
+                size_t g0 = i;
+                while (i < all_dets.size() && !all_dets[i].valid) ++i;
+                size_t g1 = i;
+                size_t gap = g1 - g0;
+                if (gap <= MAX_INTERP_GAP && g0 > 0 && g1 < all_dets.size() &&
+                    all_dets[g0 - 1].valid && all_dets[g1].valid) {
+                    const auto& L = all_dets[g0 - 1];
+                    const auto& R = all_dets[g1];
+                    for (size_t k = 0; k < gap; ++k) {
+                        float w = static_cast<float>(k + 1) / static_cast<float>(gap + 1);
+                        FaceDetection fd;
+                        fd.valid = true;
+                        fd.yaw_alpha = (1.0f - w) * L.yaw_alpha + w * R.yaw_alpha;
+                        for (int p = 0; p < 3; ++p) {
+                            fd.pts[p] = (1.0f - w) * L.pts[p] + w * R.pts[p];
+                        }
+                        all_dets[g0 + k] = fd;
+                        interpolated_count++;
+                    }
+                }
+            } else {
+                ++i;
+            }
+        }
+
+        std::cout << "[dubsync_lipsync] ORT " << (use_yunet ? "MIT YuNet+Apache-2.0 FaceMesh" : "Apache-2.0 BlazeFace+FaceMesh")
+                  << " tracked " << detected
+                  << " (" << alignable_count << " alignable, " << interpolated_count << " interp)/"
                   << frames_rgb.size() << " frames (slot=" << face_slot << ")" << std::endl;
         return all_dets;
     }
@@ -798,11 +992,12 @@ int main(int argc, char** argv) {
         }
     } else {
         OrtFaceMeshDetector det;
-        det.load(aux_dir + "/mediapipe_blazeface_short.onnx", aux_dir + "/mediapipe_facemesh.onnx");
+        det.load(aux_dir);
         all_dets = det.detect_video(video_frames, face_slot);
     }
 
     FaceAligner3Pt aligner(RES);
+    cv::Mat mouth_mask_face = aligner.build_mouth_restore_mask(mask_mat);
     std::vector<cv::Mat> aligned_faces(total_frames);
     std::vector<cv::Mat> affine_mats(total_frames);
     int first_valid_face = -1;
@@ -1064,7 +1259,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            restored_batch[k] = aligner.restore_face(video_frames[f0 + k], gen_rgb, affine_mats[f0 + k]);
+            restored_batch[k] = aligner.restore_face(
+                video_frames[f0 + k], gen_rgb, affine_mats[f0 + k], mouth_mask_face, all_dets[f0 + k].yaw_alpha);
         }
         for (int k = 0; k < valid; ++k) {
             fwrite(restored_batch[k].data, 1, static_cast<size_t>(vid_w) * vid_h * 3, ff_pipe);

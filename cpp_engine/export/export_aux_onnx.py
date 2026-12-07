@@ -81,7 +81,15 @@ def export_mediapipe_onnx(out_dir: Path) -> None:
             [sys.executable, "-m", "tf2onnx.convert", "--tflite", str(src), "--output", str(dst), "--opset", "17"],
             check=True,
         )
-    print("[mediapipe] Done exporting Apache-2.0 MediaPipe ONNX models.", flush=True)
+
+    # Also download OpenCV Zoo YuNet (MIT License, 228 KB) for per-frame full-res face detection
+    yunet_dst = out_dir / "face_detection_yunet_2023mar.onnx"
+    if not yunet_dst.exists():
+        import urllib.request
+        yunet_url = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+        print(f"[yunet] Downloading MIT OpenCV YuNet -> {yunet_dst.name}...", flush=True)
+        urllib.request.urlretrieve(yunet_url, str(yunet_dst))
+    print("[mediapipe] Done exporting MIT YuNet + Apache-2.0 MediaPipe ONNX models.", flush=True)
 
 
 def export_bs_roformer(out_dir: Path, ckpt_dir: Path) -> None:
