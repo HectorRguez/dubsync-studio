@@ -307,6 +307,7 @@ struct FaceAligner3Pt {
         const cv::Mat& gen_rgb_512,
         const cv::Mat& M,
         const cv::Mat& mouth_mask_face,
+        const std::vector<cv::Point2f>& jaw_poly,
         float blend_alpha = 1.0f) const {
         if (blend_alpha <= 0.005f) return orig_rgb.clone();
 
@@ -320,10 +321,30 @@ struct FaceAligner3Pt {
         cv::warpAffine(gen_face, inv_face, invM, orig_rgb.size(), cv::INTER_LINEAR,
                        cv::BORDER_REPLICATE);
 
-        // Warp ONLY the feathered lower-mouth mask into frame space (upper face stays 100% original!)
+        // Warp the feathered lower-mouth mask into frame space
         cv::Mat inv_mask;
         cv::warpAffine(mouth_mask_face, inv_mask, invM, orig_rgb.size(), cv::INTER_LINEAR,
                        cv::BORDER_CONSTANT, cv::Scalar(0.0f));
+
+        // Intersect with the speaker's per-frame 468-landmark lower-jaw polygon (when available)
+        // so background walls, blinds, hair, collars, and microphones beside the jaw stay 100% original!
+        if (jaw_poly.size() >= 6) {
+            cv::Mat poly_mask(orig_rgb.size(), CV_32F, cv::Scalar(0.0f));
+            std::vector<cv::Point> ipt;
+            ipt.reserve(jaw_poly.size());
+            float min_x = 1e9f, max_x = -1e9f;
+            for (const auto& p : jaw_poly) {
+                ipt.emplace_back(static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)));
+                min_x = std::min(min_x, p.x);
+                max_x = std::max(max_x, p.x);
+            }
+            std::vector<std::vector<cv::Point>> contours{ipt};
+            cv::fillPoly(poly_mask, contours, cv::Scalar(1.0f));
+            float jaw_w = std::max(16.0f, max_x - min_x);
+            int k_blur = std::max(5, (static_cast<int>(std::lround(jaw_w * 0.14f)) | 1));
+            cv::GaussianBlur(poly_mask, poly_mask, cv::Size(k_blur, k_blur), 0.0, 0.0);
+            cv::multiply(inv_mask, poly_mask, inv_mask);
+        }
 
         cv::Mat out(orig_rgb.size(), CV_8UC3);
         for (int y = 0; y < orig_rgb.rows; ++y) {
@@ -500,8 +521,10 @@ struct OrtFaceMeshDetector {
     // Left brow arch [52,65,55,70,63], Right brow arch [282,295,285,300,293], Nose center [1,2,98,327].
     // Extreme side profiles (yaw_ratio < 0.62) remain tracked via out_bbox but set out_alignable=false.
     bool infer_mesh_3pt(const cv::Mat& rgb, const cv::Rect& roi, cv::Point2f out_pts[3],
+                        std::vector<cv::Point2f>& out_jaw_poly,
                         cv::Rect& out_bbox, float& out_score, float& out_yaw_alpha) {
         out_yaw_alpha = 0.0f;
+        out_jaw_poly.clear();
         cv::Rect clipped = roi & cv::Rect(0, 0, rgb.cols, rgb.rows);
         if (clipped.width < 16 || clipped.height < 16) return false;
 
@@ -612,6 +635,27 @@ struct OrtFaceMeshDetector {
         float t = std::clamp((yaw_ratio - 0.62f) / (0.78f - 0.62f), 0.0f, 1.0f);
         out_yaw_alpha = t * t * (3.0f - 2.0f * t);
 
+        // Extract per-frame lower-face jaw polygon (strictly inside face oval, zero background/mic bleed)
+        static constexpr int JAW_POLY_IDS[] = {
+            129, 50, 123, 147, 132, 58, 172, 136, 150, 149, 176, 148, 152,
+            377, 400, 378, 379, 365, 397, 288, 361, 376, 352, 280, 358, 2
+        };
+        float face_h = std::max(16.0f, max_y - min_y);
+        out_jaw_poly.reserve(sizeof(JAW_POLY_IDS) / sizeof(int));
+        for (int id : JAW_POLY_IDS) {
+            cv::Point2f p = get_pt(id);
+            if (id != 129 && id != 358 && id != 2) {
+                // Pull outer cheeks/jawline 8% inward so feathered halo never leaks onto background or mic
+                p = mouth_c + 0.92f * (p - mouth_c);
+                // Add slight downward chin headroom (+5% face height) for wide open vowels
+                if (id == 150 || id == 149 || id == 176 || id == 148 || id == 152 ||
+                    id == 377 || id == 400 || id == 378 || id == 379) {
+                    p.y += face_h * 0.05f;
+                }
+            }
+            out_jaw_poly.push_back(p);
+        }
+
         out_pts[0] = lb;
         out_pts[1] = rb;
         out_pts[2] = nose;
@@ -622,6 +666,7 @@ struct OrtFaceMeshDetector {
         bool valid = false;
         float yaw_alpha = 1.0f;
         std::array<cv::Point2f, 3> pts{};
+        std::vector<cv::Point2f> jaw_poly;
     };
 
     // Track face across every frame using BlazeFace Short-Range + 468-pt MediaPipe FaceMesh.
@@ -735,6 +780,7 @@ struct OrtFaceMeshDetector {
 
         for (size_t i = 0; i < frames_rgb.size(); ++i) {
             cv::Point2f pts[3];
+            std::vector<cv::Point2f> jaw_poly;
             cv::Rect next_roi;
             float score = 0.0f;
             float yaw_alpha = 0.0f;
@@ -746,7 +792,7 @@ struct OrtFaceMeshDetector {
                 float yspan = 0.0f;
                 if (detect_yunet_roi(frames_rgb[i], search_roi, has_prev_center, prev_center, prev_span,
                                      ybox, ycenter, yspan)) {
-                    ok = infer_mesh_3pt(frames_rgb[i], ybox, pts, next_roi, score, yaw_alpha);
+                    ok = infer_mesh_3pt(frames_rgb[i], ybox, pts, jaw_poly, next_roi, score, yaw_alpha);
                     if (ok) {
                         prev_center = ycenter;
                         prev_span = yspan;
@@ -754,10 +800,10 @@ struct OrtFaceMeshDetector {
                     }
                 }
             } else {
-                ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, yaw_alpha);
+                ok = has_roi && infer_mesh_3pt(frames_rgb[i], cur_roi, pts, jaw_poly, next_roi, score, yaw_alpha);
                 if (!ok) {
                     has_roi = detect_blazeface_roi(frames_rgb[i], search_roi, cur_roi);
-                    if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, next_roi, score, yaw_alpha);
+                    if (has_roi) ok = infer_mesh_3pt(frames_rgb[i], cur_roi, pts, jaw_poly, next_roi, score, yaw_alpha);
                 }
                 if (ok) {
                     cur_roi = next_roi;
@@ -768,7 +814,7 @@ struct OrtFaceMeshDetector {
                 detected++;
                 if (yaw_alpha > 0.01f) {
                     alignable_count++;
-                    all_dets[i] = {true, yaw_alpha, {pts[0], pts[1], pts[2]}};
+                    all_dets[i] = {true, yaw_alpha, {pts[0], pts[1], pts[2]}, std::move(jaw_poly)};
                 }
             }
         }
@@ -795,7 +841,13 @@ struct OrtFaceMeshDetector {
                         for (int p = 0; p < 3; ++p) {
                             fd.pts[p] = (1.0f - w) * L.pts[p] + w * R.pts[p];
                         }
-                        all_dets[g0 + k] = fd;
+                        if (L.jaw_poly.size() == R.jaw_poly.size() && !L.jaw_poly.empty()) {
+                            fd.jaw_poly.resize(L.jaw_poly.size());
+                            for (size_t j = 0; j < L.jaw_poly.size(); ++j) {
+                                fd.jaw_poly[j] = (1.0f - w) * L.jaw_poly[j] + w * R.jaw_poly[j];
+                            }
+                        }
+                        all_dets[g0 + k] = std::move(fd);
                         interpolated_count++;
                     }
                 }
@@ -1260,7 +1312,8 @@ int main(int argc, char** argv) {
                 }
             }
             restored_batch[k] = aligner.restore_face(
-                video_frames[f0 + k], gen_rgb, affine_mats[f0 + k], mouth_mask_face, all_dets[f0 + k].yaw_alpha);
+                video_frames[f0 + k], gen_rgb, affine_mats[f0 + k], mouth_mask_face,
+                all_dets[f0 + k].jaw_poly, all_dets[f0 + k].yaw_alpha);
         }
         for (int k = 0; k < valid; ++k) {
             fwrite(restored_batch[k].data, 1, static_cast<size_t>(vid_w) * vid_h * 3, ff_pipe);
