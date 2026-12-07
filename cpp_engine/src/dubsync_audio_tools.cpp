@@ -30,6 +30,8 @@ struct WordTok {
     double start = 0.0;
     double end = 0.0;
     std::string text;
+    int speaker = 0;
+    float margin = 0.0f;
 };
 
 struct Turn {
@@ -68,41 +70,45 @@ bool is_interjection(const std::string& w) {
            lw == "ready" || lw == "sure" || lw == "yes" || lw == "no";
 }
 
-// Segment word stream into clean dialogue turns, splitting on pauses >= 0.24s,
-// sentence-ending punctuation, OR short conversational interjections to prevent banter merging!
+// Segment word stream into coherent dialogue turns:
+// - ALWAYS split when the word-level acoustic speaker switches (even on 0ms banter gaps!)
+// - Keep continuous same-speaker thoughts together up to ~0.45s pauses so TTS gets natural runway
 std::vector<Turn> segment_words_into_turns(const std::vector<WordTok>& words, bool multi_speaker) {
     std::vector<Turn> turns;
     if (words.empty()) return turns;
 
-    Turn cur;
-    cur.start = words[0].start;
-    cur.end = words[0].end;
-    cur.text = words[0].text;
-    int cur_words = 1;
+    auto make_turn = [&](const WordTok& w) {
+        Turn t;
+        t.start = w.start;
+        t.end = w.end;
+        t.text = w.text;
+        t.speaker_id = (w.speaker == 0) ? "SPEAKER_00" : "SPEAKER_01";
+        t.speaker_slot = multi_speaker ? ((w.speaker == 0) ? "left" : "right") : "auto";
+        return t;
+    };
+
+    Turn cur = make_turn(words[0]);
+    int cur_spk = words[0].speaker;
 
     for (size_t i = 1; i < words.size(); ++i) {
         const auto& w = words[i];
         double gap = w.start - cur.end;
         double cur_dur = cur.end - cur.start;
         bool split = false;
-        if (gap >= 0.24) split = true;
-        if (ends_with_sentence_punct(words[i - 1].text) && (cur_dur >= 0.9 || multi_speaker)) split = true;
-        if (multi_speaker && is_interjection(w.text) && cur_words >= 3 && gap >= 0.06) split = true;
-        if (multi_speaker && is_interjection(words[i - 1].text) && cur_words <= 2 && gap >= 0.06) split = true;
-        if (cur_dur >= 6.5) split = true;
+        if (multi_speaker && w.speaker != cur_spk) split = true;
+        if (gap >= 0.45) split = true;
+        if (ends_with_sentence_punct(words[i - 1].text) && cur_dur >= 4.0) split = true;
+        if (cur_dur >= 8.0 && (gap >= 0.15 || ends_with_sentence_punct(words[i - 1].text))) split = true;
+        if (cur_dur >= 10.0) split = true;
 
         if (split) {
             cur.index = static_cast<int>(turns.size());
             turns.push_back(cur);
-            cur = Turn{};
-            cur.start = w.start;
-            cur.end = w.end;
-            cur.text = w.text;
-            cur_words = 1;
+            cur = make_turn(w);
+            cur_spk = w.speaker;
         } else {
             cur.end = std::max(cur.end, w.end);
             cur.text += " " + w.text;
-            cur_words++;
         }
     }
     cur.index = static_cast<int>(turns.size());
@@ -119,6 +125,54 @@ float cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
         nb += b[i] * b[i];
     }
     return static_cast<float>(dot / std::max(1e-9, std::sqrt(na * nb)));
+}
+
+void l2_normalize(std::vector<float>& v) {
+    double n = 0.0;
+    for (float x : v) n += static_cast<double>(x) * x;
+    double inv = 1.0 / std::max(1e-9, std::sqrt(n));
+    for (float& x : v) x = static_cast<float>(x * inv);
+}
+
+void export_speaker_refs_from_segments(
+    const json& segs,
+    const dubsync::AudioBuffer& voc_raw,
+    const std::string& ref_dir) {
+    if (ref_dir.empty()) return;
+    fs::create_directories(ref_dir);
+    auto voc_24k = dubsync::resample_linear(dubsync::to_mono(voc_raw), 24000);
+
+    // Prefer longer, cleaner solo turns (>= 0.8s) first so reference clips aren't tiny whispers
+    struct Span { double start, end; };
+    std::map<std::string, std::vector<Span>> spans_by_spk;
+    for (const auto& s : segs) {
+        std::string spk = s.value("speaker_id", "SPEAKER_00");
+        double st = s.value("start", 0.0);
+        double en = s.value("end", st);
+        if (en > st + 0.15) spans_by_spk[spk].push_back({st, en});
+    }
+
+    for (auto& [spk, spans] : spans_by_spk) {
+        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+            return (a.end - a.start) > (b.end - b.start);
+        });
+        std::vector<float> buf;
+        for (const auto& sp : spans) {
+            if (buf.size() >= 7 * 24000) break;
+            size_t s0 = static_cast<size_t>(std::max(0.0, sp.start * 24000.0));
+            size_t s1 = std::min(voc_24k.samples.size(), static_cast<size_t>(sp.end * 24000.0));
+            if (s1 > s0) {
+                buf.insert(buf.end(), voc_24k.samples.begin() + s0, voc_24k.samples.begin() + s1);
+                buf.insert(buf.end(), 2400, 0.0f);  // 100ms clean pause
+            }
+        }
+        if (buf.size() > 8 * 24000) buf.resize(8 * 24000);
+        if (!buf.empty()) {
+            dubsync::AudioBuffer out{24000, 1, std::move(buf)};
+            dubsync::normalize_speech_rms_inplace(out, -18.0);
+            dubsync::write_wav_pcm16(ref_dir + "/ref_" + spk + ".wav", out);
+        }
+    }
 }
 
 int cmd_diarize(int argc, char** argv) {
@@ -175,12 +229,12 @@ int cmd_diarize(int argc, char** argv) {
         }
     }
 
-    auto turns = segment_words_into_turns(words, max_speakers > 1);
     auto voc_raw = dubsync::read_wav(vocals_wav);
     auto voc_16k = dubsync::resample_linear(dubsync::to_mono(voc_raw), 16000);
 
-    // Extract WavLM-SV embeddings in C++ ONNX Runtime when multi-speaker
-    if (max_speakers > 1 && !wavlm_onnx.empty() && turns.size() >= 2) {
+    // Word-level sliding-window WavLM-SV diarization BEFORE grouping words into turns,
+    // so rapid back-and-forth banter (<0.2s gaps) splits cleanly at the exact speaker change!
+    if (max_speakers > 1 && !wavlm_onnx.empty() && words.size() >= 2 && voc_16k.samples.size() >= 8000) {
         Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "dubsync_wavlm");
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(4);
@@ -191,14 +245,23 @@ int cmd_diarize(int argc, char** argv) {
         std::string out_name = sess.GetOutputNameAllocated(0, alloc).get();
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-        for (auto& tr : turns) {
-            size_t s0 = static_cast<size_t>(std::max(0.0, tr.start * 16000.0));
-            size_t s1 = std::min(voc_16k.samples.size(), static_cast<size_t>(tr.end * 16000.0));
-            std::vector<float> slice;
-            if (s1 > s0) slice.assign(voc_16k.samples.begin() + s0, voc_16k.samples.begin() + s1);
-            if (slice.size() < 4800) slice.resize(4800, 0.0f);  // pad min 0.3s for WavLM conv stack
-            if (slice.size() > 96000) slice.resize(96000);      // cap 6s
+        struct WinEmb {
+            double start = 0.0;
+            double end = 0.0;
+            std::vector<float> emb;
+        };
+        std::vector<WinEmb> wins;
+        const size_t win_n = 16000;   // 1.00 s (stable WavLM-SV speaker identity)
+        const size_t hop_n = 3200;    // 0.20 s hop
+        for (size_t s0 = 0; s0 < voc_16k.samples.size(); s0 += hop_n) {
+            size_t s1 = std::min(voc_16k.samples.size(), s0 + win_n);
+            if (s1 - s0 < 6400) break;  // skip tiny tail < 0.4s
+            double acc = 0.0;
+            for (size_t k = s0; k < s1; ++k) acc += static_cast<double>(voc_16k.samples[k]) * voc_16k.samples[k];
+            double rms = std::sqrt(acc / static_cast<double>(s1 - s0));
+            if (rms < 0.012) continue;  // skip silence / room floor so silence never forms a cluster
 
+            std::vector<float> slice(voc_16k.samples.begin() + s0, voc_16k.samples.begin() + s1);
             std::vector<int64_t> dims = {1, static_cast<int64_t>(slice.size())};
             auto in_t = Ort::Value::CreateTensor<float>(mem, slice.data(), slice.size(), dims.data(), 2);
             const char* ins[] = {in_name.c_str()};
@@ -206,72 +269,107 @@ int cmd_diarize(int argc, char** argv) {
             auto res = sess.Run(Ort::RunOptions{nullptr}, ins, &in_t, 1, outs, 1);
             const float* ep = res[0].GetTensorData<float>();
             size_t ec = res[0].GetTensorTypeAndShapeInfo().GetElementCount();
-            tr.emb.assign(ep, ep + ec);
+            WinEmb we{static_cast<double>(s0) / 16000.0, static_cast<double>(s1) / 16000.0, {ep, ep + ec}};
+            l2_normalize(we.emb);
+            wins.push_back(std::move(we));
         }
 
-        // Farthest-pair initialization + 10 iterations of spherical 2-means cosine clustering
-        size_t seed_a = 0, seed_b = 1;
-        float min_sim = 2.0f;
-        for (size_t i = 0; i < turns.size(); ++i) {
-            for (size_t j = i + 1; j < turns.size(); ++j) {
-                float sim = cosine_sim(turns[i].emb, turns[j].emb);
-                if (sim < min_sim) {
-                    min_sim = sim;
-                    seed_a = i;
-                    seed_b = j;
+        if (wins.size() >= 4) {
+            // Farthest-pair initialization + 15 iterations of spherical 2-means cosine clustering
+            size_t seed_a = 0, seed_b = 1;
+            float min_sim = 2.0f;
+            for (size_t i = 0; i < wins.size(); ++i) {
+                for (size_t j = i + 1; j < wins.size(); ++j) {
+                    float sim = cosine_sim(wins[i].emb, wins[j].emb);
+                    if (sim < min_sim) {
+                        min_sim = sim;
+                        seed_a = i;
+                        seed_b = j;
+                    }
                 }
             }
-        }
-        std::vector<float> c0 = turns[seed_a].emb;
-        std::vector<float> c1 = turns[seed_b].emb;
-        std::vector<int> labels(turns.size(), 0);
-        for (int iter = 0; iter < 10; ++iter) {
-            for (size_t i = 0; i < turns.size(); ++i) {
-                labels[i] = (cosine_sim(turns[i].emb, c0) >= cosine_sim(turns[i].emb, c1)) ? 0 : 1;
+            std::vector<float> c0 = wins[seed_a].emb;
+            std::vector<float> c1 = wins[seed_b].emb;
+            std::vector<int> wlbl(wins.size(), 0);
+            for (int iter = 0; iter < 15; ++iter) {
+                for (size_t i = 0; i < wins.size(); ++i) {
+                    wlbl[i] = (cosine_sim(wins[i].emb, c0) >= cosine_sim(wins[i].emb, c1)) ? 0 : 1;
+                }
+                std::vector<float> n0(c0.size(), 0.0f), n1(c1.size(), 0.0f);
+                int k0 = 0, k1 = 0;
+                for (size_t i = 0; i < wins.size(); ++i) {
+                    auto& dst = (wlbl[i] == 0) ? n0 : n1;
+                    (wlbl[i] == 0 ? k0 : k1)++;
+                    for (size_t d = 0; d < dst.size(); ++d) dst[d] += wins[i].emb[d];
+                }
+                if (k0 > 0) { l2_normalize(n0); c0 = std::move(n0); }
+                if (k1 > 0) { l2_normalize(n1); c1 = std::move(n1); }
             }
-            std::vector<float> n0(c0.size(), 0.0f), n1(c1.size(), 0.0f);
-            int k0 = 0, k1 = 0;
-            for (size_t i = 0; i < turns.size(); ++i) {
-                auto& dst = (labels[i] == 0) ? n0 : n1;
-                (labels[i] == 0 ? k0 : k1)++;
-                for (size_t d = 0; d < dst.size(); ++d) dst[d] += turns[i].emb[d];
+
+            // Score each word by overlap-weighted cosine margin against (c0, c1)
+            for (auto& w : words) {
+                double w_mid = 0.5 * (w.start + w.end);
+                double num = 0.0, den = 0.0;
+                for (const auto& win : wins) {
+                    double ov = std::min(w.end, win.end) - std::max(w.start, win.start);
+                    if (ov <= 0.0) continue;
+                    // Emphasize windows whose center is closest to this word (reduces cross-turn bleed!)
+                    double w_center = 0.5 * (win.start + win.end);
+                    double dist = std::fabs(w_center - w_mid);
+                    double weight = ov * std::exp(-2.5 * dist);
+                    float margin = cosine_sim(win.emb, c0) - cosine_sim(win.emb, c1);
+                    num += weight * margin;
+                    den += weight;
+                }
+                if (den > 1e-6) {
+                    w.margin = static_cast<float>(num / den);
+                    w.speaker = (w.margin >= 0.0f) ? 0 : 1;
+                }
             }
-            if (k0 > 0) c0 = n0;
-            if (k1 > 0) c1 = n1;
-        }
-        // Canonicalize: SPEAKER_00 is the speaker with greater total duration
-        double dur0 = 0.0, dur1 = 0.0;
-        for (size_t i = 0; i < turns.size(); ++i) {
-            (labels[i] == 0 ? dur0 : dur1) += (turns[i].end - turns[i].start);
-        }
-        bool flip = (dur1 > dur0);
-        for (size_t i = 0; i < turns.size(); ++i) {
-            int lbl = flip ? (1 - labels[i]) : labels[i];
-            turns[i].speaker_id = (lbl == 0) ? "SPEAKER_00" : "SPEAKER_01";
-            turns[i].speaker_slot = (lbl == 0) ? "left" : "right";
+
+            // Smooth short mid-sentence acoustic flickers (runs of 1-3 words / < 0.85s surrounded by same speaker)
+            // while preserving real paused interjections ("okay", "yep", "ready") and strong acoustic switches
+            for (int pass = 0; pass < 2; ++pass) {
+                size_t i = 0;
+                while (i < words.size()) {
+                    size_t j = i + 1;
+                    while (j < words.size() && words[j].speaker == words[i].speaker) ++j;
+                    if (i > 0 && j < words.size() && words[i - 1].speaker == words[j].speaker) {
+                        size_t run_len = j - i;
+                        double run_dur = words[j - 1].end - words[i].start;
+                        double gap_before = words[i].start - words[i - 1].end;
+                        double gap_after = words[j].start - words[j - 1].end;
+                        float avg_margin = 0.0f;
+                        bool has_interj = false;
+                        for (size_t k = i; k < j; ++k) {
+                            avg_margin += std::fabs(words[k].margin);
+                            if (is_interjection(words[k].text)) has_interj = true;
+                        }
+                        avg_margin /= static_cast<float>(run_len);
+                        bool keep_turn = (run_dur >= 1.60) ||
+                                         (run_dur >= 0.85 && run_len >= 4 && (gap_before >= 0.12 || gap_after >= 0.12)) ||
+                                         (avg_margin > 0.18f && (gap_before >= 0.10 || gap_after >= 0.10)) ||
+                                         (has_interj && (gap_before >= 0.10 || gap_after >= 0.10));
+                        if (!keep_turn) {
+                            for (size_t k = i; k < j; ++k) words[k].speaker = words[i - 1].speaker;
+                        }
+                    }
+                    i = j;
+                }
+            }
+
+            // Canonicalize: cluster 0 = speaker with greater total spoken duration
+            double dur0 = 0.0, dur1 = 0.0;
+            for (const auto& w : words) {
+                (w.speaker == 0 ? dur0 : dur1) += std::max(0.05, w.end - w.start);
+            }
+            if (dur1 > dur0) {
+                for (auto& w : words) w.speaker = 1 - w.speaker;
+            }
         }
     }
 
-    // Export clean per-speaker solo reference WAVs (up to 7s concatenated) for Voice Cloning
-    if (!ref_dir.empty()) {
-        fs::create_directories(ref_dir);
-        std::map<std::string, std::vector<float>> ref_audio;
-        auto voc_24k = dubsync::resample_linear(dubsync::to_mono(voc_raw), 24000);
-        for (const auto& tr : turns) {
-            auto& buf = ref_audio[tr.speaker_id];
-            if (buf.size() >= 7 * 24000) continue;
-            size_t s0 = static_cast<size_t>(std::max(0.0, tr.start * 24000.0));
-            size_t s1 = std::min(voc_24k.samples.size(), static_cast<size_t>(tr.end * 24000.0));
-            if (s1 > s0) {
-                buf.insert(buf.end(), voc_24k.samples.begin() + s0, voc_24k.samples.begin() + s1);
-                buf.insert(buf.end(), 2400, 0.0f);  // 100ms pause between reference slices
-            }
-        }
-        for (auto& [spk, samples] : ref_audio) {
-            if (samples.size() > 8 * 24000) samples.resize(8 * 24000);
-            dubsync::write_wav_pcm16(ref_dir + "/ref_" + spk + ".wav", {24000, 1, samples});
-        }
-    }
+    auto turns = segment_words_into_turns(words, max_speakers > 1);
 
     double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     json out = {{"wall_s", wall_s}, {"segments", json::array()}};
@@ -285,9 +383,27 @@ int cmd_diarize(int argc, char** argv) {
             {"speaker_slot", tr.speaker_slot}
         });
     }
+    export_speaker_refs_from_segments(out["segments"], voc_raw, ref_dir);
+
     std::ofstream ofs(out_json);
     ofs << out.dump(2) << "\n";
     std::cout << "[dubsync_audio_tools:diarize] " << turns.size() << " turns in " << wall_s << "s\n";
+    return 0;
+}
+
+int cmd_export_refs(int argc, char** argv) {
+    std::string plan_json, vocals_wav, ref_dir;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() { return std::string(argv[++i]); };
+        if (a == "--plan") plan_json = next();
+        else if (a == "--vocals") vocals_wav = next();
+        else if (a == "--ref-dir") ref_dir = next();
+    }
+    json plan = json::parse(std::ifstream(plan_json));
+    auto voc_raw = dubsync::read_wav(vocals_wav);
+    export_speaker_refs_from_segments(plan.at("segments"), voc_raw, ref_dir);
+    std::cout << "[dubsync_audio_tools:export-refs] Rebuilt clean verified speaker references in " << ref_dir << "\n";
     return 0;
 }
 
@@ -350,9 +466,13 @@ int cmd_mix(int argc, char** argv) {
         std::string wav_path = clips_dir + "/seg_" + std::to_string(idx) + ".wav";
         if (!fs::exists(wav_path)) continue;
 
-        auto clip = dubsync::read_wav(wav_path);
-        // Compute available slot until next turn by the SAME speaker (allow brief natural overlap across speakers!)
+        auto clip = dubsync::trim_silence(dubsync::read_wav(wav_path));
+        dubsync::normalize_speech_rms_inplace(clip, -18.0);
+        // Compute available slot until next turn by the SAME speaker, while also preventing
+        // long spillovers (>0.20s) on top of the other speaker's next turn
         double next_same_start = duration_s;
+        double next_any_start = duration_s;
+        if (i + 1 < segs.size()) next_any_start = segs[i + 1].value("start", duration_s);
         for (size_t j = i + 1; j < segs.size(); ++j) {
             if (segs[j].value("speaker_slot", "auto") == slot) {
                 next_same_start = segs[j].value("start", duration_s);
@@ -360,17 +480,21 @@ int cmd_mix(int argc, char** argv) {
             }
         }
         double placed_start = std::max(st, slot_cursor[slot]);
-        double avail_dur = std::max(0.35, std::min(next_same_start - placed_start - 0.04, (en - st) * 1.18));
+        double hard_end = std::min(next_same_start - 0.04, next_any_start + 0.20);
+        double avail_dur = std::max(0.35, std::min(hard_end - placed_start, (en - st) * 1.18));
         if (clip.duration_s() > avail_dur && clip.duration_s() > 0.35) {
             double tempo = std::clamp(clip.duration_s() / avail_dur, 1.0, static_cast<double>(max_tempo));
             if (tempo > 1.03) {
+                std::string trimmed_path = clips_dir + "/seg_" + std::to_string(idx) + "_trim.wav";
                 std::string fit_path = clips_dir + "/seg_" + std::to_string(idx) + "_fit.wav";
+                dubsync::write_wav_pcm16(trimmed_path, clip);
                 char cmd[1024];
                 std::snprintf(cmd, sizeof(cmd),
                               "ffmpeg -y -v error -i \"%s\" -filter:a \"atempo=%.4f\" \"%s\"",
-                              wav_path.c_str(), tempo, fit_path.c_str());
+                              trimmed_path.c_str(), tempo, fit_path.c_str());
                 if (std::system(cmd) == 0 && fs::exists(fit_path)) {
                     clip = dubsync::read_wav(fit_path);
+                    dubsync::normalize_speech_rms_inplace(clip, -18.0);
                 }
             }
         }
@@ -378,7 +502,7 @@ int cmd_mix(int argc, char** argv) {
         if (dry_by_slot.find(slot) == dry_by_slot.end()) {
             dry_by_slot[slot] = {sr, 1, std::vector<float>(total_frames, 0.0f)};
         }
-        float energy_db = std::clamp(s.value("energy_offset_db", 0.0f), -4.0f, 3.0f);
+        float energy_db = std::clamp(s.value("energy_offset_db", 0.0f), -2.0f, 2.0f);
         float mix_gain = std::pow(10.0f, energy_db / 20.0f);
         auto clip_mono = dubsync::to_mono(clip);
         dubsync::mix_into_timeline(dry_by_slot[slot], clip_mono, placed_start, 1.0f);
@@ -404,11 +528,12 @@ int cmd_mix(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: dubsync_audio_tools <diarize|mix> [options...]\n";
+        std::cerr << "Usage: dubsync_audio_tools <diarize|export-refs|mix> [options...]\n";
         return 1;
     }
     std::string mode = argv[1];
     if (mode == "diarize") return cmd_diarize(argc, argv);
+    if (mode == "export-refs") return cmd_export_refs(argc, argv);
     if (mode == "mix") return cmd_mix(argc, argv);
     std::cerr << "Unknown subcommand: " << mode << "\n";
     return 1;

@@ -81,6 +81,28 @@ std::string default_anchor_phrase(const std::string& target_lang, const std::str
     return "Hello, today we are going to talk calmly about this topic, which is genuinely clear and engaging.";
 }
 
+std::string default_lock_phrase(const std::string& target_lang, const std::string& accent) {
+    if (target_lang == "es") {
+        if (accent.find("Mexic") != std::string::npos) {
+            return "Mira, la verdad es que cuando uno cuenta las cosas así, directo y sin rodeos, todo se entiende muchísimo mejor.";
+        }
+        if (accent.find("Argent") != std::string::npos || accent.find("Rioplat") != std::string::npos) {
+            return "Mirá, la verdad es que cuando hablás así tranquilo y sin vueltas, todo se entiende bárbaro y suena re natural.";
+        }
+        return "Mira, cuando cuentas las cosas con naturalidad y sin darle tantas vueltas, todo se entiende mucho mejor desde el principio.";
+    }
+    if (target_lang == "fr") {
+        return "Écoute, quand on explique les choses simplement et sans détour, tout devient tout de suite beaucoup plus clair et naturel.";
+    }
+    if (target_lang == "de") {
+        return "Schau mal, wenn man die Dinge einfach ruhig und direkt erklärt, versteht man sofort viel besser, worum es geht.";
+    }
+    if (target_lang == "it") {
+        return "Guarda, quando racconti le cose con calma e senza tanti giri di parole, si capisce tutto molto meglio fin dall'inizio.";
+    }
+    return "Look, when you explain things calmly and directly without overthinking it, everything comes across much clearer and more natural.";
+}
+
 size_t discard_cb(void* p, size_t s, size_t n, void*) { (void)p; return s * n; }
 
 bool wait_http_health(const std::string& url, int timeout_s = 120) {
@@ -129,11 +151,17 @@ int main(int argc, char** argv) {
     std::string target_lang = "es";
     std::string accent = "Castilian Spanish (Spain)";
     std::string style_prompt;
+    std::string director_mode = "local";  // "vertex" (Gemini 4 Hydrogen) or "local" (Whisper+WavLM+Gemma4)
+    std::string vertex_project = std::getenv("GOOGLE_CLOUD_PROJECT") ? std::getenv("GOOGLE_CLOUD_PROJECT") : "";
+    std::string vertex_location = "global";
+    std::string vertex_model = "gemini-4-hydrogen";
+    std::string thinking_level = "MEDIUM";
+    std::string precomputed_plan;
     int max_speakers = 1;
     int steps = 20;
     bool skip_silent_chunks = false;
     bool burn_subtitles = true;
-    std::string external_vc_cmd;  // Optional hook if user wants external 5s VC; default uses pure C++ qwen-codec .spk+.rvq hybrid!
+    std::string external_vc_cmd;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -151,6 +179,12 @@ int main(int argc, char** argv) {
         else if (a == "--target-lang") target_lang = next();
         else if (a == "--accent") accent = next();
         else if (a == "--style") style_prompt = next();
+        else if (a == "--director") director_mode = next();
+        else if (a == "--vertex-project") { vertex_project = next(); director_mode = "vertex"; }
+        else if (a == "--vertex-location") vertex_location = next();
+        else if (a == "--vertex-model") vertex_model = next();
+        else if (a == "--thinking-level") thinking_level = next();
+        else if (a == "--director-plan") precomputed_plan = next();
         else if (a == "--max-speakers") max_speakers = std::stoi(next());
         else if (a == "--steps") steps = std::stoi(next());
         else if (a == "--skip-silent-chunks") skip_silent_chunks = true;
@@ -160,6 +194,7 @@ int main(int argc, char** argv) {
 
     if (input_video.empty() || work_dir.empty() || out_video.empty()) {
         std::cerr << "Usage: dubsync_cli --video <in.mp4> --work-dir <dir> --out <out.mp4> "
+                     "[--director vertex|local] [--vertex-project <gcp-id>] [--director-plan <plan.json>] "
                      "[--target-lang es] [--accent '...'] [--max-speakers 1|2] [--steps 20] [--skip-silent-chunks]\n";
         return 1;
     }
@@ -187,52 +222,71 @@ int main(int argc, char** argv) {
         timings.push_back({"Stage 1: Stems", "BS-RoFormer TRT FP16", now_s() - t0, 0.0});
     }
 
-    // STAGE 2: Zero-PyTorch ASR + DTW Word Timestamps + WavLM-SV ONNX Acoustic Diarization
-    std::string voc_16k = work_dir + "/vocals_16k.wav";
-    std::string turns_json = work_dir + "/turns.json";
+    // STAGES 2+3: Unified Native Video+Audio Director (Vertex AI Gemini 4 Hydrogen or precomputed JSON)
+    //             OR Offline Local Fallback (whisper.cpp + WavLM-SV ORT + Gemma 4 12B llama.cpp)
     std::string ref_dir = work_dir + "/refs";
-    {
-        double t0 = now_s();
-        must_run("ffmpeg -y -v error -i \"" + voc_wav + "\" -ac 1 -ar 16000 \"" + voc_16k + "\"", "voc_16k");
-        std::string wh_prefix = work_dir + "/whisper_words";
-        std::string wh_lib_dir = fs::path(whisper_bin).parent_path().string();
-        must_run("LD_LIBRARY_PATH=\"" + wh_lib_dir + ":$LD_LIBRARY_PATH\" \"" + whisper_bin +
-                 "\" -m \"" + models_dir + "/gguf/ggml-large-v3-turbo-q8_0.bin\" -f \"" +
-                 voc_16k + "\" -l " + source_lang + " -ojf -of \"" + wh_prefix + "\" -nfa --dtw large.v3.turbo",
-                 "stage2_whisper");
-        must_run("\"" + bin_dir + "/dubsync_audio_tools\" diarize --words \"" + wh_prefix + ".json\" --vocals \"" +
-                 voc_16k + "\" --wavlm \"" + models_dir + "/onnx/wavlm_sv.onnx\" --out \"" + turns_json +
-                 "\" --ref-dir \"" + ref_dir + "\" --max-speakers " + std::to_string(max_speakers),
-                 "stage2_diarize");
-        timings.push_back({"Stage 2: ASR+Diarize", "whisper.cpp+WavLM ORT", now_s() - t0, 0.0});
-    }
-
-    // STAGE 3: Gemma 4 12B QAT Q4_0 Multimodal Director + Explicit Isochrony (llama.cpp CUDA)
     std::string plan_json = work_dir + "/director_plan.json";
-    {
+    if (!precomputed_plan.empty()) {
         double t0 = now_s();
-        std::string srv_log = work_dir + "/llama_server.log";
-        std::string srv_cmd = "LD_LIBRARY_PATH=\"" + llama_dir + ":$LD_LIBRARY_PATH\" \"" + llama_dir +
-                              "/llama-server\" -m \"" + models_dir +
-                              "/gguf/gemma-4-12b-it-qat-q4_0.gguf\" --mmproj \"" + models_dir +
-                              "/gguf/mmproj-gemma-4-12b-it-qat-q4_0.gguf\" -ngl 99 -c 8192 -np 1 --reasoning-budget 0 --port 18080 --jinja > \"" +
-                              srv_log + "\" 2>&1 & echo $! > \"" + work_dir + "/llama.pid\"";
-        must_run(srv_cmd, "start_llama_server");
-        if (!wait_http_health("http://127.0.0.1:18080/health", 120)) {
-            std::system(("kill $(cat \"" + work_dir + "/llama.pid\") 2>/dev/null || true").c_str());
-            throw std::runtime_error("llama-server failed to become ready");
-        }
-        std::string dir_cmd = "\"" + bin_dir + "/dubsync_director\" --server http://127.0.0.1:18080/v1/chat/completions "
-                              "--video \"" + norm_video + "\" --audio \"" + voc_16k + "\" --segments \"" + turns_json +
-                              "\" --out \"" + plan_json + "\" --source-lang " + source_lang +
+        fs::copy_file(precomputed_plan, plan_json, fs::copy_options::overwrite_existing);
+        timings.push_back({"Stage 2+3: Director", "Precomputed Plan (Hydrogen)", now_s() - t0, 0.0});
+    } else if (director_mode == "vertex") {
+        double t0 = now_s();
+        std::string dir_cmd = "\"" + bin_dir + "/dubsync_director\" --backend vertex --video \"" + input_video +
+                              "\" --out \"" + plan_json + "\" --vertex-project \"" + vertex_project +
+                              "\" --vertex-location \"" + vertex_location + "\" --vertex-model \"" + vertex_model +
+                              "\" --thinking-level \"" + thinking_level + "\" --source-lang " + source_lang +
                               " --target-lang " + target_lang + " --accent \"" + accent + "\"";
         if (max_speakers > 1) dir_cmd += " --multi-speaker";
         if (!style_prompt.empty()) dir_cmd += " --style \"" + style_prompt + "\"";
-        int drc = run_cmd(dir_cmd);
-        std::system(("kill $(cat \"" + work_dir + "/llama.pid\") 2>/dev/null || true").c_str());
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (drc != 0) throw std::runtime_error("stage3_director failed");
-        timings.push_back({"Stage 3: Director+Iso", "Gemma 4 12B llama.cpp", now_s() - t0, 0.0});
+        must_run(dir_cmd, "stage2_3_vertex_hydrogen");
+        timings.push_back({"Stage 2+3: Director", "Vertex AI " + vertex_model, now_s() - t0, 0.0});
+    } else {
+        // Offline Stage 2: Zero-PyTorch ASR + DTW Word Timestamps + WavLM-SV ONNX Acoustic Diarization
+        std::string voc_16k = work_dir + "/vocals_16k.wav";
+        std::string turns_json = work_dir + "/turns.json";
+        {
+            double t0 = now_s();
+            must_run("ffmpeg -y -v error -i \"" + voc_wav + "\" -ac 1 -ar 16000 \"" + voc_16k + "\"", "voc_16k");
+            std::string wh_prefix = work_dir + "/whisper_words";
+            std::string wh_lib_dir = fs::path(whisper_bin).parent_path().string();
+            must_run("LD_LIBRARY_PATH=\"" + wh_lib_dir + ":$LD_LIBRARY_PATH\" \"" + whisper_bin +
+                     "\" -m \"" + models_dir + "/gguf/ggml-large-v3-turbo-q8_0.bin\" -f \"" +
+                     voc_16k + "\" -l " + source_lang + " -ojf -of \"" + wh_prefix + "\" -nfa --dtw large.v3.turbo",
+                     "stage2_whisper");
+            must_run("\"" + bin_dir + "/dubsync_audio_tools\" diarize --words \"" + wh_prefix + ".json\" --vocals \"" +
+                     voc_16k + "\" --wavlm \"" + models_dir + "/onnx/wavlm_sv.onnx\" --out \"" + turns_json +
+                     "\" --ref-dir \"" + ref_dir + "\" --max-speakers " + std::to_string(max_speakers),
+                     "stage2_diarize");
+            timings.push_back({"Stage 2: ASR+Diarize", "whisper.cpp+WavLM ORT", now_s() - t0, 0.0});
+        }
+
+        // Offline Stage 3: Gemma 4 12B QAT Q4_0 Multimodal Director + Explicit Isochrony (llama.cpp CUDA)
+        {
+            double t0 = now_s();
+            std::string srv_log = work_dir + "/llama_server.log";
+            std::string srv_cmd = "LD_LIBRARY_PATH=\"" + llama_dir + ":$LD_LIBRARY_PATH\" \"" + llama_dir +
+                                  "/llama-server\" -m \"" + models_dir +
+                                  "/gguf/gemma-4-12b-it-qat-q4_0.gguf\" --mmproj \"" + models_dir +
+                                  "/gguf/mmproj-gemma-4-12b-it-qat-q4_0.gguf\" -ngl 99 -c 8192 -np 1 --reasoning-budget 0 --port 18080 --jinja > \"" +
+                                  srv_log + "\" 2>&1 & echo $! > \"" + work_dir + "/llama.pid\"";
+            must_run(srv_cmd, "start_llama_server");
+            if (!wait_http_health("http://127.0.0.1:18080/health", 120)) {
+                std::system(("kill $(cat \"" + work_dir + "/llama.pid\") 2>/dev/null || true").c_str());
+                throw std::runtime_error("llama-server failed to become ready");
+            }
+            std::string dir_cmd = "\"" + bin_dir + "/dubsync_director\" --backend local --server http://127.0.0.1:18080/v1/chat/completions "
+                                  "--video \"" + norm_video + "\" --audio \"" + voc_16k + "\" --segments \"" + turns_json +
+                                  "\" --out \"" + plan_json + "\" --source-lang " + source_lang +
+                                  " --target-lang " + target_lang + " --accent \"" + accent + "\"";
+            if (max_speakers > 1) dir_cmd += " --multi-speaker";
+            if (!style_prompt.empty()) dir_cmd += " --style \"" + style_prompt + "\"";
+            int drc = run_cmd(dir_cmd);
+            std::system(("kill $(cat \"" + work_dir + "/llama.pid\") 2>/dev/null || true").c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (drc != 0) throw std::runtime_error("stage3_director failed");
+            timings.push_back({"Stage 3: Director+Iso", "Gemma 4 12B llama.cpp", now_s() - t0, 0.0});
+        }
     }
 
     // STAGE 4: Zero-Accent Voice Cloning + TTS (qwentts.cpp CUDA) + Timeline Mix + .srt/.vtt
@@ -253,73 +307,93 @@ int main(int argc, char** argv) {
         std::string vd_model = models_dir + "/gguf/qwen-talker-1.7b-voicedesign-Q8_0.gguf";
         std::string base_model = models_dir + "/gguf/qwen-talker-1.7b-base-Q8_0.gguf";
         std::string codec_model = models_dir + "/gguf/qwen-tokenizer-12hz-BF16.gguf";
+        // Build clean solo speaker references from verified director_plan turns using 44.1 kHz BS-RoFormer vocals
+        must_run("\"" + bin_dir + "/dubsync_audio_tools\" export-refs --plan \"" + plan_json +
+                 "\" --vocals \"" + voc_wav + "\" --ref-dir \"" + ref_dir + "\"",
+                 "stage4_export_refs");
+
         std::string anchor_text = default_anchor_phrase(target_lang, accent);
         std::string anchor_txt_path = clips_dir + "/anchor_text.txt";
         { std::ofstream f(anchor_txt_path); f << anchor_text << "\n"; }
+        std::string lock_text = default_lock_phrase(target_lang, accent);
+        std::string lock_txt_path = clips_dir + "/lock_text.txt";
+        { std::ofstream f(lock_txt_path); f << lock_text << "\n"; }
 
-        // 4a. Lock each speaker's original voice timbre (.spk) once
-        std::map<std::string, std::string> spk_file;
-        std::map<std::string, std::string> base_casting;
+        // 4a-4c. Build ONE 100% self-consistent locked voice anchor per speaker:
+        //        1) Extract original speaker timbre (ref_<SPK>.spk)
+        //        2) Generate ONE native regional-accent VoiceDesign clip (vd_<SPK>.wav -> .rvq)
+        //        3) Bootstrap ONE coherent target-language locked_<SPK>.wav fusing orig .spk + vd .rvq
+        //        4) Extract BOTH locked_<SPK>.spk AND locked_<SPK>.rvq from THAT SAME SINGLE WAV
+        //           so every segment shares identical pitch, timbre, room tone, and accent (zero drift!)
+        std::map<std::string, std::string> locked_spk_file;
+        std::map<std::string, std::string> locked_rvq_file;
+        std::map<std::string, std::string> locked_ref_txt;
+        std::map<std::string, int> spk_seed;
+
+        int spk_idx = 0;
         for (const auto& spk : speakers) {
+            int vd_seed = 101 + spk_idx * 17;
+            int base_seed = 42 + spk_idx;
+            spk_seed[spk] = base_seed;
+            spk_idx++;
+
             std::string instruct = "Natural adult native " + accent + " speaker, clear conversational tone";
             if (plan.contains("speaker_casting") && plan["speaker_casting"].contains(spk)) {
                 instruct = plan["speaker_casting"][spk].get<std::string>();
             }
-            base_casting[spk] = instruct;
+            for (char& ch : instruct) if (ch == '"') ch = '\'';
+
+            std::string vd_wav = clips_dir + "/vd_" + spk + ".wav";
+            must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + vd_model + "\" --codec \"" + codec_model +
+                     "\" --instruct \"" + instruct + "\" --lang " + qlang +
+                     " --seed " + std::to_string(vd_seed) +
+                     " --temp 0.75 --top-k 50 --top-p 0.92 --rep-pen 1.12 --sub-temp 0.45 --sub-top-p 0.85 --max-new 125" +
+                     " -o \"" + vd_wav + "\" < \"" + anchor_txt_path + "\"", "stage4_voicedesign_" + spk);
+            must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
+                     "\" -i \"" + vd_wav + "\"", "stage4_codec_vd_" + spk);
+
             std::string orig_ref = ref_dir + "/ref_" + spk + ".wav";
             if (fs::exists(orig_ref)) {
                 must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
                          "\" -i \"" + orig_ref + "\"", "stage4_codec_orig_" + spk);
-                spk_file[spk] = ref_dir + "/ref_" + spk + ".spk";
+                std::string locked_wav = clips_dir + "/locked_" + spk + ".wav";
+                must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + base_model + "\" --codec \"" + codec_model +
+                         "\" --ref-spk \"" + ref_dir + "/ref_" + spk + ".spk\" --ref-rvq \"" + clips_dir + "/vd_" + spk + ".rvq" +
+                         "\" --ref-text \"" + anchor_txt_path + "\" --lang " + qlang +
+                         " --seed " + std::to_string(base_seed) +
+                         " --temp 0.75 --top-k 50 --top-p 0.92 --rep-pen 1.12 --sub-temp 0.40 --sub-top-p 0.85 --max-new 125" +
+                         " -o \"" + locked_wav + "\" < \"" + lock_txt_path + "\"", "stage4_lock_voice_" + spk);
+                must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
+                         "\" -i \"" + locked_wav + "\"", "stage4_codec_locked_" + spk);
+                locked_spk_file[spk] = clips_dir + "/locked_" + spk + ".spk";
+                locked_rvq_file[spk] = clips_dir + "/locked_" + spk + ".rvq";
+                locked_ref_txt[spk] = lock_txt_path;
+            } else {
+                locked_spk_file[spk] = clips_dir + "/vd_" + spk + ".spk";
+                locked_rvq_file[spk] = clips_dir + "/vd_" + spk + ".rvq";
+                locked_ref_txt[spk] = anchor_txt_path;
             }
         }
 
-        // 4b. Cache one VoiceDesign native-accent .rvq anchor per distinct (speaker_id, delivery_mood)
-        //     so each turn gets dynamic prosody/emphasis while keeping the exact locked original .spk timbre!
-        std::map<std::string, std::string> mood_rvq_file;
-        for (const auto& seg : plan.at("segments")) {
-            std::string spk = seg.value("speaker_id", "SPEAKER_00");
-            std::string mood = seg.value("delivery_mood", "conversational");
-            std::string key = spk + "__" + mood;
-            if (mood_rvq_file.count(key)) continue;
-
-            std::string instruct = base_casting[spk];
-            std::string turn_cue = seg.value("delivery_instruct", "");
-            if (!turn_cue.empty()) {
-                instruct += " Delivery mood (" + mood + "): " + turn_cue;
-            } else if (mood != "conversational") {
-                instruct += " Delivery mood: " + mood + ".";
-            }
-            // Strip embedded double quotes so CLI arg stays clean
-            for (char& ch : instruct) if (ch == '"') ch = '\'';
-
-            std::string vd_wav = clips_dir + "/vd_" + key + ".wav";
-            must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + vd_model + "\" --codec \"" + codec_model +
-                     "\" --instruct \"" + instruct + "\" --lang " + qlang + " -o \"" + vd_wav + "\" < \"" +
-                     anchor_txt_path + "\"", "stage4_voicedesign_" + key);
-            must_run("\"" + qwentts_dir + "/qwen-codec\" --model \"" + codec_model + "\" --talker \"" + base_model +
-                     "\" -i \"" + vd_wav + "\"", "stage4_codec_vd_" + key);
-            mood_rvq_file[key] = clips_dir + "/vd_" + key + ".rvq";
-            if (spk_file.find(spk) == spk_file.end()) {
-                spk_file[spk] = clips_dir + "/vd_" + key + ".spk";
-            }
-        }
-
-        // 4c. Synthesize every translated segment via Base-1.7B ICL (locked .spk + mood-matched .rvq!)
+        // 4d. Synthesize every translated segment via Base-1.7B ICL using the EXACT same locked (.spk, .rvq) pair
+        //     with healthy Talker EOS sampling + tight Sub-Talker acoustic sampling so voice identity never drifts!
         for (const auto& seg : plan.at("segments")) {
             int idx = seg.value("index", 0);
             std::string spk = seg.value("speaker_id", "SPEAKER_00");
-            std::string mood = seg.value("delivery_mood", "conversational");
-            std::string key = spk + "__" + mood;
             std::string txt = seg.value("translated_text", "");
             if (txt.empty()) continue;
+            double seg_dur = std::max(0.5, seg.value("end", 1.0) - seg.value("start", 0.0));
+            int max_new = std::clamp(static_cast<int>(seg_dur * 2.5 * 12.5), 60, 260);
             std::string seg_txt = clips_dir + "/seg_" + std::to_string(idx) + ".txt";
             std::string seg_wav = clips_dir + "/seg_" + std::to_string(idx) + ".wav";
             { std::ofstream f(seg_txt); f << txt << "\n"; }
             must_run("\"" + qwentts_dir + "/qwen-tts\" --model \"" + base_model + "\" --codec \"" + codec_model +
-                     "\" --ref-spk \"" + spk_file[spk] + "\" --ref-rvq \"" + mood_rvq_file[key] +
-                     "\" --ref-text \"" + anchor_txt_path + "\" --lang " + qlang + " -o \"" + seg_wav +
-                     "\" < \"" + seg_txt + "\"", "stage4_tts_seg_" + std::to_string(idx));
+                     "\" --ref-spk \"" + locked_spk_file[spk] + "\" --ref-rvq \"" + locked_rvq_file[spk] +
+                     "\" --ref-text \"" + locked_ref_txt[spk] + "\" --lang " + qlang +
+                     " --seed " + std::to_string(spk_seed[spk]) +
+                     " --temp 0.75 --top-k 50 --top-p 0.92 --rep-pen 1.12 --sub-temp 0.40 --sub-top-p 0.85" +
+                     " --max-new " + std::to_string(max_new) +
+                     " -o \"" + seg_wav + "\" < \"" + seg_txt + "\"", "stage4_tts_seg_" + std::to_string(idx));
         }
 
         // 4d. Mix timeline + generate isolated dry stems + free .srt/.vtt

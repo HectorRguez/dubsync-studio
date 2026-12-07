@@ -40,7 +40,12 @@ class Settings(BaseSettings):
     # Stage 2: Qwen3-ASR + ForcedAligner pause splitting
     asr_pause_threshold_s: float = Field(default=0.35, alias="ASR_PAUSE_THRESHOLD_S")
 
-    # Stage 3: Unified Multimodal Director (google/gemma-4-E4B-it, Apache 2.0)
+    # Stage 3: Unified Multimodal Director (Vertex AI Gemini 4 Hydrogen or local Gemma 4 E4B)
+    director_backend: str = Field(default="local", alias="DIRECTOR_BACKEND")
+    google_cloud_project: str = Field(default="", alias="GOOGLE_CLOUD_PROJECT")
+    vertex_location: str = Field(default="global", alias="VERTEX_LOCATION")
+    vertex_hydrogen_model: str = Field(default="gemini-4-hydrogen", alias="VERTEX_HYDROGEN_MODEL")
+    vertex_thinking_level: str = Field(default="MEDIUM", alias="VERTEX_THINKING_LEVEL")
     gemma4_model_id: str = Field(default="google/gemma-4-E4B-it", alias="GEMMA4_MODEL_ID")
 
     # Zero-cost Subtitles

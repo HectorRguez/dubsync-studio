@@ -11,10 +11,10 @@ Every compiled binary (`dubsync_stems`, `dubsync_audio_tools`, `dubsync_director
 | Stage | C++ Binary / Runtime | Model & License | Key Engineering Details |
 |---|---|---|---|
 | **1. Stem Separation** | [`dubsync_stems`](src/dubsync_stems.cpp) (`TensorRT 11.5 FP16` + `FFTW3`) | **BS-RoFormer (`ep_317`)** — **MIT** | Exact FFTW3 overlap-add STFT/iSTFT (`5.02e-10` max abs diff vs PyTorch); automatic dry-room bleed gating (`gate_dry_room_bleed()`) silences studio vocal bleed while leaving loud Music+SFX untouched |
-| **2. ASR & Diarization** | `whisper-cli` (`whisper.cpp` CUDA) + [`dubsync_audio_tools`](src/dubsync_audio_tools.cpp) (`ONNX Runtime`) | **Whisper Large-v3-Turbo** (MIT) + **`microsoft/wavlm-base-plus-sv`** (MIT) | DTW word-level timestamps + WavLM-SV cosine clustering + pause/punctuation/interjection turn splitting (`0` HF tokens) |
-| **3. Multimodal Director & Explicit Isochrony** | `llama-server` (`llama.cpp` CUDA) + [`dubsync_director`](src/dubsync_director.cpp) (`OpenCV` + `libcurl`) | **`google/gemma-4-12B-it-qat-q4_0-gguf`** — **Apache 2.0** | Native Audio + Vision + Text: feeds `[LEFT]`/`[RIGHT]` annotated keyframes + 16 kHz audio + deterministic UTF-8 syllable budgets ([`isochrony.hpp`](include/dubsync/isochrony.hpp)) + automatic 1-shot C++ tightening pass for any turn >18% over budget |
-| **4. Zero-Accent Voice Cloning & Mixing** | `qwentts.cpp` (`GGML CUDA`) + [`dubsync_audio_tools`](src/dubsync_audio_tools.cpp) | **Qwen3-TTS-1.7B** (`VoiceDesign` + `Base ICL` + `qwen-codec`) — **Apache 2.0 / MIT** | Combines original English speaker timbre (`.spk`) with Gemma-4-cast native target-accent acoustic reference (`.rvq`) inside pure C++ `qwentts.cpp` (`0.246× RTF`) — eliminates ChatterboxVC with zero English accent bleed; emits `-16 LUFS` stereo mix + zero-cost `.srt`/`.vtt` |
-| **5. 512×512 Commercial-Safe Lip-Sync** | [`dubsync_lipsync`](src/dubsync_lipsync.cpp) + [`ddim_kernels.cu`](src/ddim_kernels.cu) (`TensorRT 11.5 FP16` + `CUDA` + `OpenMP` + `ORT`) | **LatentSync v1.6 (512×512)** (OpenRAIL++-M) + **MediaPipe BlazeFace 896-anchor & FaceMesh 468-pt** (**Apache 2.0**) | 100% GPU-resident CUDA DDIM/CFG denoising kernels (zero Host↔Device copies in loop), 12-thread OpenMP face restoration, 100% face detection across portrait/landscape/wide two-shots, `--skip-silent-chunks` multi-speaker pass skipping (`-75%` Pass 2 latency), `cfg_batch=1` & `2` support |
+| **2+3. Unified Native Video+Audio Director *(Recommended)*** | [`dubsync_director`](src/dubsync_director.cpp) (`--backend vertex`, `libcurl`) | **`gemini-4-hydrogen`** on Google Cloud Vertex AI | Ingests a compact 480p MP4 proxy directly in **1 API call (~$0.04–$0.06/min)** — replaces Whisper, WavLM-SV, keyframe sampling, and local Gemma 4 12B (`~9.1 GB` smaller worker image/cache) while nailing rapid 2-speaker banter & exact timestamps. Decoupled `--director-plan <json>` lets a CPU/API tier feed a lean GPU worker. |
+| **2+3 (Offline Fallback). ASR + Diarize + Local Director** | `whisper-cli` + [`dubsync_audio_tools`](src/dubsync_audio_tools.cpp) + `llama-server` (`--director local`) | **Whisper Large-v3-Turbo** + **WavLM-SV** + **Gemma 4 12B QAT** (**MIT / Apache 2.0**) | 100% offline fallback: sliding-window WavLM-SV (`1.0s` windows) + `[LEFT]`/`[RIGHT]` keyframes + 16 kHz audio + deterministic UTF-8 syllable budgets ([`isochrony.hpp`](include/dubsync/isochrony.hpp)) |
+| **4. Zero-Accent Locked Voice Cloning & Mixing** | `qwentts.cpp` (`GGML CUDA`) + [`dubsync_audio_tools`](src/dubsync_audio_tools.cpp) | **Qwen3-TTS-1.7B** (`VoiceDesign` + `Base ICL` + `qwen-codec`) — **Apache 2.0 / MIT** | Bootstraps **one self-consistent `locked_<SPK>.wav`** per speaker (fusing original `.spk` timbre with regional `VoiceDesign` accent), then extracts **both `locked_<SPK>.spk` and `locked_<SPK>.rvq`** from that same WAV + deterministic seed & tight `--sub-temp 0.40` + uniform `-18 dBFS` speech RMS normalization — zero clip-to-clip voice drift; emits stereo mix + zero-cost `.srt`/`.vtt` |
+| **5. 512×512 Commercial-Safe Lip-Sync** | [`dubsync_lipsync`](src/dubsync_lipsync.cpp) + [`ddim_kernels.cu`](src/ddim_kernels.cu) (`TensorRT 11.5 FP16` + `CUDA` + `OpenMP` + `ORT`) | **LatentSync v1.6 (512×512)** (OpenRAIL++-M) + **MediaPipe BlazeFace 896-anchor & FaceMesh 468-pt** (**Apache 2.0**) | 100% GPU-resident CUDA DDIM/CFG denoising kernels, 12-thread OpenMP face restoration, pose-invariant 468-landmark bounding-box tracking + extreme side-profile passthrough (`yaw_ratio < 0.62`), `--skip-silent-chunks` multi-speaker pass skipping (`-75%` Pass 2 latency) |
 | **6. End-to-End Orchestrator** | [`dubsync_cli`](src/dubsync_cli.cpp) | Pure C++20 + FFmpeg | Single binary orchestrating Stages 1→6, automatic 1-pass or 2-pass (`left`→`right`) lip-sync, stereo AAC muxing, Liberation Sans caption burn-in, and JSON timing/cost reports ([`cost_model.hpp`](include/dubsync/cost_model.hpp)) |
 
 ---
@@ -87,17 +87,30 @@ python3 cpp_engine/export/build_trt_engines.py --onnx-dir ./onnx_models --out-di
 ### 3. Run End-to-End Zero-PyTorch Dubbing
 
 ```bash
+# Recommended: Lean Vertex AI Gemini 4 Hydrogen Director (skips Whisper, WavLM & local Gemma 4!)
 ./cpp_engine/build/dubsync_cli \
   --video podcast_2spk.mp4 \
   --work-dir ./work_es \
   --out ./out_es/podcast_es.mp4 \
+  --director vertex \
+  --vertex-project "$GOOGLE_CLOUD_PROJECT" \
+  --vertex-model gemini-4-hydrogen \
   --source-lang en --target-lang es \
-  --accent "Argentine Rioplatense Spanish (Buenos Aires, voseo)" \
+  --accent "Castilian Spanish (Spain)" \
   --max-speakers 2 \
   --steps 15 \
   --skip-silent-chunks \
   --trt-dir ./trt_engines \
   --models-dir ./models_cpp
+
+# Decoupled CPU -> GPU worker mode (run dubsync_director --backend vertex on CPU, hand JSON to GPU):
+./cpp_engine/build/dubsync_cli \
+  --video podcast_2spk.mp4 \
+  --director-plan ./hydrogen_plan.json \
+  --work-dir ./work_es \
+  --out ./out_es/podcast_es.mp4 \
+  --max-speakers 2 --steps 15 --skip-silent-chunks \
+  --trt-dir ./trt_engines --models-dir ./models_cpp
 ```
 
 ### 4. Local Core Unit Tests (CPU, No GPU Required)

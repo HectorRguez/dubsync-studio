@@ -172,6 +172,50 @@ inline double compute_rms_db(const AudioBuffer& buf) {
     return 20.0 * std::log10(std::max(rms, 1e-7));
 }
 
+// Trim leading/trailing near-silence (below peak - threshold_db) while keeping a small natural pad
+inline AudioBuffer trim_silence(const AudioBuffer& in, float threshold_db = 30.0f, double pad_s = 0.025) {
+    if (in.samples.empty() || in.channels <= 0) return in;
+    size_t nf = in.num_frames();
+    float peak = 0.0f;
+    for (float x : in.samples) peak = std::max(peak, std::fabs(x));
+    if (peak < 1e-5f) return in;
+
+    float thresh = peak * std::pow(10.0f, -threshold_db / 20.0f);
+    size_t first = nf, last = 0;
+    for (size_t i = 0; i < nf; ++i) {
+        float m = 0.0f;
+        for (int c = 0; c < in.channels; ++c) m = std::max(m, std::fabs(in.samples[i * in.channels + c]));
+        if (m >= thresh) {
+            if (first == nf) first = i;
+            last = i;
+        }
+    }
+    if (first >= nf || last < first) return in;
+    size_t pad = static_cast<size_t>(std::llround(pad_s * in.sample_rate));
+    size_t s0 = (first > pad) ? (first - pad) : 0;
+    size_t s1 = std::min(nf, last + 1 + pad);
+    if (s1 - s0 < static_cast<size_t>(in.sample_rate * 0.12)) return in;
+
+    AudioBuffer out{in.sample_rate, in.channels, {}};
+    out.samples.assign(
+        in.samples.begin() + static_cast<std::ptrdiff_t>(s0 * in.channels),
+        in.samples.begin() + static_cast<std::ptrdiff_t>(s1 * in.channels));
+    return out;
+}
+
+// Normalize active speech RMS to target_dbfs (clamping gain to +/-10 dB to avoid boosting noise)
+inline void normalize_speech_rms_inplace(AudioBuffer& buf, double target_dbfs = -18.0) {
+    if (buf.samples.empty()) return;
+    double cur_db = compute_rms_db(buf);
+    if (cur_db < -50.0) return;
+    double delta_db = std::clamp(target_dbfs - cur_db, -10.0, 10.0);
+    float g = static_cast<float>(std::pow(10.0, delta_db / 20.0));
+    float peak = 0.0f;
+    for (float x : buf.samples) peak = std::max(peak, std::fabs(x));
+    if (peak * g > 0.92f) g = 0.92f / std::max(peak, 1e-6f);
+    for (float& x : buf.samples) x *= g;
+}
+
 // Automatically detects whether separated background stem contains genuine music/SFX
 // versus quiet vocal-bleed in a dry speech-only room, and applies smooth gating if dry.
 inline void gate_dry_room_bleed(AudioBuffer& bg, const AudioBuffer& vocals) {

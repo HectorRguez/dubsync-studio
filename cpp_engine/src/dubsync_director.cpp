@@ -102,12 +102,19 @@ size_t curl_write_cb(void* contents, size_t size, size_t nmemb, void* userp) {
     return total;
 }
 
-std::string http_post_json(const std::string& url, const std::string& body) {
+std::string http_post_json(
+    const std::string& url,
+    const std::string& body,
+    const std::string& bearer_token = "") {
     CURL* curl = curl_easy_init();
     if (!curl) throw std::runtime_error("curl_easy_init failed");
     std::string response;
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    if (!bearer_token.empty()) {
+        std::string auth = "Authorization: Bearer " + bearer_token;
+        headers = curl_slist_append(headers, auth.c_str());
+    }
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -130,6 +137,189 @@ std::string http_post_json(const std::string& url, const std::string& body) {
         throw std::runtime_error("HTTP " + std::to_string(http_code) + ": " + response.substr(0, 600));
     }
     return response;
+}
+
+std::string resolve_gcp_access_token(const std::string& explicit_token) {
+    if (!explicit_token.empty()) return explicit_token;
+    if (const char* env_tok = std::getenv("VERTEX_ACCESS_TOKEN"); env_tok && *env_tok) {
+        return std::string(env_tok);
+    }
+    FILE* p = popen("gcloud auth print-access-token 2>/dev/null", "r");
+    if (!p) throw std::runtime_error("Failed to invoke gcloud auth print-access-token");
+    std::string tok;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), p)) tok += buf;
+    int rc = pclose(p);
+    while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r' || tok.back() == ' ')) tok.pop_back();
+    if (rc != 0 || tok.empty()) {
+        throw std::runtime_error("Could not obtain GCP access token (pass --access-token, set VERTEX_ACCESS_TOKEN, or run gcloud auth login)");
+    }
+    return tok;
+}
+
+json extract_json_from_llm(const std::string& raw);
+std::string lang_full_name(const std::string& code);
+
+int run_vertex_hydrogen_director(
+    const std::string& video_path,
+    const std::string& out_json_path,
+    const std::string& project_id,
+    const std::string& location,
+    const std::string& model_id,
+    const std::string& thinking_level,
+    const std::string& explicit_token,
+    const std::string& source_lang,
+    const std::string& target_lang,
+    const std::string& accent,
+    const std::string& style_prompt,
+    bool multi_speaker) {
+    if (video_path.empty()) throw std::runtime_error("--video is required for --backend vertex");
+    if (project_id.empty()) {
+        throw std::runtime_error("Missing GCP project ID (pass --vertex-project or set GOOGLE_CLOUD_PROJECT)");
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::string token = resolve_gcp_access_token(explicit_token);
+
+    // Transcode compact 480p H.264 + 96k AAC proxy for fast Vertex inline video+audio upload (<20 MB)
+    std::string proxy_mp4 = out_json_path + ".hydrogen_proxy.mp4";
+    std::string ff_cmd = "ffmpeg -y -v error -i \"" + video_path +
+                         "\" -vf \"scale='min(640,iw)':-2\" -c:v libx264 -crf 26 -preset fast "
+                         "-c:a aac -b:a 96k \"" + proxy_mp4 + "\"";
+    if (std::system(ff_cmd.c_str()) != 0 || !fs::exists(proxy_mp4)) {
+        throw std::runtime_error("ffmpeg proxy transcode failed for Vertex upload");
+    }
+    std::string vid_b64 = read_file_b64(proxy_mp4);
+    std::error_code ec;
+    fs::remove(proxy_mp4, ec);
+
+    std::ostringstream prompt;
+    prompt << "Watch this video carefully (both visual lip movement and audio voices).\n"
+           << "Transcribe every spoken turn in exact chronological order from " << lang_full_name(source_lang)
+           << ", give exact start/end timestamps in seconds (decimal), cast each speaker's voice once in English "
+           << "for TTS VoiceDesign, and adapt each turn into natural, idiomatic spoken "
+           << lang_full_name(target_lang) << " for " << accent
+           << " closely matched in spoken duration/syllable count so it fits the original timing cleanly for dubbing.\n";
+    if (multi_speaker) {
+        prompt << "- Identify who is actually speaking each turn using BOTH visual lip movement and voice timbre: "
+               << "assign `SPEAKER_00` (`left`) to the left-side speaker and `SPEAKER_01` (`right`) to the right-side speaker. "
+               << "Keep `speaker_id <-> speaker_slot` 100% consistent across all turns, and capture short backchannels/interjections cleanly.\n";
+    } else {
+        prompt << "- Single speaker mode: keep `speaker_id` = `SPEAKER_00` and `speaker_slot` = `auto` for all turns.\n";
+    }
+    prompt << "- Clean spoken punctuation (`¿?`, `¡!`, commas, periods) — NEVER put XML/SSML/bracket stage tags or "
+           << "leading/trailing `...` ellipses inside `translated_text`.\n"
+           << "- Emit `energy_offset_db` in `[-2.0, 2.0]` (e.g. `0.0` normal, `-1.5` quiet backchannel, `+1.5` emphatic).\n";
+    if (!style_prompt.empty()) {
+        prompt << "- Follow this custom dialect/style guidance: " << style_prompt << "\n";
+    }
+    prompt << "Output ONLY valid JSON matching:\n"
+           << R"({"speaker_casting":{"SPEAKER_00":"..."},"segments":[{"index":0,"speaker_id":"SPEAKER_00","speaker_slot":"left","start":0.0,"end":1.2,"source_text":"...","translated_text":"...","energy_offset_db":0.0}]})";
+
+    json req = {
+        {"contents", {{
+            {"role", "user"},
+            {"parts", {
+                {{"inlineData", {{"mimeType", "video/mp4"}, {"data", vid_b64}}}},
+                {{"text", prompt.str()}}
+            }}
+        }}},
+        {"generationConfig", {
+            {"responseMimeType", "application/json"},
+            {"thinkingConfig", {{"thinkingLevel", thinking_level}}}
+        }}
+    };
+
+    std::string host = (location == "global")
+                           ? "https://aiplatform.googleapis.com"
+                           : ("https://" + location + "-aiplatform.googleapis.com");
+    std::string url = host + "/v1beta1/projects/" + project_id + "/locations/" + location +
+                      "/publishers/google/models/" + model_id + ":generateContent";
+
+    std::cout << "[dubsync_director] Calling Vertex AI " << model_id << " (project=" << project_id
+              << ", location=" << location << ", thinking=" << thinking_level
+              << ", payload=" << (vid_b64.size() / 1024) << " KB b64)..." << std::endl;
+
+    std::string raw_resp = http_post_json(url, req.dump(), token);
+    json resp_json = json::parse(raw_resp);
+    std::string content = resp_json.at("candidates").at(0).at("content").at("parts").at(0).at("text").get<std::string>();
+    json plan = extract_json_from_llm(content);
+
+    json raw_segs = plan.at("segments");
+    json out_segs = json::array();
+    double sum_ratio = 0.0;
+
+    // Enforce consistent 1-to-1 speaker_id <-> speaker_slot in multi-speaker mode
+    std::string slot0 = "left", slot1 = "right";
+    if (multi_speaker) {
+        int s0_l = 0, s0_r = 0;
+        for (const auto& item : raw_segs) {
+            if (item.value("speaker_id", "SPEAKER_00") == "SPEAKER_00") {
+                if (item.value("speaker_slot", "left") == "right") s0_r++;
+                else s0_l++;
+            }
+        }
+        if (s0_r > s0_l) { slot0 = "right"; slot1 = "left"; }
+    }
+
+    for (size_t i = 0; i < raw_segs.size(); ++i) {
+        const auto& item = raw_segs[i];
+        double st = std::max(0.0, item.value("start", 0.0));
+        double en = std::max(st + 0.15, item.value("end", st + 1.0));
+        std::string spk = item.value("speaker_id", "SPEAKER_00");
+        std::string slot = multi_speaker ? ((spk == "SPEAKER_00") ? slot0 : slot1) : "auto";
+        std::string src_txt = item.value("source_text", "");
+        std::string tr_txt = item.value("translated_text", "");
+        double energy_db = std::clamp(item.value("energy_offset_db", 0.0), -2.0, 2.0);
+
+        auto b = dubsync::compute_syllable_budget(src_txt, en - st, source_lang, target_lang);
+        int actual_syl = dubsync::count_syllables(tr_txt, target_lang);
+        double ratio = static_cast<double>(actual_syl) / std::max(1, b.target_syllables);
+        sum_ratio += ratio;
+
+        out_segs.push_back({
+            {"index", static_cast<int>(i)},
+            {"speaker_id", spk},
+            {"speaker_slot", slot},
+            {"start", std::round(st * 1000.0) / 1000.0},
+            {"end", std::round(en * 1000.0) / 1000.0},
+            {"source_text", src_txt},
+            {"translated_text", tr_txt},
+            {"energy_offset_db", std::round(energy_db * 100.0) / 100.0},
+            {"source_syllables", b.source_syllables},
+            {"target_syllables", b.target_syllables},
+            {"actual_syllables", actual_syl},
+            {"isochrony_ratio", std::round(ratio * 1000.0) / 1000.0}
+        });
+    }
+
+    auto usage = resp_json.value("usageMetadata", json::object());
+    int in_tok = usage.value("promptTokenCount", 0);
+    int out_tok = usage.value("candidatesTokenCount", 0);
+    int think_tok = usage.value("thoughtsTokenCount", 0);
+    double est_usd = (in_tok * 1.50 + (out_tok + think_tok) * 7.50) / 1e6;
+    double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    json final_out = {
+        {"model", model_id},
+        {"runtime", "Google Cloud Vertex AI (Unified Native Video+Audio Director)"},
+        {"project", project_id},
+        {"location", location},
+        {"thinking_level", thinking_level},
+        {"wall_s", std::round(wall_s * 1000.0) / 1000.0},
+        {"usage", usage},
+        {"estimated_cost_usd", std::round(est_usd * 100000.0) / 100000.0},
+        {"mean_isochrony_ratio", out_segs.empty() ? 1.0 : std::round((sum_ratio / out_segs.size()) * 1000.0) / 1000.0},
+        {"speaker_casting", plan.value("speaker_casting", json::object())},
+        {"segments", out_segs}
+    };
+
+    std::ofstream ofs(out_json_path);
+    ofs << final_out.dump(2) << "\n";
+    std::cout << "[dubsync_director] Vertex AI " << model_id << " done in " << wall_s << "s | "
+              << out_segs.size() << " turns | in=" << in_tok << " out=" << out_tok
+              << " think=" << think_tok << " (~$" << est_usd << ")" << std::endl;
+    return 0;
 }
 
 json extract_json_from_llm(const std::string& raw) {
@@ -171,7 +361,13 @@ std::string lang_full_name(const std::string& code) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::string backend = "local";
     std::string server_url = "http://127.0.0.1:8080/v1/chat/completions";
+    std::string vertex_project = std::getenv("GOOGLE_CLOUD_PROJECT") ? std::getenv("GOOGLE_CLOUD_PROJECT") : "";
+    std::string vertex_location = "global";
+    std::string vertex_model = "gemini-4-hydrogen";
+    std::string thinking_level = "MEDIUM";
+    std::string access_token;
     std::string video_path;
     std::string audio_16k_path;
     std::string segments_in_path;
@@ -190,7 +386,13 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
             return argv[++i];
         };
-        if (a == "--server") server_url = next();
+        if (a == "--backend") backend = next();
+        else if (a == "--server") server_url = next();
+        else if (a == "--vertex-project") vertex_project = next();
+        else if (a == "--vertex-location") vertex_location = next();
+        else if (a == "--vertex-model") vertex_model = next();
+        else if (a == "--thinking-level") thinking_level = next();
+        else if (a == "--access-token") access_token = next();
         else if (a == "--video") video_path = next();
         else if (a == "--audio") audio_16k_path = next();
         else if (a == "--segments") segments_in_path = next();
@@ -204,8 +406,21 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
     }
 
+    if (backend == "vertex") {
+        if (video_path.empty() || out_json_path.empty()) {
+            std::cerr << "Usage: dubsync_director --backend vertex --video <mp4> --out <director_plan.json> "
+                         "--vertex-project <gcp-project> [--vertex-location global] [--vertex-model gemini-4-hydrogen] "
+                         "[--thinking-level LOW|MEDIUM|HIGH] [--source-lang en] [--target-lang es] "
+                         "[--accent '...'] [--multi-speaker]\n";
+            return 1;
+        }
+        return run_vertex_hydrogen_director(
+            video_path, out_json_path, vertex_project, vertex_location, vertex_model,
+            thinking_level, access_token, source_lang, target_lang, accent, style_prompt, multi_speaker);
+    }
+
     if (segments_in_path.empty() || out_json_path.empty()) {
-        std::cerr << "Usage: dubsync_director --video <mp4> --audio <16k.wav> "
+        std::cerr << "Usage: dubsync_director [--backend local|vertex] --video <mp4> --audio <16k.wav> "
                      "--segments <turns.json> --out <director_plan.json> "
                      "[--server http://127.0.0.1:8080/v1/chat/completions] "
                      "[--source-lang en] [--target-lang es] [--accent '...'] [--multi-speaker]\n";
@@ -227,8 +442,7 @@ int main(int argc, char** argv) {
         budgets.push_back(b);
         payload_segs.push_back({
             {"index", static_cast<int>(i)},
-            {"initial_speaker_id", s.value("speaker_id", s.value("speaker", "SPEAKER_00"))},
-            {"initial_speaker_slot", s.value("speaker_slot", multi_speaker ? "left" : "auto")},
+            {"acoustic_speaker_hint", s.value("speaker_id", s.value("speaker", "SPEAKER_00"))},
             {"start_s", std::round(st * 100.0) / 100.0},
             {"end_s", std::round(en * 100.0) / 100.0},
             {"duration_s", std::round((en - st) * 100.0) / 100.0},
@@ -246,27 +460,33 @@ int main(int argc, char** argv) {
         << lang_full_name(target_lang) << " for " << accent << ".\n"
         << "CRITICAL ISOCHRONY & DIRECTION RULES:\n";
     if (multi_speaker) {
-        sys << "1. Inspect the 4 [LEFT]/[RIGHT] keyframes together with the audio to verify who speaks each turn. "
-            << "Correct any acoustic misattribution! Assign speaker_id (SPEAKER_00, SPEAKER_01) and speaker_slot ('left' or 'right').\n";
+        sys << "1. MULTI-SPEAKER ATTRIBUTION (CRITICAL): Listen carefully to the 16 kHz audio to distinguish "
+            << "the two distinct human voices (pitch, age, vocal texture, and conversational roles such as "
+            << "interviewer vs guest — e.g. if a speaker addresses the other person by name or asks an interview "
+            << "question, attribute it to the speaker actually asking!). Match each voice consistently to `[LEFT]` "
+            << "or `[RIGHT]` from the 4 annotated keyframes. Treat `acoustic_speaker_hint` ONLY as a rough starting "
+            << "hint and OVERRIDE `speaker_id` (SPEAKER_00 vs SPEAKER_01) and `speaker_slot` ('left' vs 'right') "
+            << "whenever the voice in the audio belongs to the other person. Keep the speaker_id <-> speaker_slot "
+            << "mapping 100% consistent across all turns. GRAMMATICAL CONTINUITY: never switch speakers in the "
+            << "middle of an unfinished syntactic phrase (e.g., if turn N ends mid-clause and turn N+1 continues "
+            << "the exact same clause, both turns MUST have the same speaker_id and speaker_slot).\n";
     } else {
         sys << "1. Inspect the keyframes and audio to describe the speaker's age, gender, and delivery style. "
             << "Keep speaker_id='SPEAKER_00' and speaker_slot='auto'.\n";
     }
     sys << "2. Provide `speaker_casting`: a concise English VoiceDesign description per speaker_id "
-        << "(age range, gender, vocal timbre, baseline energy, native " << accent << " delivery).\n"
+        << "(age range, gender, distinct vocal timbre, pitch, baseline energy, native " << accent << " delivery). "
+        << "In 2-speaker mode, make sure the two speakers' vocal descriptions are clearly distinct!\n"
         << "3. STRICT SYLLABLE-MATCHED ISOCHRONY: Every segment gives `source_syllables` and "
         << "`[target_syllables_min, target_syllables_max]`. Paraphrase and compress naturally "
         << "(use crisp everyday " << accent << " idioms, avoid wordy literal translations) so EVERY "
         << "`translated_text` fits INSIDE `[target_syllables_min, target_syllables_max]` syllables!\n"
-        << "4. PER-TURN PROSODY & EMPHASIS DIRECTION (CRITICAL FOR NATURAL TTS):\n"
-        << "   - Mirror the speaker's actual vocal tone, hesitations, and stress from the 16 kHz audio.\n"
-        << "   - Use TTS-native punctuation inside `translated_text` (`...` for natural pauses/breaths, "
-        << "`—` for pivots/interruptions, `¡!`/`¿?` for emphasis/rising intonation). NEVER put XML/SSML "
-        << "or bracketed stage tags like `[laugh]` or `<emphasis>` inside `translated_text`.\n"
-        << "   - For each segment, emit:\n"
-        << "     * `delivery_mood`: one of `conversational`, `emphatic`, `amused`, `questioning`, `quiet`\n"
-        << "     * `delivery_instruct`: 5-12 word English vocal direction (e.g., `warm amused chuckle, stressed punchline, relaxed pace`)\n"
-        << "     * `energy_offset_db`: float in `[-4.0, 3.0]` matching original loudness (`0.0` normal, `-2.5` quiet aside, `+2.0` emphatic)\n"
+        << "4. NATURAL TTS PUNCTUATION & PROSODY:\n"
+        << "   - Use clean spoken punctuation (`¿?`, `¡!`, commas, periods, `—`) for natural phrasing and stress.\n"
+        << "   - NEVER start or end `translated_text` with leading/trailing ellipses (`...`) — clean starts and "
+        << "clean endings keep TTS voice identity stable across clips. NEVER put XML/SSML or bracket tags.\n"
+        << "   - For each segment, emit `delivery_mood` (`conversational`|`emphatic`|`amused`|`questioning`|`quiet`), "
+        << "`delivery_instruct` (5-12 words), and subtle `energy_offset_db` in `[-2.0, 2.0]`.\n"
         << "5. Preserve exact segment indices and count.\n";
     if (!style_prompt.empty()) {
         sys << "6. Follow this custom dialect/style guidance: " << style_prompt << "\n";
@@ -343,8 +563,24 @@ int main(int argc, char** argv) {
                 instructs[idx] = item["delivery_instruct"].get<std::string>();
             }
             if (item.contains("energy_offset_db") && item["energy_offset_db"].is_number()) {
-                energy_dbs[idx] = std::clamp(item["energy_offset_db"].get<double>(), -4.0, 3.0);
+                energy_dbs[idx] = std::clamp(item["energy_offset_db"].get<double>(), -2.0, 2.0);
             }
+        }
+    }
+
+    // Enforce strict 1-to-1 speaker_id <-> speaker_slot consistency in multi-speaker mode
+    if (multi_speaker && !seg_array.empty()) {
+        int s0_left = 0, s0_right = 0;
+        for (size_t i = 0; i < seg_array.size(); ++i) {
+            if (spk_ids[i] == "SPEAKER_00") {
+                if (spk_slots[i] == "right") s0_right++;
+                else s0_left++;
+            }
+        }
+        std::string slot0 = (s0_right > s0_left) ? "right" : "left";
+        std::string slot1 = (slot0 == "left") ? "right" : "left";
+        for (size_t i = 0; i < seg_array.size(); ++i) {
+            spk_slots[i] = (spk_ids[i] == "SPEAKER_00") ? slot0 : slot1;
         }
     }
 
