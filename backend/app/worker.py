@@ -236,7 +236,13 @@ def _process_one_job(
         log.info("Job %s cancelled cleanly.", job.id)
     except Exception as exc:
         log.exception("Job %s failed: %s", job.id, exc)
-        if job.paid and job.balance_used_cents > 0 and job.owner_uid:
+        # Only auto-refund if the job has not already delivered final_dubbed.mp4
+        if (
+            job.paid
+            and job.balance_used_cents > 0
+            and job.owner_uid
+            and "final_dubbed.mp4" not in job.artifacts
+        ):
             try:
                 refunded, new_bal = store.refund_job_balance(job.owner_uid, job.id, job.balance_used_cents)
                 if refunded:

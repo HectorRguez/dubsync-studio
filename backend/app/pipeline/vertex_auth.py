@@ -148,6 +148,17 @@ def resolve_gcp_access_token(explicit_token: str = "") -> str:
     )
 
 
+def _clean_vertex_error(err_body: str) -> str:
+    try:
+        parsed = json.loads(err_body)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"]).strip()
+    except Exception:
+        pass
+    return " ".join(err_body.split())[:240]
+
+
 def vertex_http_json(
     url: str,
     *,
@@ -155,9 +166,9 @@ def vertex_http_json(
     payload: dict | None = None,
     access_token: str,
     timeout_s: float = 180.0,
-    max_retries: int = 4,
+    max_retries: int = 6,
 ) -> dict:
-    """Send an authenticated JSON request to Vertex AI with retry on transient/setup errors."""
+    """Send an authenticated JSON request to Vertex AI with retry on transient/shard errors."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Authorization": f"Bearer {access_token}"}
     if data is not None:
@@ -172,14 +183,23 @@ def vertex_http_json(
                 return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:800]
+            low = err_body.lower()
             retryable = (
                 exc.code in (429, 500, 502, 503, 504)
-                or (exc.code == 400 and "resource setup is in progress" in err_body.lower())
+                or (
+                    exc.code == 400
+                    and (
+                        "resource setup is in progress" in low
+                        or "servingprofile" in low
+                    )
+                )
             )
             if retryable and attempt < max_retries:
-                time.sleep(min(20.0, 5.0 * (attempt + 1)))
+                delay = min(12.0, 1.5 * (attempt + 1)) if "servingprofile" in low else min(20.0, 4.0 * (attempt + 1))
+                time.sleep(delay)
                 continue
-            last_exc = RuntimeError(f"Vertex AI HTTP {exc.code} on {method} {url}: {err_body}")
+            clean_msg = _clean_vertex_error(err_body)
+            last_exc = RuntimeError(f"Vertex AI error ({exc.code}): {clean_msg}")
             raise last_exc from exc
         except urllib.error.URLError as exc:
             if attempt < max_retries:

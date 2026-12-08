@@ -68,6 +68,8 @@ export function DirectorPlanEditor({
   const isReview = job.status === "awaiting_review";
   const voiceApproved = Boolean(job.voice_approved);
   const scriptApproved = Boolean(job.script_approved);
+  const hasAnyPreview = (job.voice_previews?.length ?? 0) > 0;
+  const alreadyCompleted = Boolean(job.artifacts["final_dubbed.mp4"]);
 
   const updateSeg = (idx: number, patch: Partial<SpeechSegment>) => {
     setSegments((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
@@ -127,6 +129,12 @@ export function DirectorPlanEditor({
   };
 
   const handleProcessAll = async (startFrom: StageName, stopAfter: StageName | null) => {
+    if (alreadyCompleted) {
+      const ok = window.confirm(
+        "A finished dubbed video already exists for this job. Re-run audio mastering & lip-sync?",
+      );
+      if (!ok) return;
+    }
     if (dirty || !voiceApproved || !scriptApproved) {
       await onSavePlan({
         segments,
@@ -229,8 +237,13 @@ export function DirectorPlanEditor({
 
           <button
             type="button"
-            disabled={isLocked || saving}
+            disabled={isLocked || saving || (!voiceApproved && !hasAnyPreview)}
             onClick={() => void handleApproveVoice()}
+            title={
+              !voiceApproved && !hasAnyPreview
+                ? "Generate a voice sample first so you can listen before approving"
+                : undefined
+            }
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
               voiceApproved
                 ? "border border-emerald-500/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
@@ -311,7 +324,7 @@ export function DirectorPlanEditor({
                   </div>
                 ) : (
                   <div className="rounded-md border border-dashed border-studio-border bg-studio-surface/40 px-3 py-2 text-[11px] text-slate-400">
-                    Click &ldquo;Generate Voice Sample&rdquo; to audition this speaker (~5s, 0 GPU cost).
+                    Click &ldquo;Generate Voice Sample&rdquo; to audition this speaker (~15–25s, 0 GPU cost).
                   </div>
                 )}
 
@@ -552,12 +565,18 @@ export function DirectorPlanEditor({
             type="button"
             disabled={isLocked || running}
             onClick={() => void handleProcessAll("voice", null)}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-emerald-600/25 transition hover:bg-emerald-500 disabled:opacity-40"
+            className={
+              alreadyCompleted
+                ? "inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-40"
+                : "inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-emerald-600/25 transition hover:bg-emerald-500 disabled:opacity-40"
+            }
           >
-            <Play className="h-3.5 w-3.5" />
+            {alreadyCompleted ? <RefreshCw className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
             {running
               ? "Dispatching..."
-              : "Process Before/After Audio & Lip-Sync"}
+              : alreadyCompleted
+                ? "Re-process Audio & Lip-Sync"
+                : "Process Before/After Audio & Lip-Sync"}
           </button>
         </div>
       </div>

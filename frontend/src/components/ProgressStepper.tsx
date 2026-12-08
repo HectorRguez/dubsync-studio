@@ -257,7 +257,7 @@ export function ProgressStepper({
           )}
           {telemetry.cold_start_s != null && (
             <span className="font-mono text-slate-400">
-              Model Load: {telemetry.cold_start_s.toFixed(1)}s
+              Worker Boot: {telemetry.cold_start_s.toFixed(1)}s
             </span>
           )}
           {totalEstUsd > 0 && (

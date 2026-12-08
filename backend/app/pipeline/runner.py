@@ -707,6 +707,7 @@ def run_dubbing_pipeline(
                 burn_subtitles=options.burn_subtitles,
                 subtitle_lang=options.target_lang,
                 log_cb=_log,
+                progress_cb=lambda pct, msg: _stage(StageName.LIPSYNC, StageStatus.RUNNING, pct, msg),
             )
             gpu_dt = time.monotonic() - t_s4
             telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + gpu_dt, 2)

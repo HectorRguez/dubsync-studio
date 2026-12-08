@@ -41,14 +41,31 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
-  const sourceUrl = resolveArtifactUrl(job, "source.mp4");
-  const dubbedUrl = resolveArtifactUrl(job, "final_dubbed.mp4");
-  const dubbedAudioUrl = resolveArtifactUrl(job, "dubbed_audio.wav");
-  const bgStemUrl = resolveArtifactUrl(job, "bg_stem.wav");
-  const targetSrtUrl = resolveArtifactUrl(job, "subtitles_target.srt");
-  const targetVttUrl = resolveArtifactUrl(job, "subtitles_target.vtt");
-  const sourceSrtUrl = resolveArtifactUrl(job, "subtitles_source.srt");
-  const sourceVttUrl = resolveArtifactUrl(job, "subtitles_source.vtt");
+  const stableUrlsRef = useRef<{ jobId: string; map: Record<string, string> }>({
+    jobId: job.id,
+    map: {},
+  });
+  if (stableUrlsRef.current.jobId !== job.id) {
+    stableUrlsRef.current = { jobId: job.id, map: {} };
+  }
+  const stableUrl = (name: string): string | undefined => {
+    const existing = stableUrlsRef.current.map[name];
+    if (existing) return existing;
+    const resolved = resolveArtifactUrl(job, name);
+    if (resolved) {
+      stableUrlsRef.current.map[name] = resolved;
+    }
+    return resolved;
+  };
+
+  const sourceUrl = stableUrl("source.mp4");
+  const dubbedUrl = stableUrl("final_dubbed.mp4");
+  const dubbedAudioUrl = stableUrl("dubbed_audio.wav");
+  const bgStemUrl = stableUrl("bg_stem.wav");
+  const targetSrtUrl = stableUrl("subtitles_target.srt");
+  const targetVttUrl = stableUrl("subtitles_target.vtt");
+  const sourceSrtUrl = stableUrl("subtitles_source.srt");
+  const sourceVttUrl = stableUrl("subtitles_source.vtt");
 
   const syncCaptionTracks = (enabled: boolean) => {
     for (const el of [dubbedRef.current, originalRef.current]) {
@@ -285,6 +302,7 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           type="button"
           onClick={() => void togglePlay()}
           className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white transition hover:bg-indigo-500"
+          aria-label={playing ? "Pause comparison video" : "Play comparison video"}
           title={playing ? "Pause" : "Play"}
         >
           {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}

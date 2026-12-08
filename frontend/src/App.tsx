@@ -153,7 +153,10 @@ export default function App() {
     staleTime: 15_000,
   });
 
-  const isAuthorized = !authRequired || Boolean(firebaseUser && authMeQuery.data?.allowed);
+  const isAuthorized =
+    authConfigQuery.isSuccess &&
+    authInitialized &&
+    (!authRequired || Boolean(firebaseUser && authMeQuery.data?.allowed));
 
   // Verify returning Stripe Checkout top-up session from URL query params
   useEffect(() => {
@@ -232,6 +235,18 @@ export default function App() {
 
   const activeJob: JobRecord | null =
     activeJobQuery.data ?? jobs.find((j) => j.id === activeJobId) ?? null;
+
+  // Clear transient progress notices once the active job reaches a resting state
+  useEffect(() => {
+    if (!activeJob) return;
+    if (
+      activeJob.status === "completed" ||
+      activeJob.status === "failed" ||
+      activeJob.status === "awaiting_review"
+    ) {
+      setNotice(null);
+    }
+  }, [activeJob?.id, activeJob?.status]);
 
   useEffect(() => {
     if (!activeJobQuery.data) return;

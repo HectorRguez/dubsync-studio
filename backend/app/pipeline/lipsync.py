@@ -627,9 +627,15 @@ def _run_lipsync_cpp(
     subtitle_lang: str,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
 ) -> LipSyncResult:
     """Run Zero-PyTorch C++20/CUDA `dubsync_tbdub` (GGML CUDA Wan2.2-5B Q8_0 + Wan2.2_VAE + HuBERT ORT)."""
+    import re
     import subprocess
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+    clip_re = re.compile(r"clip\s+(\d+)/(\d+)")
+    tile_re = re.compile(r"\|\s*(\d+)/(\d+)\s*-")
 
     total_frames = _probe_video_frame_count(video_25fps, ffprobe_bin=settings.ffprobe_bin)
     slot_jobs: list[dict[str, object]] = []
@@ -685,14 +691,44 @@ def _run_lipsync_cpp(
     )
     assert proc.stdout is not None
     tail: list[str] = []
+    stage_pct = 12.0
+    if progress_cb:
+        progress_cb(stage_pct, "Tracking faces & loading TBDub V1.1 Q8_0 weights on L4...")
     for raw_line in proc.stdout:
-        line = raw_line.rstrip()
-        if line:
-            tail.append(line)
-            if len(tail) > 50:
-                tail.pop(0)
-            if log_cb:
-                log_cb(line)
+        line = ansi_re.sub("", raw_line).strip()
+        if not line:
+            continue
+        tail.append(line)
+        if len(tail) > 50:
+            tail.pop(0)
+        # Filter noisy terminal progress bars & ORT verbose chatter so Stage 1-3 history stays intact
+        is_bar = line.startswith("|") and ("#" in line or "=" in line)
+        is_ort_noise = "[W:onnxruntime:" in line
+        if is_bar:
+            m_tile = tile_re.search(line)
+            if m_tile and progress_cb:
+                ti, tn = int(m_tile.group(1)), max(1, int(m_tile.group(2)))
+                if tn <= 16:  # Spatial VAE decode tiles (e.g. 1/4..4/4), not 1245 tensor load ticks
+                    stage_pct = max(stage_pct, min(92.0, 62.0 + 28.0 * (ti / tn)))
+                    progress_cb(stage_pct, f"Decoding Wan2.2_VAE spatial tile {ti}/{tn}...")
+            continue
+        if is_ort_noise:
+            continue
+        if log_cb:
+            log_cb(line)
+        if progress_cb:
+            if "Loaded Wan2.2_VAE" in line:
+                stage_pct = max(stage_pct, 30.0)
+                progress_cb(stage_pct, "Weights loaded on L4 GPU — running 2-step TBDub diffusion...")
+            elif "[dubsync_tbdub] clip " in line:
+                mc = clip_re.search(line)
+                if mc:
+                    ci, cn = int(mc.group(1)), max(1, int(mc.group(2)))
+                    stage_pct = max(stage_pct, min(62.0, 30.0 + 30.0 * (ci / cn)))
+                    progress_cb(stage_pct, f"Denoised TBDub clip {ci}/{cn} on L4 GPU...")
+            elif "Wan2.2_VAE decode" in line:
+                stage_pct = max(stage_pct, 92.0)
+                progress_cb(stage_pct, "VAE decode complete — compositing & encoding H.264...")
     rc = proc.wait()
     if rc != 0:
         raise PipelineStageError(
@@ -700,6 +736,8 @@ def _run_lipsync_cpp(
         )
 
     rep = json.loads(report_json.read_text(encoding="utf-8")) if report_json.exists() else {}
+    if progress_cb:
+        progress_cb(96.0, "Remuxing 44.1 kHz stereo AAC master & subtitles...")
 
     if log_cb:
         sub_note = (
@@ -742,6 +780,7 @@ def run_lipsync(
     burn_subtitles: bool = False,
     subtitle_lang: str = "und",
     log_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
 ) -> LipSyncResult:
     """Run Alibaba TBDub V1.1 (2-Step Student) visual dubbing + 44.1 kHz stereo AAC master remux."""
     ls_dir = job_dir / "lipsync"
@@ -784,6 +823,7 @@ def run_lipsync(
             subtitle_lang=subtitle_lang,
             settings=settings,
             log_cb=log_cb,
+            progress_cb=progress_cb,
         )
 
     tbdub_repo = settings.tbdub_repo_dir

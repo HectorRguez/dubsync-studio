@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -47,6 +49,8 @@ class GCSArtifactStore:
         self.client._http.mount("https://", adapter)
         self.bucket = self.client.bucket(bucket_name)
         self._sa_email = _detect_runtime_sa_email()
+        self._url_cache: dict[tuple[str, int, str | None], tuple[float, str]] = {}
+        self._url_cache_lock = threading.Lock()
 
     def _signing_kwargs(self) -> dict:
         import google.auth
@@ -85,6 +89,12 @@ class GCSArtifactStore:
             **self._signing_kwargs(),
         )
 
+    def invalidate_signed_url(self, object_name: str) -> None:
+        with self._url_cache_lock:
+            keys = [k for k in self._url_cache if k[0] == object_name]
+            for k in keys:
+                self._url_cache.pop(k, None)
+
     def sign_download_url(
         self,
         object_name: str,
@@ -92,17 +102,30 @@ class GCSArtifactStore:
         expires_minutes: int = 120,
         download_filename: str | None = None,
     ) -> str:
+        cache_key = (object_name, expires_minutes, download_filename)
+        now = time.monotonic()
+        with self._url_cache_lock:
+            cached = self._url_cache.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
         blob = self.bucket.blob(object_name)
         extra: dict = {}
         if download_filename:
             extra["response_disposition"] = f'attachment; filename="{download_filename}"'
-        return blob.generate_signed_url(
+        signed_url = blob.generate_signed_url(
             version="v4",
             expiration=timedelta(minutes=expires_minutes),
             method="GET",
             **extra,
             **self._signing_kwargs(),
         )
+        # Cache for 45 minutes (< 120m expiry) so media players never reset mid-playback on poll/refresh
+        ttl_s = min(45 * 60, max(60, (expires_minutes * 60) // 2))
+        with self._url_cache_lock:
+            if len(self._url_cache) > 512:
+                self._url_cache.clear()
+            self._url_cache[cache_key] = (now + ttl_s, signed_url)
+        return signed_url
 
     def exists(self, object_name: str) -> bool:
         return self.bucket.blob(object_name).exists()
@@ -111,11 +134,13 @@ class GCSArtifactStore:
         blob = self.bucket.blob(object_name)
         blob.chunk_size = 16 * 1024 * 1024
         blob.upload_from_filename(str(local_path), content_type=content_type, timeout=300)
+        self.invalidate_signed_url(object_name)
         return object_name
 
     def upload_bytes(self, data: bytes, object_name: str, content_type: str = "application/octet-stream") -> str:
         blob = self.bucket.blob(object_name)
         blob.upload_from_string(data, content_type=content_type, timeout=180)
+        self.invalidate_signed_url(object_name)
         return object_name
 
     def copy_object(self, src_object: str, dst_object: str) -> str:

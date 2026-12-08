@@ -556,7 +556,13 @@ def create_app(
         except PermissionError as exc:
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=str(exc)) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            msg = str(exc)
+            code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if msg.startswith("Vertex AI")
+                else status.HTTP_409_CONFLICT
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
         if updated is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         return updated
