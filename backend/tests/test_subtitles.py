@@ -19,6 +19,7 @@ from app.pipeline.audio_utils import (
     remux_high_quality_audio,
     run_ffmpeg,
 )
+from app.pipeline.director import parse_hydrogen_director_json
 from app.pipeline.subtitles import (
     build_subtitle_cues,
     format_srt_timestamp,
@@ -28,7 +29,6 @@ from app.pipeline.subtitles import (
     render_vtt,
     wrap_subtitle_text,
 )
-from app.pipeline.translate import parse_llm_translation_json
 from app.schemas import DubbingOptions, PipelineOptions, SpeechSegment
 
 
@@ -86,14 +86,14 @@ def test_wrap_subtitle_text_broadcast_grade() -> None:
     assert "\n" not in short
 
     medium = wrap_subtitle_text(
-        "Zero accent bleed with natural room tone and 512x512 lip-sync.",
+        "Zero accent bleed with natural room tone and TBDub visual dubbing.",
         max_chars_per_line=42,
         max_lines=2,
     )
     lines = medium.splitlines()
     assert len(lines) == 2
     assert all(len(line) <= 42 for line in lines)
-    assert " ".join(lines) == "Zero accent bleed with natural room tone and 512x512 lip-sync."
+    assert " ".join(lines) == "Zero accent bleed with natural room tone and TBDub visual dubbing."
 
 
 def test_oversized_clause_splits_into_proportional_broadcast_cues() -> None:
@@ -112,8 +112,7 @@ def test_oversized_clause_splits_into_proportional_broadcast_cues() -> None:
         assert all(len(line) <= 42 for line in lines)
 
 
-def test_generate_subtitle_files_stage4_target_stage2_source_and_speaker_labels(tmp_path: Path) -> None:
-    # Single-speaker: no noisy speaker prefix
+def test_generate_subtitle_files_target_source_and_speaker_labels(tmp_path: Path) -> None:
     segments = [
         SpeechSegment(
             index=0,
@@ -150,7 +149,6 @@ def test_generate_subtitle_files_stage4_target_stage2_source_and_speaker_labels(
     assert "00:00:00,200 --> 00:00:01,400" in source_srt
     assert source_vtt.startswith("WEBVTT\n\n")
 
-    # Multi-speaker: automatically prefixes [LEFT] and [RIGHT] labels
     multi_segments = [
         SpeechSegment(
             index=0,
@@ -244,8 +242,9 @@ def test_options_defaults_thinking_strip_and_iso639_normalization() -> None:
     assert opts.enable_subtitles is True
     assert opts.burn_subtitles is False
 
-    raw = '<thought>internal reasoning</thought>\n{"segments": [{"index": 0, "translated_text": "Hola."}]}'
-    assert parse_llm_translation_json(raw, expected_count=1) == {0: "Hola."}
+    raw = '<thought>internal reasoning</thought>\n{"segments": [{"index": 0, "start": 0.1, "end": 1.0, "source_text": "Hi.", "translated_text": "Hola."}]}'
+    segs, _ = parse_hydrogen_director_json(raw, multi_speaker=False)
+    assert segs[0].translated_text == "Hola."
 
     assert normalize_iso639_2("es") == "spa"
     assert normalize_iso639_2("en") == "eng"
@@ -270,7 +269,7 @@ def test_api_defaults_and_subtitle_artifact_downloads(tmp_path: Path) -> None:
         assert defaults["default_options"]["burn_subtitles"] is False
         assert defaults["subtitles"]["enable_subtitles"] is True
         assert defaults["subtitles"]["burn_subtitles"] is False
-        assert len(defaults["stack"]) == 5
+        assert len(defaults["stack"]) == 4
 
         sample_mp4 = tmp_path / "clip.mp4"
         if shutil.which("ffmpeg"):

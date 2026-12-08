@@ -1,9 +1,9 @@
-"""Unit tests for Gemma 4 Director, WavLM-SV clustering, per-speaker VoiceDesign->ChatterboxVC->ICL,
-2-pass multi-speaker LatentSync, and commercial-safe stack hygiene."""
+"""Unit tests for the single 4-stage TBDub stack: Hydrogen Director, Vertex TTS cleanup,
+multi-speaker active-span TBDub compositing, and strict commercial-safe single-stack hygiene."""
 
 from __future__ import annotations
 
-import json
+import base64
 import shutil
 from pathlib import Path
 from unittest.mock import patch
@@ -12,204 +12,146 @@ import pytest
 
 from app.config import Settings
 from app.pipeline.audio_utils import AlignedClip, probe_media_duration, run_ffmpeg
-from app.pipeline.lipsync import run_lipsync
+from app.pipeline.director import (
+    VERTEX_HYDROGEN_MODEL_DEFAULT,
+    build_hydrogen_director_prompt,
+    parse_hydrogen_director_json,
+)
+from app.pipeline.lipsync import TBDUB_INFERENCE_STEPS, run_lipsync
 from app.pipeline.multispeaker import (
-    DiarizationTurn,
-    FaceTrack,
-    FaceTrackAssociation,
     SpeakerProfile,
-    assign_speakers_from_diarization,
-    associate_speakers_to_face_tracks,
     build_speaker_audio_mask_intervals,
     build_speaker_profiles,
-    cluster_speaker_embeddings_cosine,
     detect_overlapping_intervals,
     group_segments_by_speaker,
     isolate_speaker_audio_track,
-    select_solo_reference_window,
+    merge_speaker_active_spans,
 )
 from app.pipeline.stems import BS_ROFORMER_CHECKPOINT
-from app.pipeline.translate import (
-    GEMMA4_MODEL_ID,
-    build_director_prompts,
-    parse_director_json,
-)
-from app.pipeline.voice import build_voice_design_instruction, run_voice_synthesis
+from app.pipeline.voice import VERTEX_TTS_MODEL_DEFAULT, run_voice_synthesis
 from app.schemas import DubbingOptions, PipelineOptions, SpeechSegment
 
 
-def test_single_commercial_safe_stack_defaults() -> None:
+def test_single_commercial_safe_tbdub_stack_defaults() -> None:
     opts = PipelineOptions()
     assert DubbingOptions is PipelineOptions
     assert opts.accent == "Spain (Castilian Madrid)"
     assert opts.accent_style_prompt == ""
-    assert opts.dialect_anchor_path is None
     assert opts.multi_speaker is False
-    assert opts.inference_steps == 20
+    assert opts.mix_room_tone is True
     assert opts.enable_subtitles is True
     assert opts.burn_subtitles is False
 
     assert BS_ROFORMER_CHECKPOINT == "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
-    assert GEMMA4_MODEL_ID == "google/gemma-4-E4B-it"
+    assert VERTEX_HYDROGEN_MODEL_DEFAULT == "gemini-4-hydrogen"
+    assert VERTEX_TTS_MODEL_DEFAULT == "gemini-3.8-flash-lite-tts"
+    assert TBDUB_INFERENCE_STEPS == 2
 
     seg = SpeechSegment(index=0, start=0.0, end=1.5, text="Hello")
     assert seg.speaker_id == "SPEAKER_00"
     assert seg.speaker_slot == "auto"
+    assert seg.energy_offset_db == 0.0
 
 
-def test_wavlm_cosine_clustering_separates_two_speakers_and_collapses_solo() -> None:
-    # Two distinct clusters (orthogonal directions)
-    two_speaker_embs = [
-        [1.0, 0.05, 0.0],
-        [0.02, 0.98, 0.0],
-        [0.97, 0.08, 0.0],
-        [0.0, 1.0, 0.04],
-    ]
-    labels = cluster_speaker_embeddings_cosine(two_speaker_embs, num_speakers=2)
-    assert labels == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00", "SPEAKER_01"]
-
-    # Tight solo speaker embeddings should NOT false-split
-    solo_embs = [
-        [1.0, 0.05, 0.01],
-        [0.99, 0.07, 0.02],
-        [0.98, 0.04, 0.01],
-    ]
-    assert cluster_speaker_embeddings_cosine(solo_embs, num_speakers=2) == [
-        "SPEAKER_00",
-        "SPEAKER_00",
-        "SPEAKER_00",
-    ]
-
-
-def test_gemma4_director_prompts_and_multimodal_json_parsing() -> None:
-    segments = [
-        SpeechSegment(
-            index=0,
-            start=0.2,
-            end=2.0,
-            text="Hey guys, welcome back to the show!",
-            speaker_id="SPEAKER_00",
-            speaker_slot="left",
-        ),
-        SpeechSegment(
-            index=1,
-            start=2.4,
-            end=4.5,
-            text="Thanks for having me, excited to talk AI.",
-            speaker_id="SPEAKER_01",
-            speaker_slot="right",
-        ),
-    ]
+def test_hydrogen_director_prompt_and_consistent_multispeaker_parsing() -> None:
     guidance = "Warm Madrid podcast hosts, natural Castilian idioms"
-
-    sys_prompt, user_prompt = build_director_prompts(
-        segments,
+    prompt = build_hydrogen_director_prompt(
         source_lang="en",
         target_lang="es",
         accent="Spain (Castilian Madrid)",
         accent_style_prompt=guidance,
         multi_speaker=True,
     )
-    assert "[LEFT]/[RIGHT]" in sys_prompt
-    assert guidance in sys_prompt
-    parsed_user = json.loads(user_prompt)
-    assert parsed_user["multi_speaker"] is True
-    assert parsed_user["accent_style_prompt"] == guidance
+    assert "Multi-speaker mode" in prompt
+    assert "0.30s" in prompt
+    assert guidance in prompt
 
-    raw_response = """<thought>Verifying left and right podcast speakers from frames and audio.</thought>
+    raw_response = """<thought>Verifying left and right speakers visually.</thought>
     ```json
     {
       "speaker_casting": {
-        "SPEAKER_00": "Warm adult male Madrid host, baritone, relaxed studio podcast energy.",
-        "SPEAKER_01": "Bright adult female Madrid guest, clear articulate conversational tone."
+        "SPEAKER_00": "Warm adult male Madrid host, baritone, measured conversational pace.",
+        "SPEAKER_01": "Bright adult female Madrid guest, clear articulate tone."
       },
       "segments": [
         {
           "index": 0,
           "speaker_id": "SPEAKER_00",
           "speaker_slot": "left",
-          "translated_text": "¡Hola a todos, bienvenidos de nuevo!"
+          "start": 0.2,
+          "end": 2.0,
+          "source_text": "Hey guys, welcome back!",
+          "translated_text": "¡Hola a todos, bienvenidos de nuevo!",
+          "energy_offset_db": 0.5
         },
         {
           "index": 1,
           "speaker_id": "SPEAKER_01",
           "speaker_slot": "right",
-          "translated_text": "Gracias por invitarme, qué ganas de hablar de IA."
+          "start": 2.4,
+          "end": 4.5,
+          "source_text": "Thanks for having me.",
+          "translated_text": "Gracias por invitarme.",
+          "energy_offset_db": -0.5
+        },
+        {
+          "index": 2,
+          "speaker_id": "SPEAKER_00",
+          "speaker_slot": "left",
+          "start": 4.8,
+          "end": 6.1,
+          "source_text": "Let us dive in.",
+          "translated_text": "Vamos al grano.",
+          "energy_offset_db": 0.0
         }
       ]
     }
     ```"""
-    directed, casting = parse_director_json(raw_response, segments, multi_speaker=True)
-    assert len(directed) == 2
-    assert directed[0].speaker_slot == "left"
-    assert directed[1].speaker_slot == "right"
+    directed, casting = parse_hydrogen_director_json(raw_response, multi_speaker=True)
+    assert len(directed) == 3
+    assert [s.speaker_slot for s in directed] == ["left", "right", "left"]
     assert directed[0].translated_text == "¡Hola a todos, bienvenidos de nuevo!"
     assert "baritone" in casting["SPEAKER_00"]
     assert "female" in casting["SPEAKER_01"]
 
-    vd_instruct = build_voice_design_instruction(
-        "Spain (Castilian Madrid)",
-        accent_style_prompt=guidance,
-        casting_instruction=casting["SPEAKER_00"],
-    )
-    assert "baritone" in vd_instruct
-    assert "Spain (Castilian Madrid)" in vd_instruct
-    assert guidance in vd_instruct
 
-
-def test_multispeaker_segment_grouping_and_solo_reference_selection() -> None:
+def test_multispeaker_grouping_overlaps_and_tbdub_active_spans() -> None:
     segments = [
-        SpeechSegment(index=0, start=0.0, end=3.0, text="First speaker starts.", speaker_id="SPEAKER_00", speaker_slot="left"),
-        SpeechSegment(index=1, start=2.2, end=4.0, text="Second speaker interrupts.", speaker_id="SPEAKER_01", speaker_slot="right"),
-        SpeechSegment(index=2, start=5.0, end=10.5, text="Now speaker one talks solo cleanly.", speaker_id="SPEAKER_01", speaker_slot="right"),
-        SpeechSegment(index=3, start=11.0, end=14.5, text="Speaker zero replies.", speaker_id="SPEAKER_00", speaker_slot="left"),
+        SpeechSegment(index=0, start=0.5, end=2.5, text="Host line 1", speaker_id="SPEAKER_00", speaker_slot="left"),
+        SpeechSegment(index=1, start=3.2, end=5.0, text="Host line 2", speaker_id="SPEAKER_00", speaker_slot="left"),
+        SpeechSegment(index=2, start=8.0, end=10.5, text="Guest reply", speaker_id="SPEAKER_01", speaker_slot="right"),
+        SpeechSegment(index=3, start=10.0, end=11.2, text="Host overlap", speaker_id="SPEAKER_00", speaker_slot="left"),
     ]
 
     grouped = group_segments_by_speaker(segments)
     assert set(grouped.keys()) == {"SPEAKER_00", "SPEAKER_01"}
-    assert [s.index for s in grouped["SPEAKER_00"]] == [0, 3]
-    assert [s.index for s in grouped["SPEAKER_01"]] == [1, 2]
+    assert [s.index for s in grouped["SPEAKER_00"]] == [0, 1, 3]
+    assert [s.index for s in grouped["SPEAKER_01"]] == [2]
 
-    assert detect_overlapping_intervals(segments) == [(2.2, 3.0)]
-    assert select_solo_reference_window("SPEAKER_00", segments, target_duration_s=6.0) == (11.0, 14.5)
-    assert select_solo_reference_window("SPEAKER_01", segments, target_duration_s=6.0) == (5.0, 10.5)
+    assert detect_overlapping_intervals(segments) == [(10.0, 10.5)]
 
     profiles = build_speaker_profiles(segments, multi_speaker=True)
     assert isinstance(profiles["SPEAKER_00"], SpeakerProfile)
     assert profiles["SPEAKER_00"].speaker_slot == "left"
     assert profiles["SPEAKER_01"].speaker_slot == "right"
-    assert profiles["SPEAKER_00"].total_speech_s == pytest.approx(6.5)
+
+    # Left speaker lines [0.5-2.5] & [3.2-5.0] merge (gap 0.7s <= 1.5s), separate from [10.0-11.2]
+    left_spans = merge_speaker_active_spans(
+        segments, slot="left", total_frames=300, fps=25.0, pad_s=0.40, merge_gap_s=1.50
+    )
+    assert left_spans == [(2, 135), (240, 290)]
+
+    right_spans = merge_speaker_active_spans(
+        segments, slot="right", total_frames=300, fps=25.0, pad_s=0.40, merge_gap_s=1.50
+    )
+    assert right_spans == [(190, 273)]
 
 
-def test_assign_speakers_and_mediapipe_face_track_association() -> None:
+def test_per_speaker_audio_mask_intervals() -> None:
     segments = [
-        SpeechSegment(index=0, start=0.5, end=2.5, text="Hello there.", speaker_slot="left"),
-        SpeechSegment(index=1, start=3.0, end=5.5, text="Nice to meet you.", speaker_slot="right"),
-    ]
-    turns = [
-        DiarizationTurn(start_s=0.0, end_s=2.8, speaker_id="SPEAKER_00"),
-        DiarizationTurn(start_s=2.9, end_s=6.0, speaker_id="SPEAKER_01"),
-    ]
-    diarized = assign_speakers_from_diarization(segments, turns)
-    assert [s.speaker_id for s in diarized] == ["SPEAKER_00", "SPEAKER_01"]
-
-    face_tracks = [
-        FaceTrack(track_id="face_left", slot="left", start_s=0.0, end_s=6.0, bbox_xyxy=(50.0, 60.0, 250.0, 260.0)),
-        FaceTrack(track_id="face_right", slot="right", start_s=0.0, end_s=6.0, bbox_xyxy=(400.0, 60.0, 600.0, 260.0)),
-    ]
-    associations = associate_speakers_to_face_tracks(face_tracks, diarized)
-    assert len(associations) == 2
-    assert isinstance(associations[0], FaceTrackAssociation)
-    by_track = {a.track_id: a for a in associations}
-    assert by_track["face_left"].speaker_id == "SPEAKER_00"
-    assert by_track["face_right"].speaker_id == "SPEAKER_01"
-
-
-def test_per_speaker_solo_audio_mask_generation() -> None:
-    segments = [
-        SpeechSegment(index=0, start=0.5, end=1.8, placed_start=0.5, placed_end=1.85, text="Line A1", speaker_id="SPEAKER_00"),
-        SpeechSegment(index=1, start=1.9, end=3.0, placed_start=1.9, placed_end=3.05, text="Line A2", speaker_id="SPEAKER_00"),
-        SpeechSegment(index=2, start=3.5, end=5.0, placed_start=3.5, placed_end=4.95, text="Line B1", speaker_id="SPEAKER_01"),
+        SpeechSegment(index=0, start=0.5, end=1.8, placed_start=0.5, placed_end=1.85, text="A1", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=1.9, end=3.0, placed_start=1.9, placed_end=3.05, text="A2", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=2, start=3.5, end=5.0, placed_start=3.5, placed_end=4.95, text="B1", speaker_id="SPEAKER_01"),
     ]
     assert build_speaker_audio_mask_intervals("SPEAKER_00", segments, total_duration_s=5.5, pad_s=0.04) == [(0.46, 3.09)]
     assert build_speaker_audio_mask_intervals("SPEAKER_01", segments, total_duration_s=5.5, pad_s=0.04) == [(3.46, 4.99)]
@@ -242,107 +184,16 @@ def test_isolate_speaker_audio_track_produces_per_speaker_dry_wav(tmp_path: Path
     assert probe_media_duration(out_left) == pytest.approx(2.2, abs=0.15)
 
 
-def test_lipsync_single_and_two_pass_multispeaker_chaining(tmp_path: Path) -> None:
-    source_video = tmp_path / "source.mp4"
-    source_video.write_bytes(b"video")
-    dry_wav = tmp_path / "dubbed_vocals_dry.wav"
-    dry_wav.write_bytes(b"dry-vocals")
-    left_wav = tmp_path / "speaker_left_dry.wav"
-    left_wav.write_bytes(b"left-dry")
-    right_wav = tmp_path / "speaker_right_dry.wav"
-    right_wav.write_bytes(b"right-dry")
-    mixed_wav = tmp_path / "dubbed_audio.wav"
-    mixed_wav.write_bytes(b"mixed-audio")
-
-    ls_repo = tmp_path / "LatentSync"
-    (ls_repo / "scripts").mkdir(parents=True)
-    (ls_repo / "scripts" / "inference.py").write_text(
-        "is_fp16 = torch.cuda.get_device_capability()[0] >= 7\n",
-        encoding="utf-8",
-    )
-
-    settings = Settings(
-        DUBSYNC_DATA_DIR=tmp_path / "jobs",
-        DUBSYNC_CACHE_DIR=tmp_path / "cache",
-        DUBSYNC_VENV_ROOT=tmp_path / "venvs",
-        LATENTSYNC_REPO_DIR=ls_repo,
-    )
-
-    worker_calls: list[dict] = []
-    remux_calls: list[dict] = []
-
-    def fake_run_in_venv(_py, _script, payload, **_kwargs):
-        worker_calls.append(dict(payload))
-        Path(payload["raw_out"]).parent.mkdir(parents=True, exist_ok=True)
-        Path(payload["raw_out"]).write_bytes(f"synced-{payload['face_slot']}".encode())
-        return {"raw_video": payload["raw_out"]}
-
-    def fake_remux(video_path, audio_path, output_mp4, **_kwargs):
-        remux_calls.append({"video_path": video_path, "audio_path": audio_path})
-        output_mp4.write_bytes(b"final-mp4")
-        return output_mp4
-
-    with (
-        patch("app.pipeline.lipsync.run_in_venv", side_effect=fake_run_in_venv),
-        patch("app.pipeline.lipsync.remux_high_quality_audio", side_effect=fake_remux),
-    ):
-        # 1. Single-speaker mode: 1 pass with DUBSYNC_FACE_SLOT=auto + dry vocals
-        res1 = run_lipsync(
-            source_video,
-            mixed_wav,
-            tmp_path / "single",
-            inference_steps=20,
-            guidance_scale=1.5,
-            settings=settings,
-            lipsync_audio_wav=dry_wav,
-            multi_speaker=False,
-        )
-        assert res1.passes_run == 1
-        assert res1.mediapipe_detector_installed is True
-        assert len(worker_calls) == 1
-        assert worker_calls[0]["face_slot"] == "auto"
-        assert Path(worker_calls[0]["audio_in"]) == dry_wav
-        assert remux_calls[0]["audio_path"] == mixed_wav
-
-        # 2. Multi-speaker mode: chains Pass 1 (left) -> Pass 2 (right on Pass 1 output)
-        worker_calls.clear()
-        remux_calls.clear()
-        res2 = run_lipsync(
-            source_video,
-            mixed_wav,
-            tmp_path / "multi",
-            inference_steps=20,
-            guidance_scale=1.5,
-            settings=settings,
-            lipsync_audio_wav=dry_wav,
-            multi_speaker=True,
-            speaker_dry_tracks={"left": left_wav, "right": right_wav},
-        )
-        assert res2.passes_run == 2
-        assert len(worker_calls) == 2
-        # Pass 1: source_video + left dry vocals + DUBSYNC_FACE_SLOT=left
-        assert worker_calls[0]["face_slot"] == "left"
-        assert Path(worker_calls[0]["video_in"]) == source_video
-        assert Path(worker_calls[0]["audio_in"]) == left_wav
-        # Pass 2: Pass 1 output + right dry vocals + DUBSYNC_FACE_SLOT=right
-        assert worker_calls[1]["face_slot"] == "right"
-        assert Path(worker_calls[1]["video_in"]) == Path(worker_calls[0]["raw_out"])
-        assert Path(worker_calls[1]["audio_in"]) == right_wav
-        # Final remux takes Pass 2 output + full stereo master mix
-        assert remux_calls[0]["video_path"] == Path(worker_calls[1]["raw_out"])
-        assert remux_calls[0]["audio_path"] == mixed_wav
-
-
-def test_per_speaker_voice_synthesis_casting_caching_and_dialect_anchor(tmp_path: Path) -> None:
-    vocals = tmp_path / "vocals_stem.wav"
+def test_vertex_tts_voice_synthesis_always_cleans_up_temp_voices(tmp_path: Path) -> None:
     bg = tmp_path / "bg_stem.wav"
-    vocals.write_bytes(b"vocals-bytes")
     bg.write_bytes(b"bg-bytes")
 
     settings = Settings(
         DUBSYNC_DATA_DIR=tmp_path / "jobs",
         DUBSYNC_CACHE_DIR=tmp_path / "cache",
         DUBSYNC_VENV_ROOT=tmp_path / "venvs",
+        GOOGLE_CLOUD_PROJECT="test-project",
+        VERTEX_ACCESS_TOKEN="fake-token",
     )
     segments = [
         SpeechSegment(
@@ -356,31 +207,33 @@ def test_per_speaker_voice_synthesis_casting_caching_and_dialect_anchor(tmp_path
         )
     ]
 
-    stage_calls: list[tuple[str, dict]] = []
+    http_calls: list[tuple[str, str]] = []
+    pcm_b64 = base64.b64encode(b"\x00\x00" * 1200).decode("ascii")
 
-    def fake_extract(_v, _s, out_wav, **_kw):
-        out_wav.parent.mkdir(parents=True, exist_ok=True)
-        out_wav.write_bytes(b"speaker-ref")
-        return out_wav
-
-    def fake_run_in_venv(venv_py, _script, payload, *, stage_label="", **_kw):
-        stage_calls.append((stage_label, payload))
-        if stage_label == "qtts_bootstrap":
-            assert venv_py == settings.venv_python("qtts")
-            for item in payload["items"]:
-                Path(item["output_wav"]).parent.mkdir(parents=True, exist_ok=True)
-                Path(item["output_wav"]).write_bytes(b"native-5s")
-        elif stage_label == "cbvc_bootstrap":
-            assert venv_py == settings.venv_python("cbvc")
-            for item in payload["items"]:
-                Path(item["output_wav"]).parent.mkdir(parents=True, exist_ok=True)
-                Path(item["output_wav"]).write_bytes(b"cbvc-converted-5s")
-        elif stage_label == "qtts_icl":
-            assert venv_py == settings.venv_python("qtts")
-            for item in payload["items"]:
-                Path(item["output_wav"]).parent.mkdir(parents=True, exist_ok=True)
-                Path(item["output_wav"]).write_bytes(b"icl-seg")
-        return {"outputs": []}
+    def fake_http(url: str, *, method: str = "POST", payload=None, **_kw):
+        http_calls.append((method, url))
+        if method == "POST" and url.endswith("/voices"):
+            assert payload["voice"]["type"] == "VOICE_TYPE_PROMPTED"
+            assert payload["voice"]["languageCode"] == "es-ES"
+            return {"id": "temp-voice-123", "usage": {"promptTokenCount": 20}}
+        if method == "POST" and ":generateContent" in url:
+            assert payload["generationConfig"]["speechConfig"]["voiceConfig"]["voice"] == "temp-voice-123"
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"inlineData": {"mimeType": "audio/L16;rate=24000", "data": pcm_b64}}
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 120},
+            }
+        if method == "DELETE":
+            assert url.endswith("/voices/temp-voice-123")
+            return {}
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
 
     def fake_fit(raw_wav, aligned_wav, **_kw):
         aligned_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -394,96 +247,176 @@ def test_per_speaker_voice_synthesis_casting_caching_and_dialect_anchor(tmp_path
         return output_wav
 
     with (
-        patch("app.pipeline.voice.extract_clean_reference_clip", side_effect=fake_extract),
-        patch("app.pipeline.voice.run_in_venv", side_effect=fake_run_in_venv),
+        patch("app.pipeline.voice.vertex_http_json", side_effect=fake_http),
         patch("app.pipeline.voice.fit_segment_to_window", side_effect=fake_fit),
-        patch("app.pipeline.voice.probe_media_duration", return_value=2.0),
+        patch("app.pipeline.voice.probe_media_duration", return_value=1.5),
         patch("app.pipeline.voice.assemble_timeline_and_mix", side_effect=fake_assemble),
     ):
-        # First run: VoiceDesign (guided by Gemma 4 casting) -> ChatterboxVC (MIT) -> Qwen3 ICL
-        res1 = run_voice_synthesis(
+        res = run_voice_synthesis(
             segments,
-            vocals,
             bg,
             tmp_path / "job1",
             target_lang="es",
             accent="Spain (Castilian Madrid)",
-            accent_style_prompt="Warm Madrid broadcaster",
             speaker_casting={"SPEAKER_00": "Deep baritone adult male host"},
             mix_room_tone=True,
             target_lufs=-16.0,
-            speaker_gender_hint="male",
             total_duration_s=2.0,
             settings=settings,
         )
-        assert res1.prompt_cache_hit is False
-        assert res1.dubbed_vocals_dry_wav.exists()
-        assert res1.dubbed_audio_wav.exists()
-        assert [lbl for lbl, _ in stage_calls] == ["qtts_bootstrap", "cbvc_bootstrap", "qtts_icl"]
-        assert "Deep baritone adult male host" in stage_calls[0][1]["items"][0]["instruct"]
-        assert "Warm Madrid broadcaster" in stage_calls[0][1]["items"][0]["instruct"]
-        assert stage_calls[2][1]["x_vector_only_mode"] is False
+        assert res.dubbed_audio_wav.exists()
+        assert res.dubbed_vocals_dry_wav.exists()
+        assert [m for m, _ in http_calls] == ["POST", "POST", "DELETE"]
 
-        # Second run: Cache HIT skips VoiceDesign & ChatterboxVC
-        stage_calls.clear()
-        res2 = run_voice_synthesis(
+    # Verify DELETE still fires even when synthesis raises midway
+    http_calls.clear()
+
+    def failing_http(url: str, *, method: str = "POST", payload=None, **_kw):
+        http_calls.append((method, url))
+        if method == "POST" and url.endswith("/voices"):
+            return {"id": "temp-voice-err"}
+        if method == "POST" and ":generateContent" in url:
+            raise RuntimeError("Simulated TTS failure")
+        if method == "DELETE":
+            assert url.endswith("/voices/temp-voice-err")
+            return {}
+        return {}
+
+    with (
+        patch("app.pipeline.voice.vertex_http_json", side_effect=failing_http),
+        pytest.raises(RuntimeError, match="Simulated TTS failure"),
+    ):
+        run_voice_synthesis(
             segments,
-            vocals,
             bg,
-            tmp_path / "job2",
+            tmp_path / "job_fail",
             target_lang="es",
             accent="Spain (Castilian Madrid)",
-            accent_style_prompt="Warm Madrid broadcaster",
-            speaker_casting={"SPEAKER_00": "Deep baritone adult male host"},
-            mix_room_tone=True,
-            target_lufs=-16.0,
-            speaker_gender_hint="male",
             total_duration_s=2.0,
             settings=settings,
         )
-        assert res2.prompt_cache_hit is True
-        assert [lbl for lbl, _ in stage_calls] == ["qtts_icl"]
+    assert [m for m, _ in http_calls] == ["POST", "POST", "DELETE"]
 
-        # Third run with user-supplied 5s dialect_anchor_path: skips VoiceDesign, runs cbvc + ICL
-        stage_calls.clear()
-        custom_anchor = tmp_path / "native_human_anchor.wav"
-        custom_anchor.write_bytes(b"real-human-madrid-5s")
-        res3 = run_voice_synthesis(
-            segments,
-            vocals,
-            bg,
-            tmp_path / "job3",
-            target_lang="es",
-            accent="Spain (Castilian Madrid)",
-            dialect_anchor_path=str(custom_anchor),
-            mix_room_tone=True,
-            target_lufs=-16.0,
-            speaker_gender_hint="auto",
-            total_duration_s=2.0,
+
+def test_tbdub_lipsync_single_and_multispeaker_active_spans(tmp_path: Path) -> None:
+    source_video = tmp_path / "source.mp4"
+    source_video.write_bytes(b"video")
+    dry_wav = tmp_path / "dubbed_vocals_dry.wav"
+    dry_wav.write_bytes(b"dry-vocals")
+    left_wav = tmp_path / "speaker_left_dry.wav"
+    left_wav.write_bytes(b"left-dry")
+    right_wav = tmp_path / "speaker_right_dry.wav"
+    right_wav.write_bytes(b"right-dry")
+    mixed_wav = tmp_path / "dubbed_audio.wav"
+    mixed_wav.write_bytes(b"mixed-audio")
+
+    tbdub_repo = tmp_path / "TBDub"
+    tbdub_repo.mkdir()
+    tbdub_models = tmp_path / "tbdub_student"
+    tbdub_models.mkdir()
+
+    settings = Settings(
+        DUBSYNC_DATA_DIR=tmp_path / "jobs",
+        DUBSYNC_CACHE_DIR=tmp_path / "cache",
+        DUBSYNC_VENV_ROOT=tmp_path / "venvs",
+        TBDUB_REPO_DIR=tbdub_repo,
+        TBDUB_MODELS_DIR=tbdub_models,
+        TBDUB_CPU_OFFLOAD="auto",
+    )
+
+    worker_calls: list[tuple[str, dict]] = []
+    remux_calls: list[dict] = []
+
+    def fake_norm(_src, dst, **_kw):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"25fps")
+        return dst
+
+    def fake_run_in_venv(_py, _script, payload, *, stage_label="", **_kw):
+        worker_calls.append((stage_label, dict(payload)))
+        if stage_label == "tbdub_preprocess":
+            Path(payload["bboxes_json_out"]).write_text("{}", encoding="utf-8")
+            return {"bboxes_json": payload["bboxes_json_out"], "total_frames": 250}
+        if stage_label == "tbdub_student":
+            Path(payload["raw_video_out"]).write_bytes(b"tbdub-raw")
+            return {"raw_video": payload["raw_video_out"], "spans_rendered": len(payload["slot_jobs"]), "peak_vram_gib": 15.01}
+        raise AssertionError(f"Unexpected worker stage: {stage_label}")
+
+    def fake_remux(video_path, audio_path, output_mp4, **_kwargs):
+        remux_calls.append({"video_path": video_path, "audio_path": audio_path})
+        output_mp4.write_bytes(b"final-mp4")
+        return output_mp4
+
+    segs = [
+        SpeechSegment(index=0, start=0.5, end=3.0, text="Hi", speaker_id="SPEAKER_00", speaker_slot="left"),
+        SpeechSegment(index=1, start=4.0, end=7.0, text="Hello", speaker_id="SPEAKER_01", speaker_slot="right"),
+    ]
+
+    with (
+        patch("app.pipeline.lipsync._normalize_video_to_25fps", side_effect=fake_norm),
+        patch("app.pipeline.lipsync.run_in_venv", side_effect=fake_run_in_venv),
+        patch("app.pipeline.lipsync.remux_high_quality_audio", side_effect=fake_remux),
+    ):
+        res = run_lipsync(
+            source_video,
+            mixed_wav,
+            tmp_path / "multi",
+            segments=segs,
             settings=settings,
+            lipsync_audio_wav=dry_wav,
+            multi_speaker=True,
+            speaker_dry_tracks={"left": left_wav, "right": right_wav},
         )
-        assert res3.prompt_cache_hit is False
-        assert [lbl for lbl, _ in stage_calls] == ["cbvc_bootstrap", "qtts_icl"]
-        assert stage_calls[1][1]["x_vector_only_mode"] is True
+        assert res.passes_run == 2
+        assert res.peak_vram_gib == pytest.approx(15.01)
+        assert [lbl for lbl, _ in worker_calls] == ["tbdub_preprocess", "tbdub_student"]
+        assert worker_calls[0][1]["slots"] == ["left", "right"]
+        slot_jobs = worker_calls[1][1]["slot_jobs"]
+        assert [j["slot"] for j in slot_jobs] == ["left", "right"]
+        assert Path(slot_jobs[0]["audio_wav"]) == left_wav
+        assert Path(slot_jobs[1]["audio_wav"]) == right_wav
+        assert remux_calls[0]["audio_path"] == mixed_wav
 
 
-def test_commercial_safe_hygiene_zero_gpl_seedvc_insightface_musetalk() -> None:
+def test_commercial_safe_single_tbdub_stack_hygiene() -> None:
     repo_root = Path(__file__).resolve().parents[2]
+    assert not (repo_root / "cpp_engine").exists(), "Legacy cpp_engine directory must be removed"
     checked_files = [
         repo_root / "backend" / "app" / "config.py",
         repo_root / "backend" / "app" / "schemas.py",
         repo_root / "backend" / "app" / "main.py",
         repo_root / "backend" / "app" / "pipeline" / "stems.py",
-        repo_root / "backend" / "app" / "pipeline" / "asr.py",
-        repo_root / "backend" / "app" / "pipeline" / "translate.py",
+        repo_root / "backend" / "app" / "pipeline" / "director.py",
         repo_root / "backend" / "app" / "pipeline" / "voice.py",
+        repo_root / "backend" / "app" / "pipeline" / "lipsync.py",
+        repo_root / "backend" / "app" / "pipeline" / "runner.py",
         repo_root / "backend" / "scripts" / "setup_venvs.sh",
         repo_root / "LICENSES.md",
+        repo_root / "README.md",
         repo_root / "assets" / "architecture-dark.svg",
         repo_root / "assets" / "architecture-light.svg",
     ]
-    forbidden = ("seed-vc", "seedvc", "musetalk", "hy_mt_1_8b", "hy-mt", "mel_roformer", "parakeet", "insightface")
+    forbidden = (
+        "latentsync",
+        "gemma-4",
+        "gemma4",
+        "qwen3-tts",
+        "qwen-tts",
+        "qwen3-asr",
+        "qwen-asr",
+        "chatterbox",
+        "wavlm",
+        "seed-vc",
+        "seedvc",
+        "musetalk",
+        "hy_mt_1_8b",
+        "hy-mt",
+        "parakeet",
+        "insightface",
+        "x-dub",
+        "infinitetalk",
+    )
     for path in checked_files:
         text = path.read_text(encoding="utf-8").lower()
         for token in forbidden:
-            assert token not in text, f"Forbidden legacy token '{token}' found in {path}"
+            assert token not in text, f"Forbidden legacy/non-commercial token '{token}' found in {path}"

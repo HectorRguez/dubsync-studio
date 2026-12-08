@@ -1,4 +1,4 @@
-"""End-to-end 5-stage pipeline orchestrator for the single commercial-safe DubSync Studio stack."""
+"""End-to-end 4-stage pipeline orchestrator for DubSync Studio v3 (Single TBDub Stack)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import Settings
-from app.pipeline.asr import run_asr_alignment
 from app.pipeline.audio_utils import (
     AlignedClip,
     assemble_timeline_and_mix,
@@ -18,16 +17,15 @@ from app.pipeline.audio_utils import (
     remux_high_quality_audio,
     run_ffmpeg,
 )
+from app.pipeline.director import apply_segments_override, run_hydrogen_director
 from app.pipeline.lipsync import run_lipsync
-from app.pipeline.multispeaker import (
-    build_speaker_profiles,
-    isolate_speaker_audio_track,
-    run_mediapipe_multiface_tracking,
-    run_wavlm_speaker_clustering,
+from app.pipeline.multispeaker import build_speaker_profiles, isolate_speaker_audio_track
+from app.pipeline.stems import (
+    BS_ROFORMER_CHECKPOINT,
+    CROWD_ROFORMER_CHECKPOINT,
+    run_stem_separation,
 )
-from app.pipeline.stems import BS_ROFORMER_CHECKPOINT, run_stem_separation
 from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
-from app.pipeline.translate import apply_segments_override, run_multimodal_director
 from app.pipeline.voice import run_voice_synthesis
 from app.schemas import PipelineOptions, SpeechSegment, StageName, StageStatus
 
@@ -85,6 +83,20 @@ def _ffmpeg_available(ffmpeg_bin: str) -> bool:
     return shutil.which(ffmpeg_bin) is not None
 
 
+def _write_minimal_wav(path: Path, duration_s: float = 1.0, sample_rate: int = 16000) -> None:
+    """Write a valid silent PCM16 WAV file without requiring FFmpeg."""
+    import struct
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = int(duration_s * sample_rate)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack("<h", 0) * n_frames)
+
+
 def _run_mock_pipeline(
     source_video: Path,
     job_dir: Path,
@@ -94,7 +106,7 @@ def _run_mock_pipeline(
     log_cb: LogCallback,
     segments_cb: SegmentsCallback,
 ) -> PipelineArtifacts:
-    """Deterministic CPU-only mock pipeline exercising all 5 commercial-safe stages without a GPU."""
+    """Deterministic CPU-only mock pipeline exercising all 4 stages without GPU/Vertex calls."""
     has_ffmpeg = _ffmpeg_available(settings.ffmpeg_bin)
     vocals_wav = job_dir / "vocals_stem.wav"
     bg_wav = job_dir / "bg_stem.wav"
@@ -102,9 +114,17 @@ def _run_mock_pipeline(
     dubbed_vocals_dry_wav = job_dir / "dubbed_vocals_dry.wav"
     final_mp4 = job_dir / "final_dubbed.mp4"
 
-    # Stage 1: BS-RoFormer Stems
-    stage_cb(StageName.STEMS, StageStatus.RUNNING, 15.0, "[MOCK] Separating stems (BS-RoFormer MIT)")
-    log_cb(f"[MOCK] Stage 1: Running simulated BS-RoFormer ({BS_ROFORMER_CHECKPOINT})...")
+    # Stage 1: 2-Pass Surgical Audio Separation (BS-RoFormer + Mel-Band RoFormer Crowd)
+    stage_cb(
+        StageName.STEMS,
+        StageStatus.RUNNING,
+        15.0,
+        "[MOCK] 2-pass separation (BS-RoFormer + Mel-Band RoFormer Crowd)",
+    )
+    log_cb(
+        f"[MOCK] Stage 1: Simulating 2-pass separation ({BS_ROFORMER_CHECKPOINT} -> "
+        f"{CROWD_ROFORMER_CHECKPOINT})..."
+    )
     time.sleep(0.1)
 
     duration_s = 4.0
@@ -134,102 +154,95 @@ def _run_mock_pipeline(
         _write_minimal_wav(vocals_wav, duration_s=2.0)
         _write_minimal_wav(bg_wav, duration_s=2.0)
 
-    stage_cb(StageName.STEMS, StageStatus.COMPLETED, 100.0, "[MOCK] BS-RoFormer vocals + BG stems ready")
-
-    # Stage 2: Qwen3-ASR + ForcedAligner (+ WavLM-SV & MediaPipe FaceMesh in multi-speaker mode)
-    asr_note = (
-        "Qwen3-ASR + WavLM-SV + MediaPipe FaceMesh"
-        if options.multi_speaker
-        else "Qwen3-ASR-1.7B + Qwen3-ForcedAligner"
-    )
     stage_cb(
-        StageName.ASR,
-        StageStatus.RUNNING,
-        25.0,
-        f"[MOCK] {asr_note} (pause >= {options.pause_threshold_s:.2f}s)",
+        StageName.STEMS,
+        StageStatus.COMPLETED,
+        100.0,
+        "[MOCK] Foreground speech + Music/SFX/Crowd BG stems ready",
     )
-    log_cb(f"[MOCK] Stage 2: Generating pause-aligned word timestamps via {asr_note}...")
-    time.sleep(0.1)
-    mid = round(duration_s * 0.45, 2)
-    pause_end = round(min(duration_s * 0.55, mid + max(0.35, options.pause_threshold_s)), 2)
-    segments = [
-        SpeechSegment(
-            index=0,
-            start=0.1,
-            end=max(0.5, mid),
-            text="Welcome to DubSync Studio.",
-            speaker_id="SPEAKER_00",
-            speaker_slot="left" if options.multi_speaker else "auto",
-        ),
-        SpeechSegment(
-            index=1,
-            start=max(0.6, pause_end),
-            end=max(1.2, round(duration_s - 0.1, 2)),
-            text="Zero accent bleed with natural room tone and 512x512 lip-sync.",
-            speaker_id="SPEAKER_01" if options.multi_speaker else "SPEAKER_00",
-            speaker_slot="right" if options.multi_speaker else "auto",
-        ),
-    ]
-    segments_cb(segments)
-    stage_cb(StageName.ASR, StageStatus.COMPLETED, 100.0, f"[MOCK] Extracted {len(segments)} pause-aligned clauses")
 
-    # Stage 3: Gemma 4 E4B Multimodal Director
+    # Stage 2: Gemini 4 Hydrogen Unified Video+Audio Director
     stage_cb(
-        StageName.TRANSLATE,
+        StageName.DIRECTOR,
         StageStatus.RUNNING,
         30.0,
-        f"[MOCK] Gemma 4 Director ({options.source_lang} -> {options.target_lang}, {options.accent})",
+        f"[MOCK] Gemini 4 Hydrogen ({options.source_lang} -> {options.target_lang}, {options.accent})",
     )
     log_cb(
-        f"[MOCK] Stage 3: Directing {len(segments)} clauses with {settings.gemma4_model_id} "
-        f"(4 keyframes + 16 kHz audio)..."
+        f"[MOCK] Stage 2: Directing native 480p video+audio via {settings.vertex_hydrogen_model} "
+        f"(multi_speaker={options.multi_speaker})..."
     )
     time.sleep(0.1)
     if options.segments_override:
         segments = apply_segments_override(options.segments_override)
     else:
+        mid = round(duration_s * 0.45, 2)
+        pause_end = round(min(duration_s * 0.55, mid + 0.35), 2)
+        base_segments = [
+            SpeechSegment(
+                index=0,
+                start=0.1,
+                end=max(0.5, mid),
+                text="Welcome to DubSync Studio.",
+                speaker_id="SPEAKER_00",
+                speaker_slot="left" if options.multi_speaker else "auto",
+            ),
+            SpeechSegment(
+                index=1,
+                start=max(0.6, pause_end),
+                end=max(1.2, round(duration_s - 0.1, 2)),
+                text="Zero accent bleed with constant ambience and Alibaba TBDub visual dubbing.",
+                speaker_id="SPEAKER_01" if options.multi_speaker else "SPEAKER_00",
+                speaker_slot="right" if options.multi_speaker else "auto",
+            ),
+        ]
         mock_translations = {
             "es": [
                 "Bienvenido a DubSync Studio.",
-                "Cero acento extranjero, ambiente natural y sincronización labial 512x512.",
+                "Cero acento extranjero, ambiente constante y doblaje visual TBDub.",
             ],
             "fr": [
                 "Bienvenue dans DubSync Studio.",
-                "Zéro accent étranger, ambiance naturelle et synchronisation labiale 512x512.",
+                "Zéro accent étranger, ambiance constante et doublage visuel TBDub.",
             ],
             "de": [
                 "Willkommen bei DubSync Studio.",
-                "Kein fremder Akzent, natürlicher Raumklang und 512x512 Lippensynchronisation.",
+                "Kein fremder Akzent, konstante Atmosphäre und TBDub-Lippensynchronisation.",
             ],
             "ja": [
                 "DubSync Studioへようこそ。",
-                "自然な発音とルームトーン、512x512リップシンクを実現します。",
+                "自然な発音と安定した環境音、TBDubリップシンクを実現します。",
             ],
         }
         texts = mock_translations.get(
             options.target_lang.lower(),
             [
                 f"[{options.target_lang.upper()}] Welcome to DubSync Studio.",
-                f"[{options.target_lang.upper()}] Zero accent bleed with natural room tone.",
+                f"[{options.target_lang.upper()}] Zero accent bleed with constant ambience and TBDub.",
             ],
         )
         segments = [
             seg.model_copy(update={"translated_text": texts[i % len(texts)]})
-            for i, seg in enumerate(segments)
+            for i, seg in enumerate(base_segments)
         ]
     segments_cb(segments)
-    stage_cb(StageName.TRANSLATE, StageStatus.COMPLETED, 100.0, f"[MOCK] Gemma 4 directed {len(segments)} clauses")
+    stage_cb(
+        StageName.DIRECTOR,
+        StageStatus.COMPLETED,
+        100.0,
+        f"[MOCK] Gemini 4 Hydrogen directed {len(segments)} pause-aligned clauses",
+    )
 
-    # Stage 4: Zero-Accent Voice Cloning
+    # Stage 3: Gemini 3.8 Flash-Lite TTS Voice Design & Mastering
     stage_cb(
         StageName.VOICE,
         StageStatus.RUNNING,
         35.0,
-        f"[MOCK] VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL ({options.target_lufs:.0f} LUFS)",
+        f"[MOCK] Gemini 3.8 Flash-Lite TTS ({options.target_lufs:.0f} LUFS)",
     )
     log_cb(
-        f"[MOCK] Stage 4: Simulating per-speaker VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL "
-        f"(multi_speaker={options.multi_speaker}, room-tone={options.mix_room_tone})..."
+        f"[MOCK] Stage 3: Simulating Vertex {settings.vertex_tts_model} Voice Design + "
+        f"bounded atempo + surgical BG mix (mix_room_tone={options.mix_room_tone})..."
     )
     time.sleep(0.1)
     mock_clips: list[AlignedClip] = []
@@ -313,13 +326,13 @@ def _run_mock_pipeline(
         )
         log_cb(
             "[MOCK] Generated 4 zero-cost subtitle tracks "
-            "(subtitles_target.srt/.vtt, subtitles_source.srt/.vtt) with zero extra GPU compute."
+            "(subtitles_target.srt/.vtt, subtitles_source.srt/.vtt)."
         )
 
     stage_cb(StageName.VOICE, StageStatus.COMPLETED, 100.0, "[MOCK] Mastered 44.1 kHz dubbed audio")
 
-    # Stage 5: LatentSync v1.6 (512x512) + MediaPipe FaceMesh drop-in & Remux
-    pass_note = "2-pass [LEFT]->[RIGHT]" if options.multi_speaker else "1-pass [AUTO]"
+    # Stage 4: Alibaba TBDub V1.1 (2-Step Student) Visual Dubbing & Remux
+    pass_note = "active-span [LEFT]+[RIGHT]" if options.multi_speaker else "active-span [AUTO]"
     sub_mode = (
         " + burned-in captions"
         if (sub_artifacts and options.burn_subtitles)
@@ -329,10 +342,10 @@ def _run_mock_pipeline(
         StageName.LIPSYNC,
         StageStatus.RUNNING,
         40.0,
-        f"[MOCK] LatentSync 512px + MediaPipe ({pass_note}, {options.inference_steps} steps){sub_mode}",
+        f"[MOCK] Alibaba TBDub V1.1 2-Step Student ({pass_note}){sub_mode}",
     )
     log_cb(
-        f"[MOCK] Stage 5: Simulating LatentSync v1.6 ({pass_note}, MediaPipe FaceMesh drop-in) "
+        f"[MOCK] Stage 4: Simulating Alibaba TBDub V1.1 2-Step Student ({pass_note}) "
         f"+ 44.1 kHz stereo 192k AAC remux{sub_mode}..."
     )
     time.sleep(0.1)
@@ -352,7 +365,7 @@ def _run_mock_pipeline(
     else:
         shutil.copy2(source_video, final_mp4)
 
-    stage_cb(StageName.LIPSYNC, StageStatus.COMPLETED, 100.0, "[MOCK] Final dubbed MP4 ready")
+    stage_cb(StageName.LIPSYNC, StageStatus.COMPLETED, 100.0, "[MOCK] Final TBDub MP4 ready")
 
     return PipelineArtifacts(
         source_mp4=source_video,
@@ -370,20 +383,6 @@ def _run_mock_pipeline(
     )
 
 
-def _write_minimal_wav(path: Path, duration_s: float = 1.0, sample_rate: int = 16000) -> None:
-    """Write a valid silent PCM16 WAV file without requiring FFmpeg."""
-    import struct
-    import wave
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    n_frames = int(duration_s * sample_rate)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(struct.pack("<h", 0) * n_frames)
-
-
 def run_dubbing_pipeline(
     source_video: Path,
     job_dir: Path,
@@ -394,7 +393,7 @@ def run_dubbing_pipeline(
     log_cb: LogCallback | None = None,
     segments_cb: SegmentsCallback | None = None,
 ) -> PipelineArtifacts:
-    """Execute the single commercial-safe 5-stage DubSync Studio pipeline (or mock mode)."""
+    """Execute the single commercial-safe 4-stage DubSync Studio v3 pipeline (or mock mode)."""
     _stage = stage_cb or (lambda *_args: None)
     _log = log_cb or (lambda *_args: None)
     _segs = segments_cb or (lambda *_args: None)
@@ -404,8 +403,13 @@ def run_dubbing_pipeline(
 
     total_duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
 
-    # Stage 1: Stem Separation (BS-RoFormer ep_317, MIT)
-    _stage(StageName.STEMS, StageStatus.RUNNING, 10.0, "Separating vocals & Music+SFX (BS-RoFormer MIT)")
+    # Stage 1: 2-Pass Surgical Audio Separation (BS-RoFormer ep317 + Mel-Band RoFormer Crowd, MIT)
+    _stage(
+        StageName.STEMS,
+        StageStatus.RUNNING,
+        10.0,
+        "2-pass surgical separation (BS-RoFormer + Mel-Band RoFormer Crowd)",
+    )
     try:
         stems = run_stem_separation(
             source_video,
@@ -413,167 +417,112 @@ def run_dubbing_pipeline(
             settings=settings,
             log_cb=_log,
         )
-        _stage(StageName.STEMS, StageStatus.COMPLETED, 100.0, f"Extracted vocals + BG ({stems.model_filename})")
+        level_note = " + ambience leveled" if stems.ambience_leveler_applied else ""
+        _stage(
+            StageName.STEMS,
+            StageStatus.COMPLETED,
+            100.0,
+            f"Extracted foreground vocals + Music/SFX/Crowd BG{level_note}",
+        )
     except Exception as exc:
         _stage(StageName.STEMS, StageStatus.FAILED, 0.0, str(exc))
         raise
 
-    # Stage 2: Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B (+ WavLM-SV & MediaPipe FaceMesh)
-    _stage(StageName.ASR, StageStatus.RUNNING, 10.0, "Transcribing & force-aligning (Qwen3-ASR Apache 2.0)")
-    vocals_16k_wav: Path | None = None
-    try:
-        if options.segments_override:
-            segments = apply_segments_override(options.segments_override)
-            _segs(segments)
-            _stage(
-                StageName.ASR,
-                StageStatus.SKIPPED,
-                100.0,
-                f"Using {len(segments)} human-edited override turns",
-            )
-        else:
-            asr_res = run_asr_alignment(
-                stems.vocals_wav,
-                job_dir,
-                source_lang=options.source_lang,
-                pause_threshold_s=options.pause_threshold_s,
-                settings=settings,
-                log_cb=_log,
-            )
-            vocals_16k_wav = asr_res.vocals_16k_wav
-            segments = asr_res.segments
-            if options.multi_speaker:
-                segments = run_wavlm_speaker_clustering(
-                    asr_res.vocals_16k_wav,
-                    segments,
-                    settings=settings,
-                    log_cb=_log,
-                )
-                run_mediapipe_multiface_tracking(
-                    source_video,
-                    total_duration_s=total_duration_s,
-                    settings=settings,
-                    log_cb=_log,
-                )
-                profiles = build_speaker_profiles(segments, multi_speaker=True)
-                _log(
-                    f"Multi-speaker mode active: {len(profiles)} speaker cluster(s) "
-                    f"({', '.join(sorted(profiles.keys()))})."
-                )
-            _segs(segments)
-            _stage(
-                StageName.ASR,
-                StageStatus.COMPLETED,
-                100.0,
-                f"Extracted {len(asr_res.words)} words -> {len(segments)} pause-aligned clauses",
-            )
-    except Exception as exc:
-        _stage(StageName.ASR, StageStatus.FAILED, 0.0, str(exc))
-        raise
-
-    # Stage 3: Unified Multimodal Director (google/gemma-4-E4B-it, Apache 2.0)
+    # Stage 2: Unified Native Video+Audio Director (Vertex AI Gemini 4 Hydrogen)
     _stage(
-        StageName.TRANSLATE,
+        StageName.DIRECTOR,
         StageStatus.RUNNING,
         15.0,
-        f"Directing {options.source_lang} -> {options.target_lang} ({settings.gemma4_model_id})",
+        f"Directing {options.source_lang} -> {options.target_lang} ({settings.vertex_hydrogen_model})",
     )
     try:
-        director_res = run_multimodal_director(
-            segments,
+        director_res = run_hydrogen_director(
+            source_video,
             job_dir,
-            source_video=source_video,
-            vocals_16k_wav=vocals_16k_wav,
             source_lang=options.source_lang,
             target_lang=options.target_lang,
             accent=options.accent,
             accent_style_prompt=options.accent_style_prompt,
-            segments_override=options.segments_override,
             multi_speaker=options.multi_speaker,
-            total_duration_s=total_duration_s,
+            segments_override=options.segments_override,
             settings=settings,
             log_cb=_log,
         )
-        translated_segments = director_res.segments
-        _segs(translated_segments)
+        directed_segments = director_res.segments
+        _segs(directed_segments)
         _stage(
-            StageName.TRANSLATE,
+            StageName.DIRECTOR,
             StageStatus.COMPLETED,
             100.0,
-            f"Directed {len(translated_segments)} clauses ({len(director_res.speaker_casting)} casting profiles)",
+            f"Directed {len(directed_segments)} clauses ({len(director_res.speaker_casting)} casting profile(s))",
         )
     except Exception as exc:
-        _stage(StageName.TRANSLATE, StageStatus.FAILED, 0.0, str(exc))
+        _stage(StageName.DIRECTOR, StageStatus.FAILED, 0.0, str(exc))
         raise
 
-    # Stage 4: Zero-Accent Per-Speaker Voice Cloning (VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL)
+    # Stage 3: Native Voice Design & Studio Mastering (Vertex AI Gemini 3.8 Flash-Lite TTS)
     _stage(
         StageName.VOICE,
         StageStatus.RUNNING,
         10.0,
-        "Synthesizing zero-accent voice (VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL)",
+        f"Synthesizing native voices ({settings.vertex_tts_model}) + surgical BG mix",
     )
     sub_artifacts: SubtitleArtifacts | None = None
     try:
         voice_res = run_voice_synthesis(
-            translated_segments,
-            stems.vocals_wav,
+            directed_segments,
             stems.bg_wav,
             job_dir,
             target_lang=options.target_lang,
             accent=options.accent,
             accent_style_prompt=options.accent_style_prompt,
-            dialect_anchor_path=options.dialect_anchor_path,
             speaker_casting=director_res.speaker_casting,
             multi_speaker=options.multi_speaker,
             mix_room_tone=options.mix_room_tone,
             target_lufs=options.target_lufs,
-            speaker_gender_hint=options.speaker_gender_hint,
             total_duration_s=total_duration_s,
             settings=settings,
             log_cb=_log,
         )
-        translated_segments = _attach_placed_timestamps(translated_segments, voice_res.aligned_clips)
-        _segs(translated_segments)
+        directed_segments = _attach_placed_timestamps(directed_segments, voice_res.aligned_clips)
+        _segs(directed_segments)
 
         if options.enable_subtitles:
             sub_artifacts = generate_subtitle_files(
-                translated_segments,
+                directed_segments,
                 job_dir,
                 aligned_clips=voice_res.aligned_clips,
                 include_speaker_labels=options.multi_speaker,
             )
             _log(
                 "Generated 4 zero-cost subtitle files (subtitles_target.srt/.vtt, "
-                "subtitles_source.srt/.vtt) from Stage 2 & Stage 4 timestamps."
+                "subtitles_source.srt/.vtt) from Stage 2 & Stage 3 timestamps."
             )
 
-        cache_note = " (prompt cache HIT)" if voice_res.prompt_cache_hit else ""
         _stage(
             StageName.VOICE,
             StageStatus.COMPLETED,
             100.0,
-            f"Mastered {len(voice_res.aligned_clips)} clauses{cache_note}",
+            f"Mastered {len(voice_res.aligned_clips)} clauses (-16 LUFS + surgical BG)",
         )
     except Exception as exc:
         _stage(StageName.VOICE, StageStatus.FAILED, 0.0, str(exc))
         raise
 
-    # Stage 5: 512x512 Commercial-Safe Lip-Sync (LatentSync v1.6 + MediaPipe FaceMesh drop-in)
-    pass_label = "2-pass [LEFT]->[RIGHT]" if options.multi_speaker else "1-pass [AUTO]"
+    # Stage 4: Visual Dubbing & Remux (Alibaba TBDub V1.1 2-Step Student, Apache 2.0)
+    pass_label = "active-span [LEFT]+[RIGHT]" if options.multi_speaker else "active-span [AUTO]"
     _stage(
         StageName.LIPSYNC,
         StageStatus.RUNNING,
         10.0,
-        f"Running LatentSync v1.6 ({pass_label}, {options.inference_steps} steps, MediaPipe FaceMesh)",
+        f"Running Alibaba TBDub V1.1 2-Step Student ({pass_label})",
     )
     try:
         lipsync_res = run_lipsync(
             source_video,
             voice_res.dubbed_audio_wav,
             job_dir,
-            inference_steps=options.inference_steps,
-            guidance_scale=options.guidance_scale,
+            segments=directed_segments,
             settings=settings,
             lipsync_audio_wav=voice_res.dubbed_vocals_dry_wav,
             multi_speaker=options.multi_speaker,
@@ -587,7 +536,7 @@ def run_dubbing_pipeline(
             StageName.LIPSYNC,
             StageStatus.COMPLETED,
             100.0,
-            f"LatentSync complete ({lipsync_res.passes_run}-pass) + 44.1kHz stereo AAC remux",
+            f"TBDub V1.1 complete ({lipsync_res.passes_run}-pass, {lipsync_res.peak_vram_gib:.1f} GiB) + AAC remux",
         )
     except Exception as exc:
         _stage(StageName.LIPSYNC, StageStatus.FAILED, 0.0, str(exc))
@@ -601,7 +550,7 @@ def run_dubbing_pipeline(
         dubbed_vocals_dry_wav=voice_res.dubbed_vocals_dry_wav,
         speaker_dry_tracks=voice_res.speaker_dry_tracks,
         final_dubbed_mp4=lipsync_res.final_video_mp4,
-        segments=translated_segments,
+        segments=directed_segments,
         subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
         subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
         subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,

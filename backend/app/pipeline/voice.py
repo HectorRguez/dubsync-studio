@@ -1,25 +1,23 @@
-"""Stage 4: Zero-Accent-Bleed Per-Speaker Voice Cloning & Studio Audio Mastering.
+"""Stage 3: Native Voice Synthesis & Studio Audio Mastering via Vertex AI Gemini 3.8 Flash-Lite TTS.
 
-Single 100% commercial-safe engine (Apache 2.0 + MIT — zero GPL):
-  For each detected speaker:
-    1. `Qwen3-TTS-12Hz-1.7B-VoiceDesign` (Apache 2.0, guided by Gemma 4 casting + regional accent,
-       or a user-supplied 5s native human `dialect_anchor_path`) -> 5s native target-language anchor
-    2. 1-time 5s `ChatterboxVC` (MIT, with `PerthImplicitWatermarker` guard) timbre bridge onto
-       that speaker's overlap-free solo reference clip -> cached target-language speaker prompt
-    3. `Qwen3-TTS-12Hz-1.7B-Base` (ICL, Apache 2.0) synthesizes all clauses for that speaker +
-       `librosa.effects.trim` VAD silence trim + bounded `atempo` [0.88, 1.15]
-
-Outputs:
-  - `dubbed_vocals_dry.wav` (-16 LUFS combined dry vocals for single-speaker lip-sync)
-  - `speaker_<slot>_dry.wav` (isolated per-speaker dry vocals for 2-pass multi-speaker lip-sync)
-  - `dubbed_audio.wav` (-16 LUFS master mix with preserved BS-RoFormer Music+SFX/room-tone stem)
+Single uncompromising production voice engine (0 MB GPU VRAM, zero foreign accent bleed):
+  1. For each detected speaker, creates a temporary prompted voice (`VOICE_TYPE_PROMPTED`) on
+     Google Cloud Vertex AI from Stage 2 Gemini 4 Hydrogen's casting description + regional accent.
+  2. Synthesizes every pause-aligned clause for that speaker with that locked voice ID via
+     `gemini-3.8-flash-lite-tts` (`responseModalities: ["AUDIO"]`), guaranteeing 100% consistent
+     timbre and native prosody across turns.
+  3. Always deletes every temporary Vertex AI voice resource in a `finally:` block.
+  4. Trims digital silence, applies bidirectional bounded `atempo` [0.88x, 1.18x] + per-clause
+     `energy_offset_db`, enforces strict non-overlap timeline placement, exports isolated
+     per-speaker dry vocal tracks (`speaker_left_dry.wav`, `speaker_right_dry.wav`) for Stage 4
+     TBDub lip-sync, and masters the `-16 LUFS` broadcast mix with Stage 1's surgical BG stem.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import shutil
+import base64
+import uuid
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
@@ -28,543 +26,279 @@ from app.config import Settings
 from app.pipeline.audio_utils import (
     AlignedClip,
     assemble_timeline_and_mix,
-    extract_clean_reference_clip,
     fit_segment_to_window,
     probe_media_duration,
 )
 from app.pipeline.multispeaker import build_speaker_profiles, isolate_speaker_audio_track
-from app.pipeline.subprocess_utils import PipelineStageError, run_in_venv
+from app.pipeline.vertex_auth import (
+    resolve_bcp47_language_code,
+    resolve_gcp_access_token,
+    vertex_api_base,
+    vertex_http_json,
+)
 from app.schemas import SpeechSegment
 
-# ~5-second native phonetically rich bootstrap utterances per target language
-NATIVE_BOOTSTRAP_SENTENCES: dict[str, str] = {
-    "es": "Hola, hoy vamos a repasar cada detalle con calma para que todo quede claro y natural.",
-    "en": "Hello, today we are going to walk through every detail clearly so everything sounds completely natural.",
-    "fr": "Bonjour, aujourd'hui nous allons parcourir chaque detail calmement pour que tout reste naturel et clair.",
-    "de": "Hallo, heute gehen wir jedes Detail ganz entspannt durch, damit alles vollkommen klar und natuerlich klingt.",
-    "it": "Ciao, oggi vedremo ogni singolo dettaglio con calma affinche tutto risulti chiaro e naturale.",
-    "pt": "Ola, hoje vamos revisar cada detalhe com calma para que tudo fique bem claro e natural.",
-    "ja": "Konnichiwa, kyou wa subete no shousai o wakariyasuku shizen ni go-setsumei shimasu.",
-    "ko": "Annyeonghaseyo, oneureun modeun naeyongeul jayeonseureopgo myeonghwakhage seolmyeonghae deurigesseumnida.",
-    "zh": "Ni hao, jintian women hui qingxi ziran de jiangjie mei yi ge xijie.",
-}
-
-LANG_CODE_TO_QTTS_NAME: dict[str, str] = {
-    "en": "English",
-    "es": "Spanish",
-    "fr": "French",
-    "de": "German",
-    "it": "Italian",
-    "pt": "Portuguese",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "zh": "Chinese",
-    "ru": "Russian",
-}
+VERTEX_TTS_MODEL_DEFAULT = "gemini-3.8-flash-lite-tts"
 
 
-def build_voice_design_instruction(
+def build_voice_design_prompt(
     accent: str,
-    gender_hint: str = "auto",
     accent_style_prompt: str = "",
     casting_instruction: str = "",
 ) -> str:
-    """Build natural VoiceDesign instruction combining Gemma 4 casting + regional accent + guidance."""
+    """Build the Vertex AI `VOICE_TYPE_PROMPTED` voice description for a speaker."""
     parts: list[str] = []
     if casting_instruction.strip():
         parts.append(casting_instruction.strip())
     else:
-        gender_clause = ""
-        if gender_hint == "male":
-            gender_clause = "adult male speaker, "
-        elif gender_hint == "female":
-            gender_clause = "adult female speaker, "
         parts.append(
-            f"Clear, natural studio narration by a native {gender_clause}{accent} speaker, "
-            "warm conversational cadence, crisp articulation, zero foreign accent, studio microphone."
+            f"Clear, natural studio voice of an authentic native {accent} speaker, "
+            "warm conversational cadence, measured natural pacing, crisp articulation, "
+            "zero foreign accent."
         )
 
-    if accent.lower() not in " ".join(parts).lower():
-        parts.append(f"Native {accent} accent with zero foreign accent bleed.")
+    joined = " ".join(parts).lower()
+    if accent.strip() and accent.strip().lower() not in joined:
+        parts.append(f"Authentic native {accent} accent with zero foreign accent bleed.")
 
     extra = accent_style_prompt.strip()
     if extra:
-        parts.append(f"Additional style & delivery guidance: {extra}")
+        parts.append(f"Delivery & style guidance: {extra}")
 
     return " ".join(parts)
 
 
-_QTTS_VOICEDESIGN_WORKER = r"""
-import json
-import sys
-from pathlib import Path
+def write_vertex_audio_payload(audio_bytes: bytes, mime_type: str, output_wav: Path) -> Path:
+    """Write Vertex AI TTS audio bytes to a valid PCM16 WAV file (handles WAV or raw L16 PCM)."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        output_wav.write_bytes(audio_bytes)
+        return output_wav
 
-import librosa
-import soundfile as sf
-import torch
-from qwen_tts import Qwen3TTSModel
-
-
-def main() -> None:
-    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-
-    print("Loading Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign (Apache 2.0)...", flush=True)
-    model = Qwen3TTSModel.from_pretrained(
-        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
-        device_map=device,
-        dtype=dtype,
-    )
-
-    outputs = []
-    for item in cfg["items"]:
-        out_path = Path(item["output_wav"])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"Synthesizing VoiceDesign anchor -> {out_path.name}", flush=True)
-        wavs, sr = model.generate_voice_design(
-            text=item["text"],
-            language=cfg["language_name"],
-            instruct=item["instruct"],
-        )
-        trimmed, _ = librosa.effects.trim(wavs[0], top_db=28)
-        wav_out = trimmed if len(trimmed) > int(0.25 * sr) else wavs[0]
-        sf.write(str(out_path), wav_out, sr)
-        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(sr)})
-
-    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    main()
-"""
-
-_QTTS_ICL_WORKER = r"""
-import json
-import sys
-from pathlib import Path
-
-import librosa
-import soundfile as sf
-import torch
-from qwen_tts import Qwen3TTSModel
-
-
-def main() -> None:
-    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-
-    print("Loading Qwen/Qwen3-TTS-12Hz-1.7B-Base (ICL, Apache 2.0)...", flush=True)
-    model = Qwen3TTSModel.from_pretrained(
-        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        device_map=device,
-        dtype=dtype,
-    )
-
-    ref_audio = cfg["ref_audio"]
-    ref_text = str(cfg.get("ref_text") or "").strip()
-    language_name = cfg["language_name"]
-    x_vector_only = bool(cfg.get("x_vector_only_mode", not bool(ref_text)))
-
-    prompt_items = None
-    if hasattr(model, "create_voice_clone_prompt"):
-        print(
-            f"Building reusable ICL voice-clone prompt (x_vector_only_mode={x_vector_only})...",
-            flush=True,
-        )
-        prompt_kwargs = {
-            "ref_audio": ref_audio,
-            "x_vector_only_mode": x_vector_only,
-        }
-        if ref_text and not x_vector_only:
-            prompt_kwargs["ref_text"] = ref_text
-        prompt_items = model.create_voice_clone_prompt(**prompt_kwargs)
-
-    outputs = []
-    for item in cfg["items"]:
-        out_path = Path(item["output_wav"])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"Synthesizing segment {item['index']} ({len(item['text'])} chars)...", flush=True)
-        if prompt_items is not None:
-            wavs, sr = model.generate_voice_clone(
-                text=item["text"],
-                language=language_name,
-                voice_clone_prompt=prompt_items,
-            )
-        else:
-            clone_kwargs = {
-                "text": item["text"],
-                "language": language_name,
-                "ref_audio": ref_audio,
-            }
-            if ref_text and not x_vector_only:
-                clone_kwargs["ref_text"] = ref_text
-            else:
-                clone_kwargs["x_vector_only_mode"] = True
-            wavs, sr = model.generate_voice_clone(**clone_kwargs)
-        # VAD silence trim via librosa.effects.trim before bounded atempo alignment
-        trimmed, _ = librosa.effects.trim(wavs[0], top_db=28)
-        wav_out = trimmed if len(trimmed) > int(0.15 * sr) else wavs[0]
-        sf.write(str(out_path), wav_out, sr)
-        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(sr)})
-
-    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    main()
-"""
-
-_CHATTERBOX_VC_WORKER = r"""
-import json
-import sys
-from pathlib import Path
-
-# Guard against perth.PerthImplicitWatermarker returning None in environments where
-# the optional implicit watermarker asset is unavailable.
-try:
-    import perth
-
-    if getattr(perth, "PerthImplicitWatermarker", None) is None:
-        class _NoOpWatermarker:
-            def apply_watermark(self, wav, sample_rate=None, *args, **kwargs):
-                return wav
-
-        perth.PerthImplicitWatermarker = _NoOpWatermarker
-except Exception:
-    import types
-
-    class _NoOpWatermarker:
-        def apply_watermark(self, wav, sample_rate=None, *args, **kwargs):
-            return wav
-
-    perth_mod = types.ModuleType("perth")
-    perth_mod.PerthImplicitWatermarker = _NoOpWatermarker
-    sys.modules["perth"] = perth_mod
-
-import soundfile as sf
-import torch
-from chatterbox.vc import ChatterboxVC
-
-
-def main() -> None:
-    cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Loading ChatterboxVC (MIT) on {device} (with PerthImplicitWatermarker guard)...", flush=True)
-    model = ChatterboxVC.from_pretrained(device=device)
-
-    target_voice_path = cfg["target_voice_wav"]
-    outputs = []
-    for item in cfg["items"]:
-        out_path = Path(item["output_wav"])
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"Bridging 5s native anchor timbre -> {out_path.name}...", flush=True)
-        wav = model.generate(audio=item["source_wav"], target_voice_path=target_voice_path)
-        wav_np = wav.squeeze().detach().cpu().numpy()
-        sf.write(str(out_path), wav_np, model.sr)
-        outputs.append({"index": item["index"], "wav": str(out_path), "sr": int(model.sr)})
-
-    Path(sys.argv[2]).write_text(json.dumps({"outputs": outputs}), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    main()
-"""
+    # Fallback: raw linear PCM (`audio/L16;rate=24000`) -> wrap with standard RIFF WAV header
+    sample_rate = 24000
+    for token in (mime_type or "").split(";"):
+        tok = token.strip().lower()
+        if tok.startswith("rate="):
+            try:
+                sample_rate = int(tok.split("=", 1)[1])
+            except ValueError:
+                pass
+    with wave.open(str(output_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_bytes)
+    return output_wav
 
 
 @dataclass(frozen=True)
 class VoiceResult:
     dubbed_audio_wav: Path
     dubbed_vocals_dry_wav: Path
-    speaker_prompt_wav: Path
-    prompt_cache_hit: bool
     aligned_clips: list[AlignedClip]
     speaker_dry_tracks: dict[str, Path] = field(default_factory=dict)
-
-
-def _prompt_cache_key(
-    ref_wav: Path,
-    target_lang: str,
-    accent: str,
-    instruct: str,
-    *,
-    dialect_anchor_path: Path | None = None,
-) -> str:
-    h = hashlib.sha256()
-    h.update(ref_wav.read_bytes())
-    h.update(f"|cbvc_qwen3_icl|{target_lang}|{accent}|{instruct.strip()}|v3".encode("utf-8"))
-    if dialect_anchor_path is not None and dialect_anchor_path.exists():
-        h.update(b"|anchor|")
-        h.update(dialect_anchor_path.read_bytes())
-    return h.hexdigest()[:16]
-
-
-def _prepare_native_bootstrap_clip(
-    speaker_dir: Path,
-    *,
-    target_lang: str,
-    language_name: str,
-    accent: str,
-    instruct: str,
-    dialect_anchor_path: str | None,
-    settings: Settings,
-    log_cb: Callable[[str], None] | None = None,
-) -> tuple[Path, str]:
-    """Return a ~5s native target-language anchor WAV and its transcript (empty for custom anchor)."""
-    native_boot_wav = speaker_dir / "native_bootstrap_5s.wav"
-    if dialect_anchor_path:
-        anchor = Path(dialect_anchor_path)
-        if not anchor.exists() or not anchor.is_file():
-            raise PipelineStageError(
-                f"Specified dialect_anchor_path does not exist: {dialect_anchor_path}"
-            )
-        if log_cb:
-            log_cb(f"Using user-supplied 5s native dialect anchor clip: {anchor.name}")
-        shutil.copy2(anchor, native_boot_wav)
-        return native_boot_wav, ""
-
-    bootstrap_text = NATIVE_BOOTSTRAP_SENTENCES.get(
-        target_lang.lower(),
-        NATIVE_BOOTSTRAP_SENTENCES["es"],
-    )
-    if log_cb:
-        log_cb(
-            f"Generating 5s native {accent} anchor clip via Qwen3-TTS-12Hz-1.7B-VoiceDesign..."
-        )
-    run_in_venv(
-        settings.venv_python("qtts"),
-        _QTTS_VOICEDESIGN_WORKER,
-        {
-            "language_name": language_name,
-            "items": [
-                {
-                    "index": 0,
-                    "text": bootstrap_text,
-                    "instruct": instruct,
-                    "output_wav": str(native_boot_wav),
-                }
-            ],
-        },
-        log_cb=log_cb,
-        stage_label="qtts_bootstrap",
-    )
-    return native_boot_wav, bootstrap_text
+    tts_model: str = VERTEX_TTS_MODEL_DEFAULT
+    estimated_cost_usd: float = 0.0
 
 
 def run_voice_synthesis(
     segments: Sequence[SpeechSegment],
-    vocals_wav: Path,
     bg_stem_wav: Path | None,
     job_dir: Path,
     *,
     target_lang: str,
     accent: str,
-    mix_room_tone: bool,
-    target_lufs: float,
-    speaker_gender_hint: str,
-    total_duration_s: float | None,
-    settings: Settings,
     accent_style_prompt: str = "",
-    dialect_anchor_path: str | None = None,
     speaker_casting: dict[str, str] | None = None,
     multi_speaker: bool = False,
+    mix_room_tone: bool = True,
+    target_lufs: float = -16.0,
+    total_duration_s: float,
+    settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
-    """Synthesize per-speaker translated clauses via VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL."""
+    """Synthesize every directed clause via Vertex AI `gemini-3.8-flash-lite-tts` & master audio."""
+    project_id = settings.google_cloud_project.strip()
+    if not project_id:
+        raise RuntimeError(
+            "GOOGLE_CLOUD_PROJECT must be set in backend/.env for Stage 3 Vertex AI Voice Synthesis."
+        )
+
     voice_dir = job_dir / "voice"
     raw_dir = voice_dir / "raw_segments"
     aligned_dir = voice_dir / "aligned_segments"
     raw_dir.mkdir(parents=True, exist_ok=True)
     aligned_dir.mkdir(parents=True, exist_ok=True)
 
-    duration_s = total_duration_s or probe_media_duration(vocals_wav, ffprobe_bin=settings.ffprobe_bin)
-    language_name = LANG_CODE_TO_QTTS_NAME.get(target_lang.lower(), "Spanish")
+    duration_s = max(0.5, float(total_duration_s))
+    bcp47_lang = resolve_bcp47_language_code(target_lang, accent)
     casting_map = speaker_casting or {}
-
     profiles = build_speaker_profiles(segments, multi_speaker=multi_speaker)
-    if not profiles:
-        profiles = build_speaker_profiles(
-            [SpeechSegment(index=0, start=0.0, end=max(1.0, duration_s), text="")],
-            multi_speaker=False,
-        )
-
-    cache_dir = settings.cache_dir / "speaker_prompts"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    all_cache_hits = True
-    last_prompt_wav = voice_dir / "target_lang_speaker_prompt.wav"
-    raw_segment_wavs: dict[int, Path] = {}
     is_multi = multi_speaker or len(profiles) > 1
 
-    for spk_id, profile in profiles.items():
-        spk_segments = [seg for seg in segments if seg.speaker_id == spk_id]
-        if not spk_segments:
-            continue
+    token = resolve_gcp_access_token(settings.vertex_access_token)
+    api_base = vertex_api_base(settings.vertex_location)
+    voices_url = f"{api_base}/v1beta1/projects/{project_id}/locations/{settings.vertex_location}/voices"
+    tts_model = settings.vertex_tts_model
+    synth_url = (
+        f"{api_base}/v1beta1/projects/{project_id}/locations/{settings.vertex_location}"
+        f"/publishers/google/models/{tts_model}:generateContent"
+    )
 
-        spk_dir = voice_dir / f"speaker_{profile.speaker_slot}_{spk_id.lower()}"
-        spk_dir.mkdir(parents=True, exist_ok=True)
+    created_voice_ids: dict[str, str] = {}
+    raw_segment_wavs: dict[int, Path] = {}
+    total_text_tokens = 0
+    total_audio_tokens = 0
+    run_tag = uuid.uuid4().hex[:8]
 
-        # Extract 6s clean overlap-free solo reference clip for this speaker
-        speaker_ref_wav = spk_dir / "original_speaker_ref.wav"
-        extract_clean_reference_clip(
-            vocals_wav,
-            spk_segments,
-            speaker_ref_wav,
-            target_duration_s=6.0,
-            window=profile.solo_reference_window,
-            ffmpeg_bin=settings.ffmpeg_bin,
-            ffprobe_bin=settings.ffprobe_bin,
-        )
+    try:
+        # 1. Create one temporary prompted voice per speaker for 100% timbre lock
+        for spk_id, profile in profiles.items():
+            spk_segments = [seg for seg in segments if seg.speaker_id == spk_id]
+            if not spk_segments:
+                continue
 
-        # Resolve Gemma 4 casting instruction for this speaker (by speaker_id or slot)
-        gemma_cast = (
-            casting_map.get(spk_id)
-            or casting_map.get(profile.speaker_slot)
-            or casting_map.get(profile.speaker_slot.upper())
-            or ""
-        )
-        instruct = build_voice_design_instruction(
-            accent,
-            speaker_gender_hint,
-            accent_style_prompt=accent_style_prompt,
-            casting_instruction=gemma_cast,
-        )
-
-        # Custom dialect_anchor_path applies to single-speaker runs (or first speaker)
-        spk_anchor = dialect_anchor_path if (not is_multi or spk_id == "SPEAKER_00") else None
-        anchor_path_obj = Path(spk_anchor) if spk_anchor else None
-
-        cache_key = _prompt_cache_key(
-            speaker_ref_wav,
-            target_lang,
-            accent,
-            instruct,
-            dialect_anchor_path=anchor_path_obj,
-        )
-        cached_prompt_wav = cache_dir / f"{cache_key}.wav"
-        cached_meta_json = cache_dir / f"{cache_key}.json"
-        bootstrap_text = (
-            ""
-            if spk_anchor
-            else NATIVE_BOOTSTRAP_SENTENCES.get(target_lang.lower(), NATIVE_BOOTSTRAP_SENTENCES["es"])
-        )
-
-        if cached_prompt_wav.exists() and cached_meta_json.exists():
-            bootstrap_text = json.loads(cached_meta_json.read_text(encoding="utf-8")).get(
-                "bootstrap_text", bootstrap_text
+            hydrogen_cast = (
+                casting_map.get(spk_id)
+                or casting_map.get(profile.speaker_slot)
+                or casting_map.get(profile.speaker_slot.upper())
+                or ""
             )
-            if log_cb:
-                log_cb(
-                    f"[{spk_id}/{profile.speaker_slot}] Speaker prompt cache HIT ({cache_key}); "
-                    "skipping 5s ChatterboxVC bootstrap."
-                )
-        else:
-            all_cache_hits = False
-            native_boot_wav, bootstrap_text = _prepare_native_bootstrap_clip(
-                spk_dir,
-                target_lang=target_lang,
-                language_name=language_name,
+            voice_prompt = build_voice_design_prompt(
                 accent=accent,
-                instruct=instruct,
-                dialect_anchor_path=spk_anchor,
-                settings=settings,
-                log_cb=log_cb,
+                accent_style_prompt=accent_style_prompt,
+                casting_instruction=hydrogen_cast,
             )
-
             if log_cb:
                 log_cb(
-                    f"[{spk_id}/{profile.speaker_slot}] Converting 5s native anchor to original "
-                    "speaker timbre via ChatterboxVC (MIT, PerthImplicitWatermarker guard)..."
+                    f"[{spk_id}/{profile.speaker_slot}] Creating Vertex AI prompted voice "
+                    f"({bcp47_lang})..."
                 )
-            run_in_venv(
-                settings.venv_python("cbvc"),
-                _CHATTERBOX_VC_WORKER,
-                {
-                    "target_voice_wav": str(speaker_ref_wav),
-                    "items": [
-                        {
-                            "index": 0,
-                            "source_wav": str(native_boot_wav),
-                            "output_wav": str(cached_prompt_wav),
-                        }
-                    ],
-                },
-                log_cb=log_cb,
-                stage_label="cbvc_bootstrap",
-            )
 
-            cached_meta_json.write_text(
-                json.dumps(
-                    {
-                        "speaker_id": spk_id,
-                        "speaker_slot": profile.speaker_slot,
-                        "target_lang": target_lang,
-                        "accent": accent,
-                        "instruct": instruct,
-                        "dialect_anchor_used": bool(spk_anchor),
-                        "bootstrap_text": bootstrap_text,
+            created = vertex_http_json(
+                voices_url,
+                method="POST",
+                payload={
+                    "store": True,
+                    "voice": {
+                        "type": "VOICE_TYPE_PROMPTED",
+                        "displayName": f"dubsync-tmp-{run_tag}-{spk_id.lower()}",
+                        "languageCode": bcp47_lang,
+                        "prompted": {"input": voice_prompt},
                     },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+                },
+                access_token=token,
+                timeout_s=90.0,
             )
+            voice_id = str(created.get("id") or "").strip()
+            if not voice_id:
+                raise RuntimeError(f"Vertex AI CreateVoice returned no voice ID: {created}")
+            created_voice_ids[spk_id] = voice_id
 
-        active_prompt_wav = spk_dir / "target_lang_speaker_prompt.wav"
-        shutil.copy2(cached_prompt_wav, active_prompt_wav)
-        last_prompt_wav = active_prompt_wav
+            usage = created.get("usage") or {}
+            total_text_tokens += int(usage.get("promptTokenCount", 0) or 0)
+            total_audio_tokens += int(usage.get("candidatesTokenCount", 0) or 0)
 
-        if log_cb:
-            log_cb(
-                f"[{spk_id}/{profile.speaker_slot}] Synthesizing {len(spk_segments)} clauses via "
-                "Qwen3-TTS-12Hz-1.7B-Base (Zero-Accent ICL + librosa VAD trim)..."
+        # 2. Synthesize every clause using its speaker's locked voice ID
+        for seg in segments:
+            text_to_speak = (seg.translated_text or seg.text).strip()
+            voice_id = created_voice_ids.get(seg.speaker_id)
+            if not voice_id:
+                raise RuntimeError(f"No Vertex AI voice created for speaker '{seg.speaker_id}'.")
+
+            res = vertex_http_json(
+                synth_url,
+                method="POST",
+                payload={
+                    "contents": [{"role": "user", "parts": [{"text": text_to_speak}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "languageCode": bcp47_lang,
+                            "voiceConfig": {"voice": voice_id},
+                        },
+                    },
+                },
+                access_token=token,
+                timeout_s=90.0,
             )
-        icl_items = [
-            {
-                "index": seg.index,
-                "text": (seg.translated_text or seg.text).strip(),
-                "output_wav": str(raw_dir / f"seg_{seg.index:04d}.wav"),
-            }
-            for seg in spk_segments
-        ]
-        run_in_venv(
-            settings.venv_python("qtts"),
-            _QTTS_ICL_WORKER,
-            {
-                "language_name": language_name,
-                "ref_audio": str(active_prompt_wav),
-                "ref_text": bootstrap_text,
-                "x_vector_only_mode": not bool(bootstrap_text),
-                "items": icl_items,
-            },
-            log_cb=log_cb,
-            stage_label="qtts_icl",
-        )
-        for item in icl_items:
-            raw_segment_wavs[item["index"]] = Path(item["output_wav"])
+            parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            inline = next((p.get("inlineData") for p in parts if "inlineData" in p), None)
+            if not inline or not inline.get("data"):
+                raise RuntimeError(
+                    f"Vertex AI {tts_model} returned no audio inlineData for clause #{seg.index}."
+                )
 
-    # Align every synthesized clause tightly to its original active speech window
+            raw_wav = raw_dir / f"seg_{seg.index:04d}.wav"
+            write_vertex_audio_payload(
+                base64.b64decode(inline["data"]),
+                str(inline.get("mimeType") or "audio/wav"),
+                raw_wav,
+            )
+            raw_segment_wavs[seg.index] = raw_wav
+
+            u = res.get("usageMetadata") or {}
+            total_text_tokens += int(u.get("promptTokenCount", 0) or 0)
+            total_audio_tokens += int(u.get("candidatesTokenCount", 0) or 0)
+    finally:
+        # Guaranteed cleanup of every temporary Vertex AI voice resource
+        for spk_id, voice_id in created_voice_ids.items():
+            try:
+                vertex_http_json(
+                    f"{voices_url}/{voice_id}",
+                    method="DELETE",
+                    payload=None,
+                    access_token=token,
+                    timeout_s=30.0,
+                )
+                if log_cb:
+                    log_cb(f"[{spk_id}] Deleted temporary Vertex AI voice {voice_id}.")
+            except Exception as cleanup_exc:
+                if log_cb:
+                    log_cb(
+                        f"[{spk_id}] Warning: failed to delete temporary Vertex voice "
+                        f"{voice_id}: {cleanup_exc}"
+                    )
+
+    # 3. Trim silence, apply bidirectional bounded atempo [0.88x, 1.18x], and enforce non-overlap
+    ordered_segments = sorted(segments, key=lambda s: (s.start, s.end, s.index))
     aligned_clips: list[AlignedClip] = []
-    for seg in segments:
+    prev_end_by_speaker: dict[str, float] = {}
+
+    for pos, seg in enumerate(ordered_segments):
         raw_wav = raw_segment_wavs[seg.index]
         aligned_wav = aligned_dir / f"aligned_{seg.index:04d}.wav"
+
+        # Allow a tiny natural overrun only into trailing silence before the next clause
+        next_start = ordered_segments[pos + 1].start if pos + 1 < len(ordered_segments) else duration_s
+        min_start = max(seg.start, prev_end_by_speaker.get(seg.speaker_id, 0.0) + 0.02)
+        target_dur = max(0.25, seg.duration)
+
         _, ratio = fit_segment_to_window(
             raw_wav,
             aligned_wav,
-            target_duration_s=max(0.25, seg.duration),
+            target_duration_s=target_dur,
             min_atempo=settings.audio_atempo_min,
             max_atempo=settings.audio_atempo_max,
+            energy_offset_db=seg.energy_offset_db,
             ffmpeg_bin=settings.ffmpeg_bin,
             ffprobe_bin=settings.ffprobe_bin,
         )
         aligned_dur = probe_media_duration(aligned_wav, ffprobe_bin=settings.ffprobe_bin)
-        placed_end_s = round(min(duration_s, seg.start + max(0.05, aligned_dur)), 3)
+        placed_start_s = round(min(duration_s - 0.05, min_start), 3)
+        # Keep non-overlapping boundary when the same speaker follows immediately
+        max_allowed_end = duration_s
+        if pos + 1 < len(ordered_segments) and ordered_segments[pos + 1].speaker_id == seg.speaker_id:
+            max_allowed_end = min(duration_s, max(placed_start_s + 0.10, next_start - 0.02))
+        placed_end_s = round(min(max_allowed_end, placed_start_s + max(0.05, aligned_dur)), 3)
+        prev_end_by_speaker[seg.speaker_id] = placed_end_s
+
         aligned_clips.append(
             AlignedClip(
                 index=seg.index,
-                start_s=seg.start,
-                end_s=max(round(seg.start + 0.05, 3), placed_end_s),
+                start_s=placed_start_s,
+                end_s=max(round(placed_start_s + 0.05, 3), placed_end_s),
                 audio_path=aligned_wav,
                 applied_atempo=ratio,
             )
@@ -572,10 +306,11 @@ def run_voice_synthesis(
         if log_cb:
             log_cb(
                 f"Clause #{seg.index} [{seg.speaker_id}/{seg.speaker_slot} "
-                f"{seg.start:.2f}s-{placed_end_s:.2f}s]: VAD trimmed, bounded atempo={ratio:.3f}x"
+                f"{placed_start_s:.2f}s-{placed_end_s:.2f}s]: trimmed, atempo={ratio:.3f}x, "
+                f"energy={seg.energy_offset_db:+.1f} dB"
             )
 
-    # Isolate per-speaker dry vocal tracks for multi-speaker 2-pass LatentSync
+    # 4. Isolate per-speaker dry vocal tracks for multi-speaker TBDub active-span rendering
     speaker_dry_tracks: dict[str, Path] = {}
     if is_multi:
         for spk_id, profile in profiles.items():
@@ -584,7 +319,7 @@ def run_voice_synthesis(
             isolate_speaker_audio_track(
                 spk_id,
                 aligned_clips,
-                segments,
+                ordered_segments,
                 total_duration_s=duration_s,
                 output_wav=spk_dry_wav,
                 target_lufs=target_lufs,
@@ -594,11 +329,12 @@ def run_voice_synthesis(
             if log_cb:
                 log_cb(f"Exported isolated per-speaker dry vocal track: {spk_dry_wav.name}")
 
+    # 5. Master broadcast stereo audio (-16 LUFS) with Stage 1 surgical background stem
     dubbed_audio_wav = job_dir / "dubbed_audio.wav"
     dubbed_vocals_dry_wav = job_dir / "dubbed_vocals_dry.wav"
     if log_cb:
         mix_msg = (
-            "with preserved BS-RoFormer Music+SFX/room-tone stem"
+            "with preserved surgical Music+SFX+Ambience stem"
             if (mix_room_tone and bg_stem_wav)
             else "vocals only"
         )
@@ -619,11 +355,12 @@ def run_voice_synthesis(
         ffmpeg_bin=settings.ffmpeg_bin,
     )
 
+    est_usd = round((total_text_tokens * 0.50 + total_audio_tokens * 10.0) / 1_000_000.0, 5)
     return VoiceResult(
         dubbed_audio_wav=dubbed_audio_wav,
         dubbed_vocals_dry_wav=dubbed_vocals_dry_wav,
-        speaker_prompt_wav=last_prompt_wav,
-        prompt_cache_hit=all_cache_hits and bool(raw_segment_wavs),
         aligned_clips=aligned_clips,
         speaker_dry_tracks=speaker_dry_tracks,
+        tts_model=tts_model,
+        estimated_cost_usd=est_usd,
     )

@@ -41,8 +41,7 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
 
 STAGE_ORDER = [
     StageName.STEMS,
-    StageName.ASR,
-    StageName.TRANSLATE,
+    StageName.DIRECTOR,
     StageName.VOICE,
     StageName.LIPSYNC,
 ]
@@ -72,7 +71,6 @@ class JobManager:
         for meta_file in self.settings.data_dir.glob("*/job.json"):
             try:
                 job = JobRecord.model_validate_json(meta_file.read_text(encoding="utf-8"))
-                # Any previously running job interrupted by restart is marked failed cleanly
                 if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                     job.status = JobStatus.FAILED
                     job.error = "Interrupted by server restart"
@@ -109,8 +107,6 @@ class JobManager:
         filename: str,
         source_bytes: bytes,
         options: PipelineOptions,
-        dialect_anchor_bytes: bytes | None = None,
-        dialect_anchor_filename: str | None = None,
     ) -> JobRecord:
         job_id = uuid.uuid4().hex[:12]
         job_dir = self._job_dir(job_id)
@@ -119,22 +115,13 @@ class JobManager:
         source_path = job_dir / "source.mp4"
         source_path.write_bytes(source_bytes)
 
-        effective_options = options
-        if dialect_anchor_bytes:
-            suffix = Path(dialect_anchor_filename or "dialect_anchor.wav").suffix or ".wav"
-            anchor_path = job_dir / f"dialect_anchor{suffix}"
-            anchor_path.write_bytes(dialect_anchor_bytes)
-            effective_options = options.model_copy(
-                update={"dialect_anchor_path": str(anchor_path)}
-            )
-
         job = JobRecord(
             id=job_id,
             filename=filename or "source.mp4",
             status=JobStatus.QUEUED,
             progress=0.0,
             mock_mode=self.settings.mock_pipeline,
-            options=effective_options,
+            options=options,
             stages=initial_stages(),
         )
         self._refresh_artifacts(job)
@@ -195,7 +182,6 @@ class JobManager:
             self._subscribers.setdefault(job_id, []).append((loop, queue))
 
         try:
-            # Always emit an initial snapshot immediately
             yield SSEEvent(
                 type="snapshot",
                 job_id=job_id,

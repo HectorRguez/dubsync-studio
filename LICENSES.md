@@ -1,34 +1,35 @@
-# DubSync Studio — 100% Commercial-Safe Model & Dependency License Matrix
+# DubSync Studio v3 — 100% Commercial-Safe Model & Dependency License Matrix
 
-DubSync Studio's own application code (FastAPI backend, 5-stage pipeline orchestrator, Apache-2.0 MediaPipe FaceMesh drop-in, CLI, and React frontend) is released under the **MIT License** (see [LICENSE](LICENSE)).
+DubSync Studio's own application code (FastAPI backend, 4-stage pipeline orchestrator, CLI, and React frontend) is released under the **MIT License** (see [LICENSE](LICENSE)).
 
-DubSync Studio is built as **one single, opinionated, 100% commercial-safe open-source stack**:
+DubSync Studio v3 is built as **one single, uncompromising, 100% commercial-safe production stack** sized cleanly for a single **Google Cloud L4 GPU (24 GB VRAM)**:
 - **Zero GPL ML dependencies**
 - **Zero non-commercial research-only pretrained weights**
 - **Zero gated Hugging Face tokens required**
+- **Zero competing fallback tiers or legacy configurations**
 
 ---
 
-## Complete Stack License Inventory
+## Complete 4-Stage Stack License Inventory
 
-| Stage | Component / Model | Provider / Upstream | Code License | Weights License | Commercial Status & Notes |
+| Stage | Component / Model | Provider / Upstream | Code License | Weights / API License | Commercial Status & Notes |
 |---|---|---|---|---|---|
 | **App & UI** | DubSync Studio (FastAPI, React, Vite, Tailwind) | DubSync Studio | **MIT** | N/A | Fully commercial-safe. |
-| **Stage 1 · Stems** | **BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`)** via `audio-separator` | ByteDance / ZFTurbo / NomadKaraoke | **MIT** | **MIT** | +5.1 dB Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) & 2× faster. |
-| **Stage 2 · ASR & Align** | **Qwen3-ASR-1.7B** & **Qwen3-ForcedAligner-0.6B** (`qwen-asr`) | Alibaba Qwen | **Apache 2.0** | **Apache 2.0** | Word-level timestamps, ≥0.35s pause splits, and zero-cost `.srt`/`.vtt` subtitles. |
-| **Stage 2 · Multi-Speaker Audio** | **`microsoft/wavlm-base-plus-sv`** | Microsoft | **MIT** | **MIT** | Ungated speaker-verification embeddings for cosine clustering on pause-split clauses (zero gated HF tokens). |
-| **Stage 2 & 5 · Face Tracking** | **OpenCV YuNet (`face_detection_yunet_2023mar.onnx`)** + **MediaPipe FaceMesh** | OpenCV Zoo / Google | **MIT / Apache 2.0** | **MIT / Apache 2.0** | 100% commercial-safe per-frame face detection + 468-point landmark alignment (zero non-commercial face weights, 0 MB GPU VRAM, sub-pixel landmark accuracy). |
-| **Stage 3 · Multimodal Director** | **`google/gemma-4-E4B-it`** (`transformers>=5.x`) | Google | **Apache 2.0** | **Apache 2.0** | Ungated native Video + Audio + Text model (~16.5 GB BF16): verifies `[LEFT]`/`[RIGHT]` speaker attribution, writes per-speaker VoiceDesign casting, and outputs visually grounded duration-matched translations in one pass. |
-| **Stage 4 · TTS** | **Qwen3-TTS-12Hz-1.7B-VoiceDesign** & **Qwen3-TTS-12Hz-1.7B-Base (ICL)** | Alibaba Qwen | **Apache 2.0** | **Apache 2.0** | Native accent VoiceDesign anchor + cached per-speaker ICL synthesis with `librosa.effects.trim` VAD trim. |
-| **Stage 4 · Timbre Bridge** | **ChatterboxVC** (`chatterbox-tts`) | Resemble AI | **MIT** | **MIT** | 1-time 5s timbre bridge (with `PerthImplicitWatermarker` guard) eliminating source-language accent bleed. |
-| **Stage 5 · Lip-Sync** | **LatentSync v1.6 (512×512)** | ByteDance | **Apache 2.0** | **CreativeML Open RAIL++-M** | Code is Apache 2.0; UNet weights inherit SD 1.5's CreativeML Open RAIL++-M license (commercial use permitted subject to standard RAIL++-M use-based restrictions). Uses our Apache-2.0 MediaPipe FaceMesh drop-in exclusively. |
+| **Stage 1 · Pass 1 (Music + SFX)** | **BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`)** via `audio-separator` | ByteDance / ZFTurbo / NomadKaraoke | **MIT** | **MIT** | `18.23 dB` Music+SFX BG SI-SNR at 44.1 kHz stereo. |
+| **Stage 1 · Pass 2 (Crowd & Ambience)** | **Mel-Band RoFormer Crowd (`mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt`)** via `audio-separator` | aufr33 / Viperx / NomadKaraoke | **MIT** | **MIT** | Rescues live crowd chatter & hall ambience from Pass-1 vocals with zero foreground bleed and `0.00 dB` Music+SFX loss (`18.23 dB`). Paired with conditional broadcast ambience leveling (`+20.8 dB` → `+1.8 dB` Host/Guest stability). |
+| **Stage 2 · Multimodal Director** | **`gemini-4-hydrogen`** | Google Cloud Vertex AI | REST API | **Google Cloud Commercial ToS** | 0 MB local GPU VRAM: 1-call native 480p video+audio ASR, `[LEFT]`/`[RIGHT]` visual+audio diarization, `>=0.30s` pause-aligned clause splits, Voice Design casting, and duration-matched idiomatic translation. |
+| **Stage 3 · Native Voice Synthesis** | **`gemini-3.8-flash-lite-tts`** (`VOICE_TYPE_PROMPTED`) | Google Cloud Vertex AI | REST API | **Google Cloud Commercial ToS** | 0 MB local GPU VRAM: locked per-speaker prompted voices (auto-deleted after synthesis), bidirectional bounded `atempo` (`0.88x–1.18x`), isolated per-speaker dry tracks, `-16 LUFS` broadcast mix, and zero-cost `.srt`/`.vtt` captions. |
+| **Stage 4 · Visual Dubbing DiT** | **Alibaba TBDub V1.1 (2-Step Student)** (`TaoLiveAIGC/TBDub`) | Alibaba TaoLiveAIGC | **Apache 2.0** | **Apache 2.0** | 2-step distilled Wan2.2-5B DiT (`tbdub_student.safetensors`, `null_prompt_emb.pt`), `15.01 GiB` peak VRAM on GCP L4 with `--cpu-offload`, preserves glasses, blinks, side profiles, and full background sharpness. |
+| **Stage 4 · 3D Causal VAE** | **Wan2.2 48-ch VAE** (`Wan-AI/Wan2.2-TI2V-5B`) | Alibaba Wan-AI | **Apache 2.0** | **Apache 2.0** | High-detail 48-channel 3D video VAE for razor-sharp teeth, lips, and facial hair. |
+| **Stage 4 · Audio Encoder** | **`facebook/hubert-large-ll60k`** | Meta AI | **MIT** | **MIT** | Ungated 16 kHz speech representation encoder driving TBDub audio cross-attention. |
+| **Stage 4 · Face & Landmark Tracking** | **MediaPipe `FaceLandmarker`** + **OpenCV YuNet (`face_detection_yunet_2023mar.onnx`)** | Google / OpenCV Zoo | **Apache 2.0 / MIT** | **Apache 2.0 / MIT** | CPU-isolated 478-point landmark tracking with MIT YuNet side-profile fallback and unconstrained gap interpolation for silent listening turns. |
 | **Audio/Video Mux** | **FFmpeg** | FFmpeg Project | **LGPL 2.1+ / GPL 2+** *(build-dependent)* | N/A | Invoked strictly as an external CLI binary (`subprocess`), never linked into Python code. Use an LGPL FFmpeg build if redistributing binaries commercially without GPL obligations. |
 
 ---
 
 ## Commercial Deployment Checklist
 
-1. **All 5 stages are commercial-safe out of the box** — no swappable non-commercial or GPL fallback models exist in the stack.
-2. **Respect CreativeML Open RAIL++-M** use-based restrictions on ByteDance LatentSync v1.6 weights.
+1. **Every stage is commercial-safe out of the box** — zero GPL ML packages, zero non-commercial research-only face/restoration weights, and zero gated Hugging Face tokens.
+2. **Vertex AI IAM & Cleanup:** On Google Cloud L4 VMs (`g2-standard-12`), authenticate via the VM's attached IAM service account (automatic GCE metadata token). Temporary Vertex prompted voices are automatically deleted in `finally:` blocks after every job.
 3. **FFmpeg binary distribution:** If bundling FFmpeg inside commercial installers/containers, select an LGPL build.
 4. This document is provided for engineering transparency and is not legal advice; consult counsel for your specific distribution model.

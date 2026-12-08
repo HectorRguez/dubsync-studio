@@ -52,7 +52,7 @@ export function UploadCard({
         <div>
           <h2 className="text-sm font-semibold text-white">New Dubbing Job</h2>
           <p className="text-xs text-slate-400">
-            Upload a clip, choose target language &amp; regional accent, then run the commercial-safe 5-stage stack.
+            Upload a clip, choose target language &amp; regional accent, then run the 4-stage TBDub stack.
           </p>
         </div>
       </div>
@@ -121,7 +121,7 @@ export function UploadCard({
               Drop a video here or <span className="text-indigo-400">browse files</span>
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              MP4, MOV, MKV, or WebM &middot; Preserves BS-RoFormer Music+SFX &amp; 44.1 kHz stereo audio
+              MP4, MOV, MKV, or WebM &middot; Surgical Music + SFX + Crowd Ambience preservation
             </p>
           </>
         )}
@@ -190,7 +190,7 @@ export function UploadCard({
           <label className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-300">
             <span>Accent &amp; Delivery Guidance (Optional)</span>
             <span className="text-[10px] font-normal text-slate-500">
-              Guides Gemma 4 Director &amp; VoiceDesign
+              Guides Gemini 4 Hydrogen &amp; Vertex Voice Design
             </span>
           </label>
           <input
@@ -208,10 +208,10 @@ export function UploadCard({
               <Users className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <div>
                 <span className="block text-xs font-medium text-slate-200">
-                  Multi-Speaker Podcast
+                  Multi-Speaker Mode
                 </span>
                 <span className="block text-[10px] text-slate-500">
-                  2-pass [LEFT] &rarr; [RIGHT] sync
+                  Active-span [LEFT] &amp; [RIGHT] TBDub
                 </span>
               </div>
             </div>
@@ -228,7 +228,7 @@ export function UploadCard({
       {/* Action Button */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-[11px] text-slate-500">
-          BS-RoFormer &middot; Qwen3-ASR &middot; Gemma 4 E4B &middot; ChatterboxVC+Qwen3-TTS &middot; LatentSync 512px (MediaPipe)
+          2-Pass Audio Sep &middot; Gemini 4 Hydrogen &middot; Gemini 3.8 Flash-Lite TTS &middot; Alibaba TBDub V1.1
         </p>
         <button
           type="button"

@@ -1,4 +1,4 @@
-"""FastAPI application for DubSync Studio (Single Commercial-Safe 5-Stage Stack)."""
+"""FastAPI application for DubSync Studio v3 (Single Commercial-Safe 4-Stage TBDub Stack)."""
 
 from __future__ import annotations
 
@@ -91,38 +91,31 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     StackComponentInfo(
         stage=StageName.STEMS,
-        name="Stem Separation",
-        model="BS-RoFormer (ep_317)",
+        name="2-Pass Audio Separation",
+        model="BS-RoFormer (ep_317) + Mel-Band RoFormer Crowd (aufr33)",
         license="MIT",
-        description="+5.1 dB Music+SFX preservation (18.2 dB BG / 29.3 dB Vocals SI-SNR) & 2x faster.",
+        description="18.23 dB Music+SFX preservation + zero-bleed crowd/ambience recovery + conditional broadcast ambience leveler.",
     ),
     StackComponentInfo(
-        stage=StageName.ASR,
-        name="ASR, Alignment & Faces",
-        model="Qwen3-ASR-1.7B + ForcedAligner-0.6B + WavLM-SV + MediaPipe FaceMesh",
-        license="Apache 2.0 / MIT",
-        description="Word-level timestamps, >=0.35s pause splits, zero-token WavLM clustering & half-frame ROI face tracking.",
-    ),
-    StackComponentInfo(
-        stage=StageName.TRANSLATE,
-        name="Unified Multimodal Director",
-        model="google/gemma-4-E4B-it (Video + Audio + Text)",
-        license="Apache 2.0",
-        description="Ungated BF16 (~16.5 GB): verifies [LEFT]/[RIGHT] speakers, casts VoiceDesign styles & translates duration-matched turns.",
+        stage=StageName.DIRECTOR,
+        name="Unified Video+Audio Director",
+        model="gemini-4-hydrogen (Vertex AI)",
+        license="Google Cloud Vertex AI",
+        description="0 MB GPU VRAM: 1-call native 480p video+audio ASR, [LEFT]/[RIGHT] diarization, >=0.30s pause splits, casting & duration-matched translation.",
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Zero-Accent Voice Cloning",
-        model="Qwen3-TTS-1.7B VoiceDesign -> ChatterboxVC (5s) -> Qwen3-TTS-1.7B Base ICL",
-        license="Apache 2.0 / MIT",
-        description="Per-speaker 5s timbre bridge (zero GPL), librosa VAD trim, bounded atempo, isolated dry tracks & -16 LUFS master mix.",
+        name="Native Voice Design & Mix",
+        model="gemini-3.8-flash-lite-tts (Vertex AI)",
+        license="Google Cloud Vertex AI",
+        description="0 MB GPU VRAM: locked per-speaker prompted voices (auto-deleted), bidirectional bounded atempo [0.88x-1.18x], isolated dry tracks & -16 LUFS master mix.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,
-        name="512x512 Lip-Sync & Remux",
-        model="LatentSync v1.6 + Apache-2.0 MediaPipe FaceMesh drop-in",
-        license="Apache 2.0 / OpenRAIL++-M",
-        description="215 FPS / 45.47 dB PSNR MediaPipe drop-in (0 MB VRAM), DeepCache, 2-pass [LEFT]->[RIGHT] podcast sync & 44.1kHz stereo AAC.",
+        name="Visual Dubbing & Remux",
+        model="Alibaba TBDub V1.1 (2-Step Student) + MediaPipe + OpenCV YuNet",
+        license="Apache 2.0 / MIT",
+        description="Wan2.2-5B DiT + 48-ch VAE + HuBERT (15.01 GiB peak VRAM on GCP L4), active-span compositing, 6-frame cosine crossfade, parallel LAB match & 44.1 kHz AAC.",
     ),
 ]
 
@@ -174,8 +167,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="DubSync Studio API",
-        version="2.0.0",
-        description="100% Commercial-Safe Open-Source AI Video Dubbing & 512x512 Lip-Sync Studio",
+        version="3.0.0",
+        description=(
+            "Single Highest-Quality Commercial-Safe AI Video Dubbing Studio "
+            "(BS-RoFormer + Crowd RoFormer -> Gemini 4 Hydrogen -> Gemini 3.8 TTS -> Alibaba TBDub V1.1)"
+        ),
     )
     app.state.settings = cfg
     app.state.job_manager = manager
@@ -204,9 +200,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/config/defaults", response_model=ConfigDefaultsResponse)
     async def config_defaults() -> ConfigDefaultsResponse:
         default_opts = PipelineOptions(
-            pause_threshold_s=cfg.asr_pause_threshold_s,
-            inference_steps=cfg.lipsync_inference_steps,
-            guidance_scale=cfg.lipsync_guidance_scale,
             target_lufs=cfg.audio_target_lufs,
             enable_subtitles=cfg.enable_subtitles_default,
             burn_subtitles=cfg.burn_subtitles_default,
@@ -226,7 +219,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def create_job(
         file: UploadFile = File(...),
         options: str = Form(default="{}"),
-        dialect_anchor: UploadFile | None = File(default=None),
     ) -> JobRecord:
         try:
             raw_opts = json.loads(options) if options else {}
@@ -244,13 +236,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="Uploaded video file is empty.",
             )
 
-        anchor_bytes = await dialect_anchor.read() if dialect_anchor is not None else None
         job = manager.create_job(
             filename=file.filename or "source.mp4",
             source_bytes=payload_bytes,
             options=parsed_options,
-            dialect_anchor_bytes=anchor_bytes or None,
-            dialect_anchor_filename=dialect_anchor.filename if dialect_anchor is not None else None,
         )
         manager.start_job(job.id)
         return job

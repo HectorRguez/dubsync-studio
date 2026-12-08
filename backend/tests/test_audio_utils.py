@@ -1,8 +1,9 @@
-"""Unit tests for pause splitting, bounded atempo clamping, MediaPipe FaceMesh drop-in, and patching."""
+"""Unit tests for audio timing utilities, Vertex AI helpers, Hydrogen Director parsing, and TTS payload handling."""
 
 from __future__ import annotations
 
 import shutil
+import wave
 from pathlib import Path
 
 import pytest
@@ -17,15 +18,10 @@ from app.pipeline.audio_utils import (
     run_ffmpeg,
     split_words_on_pauses,
 )
-from app.pipeline.lipsync import ensure_latentsync_fp16_patch, ensure_mediapipe_face_detector
-from app.pipeline.mediapipe_face_detector import (
-    DUBSYNC_MEDIAPIPE_DETECTOR_MARKER,
-    build_106_landmarks_from_mediapipe,
-    compute_half_frame_roi,
-    normalize_face_slot,
-    select_face_for_slot,
-)
-from app.pipeline.translate import parse_llm_translation_json
+from app.pipeline.director import parse_hydrogen_director_json
+from app.pipeline.stems import should_apply_ambience_leveler
+from app.pipeline.vertex_auth import resolve_bcp47_language_code, vertex_api_base
+from app.pipeline.voice import build_voice_design_prompt, write_vertex_audio_payload
 from app.schemas import WordTimestamp
 
 
@@ -63,8 +59,8 @@ def test_split_words_on_pauses_handles_empty_input() -> None:
     assert split_words_on_pauses([]) == []
 
 
-def test_compute_bounded_atempo_clamps_to_088_115() -> None:
-    assert compute_bounded_atempo(2.0, 1.0) == pytest.approx(1.15)
+def test_compute_bounded_atempo_clamps_to_088_118() -> None:
+    assert compute_bounded_atempo(2.0, 1.0) == pytest.approx(1.18)
     assert compute_bounded_atempo(0.5, 1.0) == pytest.approx(0.88)
     assert compute_bounded_atempo(1.01, 1.0) == pytest.approx(1.0)
     assert compute_bounded_atempo(1.10, 1.0) == pytest.approx(1.10)
@@ -80,72 +76,91 @@ def test_build_atempo_filter_chain_handles_normal_and_extreme_ratios() -> None:
         build_atempo_filter_chain(0.0)
 
 
-def test_parse_llm_translation_json_handles_fenced_response() -> None:
-    raw = """```json
+def test_parse_hydrogen_director_json_handles_thought_and_fences() -> None:
+    raw = """<thought>Analyzing lip movement and pauses.</thought>
+    ```json
     {
+      "speaker_casting": {
+        "SPEAKER_00": "Warm Madrid male host, measured pace."
+      },
       "segments": [
-        {"index": 0, "translated_text": "Hola mundo."},
-        {"index": 1, "translated_text": "Sin acento extranjero."}
+        {
+          "index": 0,
+          "speaker_id": "SPEAKER_00",
+          "speaker_slot": "auto",
+          "start": 0.1,
+          "end": 1.4,
+          "source_text": "Hello world.",
+          "translated_text": "Hola mundo.",
+          "energy_offset_db": 0.5
+        },
+        {
+          "index": 1,
+          "speaker_id": "SPEAKER_00",
+          "speaker_slot": "auto",
+          "start": 1.8,
+          "end": 3.2,
+          "source_text": "Zero accent bleed.",
+          "translated_text": "Sin acento extranjero.",
+          "energy_offset_db": -5.0
+        }
       ]
     }
     ```"""
-    parsed = parse_llm_translation_json(raw, expected_count=2)
-    assert parsed == {0: "Hola mundo.", 1: "Sin acento extranjero."}
+    segs, casting = parse_hydrogen_director_json(raw, multi_speaker=False)
+    assert len(segs) == 2
+    assert segs[0].translated_text == "Hola mundo."
+    assert segs[0].energy_offset_db == pytest.approx(0.5)
+    assert segs[1].translated_text == "Sin acento extranjero."
+    assert segs[1].energy_offset_db == pytest.approx(-2.0)  # Clamped to [-2, +2]
+    assert "Madrid" in casting["SPEAKER_00"]
 
 
-def test_ensure_latentsync_fp16_patch_and_mediapipe_dropin(tmp_path: Path) -> None:
-    repo = tmp_path / "LatentSync"
-    inf = repo / "scripts" / "inference.py"
-    inf.parent.mkdir(parents=True)
-    inf.write_text(
-        "is_fp16_supported = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8\n",
-        encoding="utf-8",
+def test_vertex_bcp47_resolution_and_api_base() -> None:
+    assert vertex_api_base("global") == "https://aiplatform.googleapis.com"
+    assert vertex_api_base("us-central1") == "https://us-central1-aiplatform.googleapis.com"
+    assert resolve_bcp47_language_code("es", "Spain (Castilian Madrid)") == "es-ES"
+    assert resolve_bcp47_language_code("es", "Mexico (CDMX)") == "es-MX"
+    assert resolve_bcp47_language_code("es", "Argentina (Rioplatense)") == "es-AR"
+    assert resolve_bcp47_language_code("fr", "Metropolitan French (France)") == "fr-FR"
+    assert resolve_bcp47_language_code("fr", "Quebec French (Canada)") == "fr-CA"
+    assert resolve_bcp47_language_code("en", "British English (RP)") == "en-GB"
+    assert resolve_bcp47_language_code("pt", "Brazilian Portuguese") == "pt-BR"
+
+
+def test_voice_design_prompt_and_wav_payload_writer(tmp_path: Path) -> None:
+    prompt = build_voice_design_prompt(
+        accent="Mexico (CDMX)",
+        accent_style_prompt="Warm documentary tone",
+        casting_instruction="Adult female, 30s, crisp conversational cadence.",
     )
-    assert ensure_latentsync_fp16_patch(repo) is True
-    assert "get_device_capability()[0] >= 7" in inf.read_text(encoding="utf-8")
+    assert "Adult female" in prompt
+    assert "Mexico (CDMX)" in prompt
+    assert "Warm documentary tone" in prompt
 
-    # Simulate upstream InsightFace file being replaced cleanly by our Apache-2.0 MediaPipe drop-in
-    upstream_fd = repo / "latentsync" / "utils" / "face_detector.py"
-    upstream_fd.parent.mkdir(parents=True, exist_ok=True)
-    upstream_fd.write_text("from insightface.app import FaceAnalysis\n", encoding="utf-8")
+    # Raw L16 PCM payload gets wrapped cleanly into a valid 24 kHz mono WAV
+    pcm_out = tmp_path / "pcm_wrapped.wav"
+    write_vertex_audio_payload(b"\x00\x00" * 2400, "audio/L16;rate=24000", pcm_out)
+    with wave.open(str(pcm_out), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == 2400
 
-    assert ensure_mediapipe_face_detector(repo) is True
-    replaced = upstream_fd.read_text(encoding="utf-8")
-    assert DUBSYNC_MEDIAPIPE_DETECTOR_MARKER in replaced
-    assert "from insightface" not in replaced
+    # Existing RIFF WAVE payload is written verbatim
+    wav_bytes = pcm_out.read_bytes()
+    direct_out = tmp_path / "wav_direct.wav"
+    write_vertex_audio_payload(wav_bytes, "audio/wav", direct_out)
+    assert direct_out.read_bytes() == wav_bytes
 
 
-def test_mediapipe_face_detector_106_mapping_roi_and_slot_selection() -> None:
-    # 468 synthetic landmarks with distinct eye positions
-    pts = [(float(i), float(i * 2)) for i in range(468)]
-    pts[33] = (100.0, 200.0)
-    pts[133] = (140.0, 200.0)
-    pts[159] = (120.0, 190.0)
-    pts[145] = (120.0, 210.0)
-    pts[362] = (260.0, 200.0)
-    pts[263] = (300.0, 200.0)
-    pts[386] = (280.0, 190.0)
-    pts[374] = (280.0, 210.0)
-
-    lmk106 = build_106_landmarks_from_mediapipe(pts)
-    assert len(lmk106) == 106
-    assert lmk106[38] == pytest.approx((120.0, 200.0))  # Viewer's left eye center
-    assert lmk106[88] == pytest.approx((280.0, 200.0))  # Viewer's right eye center
-
-    # Half-frame ROIs for 1920x1080 wide podcast shot include slight overlap across center
-    assert compute_half_frame_roi(1920, 1080, "left") == (0, 0, 1114, 1080)
-    assert compute_half_frame_roi(1920, 1080, "right") == (806, 0, 1920, 1080)
-    assert compute_half_frame_roi(1920, 1080, "auto") == (0, 0, 1920, 1080)
-    assert normalize_face_slot("LEFT") == "left"
-    assert normalize_face_slot("speaker_right") == "right"
-    assert normalize_face_slot("unknown") == "auto"
-
-    # Slot selection picks left speaker, right speaker, or largest face in auto mode
-    left_face = ((180.0, 120.0, 380.0, 360.0), "L")
-    right_face = ((1320.0, 100.0, 1620.0, 420.0), "R")  # Larger bbox area
-    assert select_face_for_slot([left_face, right_face], 1920, "left")[1] == "L"
-    assert select_face_for_slot([left_face, right_face], 1920, "right")[1] == "R"
-    assert select_face_for_slot([left_face, right_face], 1920, "auto")[1] == "R"
+def test_conditional_broadcast_ambience_leveler_rules() -> None:
+    # Live convention interview: low music stem + audible crowd -> leveler ON
+    assert should_apply_ambience_leveler(music_rms_db=-42.5, crowd_rms_db=-38.6) is True
+    # Music + SFX video: loud music stem -> leveler OFF (preserve 100% musical dynamics)
+    assert should_apply_ambience_leveler(music_rms_db=-18.0, crowd_rms_db=-40.0) is False
+    # Clean studio podcast: quiet noise floor -> leveler OFF (never boost studio hiss)
+    assert should_apply_ambience_leveler(music_rms_db=-56.0, crowd_rms_db=-58.0) is False
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -168,9 +183,14 @@ def test_fit_segment_and_room_tone_mix_with_real_ffmpeg(tmp_path: Path) -> None:
     )
 
     aligned_wav = tmp_path / "aligned.wav"
-    out_wav, ratio = fit_segment_to_window(raw_tts, aligned_wav, target_duration_s=0.90)
+    out_wav, ratio = fit_segment_to_window(
+        raw_tts,
+        aligned_wav,
+        target_duration_s=0.90,
+        energy_offset_db=-1.0,
+    )
     assert out_wav.exists()
-    assert 0.88 <= ratio <= 1.15
+    assert 0.88 <= ratio <= 1.18
     trimmed_dur = probe_media_duration(out_wav)
     assert 0.70 <= trimmed_dur <= 1.15
 

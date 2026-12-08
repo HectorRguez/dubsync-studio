@@ -1,4 +1,4 @@
-"""FastAPI integration tests covering health, single-stack defaults, job lifecycle, SSE, Range, and delete."""
+"""FastAPI integration tests covering health, single 4-stage TBDub defaults, job lifecycle, SSE, Range, and delete."""
 
 from __future__ import annotations
 
@@ -61,26 +61,35 @@ def test_health_and_defaults_endpoints(client: TestClient) -> None:
     assert health.status_code == 200
     body = health.json()
     assert body["status"] == "ok"
+    assert body["version"] == "3.0.0"
     assert body["mock_pipeline"] is True
-    assert set(body["venvs"].keys()) == {"stems", "asr", "gemma4", "qtts", "cbvc", "lipsync"}
-    assert "seedvc" not in body["venvs"]
+    assert set(body["venvs"].keys()) == {"stems", "tbdub"}
 
     defaults = client.get("/api/config/defaults")
     assert defaults.status_code == 200
     d = defaults.json()
-    assert len(d["stack"]) == 5
+    assert len(d["stack"]) == 4
     stack_by_stage = {item["stage"]: item for item in d["stack"]}
     assert "BS-RoFormer" in stack_by_stage["stems"]["model"]
-    assert "Qwen3-ASR" in stack_by_stage["asr"]["model"]
-    assert "gemma-4-E4B-it" in stack_by_stage["translate"]["model"]
-    assert "ChatterboxVC" in stack_by_stage["voice"]["model"]
-    assert "MediaPipe FaceMesh" in stack_by_stage["lipsync"]["model"]
+    assert "gemini-4-hydrogen" in stack_by_stage["director"]["model"]
+    assert "gemini-3.8-flash-lite-tts" in stack_by_stage["voice"]["model"]
+    assert "TBDub" in stack_by_stage["lipsync"]["model"]
 
-    assert d["default_options"]["inference_steps"] == 20
-    assert d["default_options"]["accent_style_prompt"] == ""
-    assert d["default_options"]["multi_speaker"] is False
-    assert d["default_options"]["enable_subtitles"] is True
-    assert d["default_options"]["burn_subtitles"] is False
+    opts = d["default_options"]
+    assert opts["accent_style_prompt"] == ""
+    assert opts["multi_speaker"] is False
+    assert opts["mix_room_tone"] is True
+    assert opts["enable_subtitles"] is True
+    assert opts["burn_subtitles"] is False
+    # Zero legacy configuration keys
+    for legacy_key in (
+        "inference_steps",
+        "guidance_scale",
+        "dialect_anchor_path",
+        "pause_threshold_s",
+        "speaker_gender_hint",
+    ):
+        assert legacy_key not in opts
 
     es_lang = next(lang for lang in d["languages"] if lang["code"] == "es")
     assert "Spain (Castilian Madrid)" in es_lang["accents"]
@@ -98,7 +107,6 @@ def test_full_mock_job_lifecycle_sse_range_and_delete(client: TestClient, tmp_pa
         "target_lang": "es",
         "accent": "Spain (Castilian Madrid)",
         "accent_style_prompt": "Warm Madrid broadcaster, natural Castilian idioms",
-        "inference_steps": 20,
         "mix_room_tone": True,
         "multi_speaker": False,
     }
@@ -124,7 +132,7 @@ def test_full_mock_job_lifecycle_sse_range_and_delete(client: TestClient, tmp_pa
 
     assert job["status"] == "completed", f"Job failed: {job.get('error')}"
     assert job["progress"] == 100.0
-    assert len(job["stages"]) == 5
+    assert len(job["stages"]) == 4
     assert all(s["status"] == "completed" for s in job["stages"])
     for expected_artifact in (
         "source.mp4",

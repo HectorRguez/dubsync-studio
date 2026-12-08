@@ -1,9 +1,10 @@
-"""Zero-cost SRT and WebVTT subtitle generation from Stage 2 (ASR) and Stage 4 (Voice) timestamps.
+"""Zero-cost SRT and WebVTT subtitle generation from Stage 2 (Director) and Stage 3 (Voice) timestamps.
 
-Because Stage 2 already provides exact word/clause timestamps in the source language and
-Stage 4 places every synthesized target-language clause onto the final timeline, all four
-subtitle files (`subtitles_target.srt`, `subtitles_target.vtt`, `subtitles_source.srt`,
-`subtitles_source.vtt`) are produced deterministically on CPU with zero extra GPU compute.
+Because Stage 2 (Gemini 4 Hydrogen) already provides pause-aligned timestamps in the source language
+and Stage 3 (Gemini 3.8 Flash-Lite TTS) places every synthesized target-language clause onto the
+final timeline, all four subtitle files (`subtitles_target.srt`, `subtitles_target.vtt`,
+`subtitles_source.srt`, `subtitles_source.vtt`) are produced deterministically on CPU with zero
+extra GPU compute.
 """
 
 from __future__ import annotations
@@ -296,9 +297,9 @@ def generate_subtitle_files(
 ) -> SubtitleArtifacts:
     """Generate all four zero-cost subtitle artifacts (.srt and .vtt for target and source).
 
-    - ``subtitles_target.srt`` & ``subtitles_target.vtt`` use Stage 4 placed timestamps
+    - ``subtitles_target.srt`` & ``subtitles_target.vtt`` use Stage 3 placed timestamps
       so captions stay 100% synced with the mastered dubbed audio.
-    - ``subtitles_source.srt`` & ``subtitles_source.vtt`` use the original Stage 2 ASR
+    - ``subtitles_source.srt`` & ``subtitles_source.vtt`` use the original Stage 2 Director
       timestamps.
     - Automatically prefixes speaker labels (e.g. ``[LEFT]`` / ``[RIGHT]``) when multiple
       speakers are present or ``include_speaker_labels=True``.

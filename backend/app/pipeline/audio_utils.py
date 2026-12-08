@@ -144,14 +144,14 @@ def compute_bounded_atempo(
     target_duration_s: float,
     *,
     min_ratio: float = 0.88,
-    max_ratio: float = 1.15,
+    max_ratio: float = 1.18,
     deadband: float = 0.02,
 ) -> float:
-    """Compute gentle bounded atempo factor to align synthesized speech to original window.
+    """Compute gentle bidirectional bounded atempo factor to align speech to original window.
 
     In FFmpeg, `atempo > 1.0` speeds up audio (shortens duration), while `atempo < 1.0`
-    slows it down. Clamping to [0.88, 1.15] preserves natural vocal cadence without
-    chipmunk or sluggish artifacts.
+    slows it down. Clamping to [0.88, 1.18] preserves natural vocal cadence without
+    chipmunk or sluggish artifacts while preventing mid-sentence dead air.
     """
     if actual_duration_s <= 0.0 or target_duration_s <= 0.0:
         return 1.0
@@ -248,11 +248,12 @@ def fit_segment_to_window(
     *,
     target_duration_s: float,
     min_atempo: float = 0.88,
-    max_atempo: float = 1.15,
+    max_atempo: float = 1.18,
+    energy_offset_db: float = 0.0,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> tuple[Path, float]:
-    """Trim TTS silence and align clause tightly to its original active speech window."""
+    """Trim TTS silence, apply per-clause energy offset, and align tightly to original window."""
     trimmed_wav = output_wav.with_name(f"{output_wav.stem}_trimmed.wav")
     trim_tts_silence(input_wav, trimmed_wav, ffmpeg_bin=ffmpeg_bin)
 
@@ -265,7 +266,11 @@ def fit_segment_to_window(
     )
     atempo_chain = build_atempo_filter_chain(ratio)
     # Apply subtle 8ms edge fade to prevent clicks when stitching onto timeline
-    af = f"{atempo_chain},afade=t=in:d=0.008"
+    filters = [atempo_chain, "afade=t=in:d=0.008"]
+    if abs(energy_offset_db) >= 0.05:
+        clamped_db = max(-3.0, min(3.0, float(energy_offset_db)))
+        filters.append(f"volume={clamped_db:+.2f}dB")
+    af = ",".join(filters)
 
     run_ffmpeg(
         [

@@ -11,7 +11,7 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
   const readyVenvs = health
     ? Object.values(health.venvs).filter(Boolean).length
     : 0;
-  const totalVenvs = health ? Object.keys(health.venvs).length : 6;
+  const totalVenvs = health ? Object.keys(health.venvs).length : 2;
 
   return (
     <header className="sticky top-0 z-30 border-b border-studio-border bg-studio-bg/90 backdrop-blur-md">
@@ -30,7 +30,7 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Gemma 4 Multimodal Director &middot; Zero-Accent Dubbing &middot; 512&times;512 Lip-Sync
+              Gemini 4 Hydrogen &middot; Gemini 3.8 TTS &middot; Alibaba TBDub V1.1
             </p>
           </div>
         </div>

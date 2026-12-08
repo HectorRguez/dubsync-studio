@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,7 +28,7 @@ class Settings(BaseSettings):
         alias="CORS_ORIGINS",
     )
 
-    # Paths & Isolated Python 3.11 uv Venvs
+    # Storage & Isolated Python 3.11 uv Venvs (only 2 GPU venvs: stems, tbdub)
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
     venv_root: Path = Field(default=Path("/opt/dubsync/venvs"), alias="DUBSYNC_VENV_ROOT")
@@ -37,36 +38,39 @@ class Settings(BaseSettings):
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
 
-    # Stage 2: Qwen3-ASR + ForcedAligner pause splitting
-    asr_pause_threshold_s: float = Field(default=0.35, alias="ASR_PAUSE_THRESHOLD_S")
-
-    # Stage 3: Unified Multimodal Director (Vertex AI Gemini 4 Hydrogen or local Gemma 4 E4B)
-    director_backend: str = Field(default="local", alias="DIRECTOR_BACKEND")
+    # Stage 2 & 3: Google Cloud Vertex AI (Gemini 4 Hydrogen Director + Gemini 3.8 Flash-Lite TTS)
     google_cloud_project: str = Field(default="", alias="GOOGLE_CLOUD_PROJECT")
     vertex_location: str = Field(default="global", alias="VERTEX_LOCATION")
+    vertex_access_token: str = Field(default="", alias="VERTEX_ACCESS_TOKEN")
     vertex_hydrogen_model: str = Field(default="gemini-4-hydrogen", alias="VERTEX_HYDROGEN_MODEL")
     vertex_thinking_level: str = Field(default="MEDIUM", alias="VERTEX_THINKING_LEVEL")
-    gemma4_model_id: str = Field(default="google/gemma-4-E4B-it", alias="GEMMA4_MODEL_ID")
+    vertex_tts_model: str = Field(default="gemini-3.8-flash-lite-tts", alias="VERTEX_TTS_MODEL")
 
     # Zero-cost Subtitles
     enable_subtitles_default: bool = Field(default=True, alias="ENABLE_SUBTITLES_DEFAULT")
     burn_subtitles_default: bool = Field(default=False, alias="BURN_SUBTITLES_DEFAULT")
 
-    # Stage 4: Voice & Audio Mastering (VoiceDesign -> ChatterboxVC -> Qwen3-TTS ICL)
+    # Stage 3: Studio Audio Mastering
     audio_target_lufs: float = Field(default=-16.0, alias="AUDIO_TARGET_LUFS")
     audio_atempo_min: float = Field(default=0.88, alias="AUDIO_ATEMPO_MIN")
-    audio_atempo_max: float = Field(default=1.15, alias="AUDIO_ATEMPO_MAX")
+    audio_atempo_max: float = Field(default=1.18, alias="AUDIO_ATEMPO_MAX")
     audio_bg_gain_db: float = Field(default=-2.0, alias="AUDIO_BG_GAIN_DB")
 
-    # Stage 5: LatentSync v1.6 (512x512) + MediaPipe FaceMesh drop-in
-    lipsync_inference_steps: int = Field(default=20, alias="LIPSYNC_INFERENCE_STEPS")
-    lipsync_guidance_scale: float = Field(default=1.5, alias="LIPSYNC_GUIDANCE_SCALE")
-    latentsync_repo_dir: Path = Field(
-        default=Path("/opt/dubsync/repos/LatentSync"),
-        alias="LATENTSYNC_REPO_DIR",
+    # Stage 4: Alibaba TBDub V1.1 (2-Step Student, Apache 2.0, GCP L4 24 GB ready)
+    tbdub_repo_dir: Path = Field(
+        default=Path("/opt/dubsync/repos/TBDub"),
+        alias="TBDUB_REPO_DIR",
+    )
+    tbdub_models_dir: Path = Field(
+        default=Path("/opt/dubsync/models/tbdub_student"),
+        alias="TBDUB_MODELS_DIR",
+    )
+    tbdub_cpu_offload: Literal["auto", "always", "never"] = Field(
+        default="auto",
+        alias="TBDUB_CPU_OFFLOAD",
     )
 
-    # Binaries
+    # External binaries
     ffmpeg_bin: str = Field(default="ffmpeg", alias="FFMPEG_BIN")
     ffprobe_bin: str = Field(default="ffprobe", alias="FFPROBE_BIN")
 
@@ -78,7 +82,7 @@ class Settings(BaseSettings):
         return self.venv_root / env_name / "bin" / "python"
 
     def venv_readiness(self) -> dict[str, bool]:
-        envs = ["stems", "asr", "gemma4", "qtts", "cbvc", "lipsync"]
+        envs = ["stems", "tbdub"]
         return {name: self.venv_python(name).exists() for name in envs}
 
     def ensure_dirs(self) -> None:

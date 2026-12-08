@@ -27,7 +27,7 @@ export function ProgressStepper({ job }: ProgressStepperProps) {
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-white">
-              5-Stage Dubbing Pipeline
+              4-Stage Dubbing Pipeline
             </h2>
             <span className="rounded bg-studio-elevated px-2 py-0.5 font-mono text-[11px] text-slate-400">
               #{job.id}
@@ -76,8 +76,8 @@ export function ProgressStepper({ job }: ProgressStepperProps) {
         />
       </div>
 
-      {/* 5-Stage Stepper Cards */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-5">
+      {/* 4-Stage Stepper Cards */}
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
         {job.stages.map((stage, idx) => {
           const isRunning = stage.status === "running";
           const isDone = stage.status === "completed";

@@ -1,4 +1,4 @@
-"""Pydantic schemas for DubSync Studio API and the single commercial-safe 5-stage pipeline."""
+"""Pydantic schemas for DubSync Studio v3 API and the single commercial-safe 4-stage TBDub stack."""
 
 from __future__ import annotations
 
@@ -20,8 +20,7 @@ class JobStatus(str, Enum):
 
 class StageName(str, Enum):
     STEMS = "stems"
-    ASR = "asr"
-    TRANSLATE = "translate"
+    DIRECTOR = "director"
     VOICE = "voice"
     LIPSYNC = "lipsync"
 
@@ -48,6 +47,7 @@ class SpeechSegment(BaseModel):
     speaker_id: str = Field(default="SPEAKER_00")
     speaker_slot: FaceSlot = Field(default="auto")
     translated_text: str | None = None
+    energy_offset_db: float = Field(default=0.0, ge=-3.0, le=3.0)
     placed_start: float | None = None
     placed_end: float | None = None
     words: list[WordTimestamp] = Field(default_factory=list)
@@ -71,40 +71,33 @@ class PipelineOptions(BaseModel):
     target_lang: str = Field(default="es", description="ISO-639-1 target language code")
     accent: str = Field(
         default="Spain (Castilian Madrid)",
-        description="Target regional accent preset for Gemma 4 direction & VoiceDesign bootstrap",
+        description="Target regional accent preset for Gemini 4 Hydrogen direction & Vertex TTS",
     )
     accent_style_prompt: str = Field(
         default="",
         description=(
-            "Optional free-form voice, dialect, idiom, and delivery guidance passed into both "
-            "Stage 3 Gemma 4 Multimodal Director and Stage 4 Qwen3-TTS VoiceDesign."
-        ),
-    )
-    dialect_anchor_path: str | None = Field(
-        default=None,
-        description=(
-            "Optional path to a user-supplied ~5s native human dialect anchor audio clip "
-            "to replace synthetic VoiceDesign bootstrap."
+            "Optional free-form dialect, idiom, and delivery guidance passed to Stage 2 "
+            "Gemini 4 Hydrogen Director and Stage 3 Gemini 3.8 Flash-Lite TTS Voice Design."
         ),
     )
     multi_speaker: bool = Field(
         default=False,
         description=(
-            "Enable Multi-Speaker Podcast Mode: WavLM-SV acoustic clustering + MediaPipe FaceMesh "
-            "[LEFT]/[RIGHT] tracking + Gemma 4 speaker verification + 2-pass per-face LatentSync."
+            "Enable Multi-Speaker Podcast/Interview Mode: Gemini 4 Hydrogen visual+audio "
+            "[LEFT]/[RIGHT] attribution, per-speaker Vertex TTS voices, and active-span "
+            "Alibaba TBDub V1.1 compositing."
         ),
     )
-    speaker_gender_hint: Literal["auto", "male", "female"] = Field(default="auto")
-    pause_threshold_s: float = Field(default=0.35, ge=0.15, le=1.5)
-    inference_steps: int = Field(default=20, ge=5, le=50)
-    guidance_scale: float = Field(default=1.5, ge=1.0, le=5.0)
-    mix_room_tone: bool = Field(default=True)
+    mix_room_tone: bool = Field(
+        default=True,
+        description="Mix Stage 1 preserved Music + SFX + Crowd Ambience stem under dubbed vocals.",
+    )
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)
     burn_subtitles: bool = Field(default=False)
     segments_override: list[SegmentOverride] | None = Field(
         default=None,
-        description="Optional human-in-the-loop edited turns bypassing Stage 3 Gemma 4 translation.",
+        description="Optional human-in-the-loop edited turns bypassing Stage 2 Gemini 4 Hydrogen.",
     )
 
 
@@ -141,7 +134,7 @@ class JobRecord(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
-    version: str = "2.0.0"
+    version: str = "3.0.0"
     mock_pipeline: bool
     cuda_available: bool
     gpu_name: str | None = None
@@ -187,11 +180,10 @@ class SSEEvent(BaseModel):
 
 
 DEFAULT_STAGE_META: list[tuple[StageName, str]] = [
-    (StageName.STEMS, "BS-RoFormer Stems"),
-    (StageName.ASR, "Qwen3 ASR & Faces"),
-    (StageName.TRANSLATE, "Gemma 4 Director"),
-    (StageName.VOICE, "Zero-Accent Voice"),
-    (StageName.LIPSYNC, "LatentSync 512x512"),
+    (StageName.STEMS, "Audio Separation"),
+    (StageName.DIRECTOR, "Gemini 4 Director"),
+    (StageName.VOICE, "Gemini 3.8 TTS"),
+    (StageName.LIPSYNC, "TBDub V1.1 Lip-Sync"),
 ]
 
 

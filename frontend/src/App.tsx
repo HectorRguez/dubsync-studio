@@ -45,12 +45,7 @@ const INITIAL_OPTIONS: PipelineOptions = {
   target_lang: "es",
   accent: "Spain (Castilian Madrid)",
   accent_style_prompt: "",
-  dialect_anchor_path: null,
   multi_speaker: false,
-  speaker_gender_hint: "auto",
-  pause_threshold_s: 0.35,
-  inference_steps: 20,
-  guidance_scale: 1.5,
   mix_room_tone: true,
   target_lufs: -16.0,
   enable_subtitles: true,
@@ -63,7 +58,6 @@ export default function App() {
   const [defaults, setDefaults] = useState<ConfigDefaultsResponse | null>(null);
   const [options, setOptions] = useState<PipelineOptions>(INITIAL_OPTIONS);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [dialectAnchorFile, setDialectAnchorFile] = useState<File | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -104,7 +98,6 @@ export default function App() {
 
   const activeJob = jobs.find((j) => j.id === activeJobId) ?? null;
 
-  // Live SSE stream for the currently selected in-flight job
   useEffect(() => {
     if (!activeJobId) return;
     const current = jobs.find((j) => j.id === activeJobId);
@@ -140,11 +133,10 @@ export default function App() {
     setSubmitting(true);
     setActionError(null);
     try {
-      const created = await createJob(selectedFile, options, dialectAnchorFile);
+      const created = await createJob(selectedFile, options);
       upsertJob(created);
       setActiveJobId(created.id);
       setSelectedFile(null);
-      setDialectAnchorFile(null);
     } catch (err) {
       setActionError((err as Error).message || "Failed to create dubbing job");
     } finally {
@@ -187,7 +179,6 @@ export default function App() {
         )}
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Primary Workspace */}
           <div className="space-y-5 lg:col-span-8 xl:col-span-9">
             <UploadCard
               languages={languages}
@@ -203,8 +194,6 @@ export default function App() {
               defaults={defaults}
               options={options}
               onChangeOptions={handleChangeOptions}
-              dialectAnchorFile={dialectAnchorFile}
-              onSelectDialectAnchorFile={setDialectAnchorFile}
               mockMode={mockMode}
             />
 
@@ -215,7 +204,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Sidebar: Job History */}
           <div className="lg:col-span-4 xl:col-span-3">
             <JobHistoryPanel
               jobs={jobs}

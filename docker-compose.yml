@@ -12,12 +12,15 @@ services:
       - DUBSYNC_DATA_DIR=/data/jobs
       - DUBSYNC_CACHE_DIR=/data/cache
       - DUBSYNC_VENV_ROOT=/opt/dubsync/venvs
+      - TBDUB_REPO_DIR=/opt/dubsync/repos/TBDub
+      - TBDUB_MODELS_DIR=/opt/dubsync/models/tbdub_student
+      - TBDUB_CPU_OFFLOAD=auto
       - CORS_ORIGINS=http://localhost:3000,http://localhost:5173
     volumes:
       - dubsync_data:/data
       - dubsync_venvs:/opt/dubsync
       - hf_cache:/root/.cache/huggingface
-    # Uncomment for NVIDIA GPU passthrough (requires nvidia-container-toolkit):
+    # Uncomment for NVIDIA GPU passthrough on Google Cloud L4 / A100 (requires nvidia-container-toolkit):
     # deploy:
     #   resources:
     #     reservations:

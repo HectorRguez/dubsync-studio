@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless CLI runner for DubSync Studio's single commercial-safe 5-stage pipeline."""
+"""Headless CLI runner for DubSync Studio v3's single 4-stage TBDub pipeline."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ from app.schemas import PipelineOptions, SegmentOverride, StageName, StageStatus
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="DubSync Studio CLI — 100% Commercial-Safe 5-Stage Video Dubbing & 512x512 Lip-Sync",
+        description=(
+            "DubSync Studio v3 CLI — Single Highest-Quality 4-Stage Video Dubbing & "
+            "Alibaba TBDub V1.1 Visual Dubbing Pipeline"
+        ),
     )
     parser.add_argument("--input", "-i", required=True, type=Path, help="Input video file (.mp4/.mov/.mkv)")
     parser.add_argument("--output-dir", "-o", required=True, type=Path, help="Output job directory")
@@ -29,30 +32,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--accent",
         default="Spain (Castilian Madrid)",
-        help="Target regional accent preset for Gemma 4 direction & VoiceDesign bootstrap",
+        help="Target regional accent preset for Gemini 4 Hydrogen direction & Vertex TTS",
     )
     parser.add_argument(
         "--accent-style-prompt",
         default="",
-        help="Optional free-form voice, dialect, idiom, and delivery guidance",
-    )
-    parser.add_argument(
-        "--dialect-anchor",
-        type=Path,
-        default=None,
-        help="Optional path to a ~5s native human dialect anchor WAV clip",
+        help="Optional free-form dialect, idiom, and delivery guidance",
     )
     parser.add_argument(
         "--multi-speaker",
         action="store_true",
-        help="Enable Multi-Speaker Podcast Mode (WavLM-SV + MediaPipe + Gemma 4 + 2-pass LatentSync)",
+        help="Enable Multi-Speaker Podcast/Interview Mode ([LEFT]/[RIGHT] + active-span TBDub)",
     )
-    parser.add_argument("--pause-threshold", type=float, default=0.35, help="Pause split gap in seconds")
-    parser.add_argument("--inference-steps", type=int, default=20, help="LatentSync diffusion steps")
-    parser.add_argument("--guidance-scale", type=float, default=1.5, help="LatentSync guidance scale")
-    parser.add_argument("--no-room-tone", action="store_true", help="Disable BS-RoFormer Music+SFX/room-tone mix")
+    parser.add_argument("--no-room-tone", action="store_true", help="Disable preserved Music+SFX/Ambience mix")
     parser.add_argument("--target-lufs", type=float, default=-16.0, help="Target vocal mastering loudness (LUFS)")
-    parser.add_argument("--gender-hint", choices=["auto", "male", "female"], default="auto")
     parser.add_argument("--no-subtitles", action="store_true", help="Disable zero-cost SRT/VTT subtitle generation")
     parser.add_argument("--burn-subtitles", action="store_true", help="Burn styled target subtitles into video frames")
     parser.add_argument(
@@ -85,14 +78,9 @@ def main() -> int:
         target_lang=args.target_lang,
         accent=args.accent,
         accent_style_prompt=args.accent_style_prompt,
-        dialect_anchor_path=str(args.dialect_anchor.resolve()) if args.dialect_anchor else None,
         multi_speaker=args.multi_speaker,
-        pause_threshold_s=args.pause_threshold,
-        inference_steps=args.inference_steps,
-        guidance_scale=args.guidance_scale,
         mix_room_tone=not args.no_room_tone,
         target_lufs=args.target_lufs,
-        speaker_gender_hint=args.gender_hint,
         enable_subtitles=not args.no_subtitles,
         burn_subtitles=args.burn_subtitles,
         segments_override=overrides,

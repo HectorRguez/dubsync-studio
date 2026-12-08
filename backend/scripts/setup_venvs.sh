@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
-# DubSync Studio — 100% Commercial-Safe Isolated Python 3.11 uv Virtual Environments Installer
+# DubSync Studio v3 — Commercial-Safe Isolated Python 3.11 uv Virtual Environments Installer
 #
-# Creates 6 collision-free, 100% commercial-safe Python 3.11 environments under VENV_ROOT:
-#   - stems   : audio-separator (BS-RoFormer ep_317, MIT)
-#   - asr     : qwen-asr (Qwen3-ASR-1.7B + ForcedAligner-0.6B, Apache 2.0) + WavLM-SV (MIT)
-#   - gemma4  : transformers>=5.0.0 + matching torch/torchvision (google/gemma-4-E4B-it, Apache 2.0)
-#   - qtts    : qwen-tts (Qwen3-TTS-12Hz-1.7B VoiceDesign & Base ICL, Apache 2.0) + librosa
-#   - cbvc    : chatterbox-tts (ChatterboxVC 5s timbre bridge, MIT)
-#   - lipsync : LatentSync v1.6 (512x512) + Apache-2.0 MediaPipe FaceMesh drop-in
+# Creates ONLY 2 lean, collision-free Python 3.11 environments under VENV_ROOT
+# (sized cleanly for a single Google Cloud L4 GPU — g2-standard-12, 24 GB VRAM):
+#   - stems : audio-separator[gpu] (BS-RoFormer ep_317 + Mel-Band RoFormer Crowd, MIT)
+#   - tbdub : Alibaba TBDub V1.1 2-Step Student (Wan2.2-5B + Wan2.2_VAE + HuBERT + MediaPipe + OpenCV YuNet)
+#
+# Stage 2 (Gemini 4 Hydrogen) and Stage 3 (Gemini 3.8 Flash-Lite TTS) run on Google Cloud
+# Vertex AI with 0 MB local GPU VRAM.
 #
 # Usage:
-#   VENV_ROOT=/opt/dubsync/venvs REPOS_DIR=/opt/dubsync/repos bash backend/scripts/setup_venvs.sh
+#   VENV_ROOT=/opt/dubsync/venvs REPOS_DIR=/opt/dubsync/repos MODELS_DIR=/opt/dubsync/models \
+#     bash backend/scripts/setup_venvs.sh
 
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-MEDIAPIPE_DETECTOR_SRC="$BACKEND_DIR/app/pipeline/mediapipe_face_detector.py"
 
 VENV_ROOT="${VENV_ROOT:-/opt/dubsync/venvs}"
 REPOS_DIR="${REPOS_DIR:-/opt/dubsync/repos}"
@@ -37,7 +34,7 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-mkdir -p "$VENV_ROOT" "$REPOS_DIR" "$MODELS_DIR"
+mkdir -p "$VENV_ROOT" "$REPOS_DIR" "$MODELS_DIR/audio_separator" "$MODELS_DIR/tbdub_student/hubert-large-ll60k"
 
 create_venv() {
   local name="$1"
@@ -62,135 +59,105 @@ install_torch() {
     "torchaudio==${TORCHAUDIO_VERSION}"
 }
 
-# 1. Stage 1: Stems (BS-RoFormer ep_317, MIT)
+# 1. Stage 1: 2-Pass Surgical Audio Separation (BS-RoFormer ep_317 + Mel-Band RoFormer Crowd, MIT)
 create_venv "stems"
 install_torch "stems"
-log "Installing audio-separator[gpu] into 'stems'..."
+log "Installing audio-separator[gpu] + scipy + soundfile into 'stems'..."
 uv pip install --python "$VENV_ROOT/stems/bin/python" \
   "audio-separator[gpu]" \
   "onnxruntime-gpu" \
-  "soundfile"
-
-# 2. Stage 2: ASR, Forced Alignment & WavLM-SV Speaker Clustering (Apache 2.0 + MIT)
-create_venv "asr"
-install_torch "asr"
-log "Installing qwen-asr, transformers, librosa, and scipy into 'asr'..."
-uv pip install --python "$VENV_ROOT/asr/bin/python" \
-  "qwen-asr" \
-  "transformers>=4.49.0,<5.0.0" \
-  "accelerate" \
   "soundfile" \
-  "librosa" \
   "scipy"
 
-# 3. Stage 3: Unified Multimodal Director (google/gemma-4-E4B-it, Apache 2.0, transformers>=5.x)
-create_venv "gemma4"
-install_torch "gemma4"
-log "Installing transformers>=5.0.0 + multimodal deps into 'gemma4'..."
-uv pip install --python "$VENV_ROOT/gemma4/bin/python" \
-  "transformers>=5.0.0" \
-  "accelerate" \
-  "pillow" \
-  "soundfile" \
-  "librosa"
-
-# 4. Stage 4a: Qwen3-TTS (VoiceDesign + Base ICL, Apache 2.0)
-create_venv "qtts"
-install_torch "qtts"
-log "Installing qwen-tts + librosa into 'qtts'..."
-uv pip install --python "$VENV_ROOT/qtts/bin/python" \
-  "qwen-tts" \
-  "soundfile" \
-  "librosa" \
-  "einops"
-
-# 5. Stage 4b: ChatterboxVC (5s zero-accent timbre bridge, MIT)
-create_venv "cbvc"
-install_torch "cbvc"
-log "Installing chatterbox-tts into 'cbvc'..."
-uv pip install --python "$VENV_ROOT/cbvc/bin/python" \
-  "chatterbox-tts" \
-  "soundfile" \
-  "librosa"
-
-# 6. Stage 5: LatentSync v1.6 (512x512) + Apache-2.0 MediaPipe FaceMesh drop-in
-create_venv "lipsync"
-install_torch "lipsync"
-if [[ ! -d "$REPOS_DIR/LatentSync/.git" ]]; then
-  log "Cloning LatentSync into $REPOS_DIR/LatentSync..."
-  git clone --depth 1 https://github.com/bytedance/LatentSync.git "$REPOS_DIR/LatentSync"
-fi
-log "Installing LatentSync dependencies (Apache-2.0 MediaPipe FaceMesh) into 'lipsync'..."
-uv pip install --python "$VENV_ROOT/lipsync/bin/python" \
-  "diffusers==0.32.2" \
-  "transformers==4.48.0" \
-  "accelerate==0.26.1" \
-  "decord==0.6.0" \
-  "einops==0.7.0" \
-  "omegaconf==2.3.0" \
-  "opencv-python-headless" \
-  "mediapipe>=0.10.11,<0.10.30" \
-  "protobuf==4.25.9" \
-  "numpy==1.26.4" \
-  "imageio[ffmpeg]" \
-  "scikit-image" \
-  "face-alignment==1.4.1" \
-  "kornia==0.7.3" \
-  "DeepCache==0.1.1" \
-  "python_speech_features==0.6" \
-  "librosa==0.10.1" \
-  "scenedetect==0.6.1" \
-  "ffmpeg-python==0.2.0" \
-  "lpips==0.1.4" \
-  "soundfile" \
-  "av" \
-  "huggingface-hub"
-
-log "Installing Apache-2.0 MediaPipe FaceMesh drop-in -> LatentSync/latentsync/utils/face_detector.py..."
-if [[ -f "$MEDIAPIPE_DETECTOR_SRC" ]]; then
-  mkdir -p "$REPOS_DIR/LatentSync/latentsync/utils"
-  cp "$MEDIAPIPE_DETECTOR_SRC" "$REPOS_DIR/LatentSync/latentsync/utils/face_detector.py"
-  echo "Installed commercial-safe MediaPipe FaceMesh drop-in (215 FPS, 45.47 dB PSNR, 0 MB VRAM)."
-else
-  echo "ERROR: $MEDIAPIPE_DETECTOR_SRC not found!" >&2
-  exit 1
-fi
-
-log "Applying LatentSync FP16 T4/Volta+ patch (compute capability >= 7)..."
-"$VENV_ROOT/lipsync/bin/python" - "$REPOS_DIR/LatentSync/scripts/inference.py" <<'PY'
+log "Pre-downloading MIT Stage 1 RoFormer checkpoints (BS-RoFormer ep_317 + Mel-Band RoFormer Crowd)..."
+"$VENV_ROOT/stems/bin/python" - "$MODELS_DIR/audio_separator" <<'PY'
 import sys
 from pathlib import Path
+from audio_separator.separator import Separator
 
-p = Path(sys.argv[1])
-if p.exists():
-    text = p.read_text(encoding="utf-8")
-    new = "torch.cuda.get_device_capability()[0] >= 7"
-    updated = text.replace("torch.cuda.get_device_capability()[0] > 7", new).replace(
-        "torch.cuda.get_device_capability()[0] >= 8", new
-    )
-    if updated != text:
-        p.write_text(updated, encoding="utf-8")
-        print(f"Patched {p}: enabled FP16 for cc >= 7 (T4/Volta+).")
-    else:
-        print(f"{p} already patched or uses updated FP16 logic.")
-else:
-    print(f"Warning: {p} not found; patch skipped.")
+model_dir = Path(sys.argv[1])
+model_dir.mkdir(parents=True, exist_ok=True)
+for ckpt in (
+    "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt",
+):
+    sep = Separator(model_file_dir=str(model_dir))
+    sep.download_model_files(ckpt)
+    print(f"Cached {ckpt} -> {model_dir}", flush=True)
 PY
 
-log "Downloading LatentSync v1.6 (512x512) checkpoints..."
-"$VENV_ROOT/lipsync/bin/python" - "$REPOS_DIR/LatentSync/checkpoints" <<'PY'
+# 2. Stage 4: Alibaba TBDub V1.1 (2-Step Student, Apache 2.0) + MediaPipe 0.10.21 + OpenCV YuNet
+create_venv "tbdub"
+install_torch "tbdub"
+if [[ ! -d "$REPOS_DIR/TBDub/.git" ]]; then
+  log "Cloning Alibaba TBDub V1.1 into $REPOS_DIR/TBDub..."
+  git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git "$REPOS_DIR/TBDub"
+fi
+
+log "Installing Alibaba TBDub V1.1 + MediaPipe 0.10.21 dependencies into 'tbdub'..."
+uv pip install --python "$VENV_ROOT/tbdub/bin/python" \
+  "diffusers==0.36.0" \
+  "transformers==5.1.0" \
+  "safetensors==0.7.0" \
+  "sentencepiece==0.2.1" \
+  "protobuf>=4.25.8" \
+  "modelscope==1.34.0" \
+  "huggingface_hub>=0.30.0" \
+  "hf_transfer" \
+  "einops==0.8.2" \
+  "numpy==1.26.4" \
+  "scipy==1.15.3" \
+  "pillow>=11.0.0" \
+  "tqdm>=4.67.0" \
+  "imageio==2.37.2" \
+  "imageio-ffmpeg==0.6.0" \
+  "ffmpeg-python==0.2.0" \
+  "opencv-python-headless==4.10.0.84" \
+  "scikit-image==0.25.2" \
+  "mediapipe==0.10.21" \
+  "ftfy==6.3.1" \
+  "regex>=2024.11.6"
+
+log "Downloading ungated 15.27 GB Alibaba TBDub V1.1 Student weights + MediaPipe/YuNet assets..."
+HF_HUB_ENABLE_HF_TRANSFER=1 "$VENV_ROOT/tbdub/bin/python" - "$MODELS_DIR/tbdub_student" <<'PY'
 import sys
+import urllib.request
 from pathlib import Path
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
 
 ckpt_dir = Path(sys.argv[1])
+hubert_dir = ckpt_dir / "hubert-large-ll60k"
 ckpt_dir.mkdir(parents=True, exist_ok=True)
-snapshot_download(
-    repo_id="ByteDance/LatentSync-1.6",
-    local_dir=str(ckpt_dir),
-    allow_patterns=["latentsync_unet.pt", "whisper/tiny.pt", "*.yaml", "*.json"],
-)
-print(f"Downloaded LatentSync v1.6 checkpoints to {ckpt_dir}")
+hubert_dir.mkdir(parents=True, exist_ok=True)
+
+for repo, fn, dst in [
+    ("TaoLiveAIGC/TBDub", "config.json", ckpt_dir),
+    ("TaoLiveAIGC/TBDub", "null_prompt_emb.pt", ckpt_dir),
+    ("TaoLiveAIGC/TBDub", "tbdub_student.safetensors", ckpt_dir),
+    ("Wan-AI/Wan2.2-TI2V-5B", "Wan2.2_VAE.pth", ckpt_dir),
+    ("facebook/hubert-large-ll60k", "config.json", hubert_dir),
+    ("facebook/hubert-large-ll60k", "preprocessor_config.json", hubert_dir),
+    ("facebook/hubert-large-ll60k", "pytorch_model.bin", hubert_dir),
+]:
+    if not (dst / fn).exists():
+        print(f"Downloading {repo}/{fn}...", flush=True)
+        hf_hub_download(repo_id=repo, filename=fn, local_dir=str(dst))
+
+assets = [
+    (
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        ckpt_dir / "face_landmarker.task",
+    ),
+    (
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        ckpt_dir / "face_detection_yunet_2023mar.onnx",
+    ),
+]
+for url, dst in assets:
+    if not dst.exists():
+        print(f"Downloading {dst.name}...", flush=True)
+        urllib.request.urlretrieve(url, str(dst))
+print(f"All TBDub V1.1 weights & face-tracking assets ready under {ckpt_dir}", flush=True)
 PY
 
-log "All 6 commercial-safe DubSync Studio Python 3.11 venvs (stems, asr, gemma4, qtts, cbvc, lipsync) are ready under $VENV_ROOT!"
+log "All 2 DubSync Studio v3 Python 3.11 venvs (stems, tbdub) are ready under $VENV_ROOT!"

@@ -7,7 +7,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DUBSYNC_REPOS_DIR=/opt/dubsync/repos \
     DUBSYNC_MODELS_DIR=/opt/dubsync/models \
     DUBSYNC_DATA_DIR=/data/jobs \
-    DUBSYNC_CACHE_DIR=/data/cache
+    DUBSYNC_CACHE_DIR=/data/cache \
+    TBDUB_REPO_DIR=/opt/dubsync/repos/TBDub \
+    TBDUB_MODELS_DIR=/opt/dubsync/models/tbdub_student \
+    TBDUB_CPU_OFFLOAD=auto
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
@@ -18,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv for isolated Python 3.11 ML virtual environments
+# Install uv for isolated Python 3.11 ML virtual environments (stems + tbdub)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:${PATH}"
 

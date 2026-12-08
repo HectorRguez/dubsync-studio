@@ -1,5 +1,5 @@
 export type JobStatus = "queued" | "running" | "completed" | "failed";
-export type StageName = "stems" | "asr" | "translate" | "voice" | "lipsync";
+export type StageName = "stems" | "director" | "voice" | "lipsync";
 export type StageStatus = "pending" | "running" | "completed" | "skipped" | "failed";
 export type FaceSlot = "auto" | "left" | "right";
 
@@ -11,6 +11,7 @@ export interface SpeechSegment {
   speaker_id?: string;
   speaker_slot?: FaceSlot;
   translated_text?: string | null;
+  energy_offset_db?: number;
   placed_start?: number | null;
   placed_end?: number | null;
 }
@@ -29,12 +30,7 @@ export interface PipelineOptions {
   target_lang: string;
   accent: string;
   accent_style_prompt: string;
-  dialect_anchor_path?: string | null;
   multi_speaker: boolean;
-  speaker_gender_hint: "auto" | "male" | "female";
-  pause_threshold_s: number;
-  inference_steps: number;
-  guidance_scale: number;
   mix_room_tone: boolean;
   target_lufs: number;
   enable_subtitles: boolean;
