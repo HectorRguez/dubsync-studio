@@ -26,8 +26,15 @@ from app.pipeline.stems import (
     run_stem_separation,
 )
 from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
-from app.pipeline.voice import run_voice_synthesis
-from app.schemas import JobTelemetry, PipelineOptions, SpeechSegment, StageName, StageStatus
+from app.pipeline.voice import generate_speaker_voice_previews, run_voice_synthesis
+from app.schemas import (
+    JobTelemetry,
+    PipelineOptions,
+    SpeechSegment,
+    StageName,
+    StageStatus,
+    VoicePreviewRecord,
+)
 
 StageCallback = Callable[[StageName, StageStatus, float, str], None]
 LogCallback = Callable[[str], None]
@@ -36,6 +43,7 @@ CastingCallback = Callable[[dict[str, str]], None]
 TelemetryCallback = Callable[[JobTelemetry], None]
 CancelCheckCallback = Callable[[], bool]
 ArtifactReadyCallback = Callable[[str, Path], None]
+VoicePreviewsCallback = Callable[[list[VoicePreviewRecord]], None]
 
 STAGE_SEQUENCE: list[StageName] = [
     StageName.STEMS,
@@ -58,6 +66,7 @@ class PipelineArtifacts:
     final_dubbed_mp4: Path | None = None
     segments: list[SpeechSegment] = field(default_factory=list)
     speaker_casting: dict[str, str] = field(default_factory=dict)
+    voice_previews: list[VoicePreviewRecord] = field(default_factory=list)
     dubbed_vocals_dry_wav: Path | None = None
     speaker_dry_tracks: dict[str, Path] = field(default_factory=dict)
     subtitles_target_srt: Path | None = None
@@ -139,6 +148,7 @@ def _run_mock_pipeline(
     telemetry_cb: TelemetryCallback,
     cancel_check: CancelCheckCallback,
     artifact_cb: ArtifactReadyCallback,
+    voice_previews_cb: VoicePreviewsCallback,
     initial_segments: list[SpeechSegment] | None = None,
     initial_casting: dict[str, str] | None = None,
 ) -> PipelineArtifacts:
@@ -267,6 +277,23 @@ def _run_mock_pipeline(
         casting_cb(speaker_casting)
         telemetry.vertex_director_cost_usd = 0.008
         telemetry_cb(telemetry)
+        voice_previews: list[VoicePreviewRecord] = []
+        if stop_after == StageName.DIRECTOR:
+            stage_cb(StageName.DIRECTOR, StageStatus.RUNNING, 85.0, "[MOCK] Generating playable voice audition previews...")
+            voice_previews, preview_files, _ = generate_speaker_voice_previews(
+                segments,
+                job_dir,
+                target_lang=options.target_lang,
+                accent=options.accent,
+                accent_style_prompt=options.accent_style_prompt,
+                speaker_casting=speaker_casting,
+                multi_speaker=options.multi_speaker,
+                settings=settings,
+                log_cb=log_cb,
+            )
+            for pname, ppath in preview_files:
+                artifact_cb(pname, ppath)
+            voice_previews_cb(voice_previews)
         stage_cb(StageName.DIRECTOR, StageStatus.COMPLETED, 100.0, f"[MOCK] Directed {len(segments)} clauses")
         if stop_after == StageName.DIRECTOR:
             return PipelineArtifacts(
@@ -275,6 +302,7 @@ def _run_mock_pipeline(
                 bg_stem_wav=bg_wav if bg_wav.exists() else None,
                 segments=segments,
                 speaker_casting=speaker_casting,
+                voice_previews=voice_previews,
                 paused_for_review=True,
                 telemetry=telemetry,
             )
@@ -440,6 +468,7 @@ def run_dubbing_pipeline(
     telemetry_cb: TelemetryCallback | None = None,
     cancel_check: CancelCheckCallback | None = None,
     artifact_cb: ArtifactReadyCallback | None = None,
+    voice_previews_cb: VoicePreviewsCallback | None = None,
     initial_segments: list[SpeechSegment] | None = None,
     initial_casting: dict[str, str] | None = None,
     initial_telemetry: JobTelemetry | None = None,
@@ -452,11 +481,12 @@ def run_dubbing_pipeline(
     _tel = telemetry_cb or (lambda *_args: None)
     _cancelled = cancel_check or (lambda: False)
     _artifact = artifact_cb or (lambda *_args: None)
+    _previews = voice_previews_cb or (lambda *_args: None)
 
     if settings.mock_pipeline:
         return _run_mock_pipeline(
             source_video, job_dir, options, settings,
-            _stage, _log, _segs, _cast, _tel, _cancelled, _artifact,
+            _stage, _log, _segs, _cast, _tel, _cancelled, _artifact, _previews,
             initial_segments=initial_segments, initial_casting=initial_casting,
         )
 
@@ -530,6 +560,33 @@ def run_dubbing_pipeline(
             _cast(speaker_casting)
             telemetry.vertex_director_cost_usd = round(director_res.estimated_cost_usd, 5)
             _tel(telemetry)
+            voice_previews: list[VoicePreviewRecord] = []
+            if stop_after == StageName.DIRECTOR and directed_segments:
+                _stage(
+                    StageName.DIRECTOR,
+                    StageStatus.RUNNING,
+                    85.0,
+                    "Generating playable per-speaker voice auditions...",
+                )
+                try:
+                    voice_previews, preview_files, prev_usd = generate_speaker_voice_previews(
+                        directed_segments,
+                        job_dir,
+                        target_lang=options.target_lang,
+                        accent=options.accent,
+                        accent_style_prompt=options.accent_style_prompt,
+                        speaker_casting=speaker_casting,
+                        multi_speaker=options.multi_speaker,
+                        settings=settings,
+                        log_cb=_log,
+                    )
+                    for pname, ppath in preview_files:
+                        _artifact(pname, ppath)
+                    _previews(voice_previews)
+                    telemetry.vertex_tts_cost_usd = round(telemetry.vertex_tts_cost_usd + prev_usd, 5)
+                    _tel(telemetry)
+                except Exception as prev_exc:
+                    _log(f"Warning: auto voice audition preview skipped ({prev_exc}); regenerate from UI.")
             _stage(
                 StageName.DIRECTOR,
                 StageStatus.COMPLETED,
@@ -546,6 +603,7 @@ def run_dubbing_pipeline(
                 bg_stem_wav=bg_wav if bg_wav.exists() else None,
                 segments=directed_segments,
                 speaker_casting=speaker_casting,
+                voice_previews=voice_previews,
                 paused_for_review=True,
                 telemetry=telemetry,
             )

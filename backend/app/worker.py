@@ -27,9 +27,17 @@ from pathlib import Path
 from app.config import get_settings
 from app.gcp.firestore_store import FirestoreJobStore
 from app.gcp.gcs_storage import GCSArtifactStore
-from app.jobs import ALLOWED_ARTIFACTS
+from app.jobs import artifact_media_type
 from app.pipeline.runner import PipelineCancelledError, run_dubbing_pipeline
-from app.schemas import JobRecord, JobStatus, JobTelemetry, SpeechSegment, StageName, StageStatus
+from app.schemas import (
+    JobRecord,
+    JobStatus,
+    JobTelemetry,
+    SpeechSegment,
+    StageName,
+    StageStatus,
+    VoicePreviewRecord,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -163,11 +171,16 @@ def _process_one_job(
             flush_job(force=True)
 
         def artifact_cb(name: str, local_path: Path) -> None:
-            if name not in ALLOWED_ARTIFACTS or not local_path.exists():
+            media_type = artifact_media_type(name)
+            if not media_type or not local_path.exists():
                 return
             obj = f"jobs/{job.id}/{name}"
-            gcs.upload_file(local_path, obj, content_type=ALLOWED_ARTIFACTS[name])
+            gcs.upload_file(local_path, obj, content_type=media_type)
             job.artifacts[name] = f"/api/jobs/{job.id}/artifacts/{name}"
+            flush_job(force=True)
+
+        def voice_previews_cb(previews: list[VoicePreviewRecord]) -> None:
+            job.voice_previews = list(previews)
             flush_job(force=True)
 
         def cancel_check() -> bool:
@@ -185,6 +198,7 @@ def _process_one_job(
             telemetry_cb=telemetry_cb,
             cancel_check=cancel_check,
             artifact_cb=artifact_cb,
+            voice_previews_cb=voice_previews_cb,
             initial_segments=job.segments or None,
             initial_casting=job.speaker_casting or None,
             initial_telemetry=job.telemetry,
@@ -193,12 +207,14 @@ def _process_one_job(
         job.segments = list(result.segments)
         if result.speaker_casting:
             job.speaker_casting = dict(result.speaker_casting)
+        if result.voice_previews:
+            job.voice_previews = list(result.voice_previews)
         job.telemetry = result.telemetry
         if result.paused_for_review:
             job.status = JobStatus.AWAITING_REVIEW
             job.logs.append(
                 f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')}] "
-                "Paused for review — edit script, speaker slots, or voice casting and click Continue."
+                "Paused for review — audition voice previews, inspect/edit the full script, and approve to process audio & lip-sync."
             )
         else:
             job.status = JobStatus.COMPLETED
@@ -220,6 +236,13 @@ def _process_one_job(
         log.info("Job %s cancelled cleanly.", job.id)
     except Exception as exc:
         log.exception("Job %s failed: %s", job.id, exc)
+        if job.paid and job.balance_used_cents > 0 and job.owner_uid:
+            try:
+                refunded, new_bal = store.refund_job_balance(job.owner_uid, job.id, job.balance_used_cents)
+                if refunded:
+                    log.info("Refunded %d cents to user %s (new balance %d)", job.balance_used_cents, job.owner_uid, new_bal)
+            except Exception as ref_exc:
+                log.warning("Auto-refund failed for job %s: %s", job.id, ref_exc)
         job.status = JobStatus.FAILED
         job.queue_state = None
         job.queue_position = None
@@ -238,7 +261,11 @@ def main() -> None:
     if not project_id:
         raise RuntimeError("GOOGLE_CLOUD_PROJECT must be set for Cloud Run L4 worker.")
 
-    store = FirestoreJobStore(project_id, collection_name=settings.firestore_collection)
+    store = FirestoreJobStore(
+        project_id,
+        collection_name=settings.firestore_collection,
+        users_collection=settings.firestore_users_collection,
+    )
     gcs = GCSArtifactStore(settings.gcs_bucket, project_id=project_id)
 
     # Use mounted Cloud Run GCS FUSE models directly (zero startup download!), or sync to local tmpfs

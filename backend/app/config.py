@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     # Serverless GCP Mode vs Local Dev Mode
     storage_backend: Literal["local", "gcp"] = Field(default="local", alias="DUBSYNC_STORAGE_BACKEND")
     auth_required: bool = Field(default=False, alias="DUBSYNC_AUTH_REQUIRED")
+    billing_enabled: bool | None = Field(default=None, alias="DUBSYNC_BILLING_ENABLED")
     allowed_emails: str = Field(
         default="hectorrodriguezrodriguez52@gmail.com",
         alias="DUBSYNC_ALLOWED_EMAILS",
@@ -38,6 +39,7 @@ class Settings(BaseSettings):
     gcs_bucket: str = Field(default="dubsync-studio-hector-media", alias="DUBSYNC_GCS_BUCKET")
     models_gcs_prefix: str = Field(default="models/v3", alias="DUBSYNC_MODELS_GCS_PREFIX")
     firestore_collection: str = Field(default="dubsync_jobs", alias="DUBSYNC_FIRESTORE_COLLECTION")
+    firestore_users_collection: str = Field(default="dubsync_users", alias="DUBSYNC_FIRESTORE_USERS_COLLECTION")
     cloud_run_region: str = Field(default="europe-west1", alias="DUBSYNC_CLOUD_RUN_REGION")
     cloud_run_worker_job: str = Field(default="dubsync-worker-l4", alias="DUBSYNC_CLOUD_RUN_WORKER_JOB")
 
@@ -96,6 +98,12 @@ class Settings(BaseSettings):
     @property
     def allowed_email_set(self) -> set[str]:
         return {e.strip().lower() for e in self.allowed_emails.split(",") if e.strip()}
+
+    @property
+    def is_billing_enabled(self) -> bool:
+        if self.billing_enabled is not None:
+            return self.billing_enabled
+        return self.storage_backend == "gcp"
 
     def venv_python(self, env_name: str) -> Path:
         return self.venv_root / env_name / "bin" / "python"

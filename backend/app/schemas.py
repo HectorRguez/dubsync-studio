@@ -12,6 +12,7 @@ FaceSlot = Literal["auto", "left", "right"]
 
 
 class JobStatus(str, Enum):
+    AWAITING_PAYMENT = "awaiting_payment"
     QUEUED = "queued"
     RUNNING = "running"
     AWAITING_REVIEW = "awaiting_review"
@@ -132,6 +133,16 @@ class JobTelemetry(BaseModel):
     spans_rendered: int | None = None
 
 
+class VoicePreviewRecord(BaseModel):
+    speaker_id: str
+    speaker_slot: FaceSlot = "auto"
+    artifact_name: str
+    sample_text: str = ""
+    casting_prompt: str = ""
+    duration_s: float = 0.0
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class JobRecord(BaseModel):
     id: str
     filename: str
@@ -145,6 +156,18 @@ class JobRecord(BaseModel):
     source_gcs_object: str = ""
     queue_state: str | None = None
     queue_position: int | None = None
+    # Per-minute billing (audioepub-style prepaid EUR balance / Stripe Checkout)
+    duration_s: float = 0.0
+    billed_minutes: int = 0
+    price_cents: int = 0
+    currency: str = "eur"
+    paid: bool = False
+    balance_used_cents: int = 0
+    stripe_session_id: str = ""
+    # Guided Step 1 (Voice Audition) & Step 2 (Script Approval)
+    voice_previews: list[VoicePreviewRecord] = Field(default_factory=list)
+    voice_approved: bool = False
+    script_approved: bool = False
     options: PipelineOptions = Field(default_factory=PipelineOptions)
     stages: list[StageState] = Field(default_factory=list)
     segments: list[SpeechSegment] = Field(default_factory=list)
@@ -174,6 +197,7 @@ class SignUploadResponse(BaseModel):
 class CreateCloudJobRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     gcs_object: str = Field(min_length=1)
+    duration_s: float | None = Field(default=None, ge=0.0)
     options: PipelineOptions = Field(default_factory=PipelineOptions)
 
 
@@ -181,6 +205,16 @@ class UpdatePlanRequest(BaseModel):
     segments: list[SpeechSegment] | None = None
     speaker_casting: dict[str, str] | None = None
     options: PipelineOptions | None = None
+    voice_approved: bool | None = None
+    script_approved: bool | None = None
+
+
+class VoicePreviewRequest(BaseModel):
+    speaker_id: str | None = None
+    casting_prompt: str | None = None
+    sample_text: str | None = None
+    accent: str | None = None
+    accent_style_prompt: str | None = None
 
 
 class RunStagesRequest(BaseModel):
@@ -188,9 +222,65 @@ class RunStagesRequest(BaseModel):
     stop_after_stage: StageName | None = None
 
 
+class TopUpPackInfo(BaseModel):
+    id: str
+    label: str
+    amount_cents: int
+    price_cents: int
+    estimated_minutes: int
+    currency: str = "eur"
+
+
+class PricingModelInfo(BaseModel):
+    price_per_minute_cents: int = 100
+    interval_minutes: int = 1
+    min_topup_cents: int = 500
+    max_topup_cents: int = 10_000
+    welcome_bonus_cents: int = 500
+    currency: str = "eur"
+
+
+class QuoteRequest(BaseModel):
+    duration_s: float = Field(gt=0.0)
+
+
+class QuoteResponse(BaseModel):
+    duration_s: float
+    estimated_minutes: int
+    billed_minutes: int
+    billing_units: int
+    price_per_minute_cents: int
+    price_cents: int
+    balance_price_cents: int
+    currency: str = "eur"
+    balance_cents: int = 0
+    balance_to_apply_cents: int = 0
+    missing_cents: int = 0
+    has_enough_balance: bool = True
+
+
+class BalanceTopUpRequest(BaseModel):
+    pack_id: str | None = None
+    amount_cents: int | None = None
+
+
+class BalanceVerifyRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+
+
+class CheckoutResponse(BaseModel):
+    paid: bool = False
+    paid_with_balance: bool = False
+    already_paid: bool = False
+    balance_cents: int = 0
+    checkout_url: str | None = None
+    job: JobRecord | None = None
+
+
 class AuthConfigResponse(BaseModel):
     auth_required: bool
     storage_backend: str
+    billing_enabled: bool = False
     firebase: dict[str, str] = Field(default_factory=dict)
 
 
@@ -200,6 +290,13 @@ class AuthUserResponse(BaseModel):
     name: str = ""
     picture: str = ""
     allowed: bool = True
+    balance_cents: int = 0
+    currency: str = "eur"
+    welcome_bonus_granted: bool = False
+    billing_enabled: bool = False
+    stripe_enabled: bool = False
+    pricing: PricingModelInfo = Field(default_factory=PricingModelInfo)
+    topup_packs: list[TopUpPackInfo] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
@@ -244,6 +341,10 @@ class ConfigDefaultsResponse(BaseModel):
     default_options: PipelineOptions
     mock_pipeline: bool
     storage_backend: str = "local"
+    billing_enabled: bool = False
+    stripe_enabled: bool = False
+    pricing: PricingModelInfo = Field(default_factory=PricingModelInfo)
+    topup_packs: list[TopUpPackInfo] = Field(default_factory=list)
 
 
 class SSEEvent(BaseModel):

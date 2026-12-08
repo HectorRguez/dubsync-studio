@@ -1,4 +1,5 @@
 export type JobStatus =
+  | "awaiting_payment"
   | "queued"
   | "running"
   | "awaiting_review"
@@ -72,6 +73,16 @@ export interface JobTelemetry {
   spans_rendered?: number | null;
 }
 
+export interface VoicePreviewRecord {
+  speaker_id: string;
+  speaker_slot: FaceSlot;
+  artifact_name: string;
+  sample_text: string;
+  casting_prompt: string;
+  duration_s: number;
+  updated_at: string;
+}
+
 export interface JobRecord {
   id: string;
   filename: string;
@@ -85,6 +96,16 @@ export interface JobRecord {
   source_gcs_object?: string;
   queue_state?: string | null;
   queue_position?: number | null;
+  duration_s?: number;
+  billed_minutes?: number;
+  price_cents?: number;
+  currency?: string;
+  paid?: boolean;
+  balance_used_cents?: number;
+  stripe_session_id?: string;
+  voice_previews?: VoicePreviewRecord[];
+  voice_approved?: boolean;
+  script_approved?: boolean;
   options: PipelineOptions;
   stages: StageState[];
   segments: SpeechSegment[];
@@ -97,9 +118,52 @@ export interface JobRecord {
   updated_at: string;
 }
 
+export interface TopUpPackInfo {
+  id: string;
+  label: string;
+  amount_cents: number;
+  price_cents: number;
+  estimated_minutes: number;
+  currency: string;
+}
+
+export interface PricingModelInfo {
+  price_per_minute_cents: number;
+  interval_minutes: number;
+  min_topup_cents: number;
+  max_topup_cents: number;
+  welcome_bonus_cents: number;
+  currency: string;
+}
+
+export interface QuoteResponse {
+  duration_s: number;
+  estimated_minutes: number;
+  billed_minutes: number;
+  billing_units: number;
+  price_per_minute_cents: number;
+  price_cents: number;
+  balance_price_cents: number;
+  currency: string;
+  balance_cents: number;
+  balance_to_apply_cents: number;
+  missing_cents: number;
+  has_enough_balance: boolean;
+}
+
+export interface CheckoutResponse {
+  paid: boolean;
+  paid_with_balance: boolean;
+  already_paid: boolean;
+  balance_cents: number;
+  checkout_url?: string | null;
+  job?: JobRecord | null;
+}
+
 export interface AuthConfigResponse {
   auth_required: boolean;
   storage_backend: "local" | "gcp" | string;
+  billing_enabled?: boolean;
   firebase: {
     apiKey?: string;
     authDomain?: string;
@@ -114,6 +178,13 @@ export interface AuthUserResponse {
   name: string;
   picture: string;
   allowed: boolean;
+  balance_cents: number;
+  currency: string;
+  welcome_bonus_granted: boolean;
+  billing_enabled: boolean;
+  stripe_enabled: boolean;
+  pricing: PricingModelInfo;
+  topup_packs: TopUpPackInfo[];
 }
 
 export interface SignUploadResponse {
@@ -166,6 +237,10 @@ export interface ConfigDefaultsResponse {
   default_options: PipelineOptions;
   mock_pipeline: boolean;
   storage_backend: string;
+  billing_enabled?: boolean;
+  stripe_enabled?: boolean;
+  pricing?: PricingModelInfo;
+  topup_packs?: TopUpPackInfo[];
 }
 
 export interface SSEEventPayload {

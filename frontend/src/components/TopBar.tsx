@@ -4,15 +4,21 @@ import {
   Cpu,
   FlaskConical,
   LogOut,
+  Plus,
   Radio,
   RefreshCw,
+  Wallet,
 } from "lucide-react";
+import { formatEur } from "../api";
 import type { HealthResponse } from "../types";
 
 interface TopBarProps {
   health: HealthResponse | null;
   backendError: string | null;
   userEmail?: string | null;
+  balanceCents?: number | null;
+  billingEnabled?: boolean;
+  onOpenBalance?: () => void;
   onRefresh: () => void;
   onSignOut?: () => void;
 }
@@ -21,6 +27,9 @@ export function TopBar({
   health,
   backendError,
   userEmail,
+  balanceCents,
+  billingEnabled = false,
+  onOpenBalance,
   onRefresh,
   onSignOut,
 }: TopBarProps) {
@@ -84,6 +93,22 @@ export function TopBar({
               <Activity className="h-3.5 w-3.5 animate-spin" />
               Connecting...
             </div>
+          )}
+
+          {billingEnabled && balanceCents != null && onOpenBalance && (
+            <button
+              type="button"
+              onClick={onOpenBalance}
+              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/20"
+              title="Prepaid studio balance — click to top up"
+            >
+              <Wallet className="h-3.5 w-3.5 text-emerald-400" />
+              <span className="font-mono">{formatEur(balanceCents)}</span>
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200">
+                <Plus className="h-2.5 w-2.5" />
+                Top Up
+              </span>
+            </button>
           )}
 
           {userEmail && onSignOut && (

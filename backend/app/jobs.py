@@ -15,9 +15,12 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from app.config import Settings
+from app.gcp.billing import pricing_model, quote_video
 from app.gcp.firestore_store import FirestoreJobStore, trigger_cloud_run_gpu_job
 from app.gcp.gcs_storage import GCSArtifactStore
+from app.pipeline.audio_utils import probe_media_duration
 from app.pipeline.runner import PipelineCancelledError, run_dubbing_pipeline
+from app.pipeline.voice import generate_speaker_voice_previews
 from app.schemas import (
     JobRecord,
     JobStatus,
@@ -28,6 +31,7 @@ from app.schemas import (
     SSEEvent,
     StageName,
     StageStatus,
+    VoicePreviewRecord,
     initial_stages,
 )
 
@@ -47,6 +51,20 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "subtitles_source.srt": "application/x-subrip",
     "subtitles_source.vtt": "text/vtt",
 }
+
+
+def artifact_media_type(name: str) -> str | None:
+    if name in ALLOWED_ARTIFACTS:
+        return ALLOWED_ARTIFACTS[name]
+    if (
+        name.startswith("voice_preview_")
+        and name.endswith(".wav")
+        and "/" not in name
+        and "\\" not in name
+        and ".." not in name
+    ):
+        return "audio/wav"
+    return None
 
 STAGE_ORDER = [
     StageName.STEMS,
@@ -74,17 +92,61 @@ class JobManager:
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[SSEEvent]]]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled_ids: set[str] = set()
+        self._local_users: dict[str, dict] = {}
+        self._local_grants: set[str] = set()
+        self._local_webhooks: set[str] = set()
 
         self.firestore: FirestoreJobStore | None = None
         self.gcs: GCSArtifactStore | None = None
 
         if self.is_gcp:
             project_id = settings.google_cloud_project
-            self.firestore = FirestoreJobStore(project_id, collection_name=settings.firestore_collection)
+            self.firestore = FirestoreJobStore(
+                project_id,
+                collection_name=settings.firestore_collection,
+                users_collection=settings.firestore_users_collection,
+            )
             self.gcs = GCSArtifactStore(settings.gcs_bucket, project_id=project_id)
         else:
             self.settings.ensure_dirs()
             self._load_existing_jobs()
+
+    # ---------------------- User Balance Helpers (GCP Firestore & Local) ----------------------
+    def resolve_user_balance(self, uid: str, *, email: str, name: str = "") -> tuple[int, bool]:
+        bonus = pricing_model()["welcome_bonus_cents"]
+        if self.is_gcp and self.firestore is not None:
+            doc, granted = self.firestore.resolve_user(
+                uid, email=email, name=name, welcome_bonus_cents=bonus
+            )
+            return int(doc.get("balance_cents") or 0), granted
+        with self._lock:
+            u = self._local_users.get(uid)
+            if u is None:
+                u = {"uid": uid, "email": email, "name": name, "balance_cents": bonus, "welcome_bonus_checked": True}
+                self._local_users[uid] = u
+                return bonus, bonus > 0
+            return int(u.get("balance_cents") or 0), False
+
+    def add_user_balance(self, uid: str, amount_cents: int, *, dedupe_id: str, reason: str = "stripe_topup") -> tuple[bool, int]:
+        if self.is_gcp and self.firestore is not None:
+            return self.firestore.add_user_balance(uid, amount_cents, dedupe_id=dedupe_id, reason=reason)
+        with self._lock:
+            if dedupe_id in self._local_grants or amount_cents <= 0:
+                cur = int((self._local_users.get(uid) or {}).get("balance_cents") or 0)
+                return False, cur
+            self._local_grants.add(dedupe_id)
+            u = self._local_users.setdefault(uid, {"uid": uid, "balance_cents": 0})
+            u["balance_cents"] = int(u.get("balance_cents") or 0) + int(amount_cents)
+            return True, u["balance_cents"]
+
+    def record_webhook_event(self, event_id: str, event_type: str) -> bool:
+        if self.is_gcp and self.firestore is not None:
+            return self.firestore.record_webhook_event(event_id, event_type)
+        with self._lock:
+            if event_id in self._local_webhooks:
+                return False
+            self._local_webhooks.add(event_id)
+            return True
 
     # ---------------------- Local Disk Helpers ----------------------
     def _job_dir(self, job_id: str) -> Path:
@@ -122,9 +184,10 @@ class JobManager:
             return
         job_dir = self._job_dir(job.id)
         artifacts: dict[str, str] = {}
-        for name in ALLOWED_ARTIFACTS:
-            if (job_dir / name).exists():
-                artifacts[name] = f"/api/jobs/{job.id}/artifacts/{name}"
+        if job_dir.exists():
+            for child in job_dir.iterdir():
+                if child.is_file() and artifact_media_type(child.name):
+                    artifacts[child.name] = f"/api/jobs/{job.id}/artifacts/{child.name}"
         job.artifacts = artifacts
         job.artifact_urls = dict(artifacts)
 
@@ -179,19 +242,42 @@ class JobManager:
         filename: str,
         source_bytes: bytes | None = None,
         gcs_object: str = "",
+        duration_s: float | None = None,
         options: PipelineOptions,
         owner_uid: str = "",
         owner_email: str = "",
     ) -> JobRecord:
         job_id = uuid.uuid4().hex[:12]
+        billing_on = self.settings.is_billing_enabled
+        probed_dur = float(duration_s) if (duration_s and duration_s > 0) else 0.0
+
+        if not self.is_gcp:
+            if source_bytes is None:
+                raise ValueError("source_bytes is required in local mode.")
+            job_dir = self._job_dir(job_id)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            src_path = job_dir / "source.mp4"
+            src_path.write_bytes(source_bytes)
+            if probed_dur <= 0:
+                try:
+                    probed_dur = probe_media_duration(src_path, ffprobe_bin=self.settings.ffprobe_bin)
+                except Exception:
+                    probed_dur = 60.0
+
+        q = quote_video(probed_dur if probed_dur > 0 else 60.0)
         job = JobRecord(
             id=job_id,
             filename=filename or "source.mp4",
-            status=JobStatus.QUEUED,
+            status=JobStatus.AWAITING_PAYMENT if billing_on else JobStatus.QUEUED,
             progress=0.0,
             mock_mode=self.settings.mock_pipeline,
             owner_uid=owner_uid,
             owner_email=owner_email,
+            duration_s=round(probed_dur, 2),
+            billed_minutes=int(q["billed_minutes"]),
+            price_cents=int(q["price_cents"]) if billing_on else 0,
+            currency=str(q["currency"]),
+            paid=not billing_on,
             options=options,
             stages=initial_stages(),
             telemetry=JobTelemetry(
@@ -211,19 +297,89 @@ class JobManager:
             else:
                 raise ValueError("Either gcs_object or source_bytes must be provided.")
             job.artifacts["source.mp4"] = f"/api/jobs/{job_id}/artifacts/source.mp4"
-            self._persist(job, extra={"queued_at": time.time(), "dispatched_at": None})
+            self._persist(
+                job,
+                extra={
+                    "queued_at": None if billing_on else time.time(),
+                    "dispatched_at": None,
+                },
+            )
             return self._attach_signed_urls(job)
 
-        if source_bytes is None:
-            raise ValueError("source_bytes is required in local mode.")
-        job_dir = self._job_dir(job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        (job_dir / "source.mp4").write_bytes(source_bytes)
         self._refresh_artifacts(job)
         with self._lock:
             self._jobs[job_id] = job
             self._persist(job)
         return job
+
+    def pay_job_with_balance(self, uid: str, job_id: str) -> tuple[bool, int, JobRecord | None]:
+        """Atomically pay for an awaiting_payment job from prepaid EUR balance and launch Step 1."""
+        job = self.get_job(job_id)
+        if job is None:
+            return False, 0, None
+        if job.paid:
+            bal, _ = self.resolve_user_balance(uid, email=job.owner_email)
+            return True, bal, job
+        cost = max(1, int(job.price_cents or quote_video(job.duration_s or 60.0)["price_cents"]))
+
+        if self.is_gcp and self.firestore is not None:
+            ok, new_bal = self.firestore.consume_balance_and_queue_job(uid, job_id, cost)
+            if not ok:
+                return False, new_bal, self.get_job(job_id)
+            self.start_job(job_id)
+            return True, new_bal, self.get_job(job_id)
+
+        with self._lock:
+            u = self._local_users.setdefault(uid, {"uid": uid, "balance_cents": pricing_model()["welcome_bonus_cents"]})
+            cur = int(u.get("balance_cents") or 0)
+            if cur < cost:
+                return False, cur, job
+            u["balance_cents"] = cur - cost
+            j = self._jobs[job_id]
+            j.paid = True
+            j.balance_used_cents = cost
+            j.status = JobStatus.QUEUED
+            j.updated_at = datetime.now(timezone.utc)
+            self._persist(j)
+            new_bal = u["balance_cents"]
+        self.start_job(job_id)
+        return True, new_bal, self.get_job(job_id)
+
+    def mark_job_paid_from_stripe(
+        self,
+        job_id: str,
+        *,
+        session_id: str,
+        balance_to_deduct_cents: int = 0,
+        uid: str = "",
+    ) -> tuple[bool, JobRecord | None]:
+        if self.is_gcp and self.firestore is not None:
+            changed, _ = self.firestore.mark_job_paid_and_queued(
+                job_id,
+                session_id=session_id,
+                balance_to_deduct_cents=balance_to_deduct_cents,
+                uid=uid,
+            )
+            if changed:
+                self.start_job(job_id)
+            return changed, self.get_job(job_id)
+
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if j is None or j.paid:
+                return False, j
+            if uid and balance_to_deduct_cents > 0:
+                u = self._local_users.setdefault(uid, {"uid": uid, "balance_cents": 0})
+                deduct = min(int(u.get("balance_cents") or 0), int(balance_to_deduct_cents))
+                u["balance_cents"] = int(u.get("balance_cents") or 0) - deduct
+                j.balance_used_cents = deduct
+            j.paid = True
+            j.stripe_session_id = session_id
+            j.status = JobStatus.QUEUED
+            j.updated_at = datetime.now(timezone.utc)
+            self._persist(j)
+        self.start_job(job_id)
+        return True, self.get_job(job_id)
 
     def start_job(self, job_id: str) -> None:
         """Schedule pipeline execution (Cloud Run L4 Job in GCP mode, asyncio task in local mode)."""
@@ -289,6 +445,8 @@ class JobManager:
         segments: list[SpeechSegment] | None = None,
         speaker_casting: dict[str, str] | None = None,
         options: PipelineOptions | None = None,
+        voice_approved: bool | None = None,
+        script_approved: bool | None = None,
     ) -> JobRecord | None:
         job = self.get_job(job_id)
         if job is None:
@@ -296,7 +454,6 @@ class JobManager:
         if job.status == JobStatus.RUNNING:
             raise RuntimeError("Cannot edit plan while job is actively running.")
         if segments is not None:
-            # Re-index sequentially and sanitize timestamps
             cleaned: list[SpeechSegment] = []
             for idx, seg in enumerate(segments):
                 s = max(0.0, round(seg.start, 3))
@@ -307,12 +464,93 @@ class JobManager:
             job.speaker_casting = {k.strip(): v.strip() for k, v in speaker_casting.items() if k.strip() and v.strip()}
         if options is not None:
             job.options = options
+        if voice_approved is not None:
+            job.voice_approved = voice_approved
+        if script_approved is not None:
+            job.script_approved = script_approved
         job.updated_at = datetime.now(timezone.utc)
         with self._lock:
             if not self.is_gcp:
                 self._jobs[job_id] = job
             self._persist(job)
         return self._attach_signed_urls(job)
+
+    def generate_voice_preview(
+        self,
+        job_id: str,
+        *,
+        speaker_id: str | None = None,
+        casting_prompt: str | None = None,
+        sample_text: str | None = None,
+        accent: str | None = None,
+        accent_style_prompt: str | None = None,
+    ) -> JobRecord | None:
+        """Synchronously synthesize playable voice audition WAV(s) on CPU (0 GPU cost, ~4-6s)."""
+        job = self.get_job(job_id)
+        if job is None:
+            return None
+        if job.status == JobStatus.RUNNING:
+            raise RuntimeError("Cannot generate voice preview while job is actively running.")
+        if self.settings.is_billing_enabled and not job.paid:
+            raise PermissionError("Complete payment before auditioning voices.")
+        if not job.segments:
+            raise RuntimeError("No directed script clauses exist yet; run Stage 2 Director first.")
+
+        updated_casting = dict(job.speaker_casting)
+        if speaker_id and casting_prompt is not None and casting_prompt.strip():
+            updated_casting[speaker_id.strip()] = casting_prompt.strip()
+        updated_options = job.options
+        if accent is not None or accent_style_prompt is not None:
+            updated_options = job.options.model_copy(
+                update={
+                    "accent": accent if accent is not None else job.options.accent,
+                    "accent_style_prompt": (
+                        accent_style_prompt
+                        if accent_style_prompt is not None
+                        else job.options.accent_style_prompt
+                    ),
+                }
+            )
+
+        work_dir = Path(tempfile.mkdtemp(prefix=f"dubsync_prev_{job_id}_")) if self.is_gcp else self._job_dir(job_id)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            new_previews, preview_files, est_usd = generate_speaker_voice_previews(
+                job.segments,
+                work_dir,
+                target_lang=updated_options.target_lang,
+                accent=updated_options.accent,
+                accent_style_prompt=updated_options.accent_style_prompt,
+                speaker_casting=updated_casting,
+                multi_speaker=updated_options.multi_speaker,
+                only_speaker_id=speaker_id,
+                custom_sample_text=sample_text,
+                settings=self.settings,
+            )
+            for pname, ppath in preview_files:
+                if self.is_gcp and self.gcs is not None:
+                    self.gcs.upload_file(ppath, f"jobs/{job_id}/{pname}", content_type="audio/wav")
+                job.artifacts[pname] = f"/api/jobs/{job_id}/artifacts/{pname}"
+
+            by_spk = {vp.speaker_id: vp for vp in job.voice_previews}
+            for vp in new_previews:
+                by_spk[vp.speaker_id] = vp
+            job.voice_previews = list(by_spk.values())
+            job.speaker_casting = updated_casting
+            job.options = updated_options
+            job.voice_approved = False
+            job.telemetry.vertex_tts_cost_usd = round(job.telemetry.vertex_tts_cost_usd + est_usd, 5)
+            job.updated_at = datetime.now(timezone.utc)
+            if not self.is_gcp:
+                self._refresh_artifacts(job)
+            with self._lock:
+                if not self.is_gcp:
+                    self._jobs[job_id] = job
+                self._persist(job)
+            return self._attach_signed_urls(job)
+        finally:
+            if self.is_gcp:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def run_stages(
         self,
@@ -326,6 +564,8 @@ class JobManager:
             return None
         if job.status == JobStatus.RUNNING:
             raise RuntimeError("Job is already running.")
+        if self.settings.is_billing_enabled and not job.paid:
+            raise PermissionError("Payment required before processing dubbing stages.")
         self._cancelled_ids.discard(job_id)
         job.options = job.options.model_copy(
             update={
@@ -373,15 +613,16 @@ class JobManager:
         return self._attach_signed_urls(job)
 
     def get_artifact_path(self, job_id: str, artifact_name: str) -> tuple[Path, str] | None:
-        if self.is_gcp or artifact_name not in ALLOWED_ARTIFACTS:
+        media_type = artifact_media_type(artifact_name)
+        if self.is_gcp or not media_type:
             return None
         path = self._job_dir(job_id) / artifact_name
         if not path.exists() or not path.is_file():
             return None
-        return path, ALLOWED_ARTIFACTS[artifact_name]
+        return path, media_type
 
     def get_artifact_signed_url(self, job_id: str, artifact_name: str) -> str | None:
-        if not self.is_gcp or self.gcs is None or artifact_name not in ALLOWED_ARTIFACTS:
+        if not self.is_gcp or self.gcs is None or not artifact_media_type(artifact_name):
             return None
         job = self.firestore.get_job(job_id) if self.firestore else None
         if job is None:
@@ -547,6 +788,14 @@ class JobManager:
                     j.telemetry = tel
                     self._persist(j)
 
+        def on_voice_previews(previews: list[VoicePreviewRecord]) -> None:
+            with self._lock:
+                j = self._jobs.get(job_id)
+                if j:
+                    j.voice_previews = list(previews)
+                    self._refresh_artifacts(j)
+                    self._persist(j)
+
         try:
             result = await asyncio.to_thread(
                 run_dubbing_pipeline,
@@ -560,6 +809,7 @@ class JobManager:
                 casting_cb=on_casting,
                 telemetry_cb=on_telemetry,
                 cancel_check=lambda: job_id in self._cancelled_ids,
+                voice_previews_cb=on_voice_previews,
                 initial_segments=init_segs or None,
                 initial_casting=init_cast or None,
                 initial_telemetry=init_tel,
@@ -571,6 +821,8 @@ class JobManager:
                 j.segments = list(result.segments)
                 if result.speaker_casting:
                     j.speaker_casting = dict(result.speaker_casting)
+                if result.voice_previews:
+                    j.voice_previews = list(result.voice_previews)
                 j.telemetry = result.telemetry
                 j.status = JobStatus.AWAITING_REVIEW if result.paused_for_review else JobStatus.COMPLETED
                 if not result.paused_for_review:

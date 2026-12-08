@@ -127,3 +127,120 @@ def test_step_by_step_pause_edit_plan_and_resume(tmp_path) -> None:
         assert final_state is not None and final_state["status"] == "completed"
         assert final_state["segments"][0]["translated_text"] == "Hola mundo editado por el usuario."
         assert "final_dubbed.mp4" in final_state["artifacts"]
+
+
+def test_per_minute_billing_voice_preview_and_approval_flow(tmp_path) -> None:
+    import hashlib
+    import hmac
+    import json
+
+    from app.gcp.billing import StripeClient, build_custom_topup, quote_video, verify_webhook_signature
+
+    # 1. Verify audioepub-style per-minute ceiling quotes
+    assert quote_video(16.6)["billed_minutes"] == 1
+    assert quote_video(16.6)["price_cents"] == 100
+    assert quote_video(61.0)["billed_minutes"] == 2
+    assert quote_video(61.0)["price_cents"] == 200
+    assert build_custom_topup(1500)["amount_cents"] == 1500
+
+    # 2. Verify Stripe HMAC-SHA256 webhook signature helper
+    secret = "whsec_test_12345"
+    body = json.dumps({"id": "evt_1", "type": "checkout.session.completed", "data": {"object": {}}}).encode()
+    ts = int(time.time())
+    sig = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    parsed = verify_webhook_signature(body, f"t={ts},v1={sig}", secret, now=ts)
+    assert parsed["id"] == "evt_1"
+
+    # 3. Full guided billing flow: Upload -> Awaiting Payment -> Pay from Welcome Balance ->
+    #    Step 1 Voice Audition & Regenerate -> Step 2 Approve Script -> Step 3 Full Dubbing!
+    cfg = Settings(
+        DUBSYNC_DATA_DIR=tmp_path / "jobs",
+        DUBSYNC_CACHE_DIR=tmp_path / "cache",
+        DUBSYNC_MOCK_PIPELINE=True,
+        DUBSYNC_BILLING_ENABLED=True,
+    )
+    app = create_app(cfg, stripe_client=StripeClient(secret_key="", webhook_secret=secret))
+    with TestClient(app) as client:
+        me = client.get("/api/auth/me").json()
+        assert me["balance_cents"] == 500  # €5.00 welcome bonus
+        assert me["billing_enabled"] is True
+
+        q = client.post("/api/quote", json={"duration_s": 95.0}).json()
+        assert q["billed_minutes"] == 2
+        assert q["price_cents"] == 200
+        assert q["has_enough_balance"] is True
+
+        # Upload a 95s video -> created in awaiting_payment (€2.00)
+        resp = client.post(
+            "/api/jobs",
+            files={"file": ("interview.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+            data={
+                "duration_s": "95.0",
+                "options": '{"source_lang":"en","target_lang":"es","accent":"Spain (Castilian Madrid)","accent_style_prompt":"Warm Madrid podcast voice","stop_after_stage":"director"}',
+            },
+        )
+        assert resp.status_code == 201
+        job = resp.json()
+        job_id = job["id"]
+        assert job["status"] == "awaiting_payment"
+        assert job["paid"] is False
+        assert job["billed_minutes"] == 2
+        assert job["price_cents"] == 200
+
+        # Trying to run stages before paying is rejected with 402
+        blocked = client.post(f"/api/jobs/{job_id}/run", json={"start_from_stage": "voice"})
+        assert blocked.status_code == 402
+
+        # Pay €2.00 from €5.00 welcome balance -> remaining €3.00 & starts Stages 1-2 + Voice Preview!
+        paid_resp = client.post(f"/api/jobs/{job_id}/checkout")
+        assert paid_resp.status_code == 200
+        assert paid_resp.json()["paid"] is True
+        assert paid_resp.json()["balance_cents"] == 300
+
+        # Wait until paused in awaiting_review with playable voice previews!
+        deadline = time.time() + 5.0
+        state = None
+        while time.time() < deadline:
+            state = client.get(f"/api/jobs/{job_id}").json()
+            if state["status"] == "awaiting_review":
+                break
+            time.sleep(0.05)
+        assert state is not None and state["status"] == "awaiting_review"
+        assert len(state["voice_previews"]) >= 1
+        preview_art = state["voice_previews"][0]["artifact_name"]
+        assert preview_art in state["artifacts"]
+        assert client.get(f"/api/jobs/{job_id}/artifacts/{preview_art}").status_code == 200
+
+        # Step 1: Regenerate voice preview with updated casting prompt & approve voice
+        regen = client.post(
+            f"/api/jobs/{job_id}/voice-preview",
+            json={
+                "speaker_id": "SPEAKER_00",
+                "casting_prompt": "Warm baritone Madrid host, relaxed cadence.",
+                "sample_text": "Hola, bienvenidos al estudio.",
+            },
+        )
+        assert regen.status_code == 200
+        assert regen.json()["voice_previews"][0]["sample_text"] == "Hola, bienvenidos al estudio."
+
+        # Step 2: Approve voice + script via PATCH /plan
+        approve = client.patch(
+            f"/api/jobs/{job_id}/plan",
+            json={"voice_approved": True, "script_approved": True},
+        )
+        assert approve.status_code == 200
+        assert approve.json()["voice_approved"] is True
+        assert approve.json()["script_approved"] is True
+
+        # Step 3: Run Stage 3 Audio + Stage 4 Lip-Sync to completion
+        run_resp = client.post(f"/api/jobs/{job_id}/run", json={"start_from_stage": "voice", "stop_after_stage": None})
+        assert run_resp.status_code == 200
+        deadline = time.time() + 5.0
+        final = None
+        while time.time() < deadline:
+            final = client.get(f"/api/jobs/{job_id}").json()
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert final is not None and final["status"] == "completed"
+        assert "final_dubbed.mp4" in final["artifacts"]

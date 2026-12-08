@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
@@ -14,24 +15,43 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
 from app.config import Settings, get_settings
+from app.gcp.billing import (
+    StripeClient,
+    build_custom_topup,
+    get_topup_pack,
+    pricing_model,
+    quote_video,
+    quote_with_balance,
+    topup_packs,
+    verify_webhook_signature,
+)
 from app.gcp.firebase_auth import AuthUser, FirebaseAuthVerifier, public_firebase_web_config
 from app.jobs import JobManager
 from app.schemas import (
     AuthConfigResponse,
     AuthUserResponse,
+    BalanceTopUpRequest,
+    BalanceVerifyRequest,
+    CheckoutResponse,
     ConfigDefaultsResponse,
     CreateCloudJobRequest,
     HealthResponse,
     JobRecord,
+    JobStatus,
     LanguageOption,
     PipelineOptions,
+    PricingModelInfo,
+    QuoteRequest,
+    QuoteResponse,
     RunStagesRequest,
     SignUploadRequest,
     SignUploadResponse,
     StackComponentInfo,
     StageName,
     SubtitleDefaults,
+    TopUpPackInfo,
     UpdatePlanRequest,
+    VoicePreviewRequest,
 )
 
 RANGE_HEADER_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -163,14 +183,16 @@ def create_app(
     settings: Settings | None = None,
     *,
     auth_verifier: FirebaseAuthVerifier | None = None,
+    stripe_client: StripeClient | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     manager = JobManager(cfg)
     verifier = auth_verifier or FirebaseAuthVerifier(project_id=cfg.google_cloud_project or None)
+    stripe = stripe_client or StripeClient()
 
     app = FastAPI(
         title="DubSync Studio Serverless API",
-        version="3.1.0",
+        version="3.2.0",
         description=(
             "Single Commercial-Safe 4-Stage Zero-PyTorch C++20/CUDA Serverless Dubbing Studio "
             "(BS-RoFormer + Crowd RoFormer -> Gemini 4 Hydrogen -> Gemini 3.8 TTS -> Alibaba TBDub V1.1)"
@@ -179,6 +201,7 @@ def create_app(
     app.state.settings = cfg
     app.state.job_manager = manager
     app.state.auth_verifier = verifier
+    app.state.stripe = stripe
 
     app.add_middleware(
         CORSMiddleware,
@@ -241,17 +264,30 @@ def create_app(
         return AuthConfigResponse(
             auth_required=cfg.auth_required,
             storage_backend=cfg.storage_backend,
+            billing_enabled=cfg.is_billing_enabled,
             firebase=public_firebase_web_config(),
         )
 
     @app.get("/api/auth/me", response_model=AuthUserResponse)
     async def auth_me(user: AuthUser = Depends(require_user)) -> AuthUserResponse:
+        bal_cents, bonus_granted = manager.resolve_user_balance(
+            user.uid, email=user.email, name=user.name
+        )
+        pm = PricingModelInfo.model_validate(pricing_model())
+        packs = [TopUpPackInfo.model_validate(p) for p in topup_packs()]
         return AuthUserResponse(
             uid=user.uid,
             email=user.email,
             name=user.name,
             picture=user.picture,
             allowed=True,
+            balance_cents=bal_cents,
+            currency=pm.currency,
+            welcome_bonus_granted=bonus_granted,
+            billing_enabled=cfg.is_billing_enabled,
+            stripe_enabled=stripe.configured(),
+            pricing=pm,
+            topup_packs=packs,
         )
 
     @app.get("/api/config/defaults", response_model=ConfigDefaultsResponse)
@@ -261,6 +297,8 @@ def create_app(
             enable_subtitles=cfg.enable_subtitles_default,
             burn_subtitles=cfg.burn_subtitles_default,
         )
+        pm = PricingModelInfo.model_validate(pricing_model())
+        packs = [TopUpPackInfo.model_validate(p) for p in topup_packs()]
         return ConfigDefaultsResponse(
             languages=SUPPORTED_LANGUAGES,
             stack=COMMERCIAL_SAFE_STACK,
@@ -271,7 +309,123 @@ def create_app(
             default_options=default_opts,
             mock_pipeline=cfg.mock_pipeline,
             storage_backend=cfg.storage_backend,
+            billing_enabled=cfg.is_billing_enabled,
+            stripe_enabled=stripe.configured(),
+            pricing=pm,
+            topup_packs=packs,
         )
+
+    def _request_origin(request: Request) -> str:
+        origin = request.headers.get("origin", "").strip().rstrip("/")
+        if origin.startswith(("http://", "https://")):
+            return origin
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "dubsync-studio-hector.web.app"
+        return f"{proto}://{host}"
+
+    @app.post("/api/quote", response_model=QuoteResponse)
+    async def quote_video_fee(
+        body: QuoteRequest,
+        user: AuthUser = Depends(require_user),
+    ) -> QuoteResponse:
+        q = quote_video(body.duration_s)
+        bal_cents, _ = manager.resolve_user_balance(user.uid, email=user.email, name=user.name)
+        bal = quote_with_balance(q["balance_price_cents"], bal_cents)
+        return QuoteResponse(
+            **q,
+            balance_cents=bal_cents,
+            balance_to_apply_cents=bal["balance_applied_cents"],
+            missing_cents=bal["missing_cents"],
+            has_enough_balance=bal["has_enough_balance"],
+        )
+
+    @app.post("/api/balance/checkout")
+    async def create_balance_checkout(
+        body: BalanceTopUpRequest,
+        request: Request,
+        user: AuthUser = Depends(require_user),
+    ) -> dict[str, Any]:
+        if body.pack_id:
+            pack = get_topup_pack(body.pack_id.strip())
+            if not pack:
+                raise HTTPException(status_code=400, detail="Invalid top-up pack.")
+        elif body.amount_cents is not None:
+            try:
+                pack = build_custom_topup(int(body.amount_cents))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            raise HTTPException(status_code=400, detail="Choose a pack or custom amount (€5–€100).")
+        if not stripe.configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Stripe Checkout is not configured yet on this private deployment. Run deploy/configure-stripe.py with your Stripe key.",
+            )
+        origin = _request_origin(request)
+        session = await asyncio.to_thread(
+            stripe.create_topup_checkout_session,
+            user_id=user.uid,
+            user_email=user.email,
+            pack=pack,
+            success_url=f"{origin}/?balance_added=1&session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{origin}/?balance_cancelled=1",
+        )
+        return {"checkout_url": session["url"]}
+
+    @app.post("/api/balance/verify")
+    async def verify_balance_checkout(
+        body: BalanceVerifyRequest,
+        user: AuthUser = Depends(require_user),
+    ) -> dict[str, Any]:
+        bal_cents, _ = manager.resolve_user_balance(user.uid, email=user.email, name=user.name)
+        if not stripe.configured():
+            return {"credited": False, "balance_cents": bal_cents}
+        sess = await asyncio.to_thread(stripe.retrieve_checkout_session, body.session_id.strip())
+        meta = sess.get("metadata") or {}
+        if (
+            sess.get("payment_status") == "paid"
+            and meta.get("kind") == "topup"
+            and meta.get("user_id") == user.uid
+        ):
+            pack = get_topup_pack(str(meta.get("pack_id") or ""))
+            amount_cents = int(pack["amount_cents"]) if pack else int(meta.get("amount_cents") or sess.get("amount_total") or 0)
+            if amount_cents > 0:
+                added, new_bal = manager.add_user_balance(
+                    user.uid, amount_cents, dedupe_id=f"stripe_session:{body.session_id.strip()}"
+                )
+                return {"credited": True, "newly_added": added, "balance_cents": new_bal}
+        return {"credited": False, "balance_cents": bal_cents}
+
+    @app.post("/api/stripe/webhook")
+    async def stripe_webhook(request: Request) -> dict[str, Any]:
+        payload = await request.body()
+        sig = request.headers.get("stripe-signature", "")
+        try:
+            event = verify_webhook_signature(payload, sig, stripe.webhook_secret)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not manager.record_webhook_event(event["id"], event["type"]):
+            return {"ok": True, "duplicate": True}
+        if event["type"] == "checkout.session.completed":
+            sess = (event.get("data") or {}).get("object") or {}
+            if sess.get("payment_status") == "paid":
+                meta = sess.get("metadata") or {}
+                sess_id = str(sess.get("id") or "")
+                if meta.get("kind") == "topup":
+                    uid = str(meta.get("user_id") or sess.get("client_reference_id") or "").strip()
+                    pack = get_topup_pack(str(meta.get("pack_id") or ""))
+                    amount_cents = int(pack["amount_cents"]) if pack else int(meta.get("amount_cents") or sess.get("amount_total") or 0)
+                    if uid and amount_cents > 0 and sess_id:
+                        manager.add_user_balance(uid, amount_cents, dedupe_id=f"stripe_session:{sess_id}")
+                elif meta.get("kind") == "dubbing_job":
+                    jid = str(meta.get("job_id") or sess.get("client_reference_id") or "").strip()
+                    uid = str(meta.get("user_id") or "").strip()
+                    bal_applied = int(meta.get("balance_applied_cents") or 0)
+                    if jid:
+                        manager.mark_job_paid_from_stripe(
+                            jid, session_id=sess_id, balance_to_deduct_cents=bal_applied, uid=uid
+                        )
+        return {"ok": True}
 
     @app.post("/api/uploads/sign", response_model=SignUploadResponse)
     async def sign_upload(
@@ -296,6 +450,7 @@ def create_app(
             job = manager.create_job(
                 filename=body.filename,
                 gcs_object=body.gcs_object,
+                duration_s=body.duration_s,
                 options=body.options,
                 owner_uid=user.uid,
                 owner_email=user.email,
@@ -304,13 +459,15 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        manager.start_job(job.id)
+        if job.status == JobStatus.QUEUED:
+            manager.start_job(job.id)
         return manager.get_job(job.id) or job
 
     @app.post("/api/jobs", response_model=JobRecord, status_code=status.HTTP_201_CREATED)
     async def create_job(
         file: UploadFile = File(...),
         options: str = Form(default="{}"),
+        duration_s: float | None = Form(default=None),
         user: AuthUser = Depends(require_user),
     ) -> JobRecord:
         try:
@@ -329,12 +486,80 @@ def create_app(
         job = manager.create_job(
             filename=file.filename or "source.mp4",
             source_bytes=payload_bytes,
+            duration_s=duration_s,
             options=parsed_options,
             owner_uid=user.uid,
             owner_email=user.email,
         )
-        manager.start_job(job.id)
+        if job.status == JobStatus.QUEUED:
+            manager.start_job(job.id)
         return manager.get_job(job.id) or job
+
+    @app.post("/api/jobs/{job_id}/checkout", response_model=CheckoutResponse)
+    async def checkout_job(
+        job_id: str,
+        user: AuthUser = Depends(require_user),
+    ) -> CheckoutResponse:
+        job = manager.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        bal_cents, _ = manager.resolve_user_balance(user.uid, email=user.email, name=user.name)
+        if job.paid:
+            return CheckoutResponse(
+                paid=True,
+                paid_with_balance=True,
+                already_paid=True,
+                balance_cents=bal_cents,
+                job=job,
+            )
+        if job.status != JobStatus.AWAITING_PAYMENT:
+            raise HTTPException(status_code=409, detail="This job is not awaiting payment.")
+
+        cost = max(1, int(job.price_cents or quote_video(job.duration_s or 60.0)["price_cents"]))
+        bal = quote_with_balance(cost, bal_cents)
+        if not bal["has_enough_balance"]:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail=f"Insufficient balance (€{bal_cents / 100:.2f} available, €{cost / 100:.2f} required). Add balance (€5 min) to continue.",
+            )
+
+        ok, new_bal, updated = manager.pay_job_with_balance(user.uid, job_id)
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="Insufficient balance. Add balance (€5 min) to continue.",
+            )
+        return CheckoutResponse(
+            paid=True,
+            paid_with_balance=True,
+            already_paid=False,
+            balance_cents=new_bal,
+            job=updated,
+        )
+
+    @app.post("/api/jobs/{job_id}/voice-preview", response_model=JobRecord)
+    async def regenerate_voice_preview(
+        job_id: str,
+        body: VoicePreviewRequest,
+        _user: AuthUser = Depends(require_user),
+    ) -> JobRecord:
+        try:
+            updated = await asyncio.to_thread(
+                manager.generate_voice_preview,
+                job_id,
+                speaker_id=body.speaker_id,
+                casting_prompt=body.casting_prompt,
+                sample_text=body.sample_text,
+                accent=body.accent,
+                accent_style_prompt=body.accent_style_prompt,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return updated
 
     @app.get("/api/jobs", response_model=list[JobRecord])
     async def list_jobs(user: AuthUser = Depends(require_user)) -> list[JobRecord]:
@@ -359,6 +584,8 @@ def create_app(
                 segments=body.segments,
                 speaker_casting=body.speaker_casting,
                 options=body.options,
+                voice_approved=body.voice_approved,
+                script_approved=body.script_approved,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -378,6 +605,8 @@ def create_app(
                 start_from_stage=body.start_from_stage,
                 stop_after_stage=body.stop_after_stage,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         if updated is None:

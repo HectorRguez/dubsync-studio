@@ -16,9 +16,13 @@ Single uncompromising production voice engine (0 MB GPU VRAM, zero foreign accen
 from __future__ import annotations
 
 import base64
+import re
+import shutil
+import struct
 import uuid
 import wave
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -28,6 +32,7 @@ from app.pipeline.audio_utils import (
     assemble_timeline_and_mix,
     fit_segment_to_window,
     probe_media_duration,
+    run_ffmpeg,
 )
 from app.pipeline.multispeaker import build_speaker_profiles, isolate_speaker_audio_track
 from app.pipeline.vertex_auth import (
@@ -36,7 +41,7 @@ from app.pipeline.vertex_auth import (
     vertex_api_base,
     vertex_http_json,
 )
-from app.schemas import SpeechSegment
+from app.schemas import SpeechSegment, VoicePreviewRecord
 
 VERTEX_TTS_MODEL_DEFAULT = "gemini-3.8-flash-lite-tts"
 
@@ -364,3 +369,245 @@ def run_voice_synthesis(
         tts_model=tts_model,
         estimated_cost_usd=est_usd,
     )
+
+
+def _safe_speaker_key(speaker_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (speaker_id or "SPEAKER_00").strip()).strip("_")
+    return cleaned or "SPEAKER_00"
+
+
+def _pick_preview_sample_text(spk_segments: Sequence[SpeechSegment], fallback_accent: str) -> str:
+    parts: list[str] = []
+    total = 0
+    for seg in spk_segments:
+        txt = (seg.translated_text or seg.text or "").strip()
+        if not txt:
+            continue
+        parts.append(txt)
+        total += len(txt)
+        if total >= 65 or len(parts) >= 2:
+            break
+    joined = " ".join(parts).strip()
+    if joined:
+        return joined[:220]
+    return f"Hola, esta es una prueba de voz natural con acento {fallback_accent}."
+
+
+def _write_mock_preview_wav(out_wav: Path, *, freq_hz: int = 440, duration_s: float = 2.0, ffmpeg_bin: str = "ffmpeg") -> float:
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which(ffmpeg_bin):
+        try:
+            run_ffmpeg(
+                [
+                    "-f", "lavfi",
+                    "-i", f"sine=frequency={freq_hz}:duration={duration_s:.2f}:sample_rate=24000",
+                    "-af", "volume=-16dB,afade=t=in:d=0.05,afade=t=out:st=1.8:d=0.2",
+                    "-ac", "1", "-c:a", "pcm_s16le", str(out_wav),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            return duration_s
+        except Exception:
+            pass
+    n_frames = int(duration_s * 16000)
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<h", 0) * n_frames)
+    return duration_s
+
+
+def generate_speaker_voice_previews(
+    segments: Sequence[SpeechSegment],
+    job_dir: Path,
+    *,
+    target_lang: str,
+    accent: str,
+    accent_style_prompt: str = "",
+    speaker_casting: dict[str, str] | None = None,
+    multi_speaker: bool = False,
+    only_speaker_id: str | None = None,
+    custom_sample_text: str | None = None,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> tuple[list[VoicePreviewRecord], list[tuple[str, Path]], float]:
+    """Generate short playable audition WAVs per speaker (0 MB GPU VRAM, ~4-6s on Vertex AI).
+
+    Returns (voice_preview_records, [(artifact_name, local_path), ...], estimated_cost_usd).
+    """
+    casting_map = speaker_casting or {}
+    profiles = build_speaker_profiles(segments, multi_speaker=multi_speaker)
+    if not profiles:
+        return [], [], 0.0
+
+    target_speakers = [
+        (spk_id, prof)
+        for spk_id, prof in profiles.items()
+        if not only_speaker_id or spk_id == only_speaker_id
+    ]
+    if not target_speakers:
+        return [], [], 0.0
+
+    bcp47_lang = resolve_bcp47_language_code(target_lang, accent)
+    previews: list[VoicePreviewRecord] = []
+    artifacts_out: list[tuple[str, Path]] = []
+
+    if settings.mock_pipeline:
+        for idx, (spk_id, profile) in enumerate(target_speakers):
+            spk_segments = [s for s in segments if s.speaker_id == spk_id]
+            sample_text = (custom_sample_text or "").strip() or _pick_preview_sample_text(spk_segments, accent)
+            cast_str = (
+                casting_map.get(spk_id)
+                or casting_map.get(profile.speaker_slot)
+                or casting_map.get(profile.speaker_slot.upper())
+                or ""
+            )
+            voice_prompt = build_voice_design_prompt(
+                accent=accent,
+                accent_style_prompt=accent_style_prompt,
+                casting_instruction=cast_str,
+            )
+            artifact_name = f"voice_preview_{_safe_speaker_key(spk_id)}.wav"
+            out_wav = job_dir / artifact_name
+            dur = _write_mock_preview_wav(out_wav, freq_hz=360 + idx * 120, ffmpeg_bin=settings.ffmpeg_bin)
+            previews.append(
+                VoicePreviewRecord(
+                    speaker_id=spk_id,
+                    speaker_slot=profile.speaker_slot,
+                    artifact_name=artifact_name,
+                    sample_text=sample_text,
+                    casting_prompt=cast_str or voice_prompt,
+                    duration_s=round(dur, 2),
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            artifacts_out.append((artifact_name, out_wav))
+        return previews, artifacts_out, 0.0
+
+    project_id = settings.google_cloud_project.strip()
+    if not project_id:
+        raise RuntimeError("GOOGLE_CLOUD_PROJECT must be set to generate Vertex AI voice previews.")
+
+    token = resolve_gcp_access_token(settings.vertex_access_token)
+    api_base = vertex_api_base(settings.vertex_location)
+    voices_url = f"{api_base}/v1beta1/projects/{project_id}/locations/{settings.vertex_location}/voices"
+    tts_model = settings.vertex_tts_model
+    synth_url = (
+        f"{api_base}/v1beta1/projects/{project_id}/locations/{settings.vertex_location}"
+        f"/publishers/google/models/{tts_model}:generateContent"
+    )
+    run_tag = uuid.uuid4().hex[:8]
+    created_voice_ids: dict[str, str] = {}
+    total_text_tokens = 0
+    total_audio_tokens = 0
+
+    try:
+        for spk_id, profile in target_speakers:
+            spk_segments = [s for s in segments if s.speaker_id == spk_id]
+            sample_text = (custom_sample_text or "").strip() or _pick_preview_sample_text(spk_segments, accent)
+            cast_str = (
+                casting_map.get(spk_id)
+                or casting_map.get(profile.speaker_slot)
+                or casting_map.get(profile.speaker_slot.upper())
+                or ""
+            )
+            voice_prompt = build_voice_design_prompt(
+                accent=accent,
+                accent_style_prompt=accent_style_prompt,
+                casting_instruction=cast_str,
+            )
+            if log_cb:
+                log_cb(f"[{spk_id}] Generating voice audition preview ({bcp47_lang})...")
+
+            created = vertex_http_json(
+                voices_url,
+                method="POST",
+                payload={
+                    "store": True,
+                    "voice": {
+                        "type": "VOICE_TYPE_PROMPTED",
+                        "displayName": f"dubsync-prev-{run_tag}-{_safe_speaker_key(spk_id).lower()}",
+                        "languageCode": bcp47_lang,
+                        "prompted": {"input": voice_prompt},
+                    },
+                },
+                access_token=token,
+                timeout_s=90.0,
+            )
+            voice_id = str(created.get("id") or "").strip()
+            if not voice_id:
+                raise RuntimeError(f"Vertex AI CreateVoice returned no voice ID for preview: {created}")
+            created_voice_ids[spk_id] = voice_id
+            usage = created.get("usage") or {}
+            total_text_tokens += int(usage.get("promptTokenCount", 0) or 0)
+            total_audio_tokens += int(usage.get("candidatesTokenCount", 0) or 0)
+
+            res = vertex_http_json(
+                synth_url,
+                method="POST",
+                payload={
+                    "contents": [{"role": "user", "parts": [{"text": sample_text}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "languageCode": bcp47_lang,
+                            "voiceConfig": {"voice": voice_id},
+                        },
+                    },
+                },
+                access_token=token,
+                timeout_s=90.0,
+            )
+            parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            inline = next((p.get("inlineData") for p in parts if "inlineData" in p), None)
+            if not inline or not inline.get("data"):
+                raise RuntimeError(f"Vertex AI {tts_model} returned no audio for {spk_id} preview.")
+
+            artifact_name = f"voice_preview_{_safe_speaker_key(spk_id)}.wav"
+            out_wav = job_dir / artifact_name
+            write_vertex_audio_payload(
+                base64.b64decode(inline["data"]),
+                str(inline.get("mimeType") or "audio/wav"),
+                out_wav,
+            )
+            u = res.get("usageMetadata") or {}
+            total_text_tokens += int(u.get("promptTokenCount", 0) or 0)
+            total_audio_tokens += int(u.get("candidatesTokenCount", 0) or 0)
+
+            dur_s = 0.0
+            try:
+                dur_s = probe_media_duration(out_wav, ffprobe_bin=settings.ffprobe_bin)
+            except Exception:
+                pass
+
+            previews.append(
+                VoicePreviewRecord(
+                    speaker_id=spk_id,
+                    speaker_slot=profile.speaker_slot,
+                    artifact_name=artifact_name,
+                    sample_text=sample_text,
+                    casting_prompt=cast_str or voice_prompt,
+                    duration_s=round(dur_s, 2),
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            artifacts_out.append((artifact_name, out_wav))
+            if log_cb:
+                log_cb(f"[{spk_id}] Voice audition ready: {artifact_name} ({dur_s:.2f}s)")
+    finally:
+        for spk_id, voice_id in created_voice_ids.items():
+            try:
+                vertex_http_json(
+                    f"{voices_url}/{voice_id}",
+                    method="DELETE",
+                    payload=None,
+                    access_token=token,
+                    timeout_s=30.0,
+                )
+            except Exception as cleanup_exc:
+                if log_cb:
+                    log_cb(f"[{spk_id}] Warning: failed to delete preview voice {voice_id}: {cleanup_exc}")
+
+    est_usd = round((total_text_tokens * 0.50 + total_audio_tokens * 10.0) / 1_000_000.0, 5)
+    return previews, artifacts_out, est_usd

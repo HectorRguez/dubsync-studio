@@ -45,6 +45,8 @@ function statusPillClasses(status: JobRecord["status"]): string {
       return "bg-emerald-500/15 text-emerald-300";
     case "failed":
       return "bg-rose-500/15 text-rose-300";
+    case "awaiting_payment":
+      return "bg-emerald-500/20 text-emerald-200";
     case "awaiting_review":
       return "bg-amber-500/20 text-amber-300";
     case "cancelled":
@@ -57,6 +59,7 @@ function statusPillClasses(status: JobRecord["status"]): string {
 }
 
 function formatStatusLabel(status: JobRecord["status"]): string {
+  if (status === "awaiting_payment") return "Awaiting Payment";
   if (status === "awaiting_review") return "Awaiting Review";
   return status;
 }
@@ -74,7 +77,7 @@ export function ProgressStepper({
   const hasAnyAudioStem = Boolean(vocalsUrl || bgUrl || dubbedAudioUrl);
 
   const canRerunStage = (stageName: StageName): boolean => {
-    if (isActive || busyAction || !onRunFrom) return false;
+    if (isActive || busyAction || !onRunFrom || job.status === "awaiting_payment") return false;
     if (stageName === "stems") return true;
     if (stageName === "director") {
       return Boolean(job.artifacts["vocals_stem.wav"]) || job.stages[0]?.status === "completed";

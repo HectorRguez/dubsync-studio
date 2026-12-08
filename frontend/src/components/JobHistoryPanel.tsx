@@ -2,6 +2,7 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  CreditCard,
   Loader2,
   PauseCircle,
   Trash2,
@@ -22,6 +23,8 @@ function StatusBadge({ status }: { status: JobRecord["status"] }) {
       return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
     case "failed":
       return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />;
+    case "awaiting_payment":
+      return <CreditCard className="h-3.5 w-3.5 shrink-0 text-emerald-300" />;
     case "awaiting_review":
       return <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
     case "cancelled":
@@ -84,6 +87,11 @@ export function JobHistoryPanel({
                     <span>#{job.id}</span>
                     <span>&middot;</span>
                     <span>{Math.round(job.progress)}%</span>
+                    {job.status === "awaiting_payment" && (
+                      <span className="rounded bg-emerald-500/20 px-1 text-emerald-300">
+                        PAY
+                      </span>
+                    )}
                     {job.status === "awaiting_review" && (
                       <span className="rounded bg-amber-500/20 px-1 text-amber-300">
                         REVIEW
