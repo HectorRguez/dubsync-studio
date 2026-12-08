@@ -1,5 +1,14 @@
 import { useRef, useState } from "react";
-import { Film, Globe2, Sparkles, UploadCloud, Users, X } from "lucide-react";
+import {
+  Film,
+  Globe2,
+  PauseCircle,
+  Sparkles,
+  UploadCloud,
+  Users,
+  X,
+  Zap,
+} from "lucide-react";
 import type { LanguageOption, PipelineOptions } from "../types";
 
 interface UploadCardProps {
@@ -9,6 +18,7 @@ interface UploadCardProps {
   selectedFile: File | null;
   onSelectFile: (file: File | null) => void;
   submitting: boolean;
+  uploadProgress: number | null;
   onSubmit: () => void;
 }
 
@@ -24,6 +34,7 @@ export function UploadCard({
   selectedFile,
   onSelectFile,
   submitting,
+  uploadProgress,
   onSubmit,
 }: UploadCardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -46,14 +57,45 @@ export function UploadCard({
     if (dropped) onSelectFile(dropped);
   };
 
+  const pauseForReview = options.stop_after_stage === "director";
+
   return (
     <section className="studio-card p-5">
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-sm font-semibold text-white">New Dubbing Job</h2>
           <p className="text-xs text-slate-400">
-            Upload a clip, choose target language &amp; regional accent, then run the 4-stage TBDub stack.
+            Direct upload to Google Cloud Storage &middot; Zero-PyTorch C++20/CUDA on Cloud Run L4.
           </p>
+        </div>
+
+        {/* Workflow Control Mode Switcher */}
+        <div className="inline-flex rounded-lg border border-studio-border bg-studio-bg p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => onChangeOptions({ stop_after_stage: null })}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+              !pauseForReview
+                ? "bg-indigo-600 text-white"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <Zap className="h-3 w-3" />
+            Full Auto (1&rarr;4)
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeOptions({ stop_after_stage: "director" })}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+              pauseForReview
+                ? "bg-amber-600 text-white"
+                : "text-slate-400 hover:text-white"
+            }`}
+            title="Pauses after Stage 2 Gemini 4 Hydrogen so you can edit script, timestamps & voice casting before Stage 3/4"
+          >
+            <PauseCircle className="h-3 w-3" />
+            Review After Director
+          </button>
         </div>
       </div>
 
@@ -66,7 +108,7 @@ export function UploadCard({
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
         onClick={() => inputRef.current?.click()}
-        className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 text-center transition ${
+        className={`group relative flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-7 text-center transition ${
           dragging
             ? "border-indigo-400 bg-indigo-500/10"
             : selectedFile
@@ -114,18 +156,34 @@ export function UploadCard({
           </div>
         ) : (
           <>
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-studio-elevated text-indigo-400 transition group-hover:scale-105 group-hover:text-indigo-300">
+            <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-xl bg-studio-elevated text-indigo-400 transition group-hover:scale-105 group-hover:text-indigo-300">
               <UploadCloud className="h-6 w-6" />
             </div>
             <p className="text-sm font-medium text-slate-200">
               Drop a video here or <span className="text-indigo-400">browse files</span>
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              MP4, MOV, MKV, or WebM &middot; Surgical Music + SFX + Crowd Ambience preservation
+              MP4, MOV, MKV, or WebM &middot; Direct signed upload to GCS (no 32 MB limit)
             </p>
           </>
         )}
       </div>
+
+      {/* Real-time Upload Progress Bar */}
+      {submitting && uploadProgress != null && (
+        <div className="mt-3 space-y-1">
+          <div className="flex justify-between font-mono text-[11px] text-indigo-300">
+            <span>Uploading directly to Google Cloud Storage...</span>
+            <span>{uploadProgress}%</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-studio-bg">
+            <div
+              className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-150"
+              style={{ width: `${uploadProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Language & Accent Selectors */}
       <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -228,7 +286,9 @@ export function UploadCard({
       {/* Action Button */}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-[11px] text-slate-500">
-          2-Pass Audio Sep &middot; Gemini 4 Hydrogen &middot; Gemini 3.8 Flash-Lite TTS &middot; Alibaba TBDub V1.1
+          {pauseForReview
+            ? "Runs Stages 1-2, then pauses so you can inspect & edit before Voice/TBDub."
+            : "2-Pass C++20 RoFormer · Gemini 4 Hydrogen · Gemini 3.8 TTS · TBDub V1.1 GGML CUDA"}
         </p>
         <button
           type="button"
@@ -237,7 +297,13 @@ export function UploadCard({
           className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
         >
           <Sparkles className="h-4 w-4" />
-          {submitting ? "Uploading & Starting..." : "Start Dubbing Job"}
+          {submitting
+            ? uploadProgress != null && uploadProgress < 100
+              ? `Uploading ${uploadProgress}%...`
+              : "Dispatching L4 Worker..."
+            : pauseForReview
+              ? "Run Stems & Director (Pause for Review)"
+              : "Start Full Dubbing Job"}
         </button>
       </div>
     </section>

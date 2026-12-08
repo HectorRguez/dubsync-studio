@@ -16,14 +16,24 @@ DubSync Studio is an opinionated, production-ready web application and CLI pipel
 
 ---
 
-## The Single 4-Stage Production Stack (GCP L4 Ready)
+## The Single 4-Stage Serverless Production Stack (GCP Cloud Run L4 — Zero PyTorch)
 
-| Stage | Engine | License | Hardware / VRAM | Engineering Highlights |
+| Stage | Engine | License | Runtime / Hardware | Engineering Highlights |
 |---|---|---|---|---|
-| **1. 2-Pass Audio Separation** | **BS-RoFormer (`ep_317`)** → **Mel-Band RoFormer Crowd (`aufr33`)** via `audio-separator` | **MIT / MIT** | `stems` Python 3.11 venv (~2 GB VRAM) | Pass 1 preserves **18.23 dB SI-SNR** stereo Music+SFX; Pass 2 rescues live crowd/venue ambience from Pass-1 vocals with **0.00 dB Music+SFX loss** and **zero foreground speech bleed**. Conditional 2.0s broadcast ambience leveler eliminates handheld-mic AGC pumping (`+20.8 dB` → **`+1.8 dB`**) while leaving studio podcasts and music tracks 100% untouched. |
-| **2. Unified Video+Audio Director** | **`gemini-4-hydrogen`** (Google Cloud Vertex AI) | Google Cloud Vertex AI | **0 MB local GPU VRAM** | Ingests a compact 480p proxy MP4 in **1 API call**: chronological ASR split on natural pauses (`>= 0.30s`), visual+audio `[LEFT]`/`[RIGHT]` speaker attribution, per-speaker Voice Design casting, `energy_offset_db`, and syllable-matched idiomatic translation. |
-| **3. Native Voice Design & Mastering** | **`gemini-3.8-flash-lite-tts`** (`VOICE_TYPE_PROMPTED`, Vertex AI) | Google Cloud Vertex AI | **0 MB local GPU VRAM** | Creates 1 locked prompted voice per speaker from Stage 2 casting (auto-deleted in `finally:`), trims silence, applies bidirectional bounded `atempo` (`0.88x–1.18x`) + non-overlap placement, emits isolated `speaker_left_dry.wav` / `speaker_right_dry.wav` tracks, mixes Stage 1's surgical BG stem at **`-16 LUFS`**, and outputs 4 zero-cost `.srt`/`.vtt` files. |
-| **4. Visual Dubbing & Master Remux** | **Alibaba `TBDub V1.1` (2-Step Student)** + **MediaPipe `FaceLandmarker`** + **OpenCV YuNet** | **Apache 2.0 / MIT** | `tbdub` Python 3.11 venv (**15.01 GiB** peak VRAM on L4 via `--cpu-offload`) | 2-step distilled `Wan2.2-5B` DiT + 48-ch `Wan2.2_VAE` + `HuBERT-large` + precomputed `null_prompt_emb.pt` (**15.27 GB** ungated weights, zero T5-XXL). Preserves glasses, real blinks, 80° side profiles, hand gestures, and native background sharpness. Active-span multi-speaker rendering + parallel LAB color correction + 6-frame cosine crossfade + 44.1 kHz stereo 192k AAC + `mov_text`/burned subtitles. |
+| **1. 2-Pass Audio Separation** | **C++20/CUDA `dubsync_stems`** (`BS-RoFormer ep_317` → `Mel-Band RoFormer Crowd` ONNX CUDA EP) | **MIT / MIT** | Cloud Run L4 GPU (`23.6s` live, zero PyTorch) | Pass 1 preserves **18.23 dB SI-SNR** stereo Music+SFX; Pass 2 rescues live crowd/venue ambience from Pass-1 vocals with **0.00 dB Music+SFX loss** and **zero foreground speech bleed** (`<1e-6` RoPE-fixed ONNX parity). Conditional 2.0s broadcast ambience leveler eliminates handheld-mic AGC pumping while leaving studio podcasts and music tracks untouched. |
+| **2. Unified Video+Audio Director** | **`gemini-4-hydrogen`** (Google Cloud Vertex AI) | Google Cloud Vertex AI | **0 MB local GPU VRAM** (`16.8s` live) | Ingests a compact 480p proxy MP4 in **1 API call**: chronological ASR split on natural pauses (`>= 0.30s`), visual+audio `[LEFT]`/`[RIGHT]` speaker attribution, per-speaker Voice Design casting, `energy_offset_db`, and syllable-matched idiomatic translation. Optionally pauses for interactive Director Plan editing in the UI. |
+| **3. Native Voice Design & Mastering** | **`gemini-3.8-flash-lite-tts`** (`VOICE_TYPE_PROMPTED`, Vertex AI) | Google Cloud Vertex AI | **0 MB local GPU VRAM** (`56.8s` live) | Creates 1 locked prompted voice per speaker from Stage 2 casting (auto-deleted in `finally:`), trims silence, applies bidirectional bounded `atempo` (`0.88x–1.18x`) + non-overlap placement, emits isolated `speaker_left_dry.wav` / `speaker_right_dry.wav` tracks, mixes Stage 1's surgical BG stem at broadcast loudness, and outputs 4 zero-cost `.srt`/`.vtt` files. |
+| **4. Visual Dubbing & Master Remux** | **C++20/GGML CUDA `dubsync_tbdub`** (Alibaba **`TBDub V1.1` 2-Step Student** Q8_0 GGUF + `Wan2.2_VAE` F16 + `HuBERT-large` + YuNet + 478-pt FaceLandmarker) | **Apache 2.0 / MIT** | Cloud Run L4 GPU (**100% GPU-resident, 0 MB CPU offload**, zero PyTorch) | Pre-converted **9.68 GiB** weights mounted directly via **Cloud Run native GCS FUSE** (`/mnt/gcs/models/v3`, **`1.28s`** worker startup). Pure ONNX Runtime YuNet 640×640 + 478-pt landmarks + Savitzky-Golay stabilization, `TBDubDiT-5B` Q8_0 GGUF (`~37s`/77-frame clip), 2×2 spatial + 1-frame stateful temporal `Wan2.2_VAE` decode, OpenMP CIE LAB color match + 6-frame cosine crossfade + 44.1 kHz stereo AAC + `mov_text`/burned subtitles. |
+
+---
+
+## Serverless Google Cloud & Firebase Architecture
+
+DubSync Studio deploys as a **100% scale-to-zero serverless stack** on Google Cloud + Firebase (zero idle GPU billing):
+
+- **Private Web UI (Firebase Hosting + Firebase Auth + TanStack Query):** React + Vite + TypeScript studio UI served over Firebase Hosting with `/api/**` rewritten directly to Cloud Run. Protected by Firebase Auth Email/Password + backend email allowlist (`DUBSYNC_ALLOWED_EMAILS`) + locked `firestore.rules`. TanStack Query drives authenticated job lists, live progress polling, direct browser-to-GCS V4 signed uploads, Director Plan editing (`PATCH /api/jobs/{id}/plan`), and per-stage re-runs (`POST /api/jobs/{id}/run`).
+- **Control Plane (`dubsync-web`, Cloud Run Service):** Scale-to-zero CPU FastAPI service managing Firebase ID token verification, Firestore job state, keyless IAM `signBlob` GCS V4 signed URLs (uploads & streaming playback), and Cloud Run Job dispatches.
+- **GPU Execution Plane (`dubsync-worker-l4`, Cloud Run NVIDIA L4 Job):** Scale-to-zero Cloud Run Job (`--gpu=1 --gpu-type=nvidia-l4 --no-gpu-zonal-redundancy --cpu=8 --memory=32Gi`) containing both compiled zero-PyTorch C++20/CUDA binaries (`dubsync_stems` & `dubsync_tbdub`) and a read-only **GCS FUSE** mount (`/mnt/gcs/models/v3`) for near-instant cold starts.
 
 ---
 
@@ -32,34 +42,46 @@ DubSync Studio is an opinionated, production-ready web application and CLI pipel
 ```text
 dubsync-studio/
 ├── assets/                          # Dual-theme dark/light 4-stage architecture diagrams (SVG)
-├── LICENSES.md                      # 100% commercial-safe model & dependency license audit
-├── backend/                         # FastAPI API + 4-stage ML pipeline + CLI + pytest suite
+├── LICENSES.md                      # Commercial-safe model & C++20/CUDA runtime license audit
+├── firebase.json / .firebaserc      # Firebase Hosting (/api/** -> Cloud Run) & Firestore rules
+├── firestore.rules                  # Locked-down per-user Firestore access rules
+├── cpp_engines/                     # Zero-PyTorch native C++20/CUDA inference engines
+│   ├── common/                      # Shared WAV/JSON helpers & CMake utilities
+│   ├── stems/                       # Stage 1: dubsync_stems (ONNX Runtime CUDA EP + FFTW3 + ambience leveler)
+│   ├── tbdub/                       # Stage 4: dubsync_tbdub (GGML CUDA sm_89 + Wan2.2_VAE + ORT YuNet/478/HuBERT)
+│   └── tools/                       # One-time offline ONNX & Q8_0 GGUF model exporters
+├── deploy/                          # Serverless GCP deployment & container Dockerfiles
+│   ├── Dockerfile.engines           # Multi-stage CUDA 12.6 + stable-diffusion.cpp + C++20 engines builder
+│   ├── Dockerfile.worker            # Zero-PyTorch Cloud Run L4 GPU worker image
+│   ├── Dockerfile.web               # Scale-to-zero Cloud Run FastAPI control-plane image
+│   ├── cloudbuild.engines.yaml      # Cloud Build spec for engines + worker-l4
+│   └── gcp_deploy.sh                # End-to-end GCP + Firebase deployment script
+├── backend/                         # FastAPI API + 4-stage pipeline + Cloud Run worker + pytest suite
 │   ├── app/
-│   │   ├── config.py                # Pydantic settings loaded from backend/.env
-│   │   ├── schemas.py               # Clean 4-stage schemas & PipelineOptions
-│   │   ├── main.py                  # REST API + SSE live progress + HTTP Range media streaming
-│   │   ├── jobs.py                  # Async job orchestration & event pub/sub
+│   │   ├── config.py                # Pydantic settings (local & GCP serverless modes)
+│   │   ├── schemas.py               # 4-stage schemas, stage control & Director Plan patch models
+│   │   ├── main.py                  # REST API + Firebase Auth + GCS V4 signed uploads + SSE
+│   │   ├── jobs.py                  # Local async orchestrator + GCP Firestore/Cloud Run dispatcher
+│   │   ├── worker.py                # Cloud Run L4 GPU Job entrypoint (GCS FUSE fast-path)
+│   │   ├── gcp/                     # Firebase Auth verifier, Firestore store, GCS V4 signer, Cloud Run dispatcher
 │   │   └── pipeline/
-│   │       ├── stems.py             # Stage 1: BS-RoFormer ep_317 -> Mel-Band RoFormer Crowd + ambience leveler
-│   │       ├── vertex_auth.py       # Zero-config GCP GCE metadata / ADC / gcloud token helper + BCP-47 locales
+│   │       ├── stems.py             # Stage 1: dubsync_stems C++20/CUDA wrapper (+ Python fallback)
+│   │       ├── vertex_auth.py       # Zero-config GCP metadata/ADC/gcloud token helper + transient retry
 │   │       ├── director.py          # Stage 2: Vertex AI Gemini 4 Hydrogen native video+audio director
-│   │       ├── voice.py             # Stage 3: Vertex AI Gemini 3.8 Flash-Lite TTS + guaranteed voice cleanup + -16 LUFS mix
-│   │       ├── lipsync.py           # Stage 4: Alibaba TBDub V1.1 2-Step Student + MediaPipe/YuNet + 44.1 kHz AAC remux
+│   │       ├── voice.py             # Stage 3: Vertex AI Gemini 3.8 Flash-Lite TTS + cleanup + -16 LUFS mix
+│   │       ├── lipsync.py           # Stage 4: dubsync_tbdub C++20/GGML CUDA wrapper + 44.1 kHz AAC remux
 │   │       ├── multispeaker.py      # Speaker profiles, active-span merging & isolated dry tracks
 │   │       ├── subtitles.py         # Zero-cost speaker-labeled SRT/VTT subtitle generator
-│   │       └── audio_utils.py       # Silence trim, bidirectional atempo [0.88x-1.18x], -16 LUFS mix, mov_text/burn remux
+│   │       └── audio_utils.py       # Silence trim, bidirectional atempo [0.88x-1.18x], -16 LUFS mix, remux
 │   ├── scripts/
-│   │   ├── setup_venvs.sh           # One-command 2-venv Python 3.11 uv installer (stems + tbdub) for GCP L4
+│   │   ├── setup_venvs.sh           # Optional local VM Python 3.11 uv installer
 │   │   └── run_cli.py               # Headless CLI runner
-│   ├── Dockerfile                   # Python 3.11 container ready for GCP L4 / A100
-│   └── tests/                       # Full unit, API, subtitle, and commercial-safe hygiene pytest suite
-├── frontend/                        # React + Vite + TypeScript + Tailwind dark studio UI
-│   ├── src/
-│   │   ├── config.ts                # Reads VITE_API_BASE_URL from frontend/.env
-│   │   └── components/              # UploadCard, PipelineConfigDrawer, ProgressStepper, ComparisonPlayer, JobHistory
-│   ├── Dockerfile
-│   └── nginx.conf
-└── docker-compose.yml
+│   └── tests/                       # Unit, API, serverless GCP mock, subtitle & hygiene pytest suite
+└── frontend/                        # React + Vite + TypeScript + TanStack Query + Firebase Auth UI
+    └── src/
+        ├── firebase.ts              # Runtime Firebase Auth initialization from /api/auth/config
+        ├── api.ts                   # Authenticated API client + direct GCS V4 upload
+        └── components/              # AuthGate, UploadCard, DirectorPlanEditor, ProgressStepper, ComparisonPlayer, JobHistoryPanel
 ```
 
 ---
@@ -149,14 +171,19 @@ docker compose up --build
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/health` | Service status, CUDA GPU availability, and 2 isolated venv (`stems`, `tbdub`) readiness checks |
-| `GET` | `/api/config/defaults` | Supported languages, regional accents, read-only 4-stage commercial-safe stack info, and default options |
-| `POST` | `/api/jobs` | Upload video (`file`) and JSON `options`; starts async 4-stage dubbing job |
-| `GET` | `/api/jobs` | List all jobs (newest first) |
-| `GET` | `/api/jobs/{job_id}` | Read job status, 4-stage telemetry, speaker-attributed clauses, and artifact URLs |
+| `GET` | `/api/health` | Service status, backend mode (`local` vs `gcp`), CUDA GPU & C++ engine readiness |
+| `GET` | `/api/auth/config` | Public Firebase Web App config and auth requirement status |
+| `GET` | `/api/auth/me` | Verify Firebase ID token + allowlist membership |
+| `GET` | `/api/config/defaults` | Supported languages, regional accents, 4-stage stack info, and default options |
+| `POST` | `/api/uploads/sign` | Mint keyless IAM `signBlob` V4 GCS PUT upload URL for direct browser-to-GCS uploads |
+| `POST` | `/api/jobs` | Create job from direct multipart upload (`local`) or signed `source_gcs_object` (`gcp`), with optional `stop_after_stage` |
+| `GET` | `/api/jobs` | List jobs owned by the authenticated user (newest first) |
+| `GET` | `/api/jobs/{job_id}` | Read job status, 4-stage telemetry, speaker-attributed clauses, voice casting, and signed `artifact_urls` |
+| `PATCH` | `/api/jobs/{job_id}/plan` | Edit Stage 2 Director transcripts, translations, timestamps, energy offsets, and voice casting before resuming |
+| `POST` | `/api/jobs/{job_id}/run` | Resume or re-run any job from a chosen `start_from_stage` (`stems`/`director`/`voice`/`lipsync`) with optional `stop_after_stage` |
 | `GET` | `/api/jobs/{job_id}/events` | Server-Sent Events (`text/event-stream`) live 4-stage progress stream |
-| `GET` | `/api/jobs/{job_id}/artifacts/{name}` | HTTP Range-capable streaming for `source.mp4`, `vocals_stem.wav`, `bg_stem.wav`, `dubbed_vocals_dry.wav`, `speaker_left_dry.wav`, `speaker_right_dry.wav`, `dubbed_audio.wav`, `final_dubbed.mp4`, and `.srt`/`.vtt` subtitles |
-| `DELETE` | `/api/jobs/{job_id}` | Delete job metadata and its disk artifacts |
+| `GET` | `/api/jobs/{job_id}/artifacts/{name}` | Signed GCS redirect or HTTP Range streaming for all 12 artifacts (`source.mp4`, stems, isolated speaker dry tracks, `dubbed_audio.wav`, `final_dubbed.mp4`, and `.srt`/`.vtt` subtitles) |
+| `DELETE` | `/api/jobs/{job_id}` | Delete job metadata and all associated GCS/disk artifacts |
 
 ---
 

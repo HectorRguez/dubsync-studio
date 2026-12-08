@@ -1,0 +1,16 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-f'
+      - 'deploy/Dockerfile.worker'
+      - '--build-arg'
+      - 'ENGINES_IMAGE=europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/engines:latest'
+      - '-t'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/worker-l4:latest'
+      - '.'
+images:
+  - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/worker-l4:latest'
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: '900s'

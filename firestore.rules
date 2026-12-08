@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Private project: all Firestore reads & writes are performed strictly through the
+    // authenticated Cloud Run backend (`dubsync-web`) and L4 GPU worker (`dubsync-worker-l4`).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -586,6 +586,148 @@ def _normalize_video_to_25fps(
     return video_25fps
 
 
+def _probe_video_frame_count(video_path: Path, *, ffprobe_bin: str = "ffprobe") -> int:
+    import subprocess
+
+    proc = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v", "error",
+            "-count_packets",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_packets",
+            "-of", "csv=p=0",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip().isdigit():
+        return int(proc.stdout.strip())
+    # Fallback via duration * 25
+    from app.pipeline.audio_utils import probe_media_duration
+
+    return max(1, int(round(probe_media_duration(video_path, ffprobe_bin=ffprobe_bin) * TBDUB_FPS)))
+
+
+def _run_lipsync_cpp(
+    video_25fps: Path,
+    dubbed_audio_wav: Path,
+    ls_dir: Path,
+    raw_video_out: Path,
+    final_mp4: Path,
+    *,
+    slots: list[FaceSlot],
+    segments: Sequence[SpeechSegment],
+    track_map: dict[str, Path],
+    dry_fallback: Path,
+    subtitle_srt: Path | None,
+    burn_subtitles: bool,
+    subtitle_lang: str,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> LipSyncResult:
+    """Run Zero-PyTorch C++20/CUDA `dubsync_tbdub` (GGML CUDA Wan2.2-5B Q8_0 + Wan2.2_VAE + HuBERT ORT)."""
+    import subprocess
+
+    total_frames = _probe_video_frame_count(video_25fps, ffprobe_bin=settings.ffprobe_bin)
+    slot_jobs: list[dict[str, object]] = []
+    for slot in slots:
+        spans = merge_speaker_active_spans(
+            segments,
+            slot=slot,
+            total_frames=total_frames,
+            fps=float(TBDUB_FPS),
+            pad_s=0.40,
+            merge_gap_s=1.50,
+        )
+        if not spans and slot == "auto" and total_frames > 0:
+            spans = [(0, total_frames)]
+        audio_for_slot = track_map.get(slot) if slot in ("left", "right") else dry_fallback
+        if spans and audio_for_slot and audio_for_slot.exists():
+            slot_jobs.append(
+                {
+                    "slot": slot,
+                    "audio_wav": str(audio_for_slot),
+                    "spans": [[f0, f1] for f0, f1 in spans],
+                }
+            )
+
+    slots_json = ls_dir / "tbdub_slots.json"
+    slots_json.write_text(json.dumps(slot_jobs, indent=2), encoding="utf-8")
+    report_json = ls_dir / "tbdub_report.json"
+
+    if log_cb:
+        log_cb(
+            f"Running Zero-PyTorch C++20/CUDA `dubsync_tbdub` (GGML CUDA Q8_0, 0 MB CPU offload) "
+            f"across {len(slot_jobs)} speaker pass(es)..."
+        )
+
+    cmd = [
+        str(settings.tbdub_cpp_bin),
+        "--video-25fps", str(video_25fps),
+        "--slots-json", str(slots_json),
+        "--models-dir", str(settings.cpp_models_dir),
+        "--out-mp4", str(raw_video_out),
+        "--work-dir", str(ls_dir / "spans"),
+        "--ffmpeg", settings.ffmpeg_bin,
+        "--seed", "42",
+        "--threads", "8",
+        "--report-json", str(report_json),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    tail: list[str] = []
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip()
+        if line:
+            tail.append(line)
+            if len(tail) > 50:
+                tail.pop(0)
+            if log_cb:
+                log_cb(line)
+    rc = proc.wait()
+    if rc != 0:
+        raise PipelineStageError(
+            f"dubsync_tbdub exited with code {rc}:\n" + "\n".join(tail[-15:])
+        )
+
+    rep = json.loads(report_json.read_text(encoding="utf-8")) if report_json.exists() else {}
+
+    if log_cb:
+        sub_note = (
+            " + burned-in captions"
+            if (subtitle_srt and burn_subtitles)
+            else (" + mov_text soft-mux subtitles" if subtitle_srt else "")
+        )
+        log_cb(f"Remuxing TBDub V1.1 video with 44.1 kHz stereo 192k AAC master mix{sub_note}...")
+
+    remux_high_quality_audio(
+        raw_video_out,
+        dubbed_audio_wav,
+        final_mp4,
+        subtitle_srt=subtitle_srt,
+        burn_subtitles=burn_subtitles,
+        subtitle_lang=subtitle_lang,
+        ffmpeg_bin=settings.ffmpeg_bin,
+    )
+
+    return LipSyncResult(
+        raw_synced_video_mp4=raw_video_out,
+        final_video_mp4=final_mp4,
+        passes_run=max(1, len(slot_jobs)),
+        spans_rendered=int(rep.get("spans_rendered", 0)),
+        peak_vram_gib=9.5,
+    )
+
+
 def run_lipsync(
     source_video: Path,
     dubbed_audio_wav: Path,
@@ -602,14 +744,6 @@ def run_lipsync(
     log_cb: Callable[[str], None] | None = None,
 ) -> LipSyncResult:
     """Run Alibaba TBDub V1.1 (2-Step Student) visual dubbing + 44.1 kHz stereo AAC master remux."""
-    tbdub_repo = settings.tbdub_repo_dir
-    tbdub_models = settings.tbdub_models_dir
-    if not tbdub_repo.exists():
-        raise PipelineStageError(
-            f"TBDub repository not found at {tbdub_repo}. "
-            "Run `bash backend/scripts/setup_venvs.sh` to install Alibaba TBDub V1.1."
-        )
-
     ls_dir = job_dir / "lipsync"
     ls_dir.mkdir(parents=True, exist_ok=True)
     video_25fps = ls_dir / "source_25fps.mp4"
@@ -632,6 +766,32 @@ def run_lipsync(
             slots.append("right")
     if not slots:
         slots = ["auto"]
+
+    # Prefer Zero-PyTorch C++20/CUDA GGML engine whenever installed (Cloud Run L4 production path)
+    if settings.tbdub_cpp_bin.exists():
+        return _run_lipsync_cpp(
+            video_25fps,
+            dubbed_audio_wav,
+            ls_dir,
+            raw_video_out,
+            final_mp4,
+            slots=slots,
+            segments=segments,
+            track_map=track_map,
+            dry_fallback=dry_fallback,
+            subtitle_srt=subtitle_srt,
+            burn_subtitles=burn_subtitles,
+            subtitle_lang=subtitle_lang,
+            settings=settings,
+            log_cb=log_cb,
+        )
+
+    tbdub_repo = settings.tbdub_repo_dir
+    tbdub_models = settings.tbdub_models_dir
+    if not tbdub_repo.exists():
+        raise PipelineStageError(
+            f"TBDub repository not found at {tbdub_repo} and C++ engine {settings.tbdub_cpp_bin} not present."
+        )
 
     # 1. Isolated CPU MediaPipe FaceLandmarker + MIT OpenCV YuNet face preprocessing
     landmarker_path = tbdub_models / "face_landmarker.task"

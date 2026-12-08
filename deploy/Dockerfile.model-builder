@@ -1,0 +1,37 @@
+# One-time offline model conversion job:
+# Exports ALL commercial-safe DubSync Studio v3 C++ engine weights (ONNX + Q8_0 GGUF + F16 VAE)
+# and uploads them directly to gs://$GCS_BUCKET/models/v3/ so the Cloud Run L4 worker stays
+# 100% PyTorch-free with ultra-fast cold starts.
+
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg git curl ca-certificates build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        torch==2.6.0 \
+    && pip install --no-cache-dir \
+        "audio-separator==0.49.1" \
+        "onnx>=1.17.0" \
+        "onnxruntime>=1.20.0" \
+        "tf2onnx>=1.16.1" \
+        "tensorflow-cpu>=2.19.0" \
+        "transformers>=4.48.0" \
+        "safetensors>=0.5.0" \
+        "huggingface_hub>=0.28.0" \
+        "hf_transfer" \
+        "einops>=0.8.0" \
+        "google-cloud-storage>=2.19.0"
+
+WORKDIR /builder
+COPY cpp_engines/stems/export/export_stems_onnx.py /builder/export_stems_onnx.py
+COPY cpp_engines/tbdub/export/export_tbdub_models.py /builder/export_tbdub_models.py
+COPY deploy/run_model_builder.py /builder/run_model_builder.py
+
+ENTRYPOINT ["python3", "-u", "/builder/run_model_builder.py"]

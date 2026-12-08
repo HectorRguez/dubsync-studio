@@ -1,4 +1,4 @@
-"""Application configuration loaded strictly from backend/.env and environment variables."""
+"""Application configuration loaded from backend/.env and Cloud Run environment variables."""
 
 from __future__ import annotations
 
@@ -21,19 +21,37 @@ class Settings(BaseSettings):
 
     # Server
     host: str = Field(default="0.0.0.0", alias="HOST")
-    port: int = Field(default=8000, alias="PORT")
+    port: int = Field(default=8080, alias="PORT")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     cors_origins: str = Field(
-        default="http://localhost:5173,http://localhost:3000",
+        default="http://localhost:5173,http://localhost:3000,https://dubsync-studio-hector.web.app,https://hectorr-lab.web.app",
         alias="CORS_ORIGINS",
     )
 
-    # Storage & Isolated Python 3.11 uv Venvs (only 2 GPU venvs: stems, tbdub)
+    # Serverless GCP Mode vs Local Dev Mode
+    storage_backend: Literal["local", "gcp"] = Field(default="local", alias="DUBSYNC_STORAGE_BACKEND")
+    auth_required: bool = Field(default=False, alias="DUBSYNC_AUTH_REQUIRED")
+    allowed_emails: str = Field(
+        default="hectorrodriguezrodriguez52@gmail.com",
+        alias="DUBSYNC_ALLOWED_EMAILS",
+    )
+    gcs_bucket: str = Field(default="dubsync-studio-hector-media", alias="DUBSYNC_GCS_BUCKET")
+    models_gcs_prefix: str = Field(default="models/v3", alias="DUBSYNC_MODELS_GCS_PREFIX")
+    firestore_collection: str = Field(default="dubsync_jobs", alias="DUBSYNC_FIRESTORE_COLLECTION")
+    cloud_run_region: str = Field(default="europe-west1", alias="DUBSYNC_CLOUD_RUN_REGION")
+    cloud_run_worker_job: str = Field(default="dubsync-worker-l4", alias="DUBSYNC_CLOUD_RUN_WORKER_JOB")
+
+    # Local Storage & Fallback Venvs
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
     venv_root: Path = Field(default=Path("/opt/dubsync/venvs"), alias="DUBSYNC_VENV_ROOT")
     repos_dir: Path = Field(default=Path("/opt/dubsync/repos"), alias="DUBSYNC_REPOS_DIR")
     models_dir: Path = Field(default=Path("/opt/dubsync/models"), alias="DUBSYNC_MODELS_DIR")
+
+    # Zero-PyTorch C++20/CUDA Native Engines (Primary Production Execution Path)
+    stems_cpp_bin: Path = Field(default=Path("/usr/local/bin/dubsync_stems"), alias="DUBSYNC_STEMS_BIN")
+    tbdub_cpp_bin: Path = Field(default=Path("/usr/local/bin/dubsync_tbdub"), alias="DUBSYNC_TBDUB_BIN")
+    cpp_models_dir: Path = Field(default=Path("/tmp/dubsync_models"), alias="DUBSYNC_CPP_MODELS_DIR")
 
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
@@ -56,11 +74,8 @@ class Settings(BaseSettings):
     audio_atempo_max: float = Field(default=1.18, alias="AUDIO_ATEMPO_MAX")
     audio_bg_gain_db: float = Field(default=-2.0, alias="AUDIO_BG_GAIN_DB")
 
-    # Stage 4: Alibaba TBDub V1.1 (2-Step Student, Apache 2.0, GCP L4 24 GB ready)
-    tbdub_repo_dir: Path = Field(
-        default=Path("/opt/dubsync/repos/TBDub"),
-        alias="TBDUB_REPO_DIR",
-    )
+    # Stage 4: Alibaba TBDub V1.1 legacy Python fallback paths (unused when C++20 binary is installed)
+    tbdub_repo_dir: Path = Field(default=Path("/opt/dubsync/repos/TBDub"), alias="TBDUB_REPO_DIR")
     tbdub_models_dir: Path = Field(
         default=Path("/opt/dubsync/models/tbdub_student"),
         alias="TBDUB_MODELS_DIR",
@@ -78,12 +93,22 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
+    @property
+    def allowed_email_set(self) -> set[str]:
+        return {e.strip().lower() for e in self.allowed_emails.split(",") if e.strip()}
+
     def venv_python(self, env_name: str) -> Path:
         return self.venv_root / env_name / "bin" / "python"
 
     def venv_readiness(self) -> dict[str, bool]:
         envs = ["stems", "tbdub"]
         return {name: self.venv_python(name).exists() for name in envs}
+
+    def cpp_engine_readiness(self) -> dict[str, bool]:
+        return {
+            "dubsync_stems": self.stems_cpp_bin.exists(),
+            "dubsync_tbdub": self.tbdub_cpp_bin.exists(),
+        }
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -154,20 +155,36 @@ def vertex_http_json(
     payload: dict | None = None,
     access_token: str,
     timeout_s: float = 180.0,
+    max_retries: int = 4,
 ) -> dict:
-    """Send an authenticated JSON request to Vertex AI and return the parsed JSON dict."""
+    """Send an authenticated JSON request to Vertex AI with retry on transient/setup errors."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Authorization": f"Bearer {access_token}"}
     if data is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = resp.read().decode("utf-8")
-            return json.loads(body) if body.strip() else {}
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:800]
-        raise RuntimeError(f"Vertex AI HTTP {exc.code} on {method} {url}: {err_body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Vertex AI network error on {method} {url}: {exc}") from exc
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:800]
+            retryable = (
+                exc.code in (429, 500, 502, 503, 504)
+                or (exc.code == 400 and "resource setup is in progress" in err_body.lower())
+            )
+            if retryable and attempt < max_retries:
+                time.sleep(min(20.0, 5.0 * (attempt + 1)))
+                continue
+            last_exc = RuntimeError(f"Vertex AI HTTP {exc.code} on {method} {url}: {err_body}")
+            raise last_exc from exc
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                time.sleep(min(15.0, 3.0 * (attempt + 1)))
+                continue
+            raise RuntimeError(f"Vertex AI network error on {method} {url}: {exc}") from exc
+    assert last_exc is not None
+    raise last_exc

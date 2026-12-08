@@ -1,4 +1,4 @@
-"""FastAPI application for DubSync Studio v3 (Single Commercial-Safe 4-Stage TBDub Stack)."""
+"""FastAPI application for DubSync Studio v3 Serverless (GCP Cloud Run + Firebase Auth + Step Control)."""
 
 from __future__ import annotations
 
@@ -9,21 +9,29 @@ import subprocess
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
 from app.config import Settings, get_settings
+from app.gcp.firebase_auth import AuthUser, FirebaseAuthVerifier, public_firebase_web_config
 from app.jobs import JobManager
 from app.schemas import (
+    AuthConfigResponse,
+    AuthUserResponse,
     ConfigDefaultsResponse,
+    CreateCloudJobRequest,
     HealthResponse,
     JobRecord,
     LanguageOption,
     PipelineOptions,
+    RunStagesRequest,
+    SignUploadRequest,
+    SignUploadResponse,
     StackComponentInfo,
     StageName,
     SubtitleDefaults,
+    UpdatePlanRequest,
 )
 
 RANGE_HEADER_RE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -91,46 +99,37 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     StackComponentInfo(
         stage=StageName.STEMS,
-        name="2-Pass Audio Separation",
-        model="BS-RoFormer (ep_317) + Mel-Band RoFormer Crowd (aufr33)",
+        name="2-Pass Audio Separation (C++20/CUDA)",
+        model="BS-RoFormer ep_317 + Mel-Band RoFormer Crowd (ONNX Runtime CUDA + FFTW3)",
         license="MIT",
-        description="18.23 dB Music+SFX preservation + zero-bleed crowd/ambience recovery + conditional broadcast ambience leveler.",
+        description="Zero-PyTorch C++20 engine: 18.23 dB Music+SFX preservation + crowd recovery + conditional broadcast ambience leveler.",
     ),
     StackComponentInfo(
         stage=StageName.DIRECTOR,
         name="Unified Video+Audio Director",
         model="gemini-4-hydrogen (Vertex AI)",
         license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: 1-call native 480p video+audio ASR, [LEFT]/[RIGHT] diarization, >=0.30s pause splits, casting & duration-matched translation.",
+        description="0 MB GPU VRAM: 1-call native video+audio ASR, [LEFT]/[RIGHT] diarization, >=0.30s pause splits, casting & duration-matched translation.",
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Native Voice Design & Mix",
+        name="Native Voice Design & Mastering",
         model="gemini-3.8-flash-lite-tts (Vertex AI)",
         license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: locked per-speaker prompted voices (auto-deleted), bidirectional bounded atempo [0.88x-1.18x], isolated dry tracks & -16 LUFS master mix.",
+        description="0 MB GPU VRAM: locked per-speaker prompted voices (auto-deleted), bounded atempo [0.88x-1.18x], isolated dry tracks & -16 LUFS mix.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,
-        name="Visual Dubbing & Remux",
-        model="Alibaba TBDub V1.1 (2-Step Student) + MediaPipe + OpenCV YuNet",
+        name="Visual Dubbing & Remux (C++20/GGML CUDA)",
+        model="Alibaba TBDub V1.1 2-Step Student Q8_0 + Wan2.2_VAE + HuBERT + YuNet/478-pt",
         license="Apache 2.0 / MIT",
-        description="Wan2.2-5B DiT + 48-ch VAE + HuBERT (15.01 GiB peak VRAM on GCP L4), active-span compositing, 6-frame cosine crossfade, parallel LAB match & 44.1 kHz AAC.",
+        description="Zero-PyTorch C++20/GGML CUDA sm_89 engine: 100% GPU-resident on Cloud Run L4 (~9.5 GB VRAM), active-span 6-frame cosine compositing & LAB match.",
     ),
 ]
 
 
 def _detect_gpu(settings: Settings) -> tuple[bool, str | None]:
-    """Detect CUDA GPU via local torch if installed, else nvidia-smi."""
     del settings
-    try:
-        import torch  # type: ignore
-
-        if torch.cuda.is_available():
-            return True, torch.cuda.get_device_name(0)
-    except Exception:
-        pass
-
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi:
         try:
@@ -145,7 +144,6 @@ def _detect_gpu(settings: Settings) -> tuple[bool, str | None]:
                 return True, res.stdout.strip().splitlines()[0].strip()
         except Exception:
             pass
-
     return False, None
 
 
@@ -161,20 +159,26 @@ def _iter_file_range(path: Path, start: int, end: int) -> Any:
             yield chunk
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    auth_verifier: FirebaseAuthVerifier | None = None,
+) -> FastAPI:
     cfg = settings or get_settings()
     manager = JobManager(cfg)
+    verifier = auth_verifier or FirebaseAuthVerifier(project_id=cfg.google_cloud_project or None)
 
     app = FastAPI(
-        title="DubSync Studio API",
-        version="3.0.0",
+        title="DubSync Studio Serverless API",
+        version="3.1.0",
         description=(
-            "Single Highest-Quality Commercial-Safe AI Video Dubbing Studio "
+            "Single Commercial-Safe 4-Stage Zero-PyTorch C++20/CUDA Serverless Dubbing Studio "
             "(BS-RoFormer + Crowd RoFormer -> Gemini 4 Hydrogen -> Gemini 3.8 TTS -> Alibaba TBDub V1.1)"
         ),
     )
     app.state.settings = cfg
     app.state.job_manager = manager
+    app.state.auth_verifier = verifier
 
     app.add_middleware(
         CORSMiddleware,
@@ -185,20 +189,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
     )
 
+    async def require_user(request: Request) -> AuthUser:
+        if not cfg.auth_required:
+            return AuthUser(uid="local-dev", email="local@dubsync.dev", name="Local Developer")
+
+        header = request.headers.get("authorization", "").strip()
+        token = ""
+        if header.lower().startswith("bearer "):
+            token = header[7:].strip()
+        elif request.query_params.get("token"):
+            token = request.query_params["token"].strip()
+
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. Sign in with an authorized Firebase account.",
+            )
+        try:
+            user = verifier.verify_id_token(token)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Invalid or expired Firebase ID token: {exc}",
+            ) from exc
+
+        allowed = cfg.allowed_email_set
+        if allowed and user.email.lower() not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access restricted: '{user.email}' is not on the private allowlist.",
+            )
+        return user
+
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         cuda_ok, gpu_name = _detect_gpu(cfg)
         return HealthResponse(
             status="ok",
+            storage_backend=cfg.storage_backend,
+            auth_required=cfg.auth_required,
             mock_pipeline=cfg.mock_pipeline,
             cuda_available=cuda_ok,
             gpu_name=gpu_name,
             ffmpeg_available=shutil.which(cfg.ffmpeg_bin) is not None,
+            cpp_engines=cfg.cpp_engine_readiness(),
             venvs=cfg.venv_readiness(),
         )
 
+    @app.get("/api/auth/config", response_model=AuthConfigResponse)
+    async def auth_config() -> AuthConfigResponse:
+        return AuthConfigResponse(
+            auth_required=cfg.auth_required,
+            storage_backend=cfg.storage_backend,
+            firebase=public_firebase_web_config(),
+        )
+
+    @app.get("/api/auth/me", response_model=AuthUserResponse)
+    async def auth_me(user: AuthUser = Depends(require_user)) -> AuthUserResponse:
+        return AuthUserResponse(
+            uid=user.uid,
+            email=user.email,
+            name=user.name,
+            picture=user.picture,
+            allowed=True,
+        )
+
     @app.get("/api/config/defaults", response_model=ConfigDefaultsResponse)
-    async def config_defaults() -> ConfigDefaultsResponse:
+    async def config_defaults(_user: AuthUser = Depends(require_user)) -> ConfigDefaultsResponse:
         default_opts = PipelineOptions(
             target_lufs=cfg.audio_target_lufs,
             enable_subtitles=cfg.enable_subtitles_default,
@@ -213,21 +270,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             default_options=default_opts,
             mock_pipeline=cfg.mock_pipeline,
+            storage_backend=cfg.storage_backend,
         )
+
+    @app.post("/api/uploads/sign", response_model=SignUploadResponse)
+    async def sign_upload(
+        body: SignUploadRequest,
+        user: AuthUser = Depends(require_user),
+    ) -> SignUploadResponse:
+        try:
+            return manager.sign_upload(
+                filename=body.filename,
+                content_type=body.content_type,
+                owner_uid=user.uid,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/cloud", response_model=JobRecord, status_code=status.HTTP_201_CREATED)
+    async def create_cloud_job(
+        body: CreateCloudJobRequest,
+        user: AuthUser = Depends(require_user),
+    ) -> JobRecord:
+        try:
+            job = manager.create_job(
+                filename=body.filename,
+                gcs_object=body.gcs_object,
+                options=body.options,
+                owner_uid=user.uid,
+                owner_email=user.email,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        manager.start_job(job.id)
+        return manager.get_job(job.id) or job
 
     @app.post("/api/jobs", response_model=JobRecord, status_code=status.HTTP_201_CREATED)
     async def create_job(
         file: UploadFile = File(...),
         options: str = Form(default="{}"),
+        user: AuthUser = Depends(require_user),
     ) -> JobRecord:
         try:
             raw_opts = json.loads(options) if options else {}
             parsed_options = PipelineOptions.model_validate(raw_opts)
         except Exception as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid options JSON: {exc}",
-            ) from exc
+            raise HTTPException(status_code=422, detail=f"Invalid options JSON: {exc}") from exc
 
         payload_bytes = await file.read()
         if not payload_bytes:
@@ -240,23 +330,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             filename=file.filename or "source.mp4",
             source_bytes=payload_bytes,
             options=parsed_options,
+            owner_uid=user.uid,
+            owner_email=user.email,
         )
         manager.start_job(job.id)
-        return job
+        return manager.get_job(job.id) or job
 
     @app.get("/api/jobs", response_model=list[JobRecord])
-    async def list_jobs() -> list[JobRecord]:
-        return manager.list_jobs()
+    async def list_jobs(user: AuthUser = Depends(require_user)) -> list[JobRecord]:
+        return manager.list_jobs(owner_uid=user.uid if cfg.auth_required else None)
 
     @app.get("/api/jobs/{job_id}", response_model=JobRecord)
-    async def get_job(job_id: str) -> JobRecord:
+    async def get_job(job_id: str, _user: AuthUser = Depends(require_user)) -> JobRecord:
         job = manager.get_job(job_id)
         if not job:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         return job
 
+    @app.patch("/api/jobs/{job_id}/plan", response_model=JobRecord)
+    async def update_job_plan(
+        job_id: str,
+        body: UpdatePlanRequest,
+        _user: AuthUser = Depends(require_user),
+    ) -> JobRecord:
+        try:
+            updated = manager.update_plan(
+                job_id,
+                segments=body.segments,
+                speaker_casting=body.speaker_casting,
+                options=body.options,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return updated
+
+    @app.post("/api/jobs/{job_id}/run", response_model=JobRecord)
+    async def run_job_stages(
+        job_id: str,
+        body: RunStagesRequest,
+        _user: AuthUser = Depends(require_user),
+    ) -> JobRecord:
+        try:
+            updated = manager.run_stages(
+                job_id,
+                start_from_stage=body.start_from_stage,
+                stop_after_stage=body.stop_after_stage,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return updated
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobRecord)
+    async def cancel_job(job_id: str, _user: AuthUser = Depends(require_user)) -> JobRecord:
+        updated = manager.cancel_job(job_id)
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return updated
+
     @app.get("/api/jobs/{job_id}/events")
-    async def stream_job_events(job_id: str) -> StreamingResponse:
+    async def stream_job_events(
+        job_id: str,
+        _user: AuthUser = Depends(require_user),
+    ) -> StreamingResponse:
         if manager.get_job(job_id) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
@@ -267,77 +406,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return StreamingResponse(
             event_generator(),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
 
-    @app.get("/api/jobs/{job_id}/artifacts/{name}")
-    async def get_artifact(job_id: str, name: str, request: Request) -> Any:
-        resolved = manager.get_artifact_path(job_id, name)
-        if not resolved:
+    @app.get("/api/jobs/{job_id}/artifacts/{artifact_name}")
+    async def get_artifact(
+        job_id: str,
+        artifact_name: str,
+        request: Request,
+        _user: AuthUser = Depends(require_user),
+    ):
+        if cfg.storage_backend == "gcp":
+            signed = manager.get_artifact_signed_url(job_id, artifact_name)
+            if not signed:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+            return RedirectResponse(url=signed, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+        found = manager.get_artifact_path(job_id, artifact_name)
+        if not found:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
+        file_path, media_type = found
+        file_size = file_path.stat().st_size
 
-        path, media_type = resolved
-        file_size = path.stat().st_size
         range_header = request.headers.get("range")
-
         if not range_header:
             return FileResponse(
-                path=path,
+                path=file_path,
                 media_type=media_type,
-                filename=name,
+                filename=artifact_name,
                 headers={"Accept-Ranges": "bytes"},
             )
 
-        match = RANGE_HEADER_RE.fullmatch(range_header.strip())
+        match = RANGE_HEADER_RE.match(range_header.strip())
         if not match:
-            raise HTTPException(
-                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
-                detail="Malformed Range header",
-            )
+            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
 
-        start_str, end_str = match.groups()
-        if start_str == "" and end_str == "":
-            raise HTTPException(
-                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
-                detail="Empty byte range",
-            )
+        start_s, end_s = match.groups()
+        if start_s == "" and end_s == "":
+            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
 
-        if start_str == "":
-            suffix_len = int(end_str)
-            start = max(0, file_size - suffix_len)
+        if start_s == "":
+            suffix = int(end_s)
+            start = max(0, file_size - suffix)
             end = file_size - 1
         else:
-            start = int(start_str)
-            end = int(end_str) if end_str else file_size - 1
+            start = int(start_s)
+            end = int(end_s) if end_s else file_size - 1
 
         if start >= file_size or end < start:
             raise HTTPException(
                 status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
                 headers={"Content-Range": f"bytes */{file_size}"},
-                detail="Requested range not satisfiable",
             )
-
         end = min(end, file_size - 1)
         content_length = end - start + 1
 
         return StreamingResponse(
-            _iter_file_range(path, start, end),
+            _iter_file_range(file_path, start, end),
             status_code=status.HTTP_206_PARTIAL_CONTENT,
             media_type=media_type,
             headers={
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(content_length),
-                "Content-Disposition": f'inline; filename="{name}"',
             },
         )
 
     @app.delete("/api/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
-    async def delete_job(job_id: str) -> None:
+    async def delete_job(job_id: str, _user: AuthUser = Depends(require_user)) -> None:
         if not manager.delete_job(job_id):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 

@@ -46,6 +46,8 @@ venvs/
 *.pt
 *.onnx
 *.safetensors
+*.gguf
+.firebase/
 
 # IDE / OS
 .DS_Store

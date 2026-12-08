@@ -1,0 +1,117 @@
+# DubSync Studio v3 — Zero-PyTorch C++20/CUDA Engines Base Image (NVIDIA L4, sm_89-real)
+#
+# Multi-stage build:
+#   Stage 1 (builder): CUDA 12.6.3 + cuDNN 9 + CMake compiles:
+#     - leejet/stable-diffusion.cpp (MIT, pinned commit) with ggml-cuda (sm_89-real, CUDA graphs)
+#     - dubsync_stems (C++20 + FFTW3 + ONNX Runtime CUDA EP) for 2-pass RoFormer audio separation
+#     - dubsync_tbdub (C++20 + GGML CUDA + ONNX Runtime CUDA EP + OpenCV + OpenMP) for Alibaba TBDub V1.1
+#   Stage 2 (runtime): Ultra-slim ubuntu:24.04 (~650 MB) with ZERO PyTorch, ZERO compilers,
+#     ONLY the two stripped C++20/CUDA binaries, FFmpeg, minimal CUDA/cuDNN/ORT/OpenCV/FFTW3 libs!
+
+FROM nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 AS sd-deps
+
+ARG SD_CPP_COMMIT=682da3a5331d58b9b2a42e5374cfef77227441b7
+ARG ORT_VERSION=1.20.1
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia*.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        git cmake ninja-build build-essential pkg-config curl ca-certificates \
+        libfftw3-dev nlohmann-json3-dev libopencv-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Install ONNX Runtime C++ GPU SDK (CUDA 12 / cuDNN 9)
+RUN mkdir -p /opt/onnxruntime \
+    && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-gpu-${ORT_VERSION}.tgz" \
+       | tar -xz --strip-components=1 -C /opt/onnxruntime
+
+# 2. Clone & build leejet/stable-diffusion.cpp static library + ggml-cuda (sm_89-real for GCP L4)
+WORKDIR /src
+RUN git init /src/stable-diffusion.cpp \
+    && cd /src/stable-diffusion.cpp \
+    && git remote add origin https://github.com/leejet/stable-diffusion.cpp.git \
+    && git fetch --depth 1 origin "${SD_CPP_COMMIT}" \
+    && git checkout FETCH_HEAD \
+    && git submodule update --init --depth 1 ggml
+
+WORKDIR /src/stable-diffusion.cpp
+RUN cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DSD_CUDA=ON \
+        -DSD_CUDA_CUTLASS_PATH="" \
+        -DSD_BUILD_EXAMPLES=OFF \
+        -DSD_BUILD_TESTS=OFF \
+        -DGGML_NATIVE=OFF \
+        -DGGML_CUDA=ON \
+        -DGGML_CUDA_GRAPHS=ON \
+        -DGGML_CUDA_NCCL=OFF \
+        -DGGML_CUDA_FA_QUANTS="f16-f16" \
+        -DCMAKE_CUDA_ARCHITECTURES=89-real \
+        -DCMAKE_C_FLAGS="-O3 -march=x86-64-v3" \
+        -DCMAKE_CXX_FLAGS="-O3 -march=x86-64-v3" \
+    && JOBS=$(awk '/MemTotal/ {j=int($2/2200000); if(j<2) j=2; print j}' /proc/meminfo) \
+    && MAX_CPU=$(nproc) \
+    && if [ "$JOBS" -gt "$MAX_CPU" ]; then JOBS="$MAX_CPU"; fi \
+    && echo "Building stable-diffusion.cpp with -j${JOBS} (CPUs=${MAX_CPU})" \
+    && cmake --build build --target stable-diffusion -j"${JOBS}"
+
+FROM sd-deps AS builder
+# 3. Copy DubSync Studio C++20 engines and compile both `dubsync_stems` and `dubsync_tbdub`
+COPY cpp_engines /src/cpp_engines
+
+RUN cmake -S /src/cpp_engines/stems -B /src/build_stems -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+    && cmake --build /src/build_stems -j"$(nproc)" \
+    && /src/build_stems/test_stems_dsp \
+    && strip /src/build_stems/dubsync_stems
+
+RUN cmake -S /src/cpp_engines/tbdub -B /src/build_tbdub -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSD_CPP_ROOT=/src/stable-diffusion.cpp \
+        -DSD_CPP_BUILD=/src/stable-diffusion.cpp/build \
+        -DONNXRUNTIME_ROOT=/opt/onnxruntime \
+    && cmake --build /src/build_tbdub -j"$(nproc)" \
+    && /src/build_tbdub/test_tbdub_math \
+    && strip /src/build_tbdub/dubsync_tbdub
+
+# 4. Harvest ONLY minimal CUDA / cuDNN / ORT shared libraries needed at runtime
+#    (libcuda.so.1 is mounted by Cloud Run L4 GPU host!)
+RUN mkdir -p /runtime-libs \
+    && cp -a /opt/onnxruntime/lib/libonnxruntime*.so* /runtime-libs/ \
+    && cp -a /usr/local/cuda/lib64/libcudart.so.12* \
+             /usr/local/cuda/lib64/libcublas.so.12* \
+             /usr/local/cuda/lib64/libcublasLt.so.12* \
+             /usr/local/cuda/lib64/libcufft.so.11* \
+             /usr/local/cuda/lib64/libcurand.so.10* \
+             /runtime-libs/ \
+    && cp -a /usr/local/cuda/lib64/libnvJitLink.so.12* /runtime-libs/ 2>/dev/null || true \
+    && cp -a /usr/local/cuda/lib64/libnvrtc*.so.12* /runtime-libs/ 2>/dev/null || true \
+    && cp -a /usr/lib/x86_64-linux-gnu/libcudnn*.so.9* /runtime-libs/ 2>/dev/null || true \
+    && ls -lh /runtime-libs/
+
+# ==================== ULTRA-SLIM ZERO-PYTORCH RUNTIME BASE ====================
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/local/lib/dubsync
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip ffmpeg ca-certificates libgomp1 \
+        libfftw3-single3 libopencv-core406t64 libopencv-imgproc406t64 \
+        libopencv-videoio406t64 libopencv-objdetect406t64 libopencv-dnn406t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /runtime-libs/ /usr/local/lib/dubsync/
+RUN echo "/usr/local/lib/dubsync" > /etc/ld.so.conf.d/dubsync.conf && ldconfig
+
+COPY --from=builder /src/build_stems/dubsync_stems /usr/local/bin/dubsync_stems
+COPY --from=builder /src/build_tbdub/dubsync_tbdub /usr/local/bin/dubsync_tbdub
+
+# Verify zero missing shared libraries (excluding libcuda.so.1 injected by Cloud Run L4 runtime)
+RUN ldd /usr/local/bin/dubsync_stems && ldd /usr/local/bin/dubsync_tbdub

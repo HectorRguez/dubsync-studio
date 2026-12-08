@@ -1,4 +1,4 @@
-"""Pydantic schemas for DubSync Studio v3 API and the single commercial-safe 4-stage TBDub stack."""
+"""Pydantic schemas for DubSync Studio v3 Serverless API & Single 4-Stage C++20/CUDA TBDub Stack."""
 
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ FaceSlot = Literal["auto", "left", "right"]
 class JobStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
+    AWAITING_REVIEW = "awaiting_review"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class StageName(str, Enum):
@@ -64,6 +66,7 @@ class SegmentOverride(BaseModel):
     source_text: str | None = None
     speaker_id: str = Field(default="SPEAKER_00")
     speaker_slot: FaceSlot = Field(default="auto")
+    energy_offset_db: float = Field(default=0.0, ge=-3.0, le=3.0)
 
 
 class PipelineOptions(BaseModel):
@@ -75,18 +78,11 @@ class PipelineOptions(BaseModel):
     )
     accent_style_prompt: str = Field(
         default="",
-        description=(
-            "Optional free-form dialect, idiom, and delivery guidance passed to Stage 2 "
-            "Gemini 4 Hydrogen Director and Stage 3 Gemini 3.8 Flash-Lite TTS Voice Design."
-        ),
+        description="Optional dialect, idiom, and delivery guidance for Stage 2 Director & Stage 3 TTS.",
     )
     multi_speaker: bool = Field(
         default=False,
-        description=(
-            "Enable Multi-Speaker Podcast/Interview Mode: Gemini 4 Hydrogen visual+audio "
-            "[LEFT]/[RIGHT] attribution, per-speaker Vertex TTS voices, and active-span "
-            "Alibaba TBDub V1.1 compositing."
-        ),
+        description="Enable Multi-Speaker Podcast/Interview Mode ([LEFT]/[RIGHT] attribution & active-span compositing).",
     )
     mix_room_tone: bool = Field(
         default=True,
@@ -95,6 +91,14 @@ class PipelineOptions(BaseModel):
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)
     burn_subtitles: bool = Field(default=False)
+    start_from_stage: StageName = Field(
+        default=StageName.STEMS,
+        description="First stage to run (reuse earlier stage artifacts when resuming).",
+    )
+    stop_after_stage: StageName | None = Field(
+        default=None,
+        description="Optional checkpoint stage (e.g. 'director' to pause and review/edit script before Voice & TBDub).",
+    )
     segments_override: list[SegmentOverride] | None = Field(
         default=None,
         description="Optional human-in-the-loop edited turns bypassing Stage 2 Gemini 4 Hydrogen.",
@@ -115,6 +119,19 @@ class StageState(BaseModel):
     duration_s: float | None = None
 
 
+class JobTelemetry(BaseModel):
+    engine_mode: str = "cpp20_cuda_l4"
+    cold_start_s: float | None = None
+    vertex_director_cost_usd: float = 0.0
+    vertex_tts_cost_usd: float = 0.0
+    l4_gpu_s: float = 0.0
+    l4_estimated_cost_usd: float = 0.0
+    ambience_leveler_applied: bool | None = None
+    music_rms_db: float | None = None
+    crowd_rms_db: float | None = None
+    spans_rendered: int | None = None
+
+
 class JobRecord(BaseModel):
     id: str
     filename: str
@@ -123,23 +140,79 @@ class JobRecord(BaseModel):
     current_stage: StageName | None = None
     error: str | None = None
     mock_mode: bool = False
+    owner_uid: str = ""
+    owner_email: str = ""
+    source_gcs_object: str = ""
+    queue_state: str | None = None
+    queue_position: int | None = None
     options: PipelineOptions = Field(default_factory=PipelineOptions)
     stages: list[StageState] = Field(default_factory=list)
     segments: list[SpeechSegment] = Field(default_factory=list)
+    speaker_casting: dict[str, str] = Field(default_factory=dict)
     artifacts: dict[str, str] = Field(default_factory=dict)
+    artifact_urls: dict[str, str] = Field(default_factory=dict)
+    telemetry: JobTelemetry = Field(default_factory=JobTelemetry)
     logs: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class SignUploadRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(default="video/mp4")
+    size_bytes: int | None = Field(default=None, ge=1)
+
+
+class SignUploadResponse(BaseModel):
+    upload_id: str
+    gcs_object: str
+    upload_url: str
+    content_type: str
+    expires_in_s: int = 1800
+
+
+class CreateCloudJobRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    gcs_object: str = Field(min_length=1)
+    options: PipelineOptions = Field(default_factory=PipelineOptions)
+
+
+class UpdatePlanRequest(BaseModel):
+    segments: list[SpeechSegment] | None = None
+    speaker_casting: dict[str, str] | None = None
+    options: PipelineOptions | None = None
+
+
+class RunStagesRequest(BaseModel):
+    start_from_stage: StageName = StageName.VOICE
+    stop_after_stage: StageName | None = None
+
+
+class AuthConfigResponse(BaseModel):
+    auth_required: bool
+    storage_backend: str
+    firebase: dict[str, str] = Field(default_factory=dict)
+
+
+class AuthUserResponse(BaseModel):
+    uid: str
+    email: str
+    name: str = ""
+    picture: str = ""
+    allowed: bool = True
+
+
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     version: str = "3.0.0"
+    storage_backend: str = "local"
+    auth_required: bool = False
     mock_pipeline: bool
     cuda_available: bool
     gpu_name: str | None = None
     ffmpeg_available: bool
-    venvs: dict[str, bool]
+    cpp_engines: dict[str, bool] = Field(default_factory=dict)
+    venvs: dict[str, bool] = Field(default_factory=dict)
 
 
 class LanguageOption(BaseModel):
@@ -170,6 +243,7 @@ class ConfigDefaultsResponse(BaseModel):
     subtitles: SubtitleDefaults
     default_options: PipelineOptions
     mock_pipeline: bool
+    storage_backend: str = "local"
 
 
 class SSEEvent(BaseModel):
@@ -180,10 +254,10 @@ class SSEEvent(BaseModel):
 
 
 DEFAULT_STAGE_META: list[tuple[StageName, str]] = [
-    (StageName.STEMS, "Audio Separation"),
+    (StageName.STEMS, "Audio Separation (C++20)"),
     (StageName.DIRECTOR, "Gemini 4 Director"),
     (StageName.VOICE, "Gemini 3.8 TTS"),
-    (StageName.LIPSYNC, "TBDub V1.1 Lip-Sync"),
+    (StageName.LIPSYNC, "TBDub V1.1 (GGML CUDA)"),
 ]
 
 

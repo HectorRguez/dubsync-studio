@@ -1,0 +1,9 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+firebase-admin>=6.6.0
+google-cloud-firestore>=2.19.0
+google-cloud-storage>=2.19.0
+google-auth>=2.35.0

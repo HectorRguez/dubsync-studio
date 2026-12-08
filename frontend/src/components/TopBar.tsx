@@ -1,17 +1,30 @@
-import { Activity, Cpu, FlaskConical, Radio, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  Activity,
+  Cloud,
+  Cpu,
+  FlaskConical,
+  LogOut,
+  Radio,
+  RefreshCw,
+} from "lucide-react";
 import type { HealthResponse } from "../types";
 
 interface TopBarProps {
   health: HealthResponse | null;
   backendError: string | null;
+  userEmail?: string | null;
   onRefresh: () => void;
+  onSignOut?: () => void;
 }
 
-export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
-  const readyVenvs = health
-    ? Object.values(health.venvs).filter(Boolean).length
-    : 0;
-  const totalVenvs = health ? Object.keys(health.venvs).length : 2;
+export function TopBar({
+  health,
+  backendError,
+  userEmail,
+  onRefresh,
+  onSignOut,
+}: TopBarProps) {
+  const isGcp = health?.storage_backend === "gcp";
 
   return (
     <header className="sticky top-0 z-30 border-b border-studio-border bg-studio-bg/90 backdrop-blur-md">
@@ -26,11 +39,11 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
                 DubSync Studio
               </h1>
               <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-emerald-300">
-                100% Commercial-Safe
+                C++20 / L4 Serverless
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Gemini 4 Hydrogen &middot; Gemini 3.8 TTS &middot; Alibaba TBDub V1.1
+              RoFormer C++20 &middot; Gemini 4 Hydrogen &middot; Gemini 3.8 TTS &middot; TBDub V1.1 GGML CUDA
             </p>
           </div>
         </div>
@@ -48,42 +61,21 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
                 API Online
               </div>
 
-              <div
-                className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
-                  health.cuda_available
-                    ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-200"
-                    : "border-slate-700 bg-studio-elevated text-slate-300"
-                }`}
-                title={
-                  health.cuda_available
-                    ? `CUDA GPU detected: ${health.gpu_name ?? "NVIDIA GPU"}`
-                    : "No CUDA GPU detected"
-                }
-              >
-                <Cpu className="h-3.5 w-3.5" />
+              <div className="flex items-center gap-1.5 rounded-full border border-indigo-500/40 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-200">
+                {isGcp ? <Cloud className="h-3.5 w-3.5" /> : <Cpu className="h-3.5 w-3.5" />}
                 <span>
-                  {health.cuda_available
-                    ? health.gpu_name || "CUDA GPU"
-                    : "CPU Mode"}
-                </span>
-              </div>
-
-              <div
-                className="hidden items-center gap-1.5 rounded-full border border-studio-border bg-studio-elevated px-3 py-1 text-xs text-slate-300 md:flex"
-                title={Object.entries(health.venvs)
-                  .map(([k, ok]) => `${k}: ${ok ? "ready" : "missing"}`)
-                  .join(" | ")}
-              >
-                <ShieldCheck className="h-3.5 w-3.5 text-slate-400" />
-                <span>
-                  Venvs {readyVenvs}/{totalVenvs}
+                  {isGcp
+                    ? "GCP Cloud Run L4 (Scale-to-Zero)"
+                    : health.cuda_available
+                      ? health.gpu_name || "Local CUDA GPU"
+                      : "Local CPU"}
                 </span>
               </div>
 
               {health.mock_pipeline && (
                 <div className="flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300">
                   <FlaskConical className="h-3.5 w-3.5" />
-                  Mock Pipeline
+                  Mock Mode
                 </div>
               )}
             </>
@@ -94,11 +86,23 @@ export function TopBar({ health, backendError, onRefresh }: TopBarProps) {
             </div>
           )}
 
+          {userEmail && onSignOut && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-studio-border bg-studio-elevated px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-rose-500/40 hover:text-white"
+              title={`Signed in as ${userEmail} — Click to sign out`}
+            >
+              <span className="hidden max-w-[140px] truncate sm:inline">{userEmail}</span>
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onRefresh}
             className="rounded-lg border border-studio-border bg-studio-elevated p-1.5 text-slate-400 transition hover:border-slate-600 hover:text-white"
-            title="Refresh backend status"
+            title="Refresh jobs & status"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>

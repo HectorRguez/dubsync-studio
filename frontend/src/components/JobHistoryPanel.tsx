@@ -1,4 +1,12 @@
-import { CheckCircle2, Clock, Loader2, Trash2, XCircle } from "lucide-react";
+import {
+  Ban,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  PauseCircle,
+  Trash2,
+  XCircle,
+} from "lucide-react";
 import type { JobRecord } from "../types";
 
 interface JobHistoryPanelProps {
@@ -9,13 +17,20 @@ interface JobHistoryPanelProps {
 }
 
 function StatusBadge({ status }: { status: JobRecord["status"] }) {
-  if (status === "completed") {
-    return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+  switch (status) {
+    case "completed":
+      return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+    case "failed":
+      return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />;
+    case "awaiting_review":
+      return <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+    case "cancelled":
+      return <Ban className="h-3.5 w-3.5 shrink-0 text-slate-400" />;
+    case "queued":
+      return <Clock className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+    default:
+      return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />;
   }
-  if (status === "failed") {
-    return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />;
-  }
-  return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />;
 }
 
 export function JobHistoryPanel({
@@ -41,7 +56,7 @@ export function JobHistoryPanel({
           No dubbing jobs yet. Upload a video clip to begin.
         </div>
       ) : (
-        <div className="space-y-2 max-h-[640px] overflow-y-auto pr-0.5">
+        <div className="space-y-2 max-h-[680px] overflow-y-auto pr-0.5">
           {jobs.map((job) => {
             const isSelected = job.id === activeJobId;
             return (
@@ -65,10 +80,20 @@ export function JobHistoryPanel({
                     {job.options.source_lang.toUpperCase()} &rarr;{" "}
                     {job.options.target_lang.toUpperCase()} &middot; {job.options.accent}
                   </p>
-                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[10px] text-slate-500">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-500">
                     <span>#{job.id}</span>
                     <span>&middot;</span>
                     <span>{Math.round(job.progress)}%</span>
+                    {job.status === "awaiting_review" && (
+                      <span className="rounded bg-amber-500/20 px-1 text-amber-300">
+                        REVIEW
+                      </span>
+                    )}
+                    {job.queue_state === "queued" && job.queue_position && (
+                      <span className="rounded bg-sky-500/20 px-1 text-sky-300">
+                        Q#{job.queue_position}
+                      </span>
+                    )}
                     {job.mock_mode && (
                       <span className="rounded bg-amber-500/15 px-1 text-amber-300">
                         MOCK

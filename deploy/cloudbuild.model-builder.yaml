@@ -1,0 +1,32 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - 'docker pull europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest || true'
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '--cache-from'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest'
+      - '-f'
+      - 'deploy/Dockerfile.model-builder'
+      - '-t'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest'
+      - '.'
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest'
+  - name: 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest'
+    env:
+      - 'GCS_BUCKET=dubsync-studio-hector-media'
+      - 'MODELS_GCS_PREFIX=models/v3'
+      - 'WORK_DIR=/workspace/_model_build'
+images:
+  - 'europe-west1-docker.pkg.dev/$PROJECT_ID/dubsync/model-builder:latest'
+options:
+  machineType: 'E2_HIGHCPU_8'
+  diskSizeGb: 150
+  logging: CLOUD_LOGGING_ONLY
+timeout: '3600s'

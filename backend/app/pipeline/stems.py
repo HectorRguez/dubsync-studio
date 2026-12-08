@@ -209,6 +209,84 @@ class StemResult:
     model_filename: str = BS_ROFORMER_CHECKPOINT
     crowd_model_filename: str = CROWD_ROFORMER_CHECKPOINT
     ambience_leveler_applied: bool = False
+    music_rms_db: float | None = None
+    crowd_rms_db: float | None = None
+    engine: str = "cpp20_onnxruntime_cuda"
+
+
+def _run_stems_cpp(
+    source_wav: Path,
+    vocals_out: Path,
+    bg_out: Path,
+    stems_dir: Path,
+    *,
+    settings: Settings,
+    log_cb: Callable[[str], None] | None = None,
+) -> StemResult:
+    """Run our Zero-PyTorch C++20/CUDA `dubsync_stems` binary (ONNX Runtime CUDA EP + FFTW3)."""
+    import json
+    import subprocess
+
+    models_dir = settings.cpp_models_dir
+    bs_onnx = models_dir / "bs_roformer_ep317.onnx"
+    bs_meta = models_dir / "bs_roformer_ep317.meta.json"
+    crowd_onnx = models_dir / "mel_band_roformer_crowd.onnx"
+    crowd_meta = models_dir / "mel_band_roformer_crowd.meta.json"
+    report_json = stems_dir / "stems_report.json"
+
+    cmd = [
+        str(settings.stems_cpp_bin),
+        "--in", str(source_wav),
+        "--vocals", str(vocals_out),
+        "--bg", str(bg_out),
+        "--bs-onnx", str(bs_onnx),
+        "--crowd-onnx", str(crowd_onnx),
+        "--overlap", "2",
+        "--max-music-db", str(AMBIENCE_LEVELER_MAX_MUSIC_DB),
+        "--min-crowd-db", str(AMBIENCE_LEVELER_MIN_CROWD_DB),
+        "--report-json", str(report_json),
+    ]
+    if bs_meta.exists():
+        cmd += ["--bs-meta", str(bs_meta)]
+    if crowd_meta.exists():
+        cmd += ["--crowd-meta", str(crowd_meta)]
+
+    if log_cb:
+        log_cb("Running Zero-PyTorch C++20/CUDA `dubsync_stems` (BS-RoFormer ep317 -> Crowd RoFormer)...")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    tail: list[str] = []
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip()
+        if line:
+            tail.append(line)
+            if len(tail) > 40:
+                tail.pop(0)
+            if log_cb:
+                log_cb(line)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"dubsync_stems exited with code {rc}:\n" + "\n".join(tail[-15:]))
+
+    rep = json.loads(report_json.read_text(encoding="utf-8")) if report_json.exists() else {}
+    return StemResult(
+        source_wav=source_wav,
+        vocals_wav=vocals_out,
+        bg_wav=bg_out,
+        model_filename=BS_ROFORMER_CHECKPOINT,
+        crowd_model_filename=CROWD_ROFORMER_CHECKPOINT,
+        ambience_leveler_applied=bool(rep.get("ambience_leveler_applied", False)),
+        music_rms_db=rep.get("music_rms_db"),
+        crowd_rms_db=rep.get("crowd_rms_db"),
+        engine="cpp20_onnxruntime_cuda",
+    )
 
 
 def run_stem_separation(
@@ -234,6 +312,16 @@ def run_stem_separation(
         channels=2,
         ffmpeg_bin=settings.ffmpeg_bin,
     )
+
+    if settings.stems_cpp_bin.exists():
+        return _run_stems_cpp(
+            source_wav,
+            vocals_out,
+            bg_out,
+            stems_dir,
+            settings=settings,
+            log_cb=log_cb,
+        )
 
     if log_cb:
         log_cb(
@@ -266,4 +354,7 @@ def run_stem_separation(
         model_filename=BS_ROFORMER_CHECKPOINT,
         crowd_model_filename=CROWD_ROFORMER_CHECKPOINT,
         ambience_leveler_applied=bool(res.get("ambience_leveler_applied", False)),
+        music_rms_db=res.get("music_rms_db"),
+        crowd_rms_db=res.get("crowd_rms_db"),
+        engine="python_audio_separator",
     )

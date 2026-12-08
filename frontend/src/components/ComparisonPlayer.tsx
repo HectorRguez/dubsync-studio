@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { artifactUrl } from "../api";
+import { resolveArtifactUrl } from "../api";
 import type { JobRecord } from "../types";
 
 interface ComparisonPlayerProps {
@@ -41,14 +41,14 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
-  const sourcePath = job.artifacts["source.mp4"];
-  const dubbedPath = job.artifacts["final_dubbed.mp4"];
-  const dubbedAudioPath = job.artifacts["dubbed_audio.wav"];
-  const bgStemPath = job.artifacts["bg_stem.wav"];
-  const targetSrtPath = job.artifacts["subtitles_target.srt"];
-  const targetVttPath = job.artifacts["subtitles_target.vtt"];
-  const sourceSrtPath = job.artifacts["subtitles_source.srt"];
-  const sourceVttPath = job.artifacts["subtitles_source.vtt"];
+  const sourceUrl = resolveArtifactUrl(job, "source.mp4");
+  const dubbedUrl = resolveArtifactUrl(job, "final_dubbed.mp4");
+  const dubbedAudioUrl = resolveArtifactUrl(job, "dubbed_audio.wav");
+  const bgStemUrl = resolveArtifactUrl(job, "bg_stem.wav");
+  const targetSrtUrl = resolveArtifactUrl(job, "subtitles_target.srt");
+  const targetVttUrl = resolveArtifactUrl(job, "subtitles_target.vtt");
+  const sourceSrtUrl = resolveArtifactUrl(job, "subtitles_source.srt");
+  const sourceVttUrl = resolveArtifactUrl(job, "subtitles_source.vtt");
 
   const syncCaptionTracks = (enabled: boolean) => {
     for (const el of [dubbedRef.current, originalRef.current]) {
@@ -65,13 +65,13 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
     setCurrentTime(0);
     setDuration(0);
     setActiveTrack("dubbed");
-    setCaptionsEnabled(Boolean(targetVttPath));
-  }, [job.id, targetVttPath]);
+    setCaptionsEnabled(Boolean(targetVttUrl));
+  }, [job.id, targetVttUrl]);
 
   // Keep WebVTT caption visibility synchronized with the CC toggle button
   useEffect(() => {
     syncCaptionTracks(captionsEnabled);
-  }, [captionsEnabled, targetVttPath, sourceVttPath, viewMode]);
+  }, [captionsEnabled, targetVttUrl, sourceVttUrl, viewMode]);
 
   // Keep mute state synced so only the active audio track is audible (never double audio)
   useEffect(() => {
@@ -83,7 +83,7 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
     }
   }, [muted, activeTrack, viewMode]);
 
-  if (!sourcePath || !dubbedPath) {
+  if (!sourceUrl || !dubbedUrl) {
     return null;
   }
 
@@ -97,7 +97,6 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
       v2.pause();
       setPlaying(false);
     } else {
-      // Align playheads before starting playback
       const t = v2.currentTime;
       if (Math.abs(v1.currentTime - t) > 0.05) {
         v1.currentTime = t;
@@ -221,18 +220,18 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           </span>
           <video
             ref={originalRef}
-            src={artifactUrl(sourcePath)}
+            src={sourceUrl}
             crossOrigin="anonymous"
             playsInline
             preload="metadata"
-            onClick={togglePlay}
+            onClick={() => void togglePlay()}
             onLoadedMetadata={() => syncCaptionTracks(captionsEnabled)}
             className="aspect-video w-full cursor-pointer object-contain bg-black"
           >
-            {sourceVttPath && (
+            {sourceVttUrl && (
               <track
                 kind="subtitles"
-                src={artifactUrl(sourceVttPath)}
+                src={sourceVttUrl}
                 srcLang={job.options.source_lang}
                 label={`Source (${job.options.source_lang.toUpperCase()})`}
               />
@@ -254,11 +253,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           </span>
           <video
             ref={dubbedRef}
-            src={artifactUrl(dubbedPath)}
+            src={dubbedUrl}
             crossOrigin="anonymous"
             playsInline
             preload="metadata"
-            onClick={togglePlay}
+            onClick={() => void togglePlay()}
             onLoadedMetadata={(e) => {
               setDuration(e.currentTarget.duration || 0);
               syncCaptionTracks(captionsEnabled);
@@ -267,10 +266,10 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             onEnded={() => setPlaying(false)}
             className="aspect-video w-full cursor-pointer object-contain bg-black"
           >
-            {targetVttPath && (
+            {targetVttUrl && (
               <track
                 kind="subtitles"
-                src={artifactUrl(targetVttPath)}
+                src={targetVttUrl}
                 srcLang={job.options.target_lang}
                 label={`Dubbed (${job.options.target_lang.toUpperCase()})`}
                 default
@@ -284,7 +283,7 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-studio-border bg-studio-bg px-3.5 py-2.5">
         <button
           type="button"
-          onClick={togglePlay}
+          onClick={() => void togglePlay()}
           className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white transition hover:bg-indigo-500"
           title={playing ? "Pause" : "Play"}
         >
@@ -318,7 +317,7 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
           {formatTime(duration)}
         </span>
 
-        {targetVttPath && (
+        {targetVttUrl && (
           <button
             type="button"
             onClick={() => setCaptionsEnabled((prev) => !prev)}
@@ -349,7 +348,9 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div className="flex flex-wrap items-center gap-2">
           <a
-            href={artifactUrl(dubbedPath)}
+            href={dubbedUrl}
+            target="_blank"
+            rel="noopener noreferrer"
             download={`dubsync_${job.id}_${job.options.target_lang}.mp4`}
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500"
           >
@@ -357,9 +358,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             Download Final MP4 (44.1 kHz Stereo)
           </a>
 
-          {dubbedAudioPath && (
+          {dubbedAudioUrl && (
             <a
-              href={artifactUrl(dubbedAudioPath)}
+              href={dubbedAudioUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               download={`dubsync_${job.id}_dubbed_audio.wav`}
               className="inline-flex items-center gap-2 rounded-lg border border-studio-border bg-studio-elevated px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white"
             >
@@ -368,9 +371,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             </a>
           )}
 
-          {bgStemPath && (
+          {bgStemUrl && (
             <a
-              href={artifactUrl(bgStemPath)}
+              href={bgStemUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               download={`dubsync_${job.id}_room_tone.wav`}
               className="inline-flex items-center gap-2 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs font-medium text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
             >
@@ -378,9 +383,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             </a>
           )}
 
-          {targetSrtPath && (
+          {targetSrtUrl && (
             <a
-              href={artifactUrl(targetSrtPath)}
+              href={targetSrtUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               download={`dubsync_${job.id}_${job.options.target_lang}.srt`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:border-indigo-400 hover:text-white"
             >
@@ -389,9 +396,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             </a>
           )}
 
-          {targetVttPath && (
+          {targetVttUrl && (
             <a
-              href={artifactUrl(targetVttPath)}
+              href={targetVttUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               download={`dubsync_${job.id}_${job.options.target_lang}.vtt`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:border-indigo-400 hover:text-white"
             >
@@ -400,9 +409,11 @@ export function ComparisonPlayer({ job }: ComparisonPlayerProps) {
             </a>
           )}
 
-          {sourceSrtPath && (
+          {sourceSrtUrl && (
             <a
-              href={artifactUrl(sourceSrtPath)}
+              href={sourceSrtUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               download={`dubsync_${job.id}_${job.options.source_lang}_source.srt`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-500 hover:text-white"
             >
