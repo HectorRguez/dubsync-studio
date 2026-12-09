@@ -1,32 +1,553 @@
+/* DubSync Studio: a marked-up script on paper, and one dark screening room for the picture.
+   Newsreader for titles and spoken lines, Schibsted Grotesk for the interface,
+   IBM Plex Mono for timecodes and money. All three are bundled, nothing loads from a CDN. */
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: light;
+    --focus: #19171380;
+    font-synthesis: none;
+    -webkit-text-size-adjust: 100%;
+  }
+
   body {
-    background-color: #090b10;
-    color: #f1f5f9;
+    @apply bg-paper font-sans text-ink antialiased;
+    min-height: 100dvh;
+    font-size: 15px;
+    line-height: 1.55;
   }
 
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  ::selection {
+    background: #ffd84a;
+    color: #191713;
   }
 
-  ::-webkit-scrollbar-track {
-    background: #0d1018;
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
 
-  ::-webkit-scrollbar-thumb {
-    background: #283044;
-    border-radius: 9999px;
+  button,
+  a,
+  input,
+  select,
+  summary,
+  label {
+    -webkit-tap-highlight-color: transparent;
   }
 
-  ::-webkit-scrollbar-thumb:hover {
-    background: #3b4661;
+  button {
+    touch-action: manipulation;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  summary {
+    cursor: pointer;
+    list-style: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
   }
 }
 
-.studio-card {
-  @apply rounded-xl border border-studio-border bg-studio-surface/90 shadow-lg shadow-black/25;
+@layer components {
+  /* ---------- Type ---------- */
+  .display {
+    @apply font-serif;
+    font-weight: 500;
+    font-variation-settings: "opsz" 72;
+    line-height: 1.08;
+    letter-spacing: -0.022em;
+  }
+  .spoken {
+    @apply font-serif;
+    font-style: italic;
+    font-variation-settings: "opsz" 20;
+    line-height: 1.4;
+  }
+  .figure {
+    @apply font-mono;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  /* A highlighter stroke: marks the dubbed line, and where you are. */
+  .mark {
+    padding: 0.04em 0.22em;
+    border-radius: 3px;
+    background: theme("colors.marker.DEFAULT");
+    color: theme("colors.ink");
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  /* ---------- Buttons: keys with a hard lower edge that gives when pressed ---------- */
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-key font-semibold;
+    min-height: 44px;
+    padding: 0 18px;
+    border: 1px solid transparent;
+    font-size: 14.5px;
+    line-height: 1.2;
+    text-decoration: none;
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      box-shadow 90ms ease,
+      transform 90ms ease;
+  }
+  .btn:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+  .btn svg {
+    flex-shrink: 0;
+  }
+  .btn-primary {
+    color: #fff;
+    background: theme("colors.ink");
+    box-shadow: 0 3px 0 #000;
+    margin-bottom: 3px;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #2e2a23;
+  }
+  .btn-secondary {
+    border-color: theme("colors.line-strong");
+    background: theme("colors.sheet");
+    box-shadow: 0 3px 0 theme("colors.well");
+    margin-bottom: 3px;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: theme("colors.tint");
+  }
+  .btn-marker {
+    color: theme("colors.ink");
+    background: theme("colors.marker.DEFAULT");
+    box-shadow: 0 3px 0 theme("colors.marker.edge");
+    margin-bottom: 3px;
+  }
+  .btn-marker:hover:not(:disabled) {
+    background: #ffe06e;
+  }
+  .btn-primary:active:not(:disabled),
+  .btn-secondary:active:not(:disabled),
+  .btn-marker:active:not(:disabled) {
+    box-shadow: 0 0 0 #0000;
+    transform: translateY(3px);
+  }
+  .btn-quiet {
+    color: theme("colors.muted");
+  }
+  .btn-quiet:hover:not(:disabled) {
+    color: theme("colors.ink");
+    background: theme("colors.tint");
+  }
+  .btn-danger-quiet {
+    color: theme("colors.danger.DEFAULT");
+  }
+  .btn-danger-quiet:hover:not(:disabled) {
+    background: theme("colors.danger.tint");
+  }
+  .btn-sm {
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+  .btn-lg {
+    min-height: 52px;
+    padding: 0 26px;
+    font-size: 16px;
+  }
+  .btn-icon {
+    width: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+  .btn-wide {
+    width: 100%;
+  }
+  .link {
+    @apply font-semibold text-ink underline decoration-line-strong underline-offset-4;
+    text-decoration-thickness: 1.5px;
+  }
+  .link:hover {
+    text-decoration-color: theme("colors.ink");
+  }
+
+  /* ---------- Fields ---------- */
+  .field-label {
+    @apply mb-1.5 block text-[13px] font-semibold text-ink;
+  }
+  .field-hint {
+    @apply mt-1.5 text-[13px] text-muted;
+  }
+  .input,
+  .select,
+  .textarea {
+    @apply w-full rounded-key border border-line-strong bg-white text-ink;
+    min-height: 44px;
+    padding: 0 13px;
+    font-size: 15px;
+    transition:
+      border-color 140ms ease,
+      outline-color 140ms ease;
+  }
+  .textarea {
+    display: block;
+    padding-block: 10px;
+    line-height: 1.5;
+    resize: vertical;
+  }
+  .input::placeholder,
+  .textarea::placeholder {
+    color: #9a9386;
+  }
+  .input:focus-visible,
+  .select:focus-visible,
+  .textarea:focus-visible {
+    border-color: theme("colors.ink");
+    outline: 3px solid #1917131f;
+    outline-offset: 0;
+  }
+  .input:disabled,
+  .select:disabled,
+  .textarea:disabled {
+    background: theme("colors.tint");
+    color: theme("colors.muted");
+  }
+  .select {
+    appearance: none;
+    padding-right: 36px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%236a645a' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-position: right 11px center;
+    background-repeat: no-repeat;
+    text-overflow: ellipsis;
+  }
+  .input[type="number"] {
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+  .input[type="number"]::-webkit-inner-spin-button,
+  .input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  @media (max-width: 639px) {
+    /* 16px keeps iOS from zooming into a focused field. */
+    .input,
+    .select,
+    .textarea {
+      font-size: 16px;
+    }
+  }
+
+  /* A switch: the track is a slot, the thumb a key. */
+  .switch {
+    @apply relative inline-block shrink-0;
+    width: 42px;
+    height: 26px;
+  }
+  .switch input {
+    @apply absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0;
+  }
+  .switch input:disabled {
+    cursor: default;
+  }
+  .switch span {
+    @apply absolute inset-0 rounded-full border border-line-strong bg-well;
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease;
+  }
+  .switch span::after {
+    content: "";
+    @apply absolute rounded-full bg-white;
+    top: 2px;
+    left: 2px;
+    width: 20px;
+    height: 20px;
+    box-shadow: 0 1px 2px #0000004d;
+    transition: transform 140ms ease;
+  }
+  .switch input:checked + span {
+    border-color: theme("colors.ink");
+    background: theme("colors.ink");
+  }
+  .switch input:checked + span::after {
+    transform: translateX(16px);
+  }
+  .switch input:focus-visible + span {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .switch input:disabled + span {
+    opacity: 0.5;
+  }
+
+  /* ---------- Surfaces ---------- */
+  .card {
+    @apply rounded-card border border-line bg-sheet;
+  }
+  /* Card stock with rows, like a receipt. */
+  .slip {
+    @apply rounded-key border border-line bg-paper;
+    margin: 0;
+    padding: 4px 16px;
+  }
+  .slip > div {
+    @apply flex items-baseline justify-between gap-4 text-muted;
+    padding: 10px 0;
+    font-size: 14px;
+  }
+  .slip dd {
+    @apply m-0 text-right font-semibold text-ink;
+  }
+  .slip .slip-total {
+    padding: 13px 0;
+  }
+  .slip .slip-total dt {
+    @apply font-semibold text-ink;
+  }
+  .slip .slip-total dd {
+    @apply font-mono;
+    font-size: 24px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.03em;
+  }
+  /* The total sits under a tear line. */
+  .slip .slip-tear {
+    border-top: 1px dashed theme("colors.line-strong");
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-tint text-ink;
+    padding: 3px 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  .chip-turn {
+    background: theme("colors.marker.DEFAULT");
+  }
+  .chip-good {
+    background: theme("colors.good.tint");
+    color: theme("colors.good.DEFAULT");
+  }
+  .chip-danger {
+    background: theme("colors.danger.tint");
+    color: theme("colors.danger.DEFAULT");
+  }
+
+  .notice {
+    @apply flex items-start gap-3 rounded-card bg-sheet text-[14px];
+    padding: 11px 14px 11px 16px;
+    box-shadow:
+      0 0 0 1px theme("colors.line"),
+      0 10px 24px -14px #3a2a1a66;
+  }
+  .notice-error {
+    color: theme("colors.danger.DEFAULT");
+    background: theme("colors.danger.tint");
+    box-shadow: 0 0 0 1px #b3261e33;
+  }
+
+  /* ---------- Dialogs ---------- */
+  .dialog {
+    @apply m-auto rounded-card bg-sheet p-0 text-ink;
+    width: min(440px, calc(100vw - 24px));
+    max-height: calc(100dvh - 24px);
+    border: 1px solid theme("colors.line");
+    box-shadow: 0 30px 70px -24px #1a120a8c;
+    overflow: auto;
+  }
+  .dialog-wide {
+    width: min(620px, calc(100vw - 24px));
+  }
+  .dialog::backdrop {
+    background: #1917138c;
+  }
+  .dialog[open] {
+    animation: dialog-in 160ms ease-out;
+  }
+  .dialog-title {
+    @apply font-serif;
+    font-size: 26px;
+    font-weight: 500;
+    font-variation-settings: "opsz" 36;
+    line-height: 1.12;
+    letter-spacing: -0.018em;
+  }
+
+  /* ---------- Scrub bars ---------- */
+  .scrub {
+    --fill: 0%;
+    --track: theme("colors.well");
+    --played: theme("colors.ink");
+    appearance: none;
+    width: 100%;
+    height: 20px;
+    margin: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .scrub::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--played) var(--fill), var(--track) var(--fill));
+  }
+  .scrub::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--played) var(--fill), var(--track) var(--fill));
+  }
+  .scrub::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--played);
+    transition: transform 120ms ease;
+  }
+  .scrub::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--played);
+  }
+  .scrub:hover::-webkit-slider-thumb {
+    transform: scale(1.2);
+  }
+  .scrub-screen {
+    --track: #ffffff2e;
+    --played: theme("colors.marker.DEFAULT");
+    --focus: #ffd84ab3;
+  }
+
+  /* ---------- Segmented switchers ---------- */
+  .segmented {
+    @apply inline-flex rounded-key bg-tint;
+    padding: 3px;
+    gap: 2px;
+  }
+  .segmented button {
+    @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap font-semibold text-muted;
+    min-height: 34px;
+    padding: 0 12px;
+    border-radius: 4px;
+    font-size: 13.5px;
+    transition:
+      background-color 140ms ease,
+      color 140ms ease;
+  }
+  .segmented button:hover {
+    color: theme("colors.ink");
+  }
+  .segmented button[aria-pressed="true"] {
+    color: theme("colors.ink");
+    background: theme("colors.sheet");
+    box-shadow: 0 1px 2px #1917132e;
+  }
+  .segmented-screen {
+    background: #ffffff14;
+    --focus: #ffd84ab3;
+  }
+  .segmented-screen button {
+    color: theme("colors.screen.muted");
+  }
+  .segmented-screen button:hover {
+    color: #fff;
+  }
+  .segmented-screen button[aria-pressed="true"] {
+    color: theme("colors.ink");
+    background: theme("colors.marker.DEFAULT");
+    box-shadow: none;
+  }
+
+  /* ---------- Script lines ---------- */
+  .line-edit {
+    @apply block w-full resize-none rounded-key bg-transparent;
+    padding: 6px 9px;
+    margin: -6px -9px;
+    width: calc(100% + 18px);
+    border: 1px solid transparent;
+    overflow: hidden;
+    field-sizing: content;
+    transition:
+      border-color 140ms ease,
+      background-color 140ms ease;
+  }
+  .line-edit:hover:not(:disabled) {
+    border-color: theme("colors.line");
+  }
+  .line-edit:focus-visible {
+    border-color: theme("colors.ink");
+    background: #fff;
+    outline: 3px solid #1917131f;
+    outline-offset: 0;
+  }
+  .line-edit::placeholder {
+    color: #a9a295;
+  }
+
+  .progress {
+    @apply h-1.5 w-full overflow-hidden rounded-full bg-well;
+  }
+  .progress > span {
+    @apply block h-full rounded-full bg-ink;
+    transition: width 500ms ease;
+  }
+
+  .spin {
+    animation: spin 900ms linear infinite;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@keyframes pulse-dot {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes subtitle-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .spin {
+    animation-duration: 2400ms !important;
+    animation-iteration-count: infinite !important;
+  }
 }

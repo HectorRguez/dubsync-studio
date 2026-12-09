@@ -1,21 +1,110 @@
-import { useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { Auth } from "firebase/auth";
-import { Lock, Mail, Radio, ShieldCheck } from "lucide-react";
-import { requestPasswordReset, signInEmail } from "../firebase";
+import { ArrowLeft } from "lucide-react";
+import { requestPasswordReset, signInEmail, signOutFirebase } from "../firebase";
+import { Wordmark } from "./ui/Logo";
+import { Spinner } from "./ui/bits";
 
 interface AuthGateProps {
   auth: Auth;
+  /** Set when someone is signed in but their account is not on the guest list. */
   authError?: string | null;
+  signedInAs?: string | null;
 }
 
-export function AuthGate({ auth, authError }: AuthGateProps) {
-  const [email, setEmail] = useState("hectorrodriguezrodriguez52@gmail.com");
+/** Firebase speaks in codes; people do not. */
+function explain(err: unknown, fallback: string): string {
+  const code = (err as { code?: string } | null)?.code ?? "";
+  switch (code) {
+    case "auth/invalid-credential":
+    case "auth/wrong-password":
+    case "auth/user-not-found":
+      return "That email and password don't match. Check them and try again.";
+    case "auth/invalid-email":
+      return "That doesn't look like an email address.";
+    case "auth/too-many-requests":
+      return "Too many attempts. Wait a few minutes, or reset your password.";
+    case "auth/network-request-failed":
+      return "No connection. Check your network and try again.";
+    case "auth/user-disabled":
+      return "This account has been switched off.";
+    default:
+      return (err as Error | null)?.message || fallback;
+  }
+}
+
+/** The same line, in the languages it could be dubbed into. */
+const TAKES = [
+  { lang: "Spanish", line: "Abrimos mañana a las nueve." },
+  { lang: "French", line: "Nous ouvrons demain à neuf heures." },
+  { lang: "German", line: "Wir öffnen morgen um neun." },
+  { lang: "Japanese", line: "明日の九時に開店します。" },
+];
+
+function ScreeningRoom() {
+  const [take, setTake] = useState(0);
+
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const id = window.setInterval(() => setTake((t) => (t + 1) % TAKES.length), 3200);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const current = TAKES[take];
+
+  return (
+    <div className="relative hidden flex-col justify-between overflow-hidden bg-screen p-12 text-screen-text lg:flex xl:p-16">
+      {/* Projector light falling across the room. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            "radial-gradient(90% 60% at 70% 38%, #ffd84a14, #0000 70%), radial-gradient(60% 40% at 30% 70%, #ffffff0a, #0000 70%)",
+        }}
+      />
+      <p className="relative max-w-[30ch] text-[15px] text-screen-muted">
+        Upload a video. Check the voice, check the script, and get it back dubbed and lip-synced.
+      </p>
+
+      <figure className="relative my-10" aria-label="An example of a dubbed line">
+        <div className="figure mb-5 flex items-center gap-3 text-[13px] text-screen-muted">
+          <span>0:12.4</span>
+          <span className="h-px w-8 bg-screen-line" />
+          <span className="font-sans font-semibold text-screen-text">Marta</span>
+        </div>
+        <p className="spoken text-[22px] text-screen-muted">We open tomorrow at nine.</p>
+        <p
+          key={current.lang}
+          className="display mt-3 text-[clamp(34px,3.6vw,54px)] text-marker"
+          style={{ animation: "subtitle-in 420ms ease-out", minHeight: "2.2em", textWrap: "balance" }}
+          lang={current.lang === "Japanese" ? "ja" : undefined}
+        >
+          {current.line}
+        </p>
+        <figcaption className="mt-6 text-[13.5px] text-screen-muted">
+          English to <span className="font-semibold text-screen-text">{current.lang}</span>, timed to the
+          original line.
+        </figcaption>
+      </figure>
+
+      <div className="relative flex items-center gap-3 text-[13px] text-screen-muted">
+        <span className="h-2 w-2 rounded-full bg-marker" />
+        Nothing is rendered until you approve the voice and the script.
+      </div>
+    </div>
+  );
+}
+
+export function AuthGate({ auth, authError, signedInAs }: AuthGateProps) {
+  const [mode, setMode] = useState<"sign-in" | "reset">("sign-in");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
@@ -23,112 +112,162 @@ export function AuthGate({ auth, authError }: AuthGateProps) {
     try {
       await signInEmail(auth, email, password);
     } catch (err) {
-      setError((err as Error).message || "Sign-in failed");
+      setError(explain(err, "Sign-in failed. Try again."));
     } finally {
       setBusy(false);
     }
   };
 
-  const handleReset = async () => {
+  const handleReset = async (e: FormEvent) => {
+    e.preventDefault();
     if (!email.trim()) {
-      setError("Enter your email first to receive a password reset link.");
+      setError("Enter your email so we know where to send the link.");
       return;
     }
     setBusy(true);
     setError(null);
+    setInfo(null);
     try {
       await requestPasswordReset(auth, email);
-      setInfo(`Password reset email sent to ${email.trim()}.`);
+      setInfo(`A reset link is on its way to ${email.trim()}.`);
+      setMode("sign-in");
     } catch (err) {
-      setError((err as Error).message || "Failed to send reset link");
+      setError(explain(err, "The reset link could not be sent."));
     } finally {
       setBusy(false);
     }
   };
 
+  const switchMode = (next: "sign-in" | "reset") => {
+    setMode(next);
+    setError(null);
+    setInfo(null);
+  };
+
+  const shownError = error ?? authError ?? null;
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-studio-bg px-4 text-slate-100">
-      <div className="studio-card w-full max-w-md p-7 space-y-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 shadow-lg shadow-indigo-500/25">
-            <Radio className="h-6 w-6 text-white" />
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold text-white">DubSync Studio</h1>
-            <p className="text-xs text-slate-400">
-              Private Serverless GCP + L4 C++20 Dubbing Console
-            </p>
-          </div>
-        </div>
+    <div className="grid min-h-[100dvh] lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)]">
+      <div className="flex flex-col px-6 py-7 sm:px-10">
+        <Wordmark />
 
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
-          <span>Access restricted to allowlisted Firebase accounts.</span>
-        </div>
+        <main className="mx-auto flex w-full max-w-[380px] flex-1 flex-col justify-center py-12">
+          {mode === "sign-in" ? (
+            <>
+              <h1 className="display text-[40px] sm:text-[46px]">Sign in to the studio</h1>
+              <p className="mt-3 text-muted">This is a private workspace, open to invited accounts.</p>
 
-        {(error || authError) && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-            {error ?? authError}
-          </div>
-        )}
-        {info && (
-          <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
-            {info}
-          </div>
-        )}
+              {shownError && (
+                <p className="notice notice-error mt-6" role="alert">
+                  {shownError}
+                </p>
+              )}
+              {info && (
+                <p className="notice mt-6" role="status">
+                  {info}
+                </p>
+              )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-              <Mail className="h-3.5 w-3.5 text-slate-400" />
-              Email
-            </label>
-            <input
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
-            />
-          </div>
+              <form onSubmit={(e) => void handleSignIn(e)} className="mt-7 space-y-4">
+                <div>
+                  <label htmlFor="auth-email" className="field-label">
+                    Email
+                  </label>
+                  <input
+                    id="auth-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    className="input"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <div className="mb-1.5 flex items-baseline justify-between">
+                    <label htmlFor="auth-password" className="text-[13px] font-semibold">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      className="text-[13px] font-semibold text-muted underline decoration-line-strong underline-offset-4 hover:text-ink"
+                      onClick={() => switchMode("reset")}
+                    >
+                      Forgot it?
+                    </button>
+                  </div>
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    className="input"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                </div>
+                <button type="submit" disabled={busy} className="btn btn-primary btn-lg btn-wide !mt-6">
+                  {busy && <Spinner />}
+                  {busy ? "Signing in" : "Sign in"}
+                </button>
+              </form>
 
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-              <Lock className="h-3.5 w-3.5 text-slate-400" />
-              Password
-            </label>
-            <input
-              type="password"
-              required
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-lg border border-studio-border bg-studio-bg px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
-            />
-          </div>
+              {signedInAs && (
+                <p className="mt-6 text-[13.5px] text-muted">
+                  Signed in as {signedInAs}.{" "}
+                  <button type="button" className="link" onClick={() => void signOutFirebase(auth)}>
+                    Sign out
+                  </button>
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="mb-6 inline-flex items-center gap-1.5 self-start text-[13.5px] font-semibold text-muted hover:text-ink"
+                onClick={() => switchMode("sign-in")}
+              >
+                <ArrowLeft size={15} aria-hidden="true" />
+                Back to sign in
+              </button>
+              <h1 className="display text-[40px] sm:text-[46px]">Reset your password</h1>
+              <p className="mt-3 text-muted">
+                Enter the email you sign in with and we'll send a link to choose a new one.
+              </p>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition hover:bg-indigo-500 disabled:opacity-50"
-          >
-            {busy ? "Signing in..." : "Sign in to DubSync Studio"}
-          </button>
-        </form>
+              {error && (
+                <p className="notice notice-error mt-6" role="alert">
+                  {error}
+                </p>
+              )}
 
-        <div className="flex items-center justify-between pt-1 text-xs text-slate-500">
-          <span>Zero-PyTorch C++20/CUDA on Cloud Run L4</span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleReset()}
-            className="text-indigo-400 hover:text-indigo-300"
-          >
-            Reset password
-          </button>
-        </div>
+              <form onSubmit={(e) => void handleReset(e)} className="mt-7 space-y-4">
+                <div>
+                  <label htmlFor="reset-email" className="field-label">
+                    Email
+                  </label>
+                  <input
+                    id="reset-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    className="input"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+                <button type="submit" disabled={busy} className="btn btn-primary btn-lg btn-wide !mt-6">
+                  {busy && <Spinner />}
+                  {busy ? "Sending" : "Send reset link"}
+                </button>
+              </form>
+            </>
+          )}
+        </main>
       </div>
+
+      <ScreeningRoom />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { onAuthStateChanged, type Auth, type User } from "firebase/auth";
-import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
+import { Check, X } from "lucide-react";
 import {
   ApiError,
   cancelJob,
@@ -21,17 +21,18 @@ import {
   updateJobPlan,
   verifyBalanceCheckout,
 } from "./api";
+import { AppHeader } from "./components/AppHeader";
 import { AuthGate } from "./components/AuthGate";
 import { BalanceDialog, type TopUpChoice } from "./components/BalanceDialog";
-import { ComparisonPlayer } from "./components/ComparisonPlayer";
-import { DirectorPlanEditor } from "./components/DirectorPlanEditor";
-import { JobHistoryPanel } from "./components/JobHistoryPanel";
-import { PaymentGateCard } from "./components/PaymentGateCard";
-import { PipelineConfigDrawer } from "./components/PipelineConfigDrawer";
-import { ProgressStepper } from "./components/ProgressStepper";
-import { TopBar } from "./components/TopBar";
-import { UploadCard } from "./components/UploadCard";
+import { NewProject } from "./components/NewProject";
+import { ProjectsList } from "./components/ProjectsList";
+import { StudioInfoDialog } from "./components/StudioInfoDialog";
+import { Wordmark } from "./components/ui/Logo";
+import { Spinner } from "./components/ui/bits";
+import { ProjectWorkspace } from "./components/workspace/ProjectWorkspace";
 import { initFirebaseAuth, signOutFirebase } from "./firebase";
+import { hasFinalCut } from "./lib/format";
+import { routeHash, useRoute } from "./lib/route";
 import type {
   JobRecord,
   LanguageOption,
@@ -90,8 +91,23 @@ const INITIAL_OPTIONS: PipelineOptions = {
   segments_override: null,
 };
 
+/** Where to come back to after paying at Stripe, which returns to the front door. */
+const RETURN_KEY = "dubsync:return-to";
+
+function Splash({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="grid min-h-[100dvh] place-items-center px-6">
+      <div className="flex flex-col items-center gap-6 text-center">
+        <Wordmark size={30} />
+        <div className="max-w-sm text-[14.5px] text-muted">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const queryClient = useQueryClient();
+  const [route, navigate] = useRoute();
 
   const [firebaseAuth, setFirebaseAuth] = useState<Auth | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -102,12 +118,14 @@ export default function App() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedDuration, setSelectedDuration] = useState<number | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [balanceDialogOpen, setBalanceDialogOpen] = useState(false);
   const [balanceNeedCents, setBalanceNeedCents] = useState(0);
+  const [studioInfoOpen, setStudioInfoOpen] = useState(false);
   const [regeneratingSpeaker, setRegeneratingSpeaker] = useState<string | null>(null);
+
+  const activeJobId = route.name === "project" ? route.id : null;
 
   // 1. Discover auth & billing configuration
   const authConfigQuery = useQuery({
@@ -158,23 +176,39 @@ export default function App() {
     authInitialized &&
     (!authRequired || Boolean(firebaseUser && authMeQuery.data?.allowed));
 
-  // Verify returning Stripe Checkout top-up session from URL query params
+  // Coming back from Stripe Checkout: confirm the top-up, then return to where it was started.
   useEffect(() => {
     if (!isAuthorized) return;
     const params = new URLSearchParams(window.location.search);
     const sessionId = params.get("session_id");
+    const returning = params.has("balance_added") || params.has("balance_cancelled");
+    if (!returning) return;
+
+    let returnTo = "";
+    try {
+      returnTo = sessionStorage.getItem(RETURN_KEY) ?? "";
+      sessionStorage.removeItem(RETURN_KEY);
+    } catch {
+      /* storage unavailable: land on the default page */
+    }
+    // Drop the query string and put the address back where the top-up was started.
+    const restore = () => {
+      window.history.replaceState({}, "", `${window.location.pathname}${returnTo || "#/projects"}`);
+      window.dispatchEvent(new Event("hashchange"));
+    };
+
     if (params.get("balance_added") === "1" && sessionId) {
       void verifyBalanceCheckout(sessionId)
         .then((res) => {
           if (res.credited) {
-            setNotice(`Balance updated! Available studio balance: ${formatEur(res.balance_cents)}.`);
+            setNotice(`Balance topped up. You now have ${formatEur(res.balance_cents)}.`);
             void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
           }
         })
         .catch(() => {})
-        .finally(() => {
-          window.history.replaceState({}, "", window.location.pathname);
-        });
+        .finally(restore);
+    } else {
+      restore();
     }
   }, [isAuthorized, queryClient]);
 
@@ -197,7 +231,7 @@ export default function App() {
       setOptions((prev) => ({
         ...defaultsQuery.data.default_options,
         ...prev,
-        // Keep Guided Review (stop_after_stage: "director") as the default UX
+        // Guided review (pause after the script is directed) stays the default.
         stop_after_stage: prev.stop_after_stage ?? "director",
       }));
       setDefaultsApplied(true);
@@ -217,11 +251,12 @@ export default function App() {
 
   const jobs = jobsQuery.data ?? [];
 
+  // The front door: projects if there are any, otherwise straight to a new dubbing.
   useEffect(() => {
-    if (!activeJobId && jobs.length > 0) {
-      setActiveJobId(jobs[0].id);
-    }
-  }, [activeJobId, jobs]);
+    if (!isAuthorized || route.name !== "home" || !jobsQuery.isFetched) return;
+    if (/[?&]balance_(added|cancelled)=/.test(window.location.search)) return;
+    navigate(jobs.length > 0 ? { name: "projects" } : { name: "new" }, { replace: true });
+  }, [isAuthorized, route.name, jobsQuery.isFetched, jobs.length, navigate]);
 
   const activeJobQuery = useQuery({
     queryKey: ["job", activeJobId],
@@ -236,7 +271,7 @@ export default function App() {
   const activeJob: JobRecord | null =
     activeJobQuery.data ?? jobs.find((j) => j.id === activeJobId) ?? null;
 
-  // Clear transient progress notices once the active job reaches a resting state
+  // Progress notices have done their job once the project comes to rest.
   useEffect(() => {
     if (!activeJob) return;
     if (
@@ -247,6 +282,17 @@ export default function App() {
       setNotice(null);
     }
   }, [activeJob?.id, activeJob?.status]);
+
+  // Good news fades by itself; problems stay until read.
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(null), 7000);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [route.name, activeJobId]);
 
   useEffect(() => {
     if (!activeJobQuery.data) return;
@@ -264,10 +310,10 @@ export default function App() {
     });
   }, [activeJobQuery.data, queryClient]);
 
-  // 5. TanStack Mutations for Upload, Per-Minute Payment, Voice Preview, Script Approval & Processing
+  // 5. Mutations: upload, pay, voice sample, plan, run, cancel, delete
   const createMutation = useMutation({
     mutationFn: async () => {
-      if (!selectedFile) throw new Error("Select a video file first.");
+      if (!selectedFile) throw new Error("Choose a video first.");
       setUploadProgress(0);
       return createJob(
         selectedFile,
@@ -279,25 +325,21 @@ export default function App() {
     },
     onSuccess: (created) => {
       setActionError(null);
-      setNotice(
-        created.status === "awaiting_payment"
-          ? `Uploaded ${created.filename}. Confirm the ${formatEur(created.price_cents ?? 100)} fee below to start Step 1 (Voice & Script).`
-          : null,
-      );
+      setNotice(null);
       setSelectedFile(null);
       setSelectedDuration(null);
       setUploadProgress(null);
-      setActiveJobId(created.id);
       queryClient.setQueryData(["job", created.id], created);
       queryClient.setQueryData<JobRecord[]>(["jobs"], (prev) => [
         created,
         ...(prev ?? []).filter((j) => j.id !== created.id),
       ]);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      navigate({ name: "project", id: created.id });
     },
     onError: (err) => {
       setUploadProgress(null);
-      setActionError((err as Error).message || "Failed to create dubbing project");
+      setActionError((err as Error).message || "The project could not be created.");
     },
   });
 
@@ -305,14 +347,13 @@ export default function App() {
     mutationFn: (jobId: string) => checkoutJob(jobId),
     onSuccess: (res) => {
       setActionError(null);
-      setNotice(
-        `Payment confirmed! Remaining balance: ${formatEur(res.balance_cents)}. Running audio separation, script direction, and voice audition previews...`,
-      );
+      setNotice(`Paid. ${formatEur(res.balance_cents)} left on your balance.`);
       if (res.job) {
         queryClient.setQueryData(["job", res.job.id], res.job);
       }
       void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      if (activeJobId) void queryClient.invalidateQueries({ queryKey: ["job", activeJobId] });
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 402 && activeJob) {
@@ -320,8 +361,9 @@ export default function App() {
         const cost = activeJob.price_cents ?? 100;
         setBalanceNeedCents(Math.max(100, cost - bal));
         setBalanceDialogOpen(true);
+        return;
       }
-      setActionError((err as Error).message || "Payment failed");
+      setActionError((err as Error).message || "The payment did not go through.");
     },
   });
 
@@ -343,13 +385,13 @@ export default function App() {
     onSuccess: (updated) => {
       setActionError(null);
       setRegeneratingSpeaker(null);
-      setNotice("New voice audition sample generated! Listen to it below.");
+      setNotice("New sample ready. Have a listen.");
       queryClient.setQueryData(["job", updated.id], updated);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => {
       setRegeneratingSpeaker(null);
-      setActionError((err as Error).message || "Failed to regenerate voice preview");
+      setActionError((err as Error).message || "The sample could not be recorded.");
     },
   });
 
@@ -373,7 +415,7 @@ export default function App() {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => {
-      setActionError((err as Error).message || "Failed to save director plan");
+      setActionError((err as Error).message || "Your changes could not be saved.");
     },
   });
 
@@ -389,12 +431,13 @@ export default function App() {
     }) => runJobStages(jobId, startFrom, stopAfter),
     onSuccess: (updated) => {
       setActionError(null);
-      setNotice("Processing launched! Tracking live progress across audio mastering & TBDub lip-sync.");
       queryClient.setQueryData(["job", updated.id], updated);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      // Drop any step from the address so the progress view owns the page.
+      navigate({ name: "project", id: updated.id }, { replace: true });
     },
     onError: (err) => {
-      setActionError((err as Error).message || "Failed to dispatch pipeline stage");
+      setActionError((err as Error).message || "The dubbing could not be started.");
     },
   });
 
@@ -406,7 +449,7 @@ export default function App() {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => {
-      setActionError((err as Error).message || "Failed to cancel job");
+      setActionError((err as Error).message || "The dubbing could not be cancelled.");
     },
   });
 
@@ -414,18 +457,16 @@ export default function App() {
     mutationFn: (jobId: string) => deleteJob(jobId),
     onSuccess: (_, deletedId) => {
       setActionError(null);
-      queryClient.setQueryData<JobRecord[]>(["jobs"], (prev) => {
-        const remaining = (prev ?? []).filter((j) => j.id !== deletedId);
-        if (activeJobId === deletedId) {
-          setActiveJobId(remaining[0]?.id ?? null);
-        }
-        return remaining;
-      });
+      queryClient.setQueryData<JobRecord[]>(["jobs"], (prev) =>
+        (prev ?? []).filter((j) => j.id !== deletedId),
+      );
       queryClient.removeQueries({ queryKey: ["job", deletedId] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      if (activeJobId === deletedId) navigate({ name: "projects" }, { replace: true });
+      setNotice("Project deleted.");
     },
     onError: (err) => {
-      setActionError((err as Error).message || "Failed to delete job");
+      setActionError((err as Error).message || "The project could not be deleted.");
     },
   });
 
@@ -433,35 +474,46 @@ export default function App() {
     try {
       const res = await createBalanceCheckout(choice);
       if (res.checkout_url) {
+        try {
+          sessionStorage.setItem(RETURN_KEY, routeHash(route));
+        } catch {
+          /* storage unavailable: Stripe returns to the front door instead */
+        }
         window.location.href = res.checkout_url;
       }
     } catch (err) {
-      return (err as Error).message || "Could not start Stripe Checkout.";
+      return (err as Error).message || "Checkout could not be opened. Try again.";
     }
   };
 
-  // Loading gate while discovering Firebase auth configuration
+  // Still finding out who you are
   if (authConfigQuery.isLoading || !authInitialized) {
+    if (authConfigQuery.isError) {
+      return (
+        <Splash>
+          <p className="text-danger">The studio can't be reached right now. Check your connection and reload.</p>
+        </Splash>
+      );
+    }
     return (
-      <div className="flex min-h-screen items-center justify-center bg-studio-bg text-slate-300">
-        <div className="flex items-center gap-2.5 text-sm">
-          <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-          Connecting to DubSync Studio...
-        </div>
-      </div>
+      <Splash>
+        <span className="inline-flex items-center gap-2.5">
+          <Spinner /> Opening the studio
+        </span>
+      </Splash>
     );
   }
 
-  // Private Firebase Auth Gate
+  // Private studio: sign in first
   if (authRequired) {
     if (!firebaseAuth) {
       return (
-        <div className="flex min-h-screen items-center justify-center bg-studio-bg px-4 text-rose-200">
-          <div className="studio-card max-w-md p-6 text-xs">
-            Firebase Authentication is enabled on the backend, but Firebase Web SDK configuration
-            is missing.
-          </div>
-        </div>
+        <Splash>
+          <p className="text-danger">
+            Sign-in is switched on for this studio, but its sign-in settings are missing. Ask whoever runs
+            it to finish the setup.
+          </p>
+        </Splash>
       );
     }
 
@@ -471,21 +523,25 @@ export default function App() {
 
     if (authMeQuery.isLoading) {
       return (
-        <div className="flex min-h-screen items-center justify-center bg-studio-bg text-slate-300">
-          <div className="flex items-center gap-2.5 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-            Verifying private workspace access...
-          </div>
-        </div>
+        <Splash>
+          <span className="inline-flex items-center gap-2.5">
+            <Spinner /> Checking your access
+          </span>
+        </Splash>
       );
     }
 
     if (authMeQuery.isError || !authMeQuery.data?.allowed) {
-      const msg = (authMeQuery.error as Error | null)?.message ?? "Account not allowlisted.";
+      const reason = (authMeQuery.error as Error | null)?.message;
       return (
         <AuthGate
           auth={firebaseAuth}
-          authError={`${msg} Signed in as ${firebaseUser.email ?? "unknown"}. Sign in with an allowlisted email.`}
+          signedInAs={firebaseUser.email}
+          authError={
+            reason
+              ? `${reason} Sign in with an invited account.`
+              : "This account hasn't been invited to the studio. Sign in with one that has."
+          }
         />
       );
     }
@@ -512,13 +568,17 @@ export default function App() {
     }
   };
 
+  const openTopUp = (needCents: number) => {
+    setBalanceNeedCents(needCents);
+    setBalanceDialogOpen(true);
+  };
+
   const backendError =
     (healthQuery.error as Error | null)?.message ??
     (jobsQuery.error as Error | null)?.message ??
     null;
 
   const languages = defaultsQuery.data?.languages ?? FALLBACK_LANGUAGES;
-  const mockMode = Boolean(healthQuery.data?.mock_pipeline ?? defaultsQuery.data?.mock_pipeline);
   const billingEnabled = Boolean(
     authMeQuery.data?.billing_enabled ??
       defaultsQuery.data?.billing_enabled ??
@@ -528,153 +588,147 @@ export default function App() {
   const pricing = authMeQuery.data?.pricing ?? defaultsQuery.data?.pricing ?? FALLBACK_PRICING;
   const topupPacks = authMeQuery.data?.topup_packs ?? defaultsQuery.data?.topup_packs ?? FALLBACK_PACKS;
   const stripeEnabled = Boolean(authMeQuery.data?.stripe_enabled ?? defaultsQuery.data?.stripe_enabled);
-  const busyJobAction =
-    cancelMutation.isPending ||
-    runStagesMutation.isPending ||
-    savePlanMutation.isPending ||
-    checkoutMutation.isPending;
+  const attentionCount = jobs.filter(
+    (j) => j.status === "awaiting_payment" || j.status === "awaiting_review",
+  ).length;
+  const shownError = actionError ?? (backendError ? `The studio can't be reached. ${backendError}` : null);
+  // The comparison player runs edge to edge; everything else keeps a reading width.
+  const wide = route.name === "project" && activeJob != null && hasFinalCut(activeJob);
 
   return (
-    <div className="min-h-screen bg-studio-bg text-slate-100">
-      <TopBar
-        health={healthQuery.data ?? null}
-        backendError={backendError}
+    <div className="min-h-[100dvh]">
+      <AppHeader
+        route={route}
+        onNavigate={navigate}
+        projectCount={jobs.length}
+        attentionCount={attentionCount}
         userEmail={firebaseUser?.email ?? null}
         balanceCents={balanceCents}
         billingEnabled={billingEnabled}
-        onOpenBalance={() => {
-          setBalanceNeedCents(0);
-          setBalanceDialogOpen(true);
-        }}
+        onOpenBalance={() => openTopUp(0)}
+        onOpenStudioInfo={() => setStudioInfoOpen(true)}
         onRefresh={handleRefresh}
         onSignOut={firebaseAuth && firebaseUser ? () => void handleSignOut() : undefined}
       />
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {(backendError || actionError) && (
-          <div className="mb-5 flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>{actionError ?? `Backend connection error: ${backendError}`}</span>
-          </div>
-        )}
-
-        {notice && !actionError && (
-          <div className="mb-5 flex items-center justify-between gap-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-              <span>{notice}</span>
+      {(shownError || notice) && (
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-40 flex justify-center px-4 md:top-[76px]">
+          {shownError ? (
+            <div className="notice notice-error pointer-events-auto max-w-xl" role="alert">
+              <span className="min-w-0 flex-1 break-words">{shownError}</span>
+              {actionError && (
+                <button
+                  type="button"
+                  className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key hover:bg-black/5"
+                  aria-label="Dismiss"
+                  onClick={() => setActionError(null)}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="text-[11px] text-emerald-300/80 hover:text-white"
-            >
-              Dismiss
-            </button>
-          </div>
+          ) : (
+            <div className="notice pointer-events-auto max-w-xl items-center" role="status">
+              <Check size={16} strokeWidth={2.6} className="shrink-0 text-good" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{notice}</span>
+              <button
+                type="button"
+                className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key text-muted hover:bg-tint hover:text-ink"
+                aria-label="Dismiss"
+                onClick={() => setNotice(null)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <main
+        className={`mx-auto px-4 pb-24 pt-8 sm:px-8 sm:pt-12 ${wide ? "max-w-[1280px]" : "max-w-page"}`}
+      >
+        {route.name === "new" && (
+          <NewProject
+            languages={languages}
+            options={options}
+            onChangeOptions={handleChangeOptions}
+            selectedFile={selectedFile}
+            selectedDuration={selectedDuration}
+            onSelectFile={(f, d) => {
+              setSelectedFile(f);
+              setSelectedDuration(d);
+            }}
+            billingEnabled={billingEnabled}
+            balanceCents={balanceCents}
+            pricing={pricing}
+            submitting={createMutation.isPending}
+            uploadProgress={uploadProgress}
+            onSubmit={() => createMutation.mutate()}
+            onOpenTopUp={openTopUp}
+          />
         )}
 
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="space-y-5 lg:col-span-8 xl:col-span-9">
-            <UploadCard
+        {route.name === "projects" && (
+          <ProjectsList
+            jobs={jobs}
+            loading={jobsQuery.isLoading}
+            languages={languages}
+            onOpen={(job) => navigate({ name: "project", id: job.id })}
+            onNew={() => navigate({ name: "new" })}
+            onDelete={(id) => deleteMutation.mutate(id)}
+          />
+        )}
+
+        {route.name === "project" &&
+          (activeJob ? (
+            <ProjectWorkspace
+              key={activeJob.id}
+              job={activeJob}
               languages={languages}
-              options={options}
-              onChangeOptions={handleChangeOptions}
-              selectedFile={selectedFile}
-              selectedDuration={selectedDuration}
-              onSelectFile={(f, d) => {
-                setSelectedFile(f);
-                setSelectedDuration(d);
-              }}
+              requestedStep={route.step}
+              onSelectStep={(step) => navigate({ name: "project", id: activeJob.id, step })}
+              onBack={() => navigate({ name: "projects" })}
               billingEnabled={billingEnabled}
               balanceCents={balanceCents}
               pricing={pricing}
-              submitting={createMutation.isPending}
-              uploadProgress={uploadProgress}
-              onSubmit={() => createMutation.mutate()}
-            />
-
-            <PipelineConfigDrawer
-              defaults={defaultsQuery.data ?? null}
-              options={options}
-              onChangeOptions={handleChangeOptions}
-              mockMode={mockMode}
-            />
-
-            {activeJob && activeJob.status === "awaiting_payment" && (
-              <PaymentGateCard
-                job={activeJob}
-                balanceCents={balanceCents}
-                pricing={pricing}
-                paying={checkoutMutation.isPending}
-                onPayWithBalance={() => checkoutMutation.mutate(activeJob.id)}
-                onOpenTopUp={(need) => {
-                  setBalanceNeedCents(need);
-                  setBalanceDialogOpen(true);
-                }}
-              />
-            )}
-
-            {activeJob && (
-              <ProgressStepper
-                job={activeJob}
-                busyAction={busyJobAction}
-                onCancel={() => cancelMutation.mutate(activeJob.id)}
-                onRunFrom={(stage) =>
-                  runStagesMutation.mutate({
-                    jobId: activeJob.id,
-                    startFrom: stage,
-                    stopAfter: null,
-                  })
-                }
-              />
-            )}
-
-            {activeJob && activeJob.segments.length > 0 && (
-              <DirectorPlanEditor
-                job={activeJob}
-                saving={savePlanMutation.isPending}
-                running={runStagesMutation.isPending}
-                regeneratingSpeaker={regeneratingSpeaker}
-                onSavePlan={async (payload) => {
-                  await savePlanMutation.mutateAsync({
-                    jobId: activeJob.id,
-                    ...payload,
-                  });
-                }}
-                onRegenerateVoice={async (payload) => {
-                  await voicePreviewMutation.mutateAsync({
-                    jobId: activeJob.id,
-                    ...payload,
-                  });
-                }}
-                onRunFrom={async (startFrom, stopAfter) => {
-                  await runStagesMutation.mutateAsync({
-                    jobId: activeJob.id,
-                    startFrom,
-                    stopAfter,
-                  });
-                }}
-              />
-            )}
-
-            {activeJob && Boolean(activeJob.artifacts["final_dubbed.mp4"]) && (
-              <ComparisonPlayer job={activeJob} />
-            )}
-          </div>
-
-          <div className="lg:col-span-4 xl:col-span-3">
-            <JobHistoryPanel
-              jobs={jobs}
-              activeJobId={activeJobId}
-              onSelect={(job) => {
-                setActionError(null);
-                setActiveJobId(job.id);
+              paying={checkoutMutation.isPending}
+              saving={savePlanMutation.isPending}
+              running={runStagesMutation.isPending}
+              cancelling={cancelMutation.isPending}
+              regeneratingSpeaker={regeneratingSpeaker}
+              onPayWithBalance={() => checkoutMutation.mutate(activeJob.id)}
+              onOpenTopUp={openTopUp}
+              onSavePlan={async (payload) => {
+                await savePlanMutation.mutateAsync({ jobId: activeJob.id, ...payload });
               }}
-              onDelete={(id) => deleteMutation.mutate(id)}
+              onRegenerateVoice={async (payload) => {
+                await voicePreviewMutation.mutateAsync({ jobId: activeJob.id, ...payload });
+              }}
+              onRunFrom={async (startFrom, stopAfter) => {
+                await runStagesMutation.mutateAsync({ jobId: activeJob.id, startFrom, stopAfter });
+              }}
+              onCancel={() => cancelMutation.mutate(activeJob.id)}
+              onDelete={() => deleteMutation.mutate(activeJob.id)}
             />
-          </div>
-        </div>
+          ) : activeJobQuery.isError ? (
+            <div className="mx-auto max-w-md py-16 text-center">
+              <p className="display text-[30px]">This project isn't here</p>
+              <p className="mt-2 text-muted">It may have been deleted, or the link is wrong.</p>
+              <button type="button" className="btn btn-primary mt-6" onClick={() => navigate({ name: "projects" })}>
+                Go to projects
+              </button>
+            </div>
+          ) : (
+            <p className="flex items-center justify-center gap-2.5 py-24 text-muted">
+              <Spinner /> Opening the project
+            </p>
+          ))}
+
+        {route.name === "home" && (
+          <p className="flex items-center justify-center gap-2.5 py-24 text-muted">
+            <Spinner /> Loading your projects
+          </p>
+        )}
       </main>
 
       <BalanceDialog
@@ -686,6 +740,16 @@ export default function App() {
         packs={topupPacks}
         stripeEnabled={stripeEnabled}
         onTopUp={handleTopUp}
+      />
+
+      <StudioInfoDialog
+        open={studioInfoOpen}
+        onClose={() => setStudioInfoOpen(false)}
+        health={healthQuery.data ?? null}
+        backendError={backendError}
+        defaults={defaultsQuery.data ?? null}
+        pricing={pricing}
+        billingEnabled={billingEnabled}
       />
     </div>
   );
