@@ -164,3 +164,17 @@ jobs:
           npx --yes "firebase-tools@$FIREBASE_TOOLS_VERSION" deploy \
             --only hosting,firestore:rules \
             --project "$PROJECT_ID" --non-interactive
+
+      - name: Summarize what went live
+        env:
+          ENGINES_REBUILT: ${{ steps.changes.outputs.engines }}
+        run: |
+          revision="$(gcloud run services describe "$WEB_SERVICE" --project "$PROJECT_ID" \
+            --region "$REGION" --format 'value(status.latestReadyRevisionName)')"
+          {
+            echo "### Deployed ${GITHUB_SHA::12} to production"
+            echo "- API revision: \`$revision\`"
+            echo "- GPU worker: updated for new dubs"
+            echo "- Engines image rebuilt: $ENGINES_REBUILT"
+            echo "- Site: https://dubsync-studio-hector.web.app"
+          } >> "$GITHUB_STEP_SUMMARY"
