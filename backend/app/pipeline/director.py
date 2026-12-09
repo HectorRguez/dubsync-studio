@@ -5,7 +5,8 @@ returns in a single grounded JSON response:
   1. Exact chronological ASR split into pause-aligned sub-clauses (>= 0.30s breaths/pauses)
   2. Visual + audio speaker diarization (`SPEAKER_00`/`SPEAKER_01` <-> `left`/`right` in podcast mode)
   3. Per-speaker English Voice Design casting prompts for Stage 3 (`gemini-3.8-flash-lite-tts`)
-  4. Syllable- and duration-matched idiomatic target-language translations + `energy_offset_db`
+  4. Idiomatic target-language translations written to a per-clause syllable budget (so each
+     takes about as long to say as the original) + `energy_offset_db`
 
 Also supports optional human-in-the-loop `segments_override` JSON for deterministic edited turns.
 """
@@ -42,6 +43,27 @@ _LANG_NAMES: dict[str, str] = {
     "ko": "Korean",
     "zh": "Chinese (Mandarin)",
 }
+
+# How fast the Stage 3 voice speaks each target language, as (unit, units per second). Hydrogen
+# turns this into a per-clause budget so a translation takes about as long to say as the original.
+# Spanish is measured from production dubs (10 clauses: 0.10s + syllables / 7.7, plus the pauses
+# below). The other languages are published conversational speech rates, not yet checked against
+# the TTS voice; correct them here when a dub in that language shows a consistent tempo offset.
+_SPEECH_RATE: dict[str, tuple[str, float]] = {
+    "es": ("syllables", 7.7),
+    "ja": ("morae (one per kana)", 7.8),
+    "fr": ("syllables", 7.2),
+    "it": ("syllables", 7.0),
+    "pt": ("syllables", 7.0),
+    "ko": ("syllable blocks", 6.5),
+    "en": ("syllables", 6.2),
+    "de": ("syllables", 6.0),
+    "zh": ("characters", 5.2),
+}
+_SPEECH_RATE_DEFAULT: tuple[str, float] = ("syllables", 6.5)
+# Measured on the same dubs: the voice rests about 0.4s at a comma and 0.9s at a sentence mark.
+_COMMA_PAUSE_S = 0.4
+_SENTENCE_PAUSE_S = 0.9
 
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 
@@ -91,6 +113,37 @@ def transcode_director_proxy(
     return proxy_mp4
 
 
+def build_timing_rules(target_lang: str, tgt_name: str) -> str:
+    """The per-clause speaking-time budget: how many syllables fit, and how to reach that count."""
+    unit, rate = _SPEECH_RATE.get(target_lang.lower(), _SPEECH_RATE_DEFAULT)
+    comma_units = round(_COMMA_PAUSE_S * rate)
+    sentence_units = round(_SENTENCE_PAUSE_S * rate)
+    example_s = 2.6
+    example_budget = round(example_s * rate)
+    return (
+        "TIMING RULES (each translated clause must take as long to say as the original clause):\n"
+        f"- The {tgt_name} voice speaks about {rate:.1f} {unit} per second. Inside a clause it also "
+        f"rests about {_COMMA_PAUSE_S:.1f}s at each comma (count {comma_units}) and about "
+        f"{_SENTENCE_PAUSE_S:.1f}s at each period, question mark or exclamation mark that is not the "
+        f"last character (count {sentence_units}).\n"
+        f"- For every clause set `syllable_budget` = round((end - start) x {rate:.1f}). Example: a "
+        f"clause lasting {example_s:.1f}s has a budget of {example_budget}.\n"
+        f"- Write `translated_text` so that its {unit} plus its pause counts land within 10% of "
+        "`syllable_budget`, and report the total you reached as `translated_syllables`. Count "
+        "them; do not estimate from the length of the source text.\n"
+        "- Too short is as wrong as too long. When the speaker is slow, hesitant or draws words "
+        "out, the budget is larger than a literal translation: choose the fuller natural phrasing "
+        "and reproduce their cadence by placing a comma (or the natural filler, when they say one) "
+        "exactly where they pause or hesitate. When the speaker is fast, choose the most compact "
+        "natural phrasing.\n"
+        "- Never add facts, never drop meaning, and never pad with words the speaker would not "
+        "say. If the budget cannot be met naturally, get as close as a native speaker plausibly "
+        "would.\n"
+        "- `end` is the instant the last word of the clause stops sounding, not the start of the "
+        "next clause, so the budget measures speech and not the silence after it.\n"
+    )
+
+
 def build_hydrogen_director_prompt(
     *,
     source_lang: str,
@@ -118,6 +171,9 @@ def build_hydrogen_director_prompt(
         else ""
     )
 
+    # Keep the schema example consistent with the budget rule: its clause runs 0.10s-2.35s.
+    example_budget = round(2.25 * _SPEECH_RATE.get(target_lang.lower(), _SPEECH_RATE_DEFAULT)[1])
+
     return (
         "Watch this video carefully (both visual lip movement and audio voices).\n"
         f"Transcribe every spoken turn in exact chronological order from {src_name}, give exact "
@@ -129,8 +185,6 @@ def build_hydrogen_director_prompt(
         "- Split long utterances at every natural spoken pause or breath (>= 0.30s) into separate "
         "timed sub-clauses so dubbed delivery mirrors the original speaker's exact cadence with "
         "zero awkward mid-sentence dead air.\n"
-        "- Match each clause's spoken duration and syllable count closely (~13-15 chars/sec) so "
-        "lip-sync requires minimal tempo adjustment.\n"
         "- For `speaker_casting`, describe each speaker's gender, age range, pitch, timbre, "
         f"natural pacing (e.g. unhurried/relaxed vs brisk), and authentic native {accent} delivery.\n"
         "- Use clean spoken punctuation (`¿?`, `¡!`, commas, periods) — NEVER put XML/SSML/bracket "
@@ -138,6 +192,7 @@ def build_hydrogen_director_prompt(
         "- Emit `energy_offset_db` in `[-2.0, 2.0]` (e.g. `0.0` normal, `-1.5` quiet backchannel, "
         "`+1.5` emphatic).\n"
         f"{style_rule}"
+        f"{build_timing_rules(target_lang, tgt_name)}"
         "Output ONLY valid JSON matching this exact schema:\n"
         "{\n"
         '  "speaker_casting": {\n'
@@ -151,7 +206,9 @@ def build_hydrogen_director_prompt(
         '      "start": 0.10,\n'
         '      "end": 2.35,\n'
         '      "source_text": "...",\n'
+        f'      "syllable_budget": {example_budget},\n'
         '      "translated_text": "...",\n'
+        f'      "translated_syllables": {example_budget},\n'
         '      "energy_offset_db": 0.0\n'
         "    }\n"
         "  ]\n"

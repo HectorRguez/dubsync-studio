@@ -4,6 +4,7 @@ multi-speaker active-span TBDub compositing, and strict commercial-safe single-s
 from __future__ import annotations
 
 import base64
+import json
 import shutil
 from pathlib import Path
 from unittest.mock import patch
@@ -420,3 +421,45 @@ def test_commercial_safe_single_tbdub_stack_hygiene() -> None:
         text = path.read_text(encoding="utf-8").lower()
         for token in forbidden:
             assert token not in text, f"Forbidden legacy/non-commercial token '{token}' found in {path}"
+
+
+def test_director_prompt_gives_each_clause_a_syllable_budget() -> None:
+    es = build_hydrogen_director_prompt(
+        source_lang="en", target_lang="es", accent="Spain (Castilian Madrid)"
+    )
+    assert "`syllable_budget` = round((end - start) x 7.7)" in es
+    assert '"translated_syllables": 17' in es  # the schema example runs 2.25s at 7.7/s
+    assert "chars/sec" not in es
+
+    # Languages that are not counted in syllables name their own unit and rate.
+    zh = build_hydrogen_director_prompt(source_lang="en", target_lang="zh", accent="Mandarin")
+    assert "5.2 characters per second" in zh
+
+    # An unlisted language still gets a budget, from the default rate.
+    nl = build_hydrogen_director_prompt(source_lang="en", target_lang="nl", accent="Dutch")
+    assert "6.5 syllables per second" in nl
+
+
+def test_director_parser_accepts_the_budget_fields() -> None:
+    raw = json.dumps(
+        {
+            "speaker_casting": {"SPEAKER_00": "Adult female, warm, unhurried."},
+            "segments": [
+                {
+                    "index": 0,
+                    "speaker_id": "SPEAKER_00",
+                    "speaker_slot": "auto",
+                    "start": 0.1,
+                    "end": 2.35,
+                    "source_text": "So thanks for joining us today.",
+                    "syllable_budget": 17,
+                    "translated_text": "Así que gracias por acompañarnos hoy.",
+                    "translated_syllables": 16,
+                    "energy_offset_db": 0.0,
+                }
+            ],
+        }
+    )
+    segments, casting = parse_hydrogen_director_json(raw)
+    assert [s.translated_text for s in segments] == ["Así que gracias por acompañarnos hoy."]
+    assert casting == {"SPEAKER_00": "Adult female, warm, unhurried."}
