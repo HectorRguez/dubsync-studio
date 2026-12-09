@@ -54,8 +54,8 @@ dubsync-studio/
 │   ├── Dockerfile.engines           # Multi-stage CUDA 12.6 + stable-diffusion.cpp + C++20 engines builder
 │   ├── Dockerfile.worker            # Zero-PyTorch Cloud Run L4 GPU worker image
 │   ├── Dockerfile.web               # Scale-to-zero Cloud Run FastAPI control-plane image
-│   ├── cloudbuild.engines.yaml      # Cloud Build spec for engines + worker-l4
-│   └── gcp_deploy.sh                # End-to-end GCP + Firebase deployment script
+│   └── cloudbuild.*.yaml            # Cloud Build specs for the engines, worker-l4 and web images
+├── .github/workflows/deploy.yml     # Auto-deploy to production on every push to main
 ├── backend/                         # FastAPI API + 4-stage pipeline + Cloud Run worker + pytest suite
 │   ├── app/
 │   │   ├── config.py                # Pydantic settings (local & GCP serverless modes)
@@ -151,6 +151,18 @@ python scripts/run_cli.py \
   --accent-style-prompt "Unhurried conversational Parisian delivery, natural idioms" \
   --multi-speaker
 ```
+
+---
+
+## Deploying (automatic on push to `main`)
+
+Every push to `main` runs [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
+
+1. **Test:** backend `pytest` and the frontend type-check + build. Nothing deploys if either fails.
+2. **Build:** the `web` and `worker-l4` images on Cloud Build. The `engines` image (about 30 minutes) is rebuilt only when `cpp_engines/` or its Dockerfile changed.
+3. **Release:** `dubsync-web` (Cloud Run service) and `dubsync-worker-l4` (Cloud Run job) are moved to the new image digests, then the site and `firestore.rules` go to Firebase Hosting.
+
+GitHub signs in to Google Cloud without a stored key (Workload Identity Federation). The `github` identity pool only accepts this repository's `main` branch and maps it to the `dubsync-deployer` service account. Pushes that touch only Markdown or `assets/` are skipped. A deploy can also be started by hand from the Actions tab ("Run workflow"), with an option to force an engines rebuild. Model weights are not part of a deploy; they stay on the GCS FUSE mount.
 
 ---
 
