@@ -367,9 +367,7 @@ export default function App() {
 
   // 5. Mutations: upload, pay, voice sample, plan, run, cancel, delete
   const createMutation = useMutation({
-    // `payUpToCents` is the fee the upload button showed. When set, the project is paid from
-    // the balance as soon as it exists, as long as the real fee is no higher than that.
-    mutationFn: async (_start: { payUpToCents: number | null }) => {
+    mutationFn: async () => {
       if (!selectedFile) throw new Error("Choose a video first.");
       setUploadProgress(0);
       return createJob(
@@ -380,7 +378,7 @@ export default function App() {
         selectedDuration,
       );
     },
-    onSuccess: (created, start) => {
+    onSuccess: (created) => {
       setActionError(null);
       setNotice(null);
       setSelectedFile(null);
@@ -393,14 +391,6 @@ export default function App() {
       ]);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       navigate({ name: "project", id: created.id });
-      if (
-        start.payUpToCents != null &&
-        created.status === "awaiting_payment" &&
-        created.price_cents != null &&
-        created.price_cents <= start.payUpToCents
-      ) {
-        checkoutMutation.mutate(created.id);
-      }
     },
     onError: (err) => {
       setUploadProgress(null);
@@ -744,7 +734,7 @@ export default function App() {
             pricing={pricing}
             submitting={createMutation.isPending}
             uploadProgress={uploadProgress}
-            onSubmit={(payUpToCents) => createMutation.mutate({ payUpToCents })}
+            onSubmit={() => createMutation.mutate()}
             onOpenTopUp={openTopUp}
           />
         )}
