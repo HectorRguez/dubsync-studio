@@ -97,7 +97,7 @@ export function ConfirmDialog({
         <button
           type="button"
           className="btn btn-primary"
-          style={danger ? { background: "#b3261e", boxShadow: "0 3px 0 #7d1711" } : undefined}
+          style={danger ? { background: "#e11d48", borderColor: "#e11d48" } : undefined}
           onClick={onConfirm}
           disabled={busy}
         >

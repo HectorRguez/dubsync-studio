@@ -109,7 +109,7 @@ export function BalanceDialog({
             <li key={pack.id}>
               <button
                 type="button"
-                className="btn btn-secondary btn-wide h-auto min-h-[68px] flex-col gap-0.5 px-2 hover:!border-ink"
+                className="btn btn-secondary btn-wide h-auto min-h-[68px] flex-col gap-0.5 px-2 hover:!border-accent-bright"
                 disabled={Boolean(busyKey)}
                 aria-label={`Add ${wholeEuros(pack.amount_cents)}${tooSmall ? " (not enough for this video)" : ""}`}
                 onClick={() => void pay(pack.id, { pack_id: pack.id })}
@@ -128,7 +128,7 @@ export function BalanceDialog({
 
       <button
         type="button"
-        className="mt-2.5 flex min-h-[46px] w-full items-center justify-between rounded-key border border-line-strong bg-sheet px-3.5 text-[14px] font-semibold text-muted transition-colors hover:border-ink hover:text-ink"
+        className="mt-2.5 flex min-h-[46px] w-full items-center justify-between rounded-key border border-line-strong bg-surface px-3.5 text-[14px] font-semibold text-muted transition-colors hover:border-accent-bright hover:text-fg"
         aria-expanded={customOpen}
         aria-controls={`${rangeId}-form`}
         onClick={() => setCustomOpen((v) => !v)}

@@ -29,7 +29,7 @@ export function StatusChip({ job }: { job: JobRecord }) {
     <span className={CHIP[tone]}>
       {tone === "working" && (
         <span
-          className="h-1.5 w-1.5 rounded-full bg-ink"
+          className="h-1.5 w-1.5 rounded-full bg-accent-bright"
           style={{ animation: "pulse-dot 1.4s ease-in-out infinite" }}
         />
       )}
@@ -48,7 +48,7 @@ export function ProjectsList({ jobs, loading, languages, onOpen, onNew, onDelete
   return (
     <div className="mx-auto max-w-[880px]">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <h1 className="display text-[40px] sm:text-[52px]">Projects</h1>
+        <h1 className="display text-[32px] sm:text-[44px]">Projects</h1>
         {jobs.length > 0 && (
           <button type="button" className="btn btn-primary" onClick={onNew}>
             <Plus size={17} aria-hidden="true" />
@@ -63,7 +63,7 @@ export function ProjectsList({ jobs, loading, languages, onOpen, onNew, onDelete
         </p>
       ) : jobs.length === 0 ? (
         <div className="card mt-8 flex flex-col items-center px-6 py-16 text-center">
-          <p className="display text-[28px]">Nothing dubbed yet</p>
+          <p className="display text-[22px]">Nothing dubbed yet</p>
           <p className="mt-2 max-w-[40ch] text-muted">
             Upload a clip, pick a language, and your first project will appear here.
           </p>
@@ -75,7 +75,7 @@ export function ProjectsList({ jobs, loading, languages, onOpen, onNew, onDelete
       ) : (
         <ul className="card mt-8 divide-y divide-line overflow-hidden">
           {jobs.map((job) => (
-            <li key={job.id} className="group relative flex items-center transition-colors hover:bg-paper">
+            <li key={job.id} className="group relative flex items-center transition-colors hover:bg-canvas">
               <button
                 type="button"
                 onClick={() => onOpen(job)}
@@ -103,7 +103,7 @@ export function ProjectsList({ jobs, loading, languages, onOpen, onNew, onDelete
                     {job.price_cents ? formatEur(job.price_cents) : ""}
                   </span>
                 </span>
-                <ChevronRight size={18} className="shrink-0 text-line-strong group-hover:text-ink" aria-hidden="true" />
+                <ChevronRight size={18} className="shrink-0 text-line-strong group-hover:text-fg" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -123,7 +123,7 @@ export function ProjectsList({ jobs, loading, languages, onOpen, onNew, onDelete
         title="Delete this project?"
         body={
           <>
-            <strong className="font-semibold text-ink">{deleting?.filename}</strong> and everything made from
+            <strong className="font-semibold text-fg">{deleting?.filename}</strong> and everything made from
             it, including the dubbed video, will be removed. This can't be undone.
           </>
         }

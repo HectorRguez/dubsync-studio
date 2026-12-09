@@ -187,7 +187,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
       <div
         className={`relative overflow-hidden rounded-key bg-black transition-shadow ${
           hidden ? "hidden" : "block"
-        } ${live ? "shadow-[0_0_0_2px_#ffd84a]" : "shadow-[0_0_0_1px_#3b372e]"}`}
+        } ${live ? "shadow-[0_0_0_2px_#818cf8]" : "shadow-[0_0_0_1px_#232a3b]"}`}
       >
         <button
           type="button"
@@ -195,9 +195,9 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
           aria-pressed={live}
           title={live ? undefined : `Listen to the ${isOriginal ? "original" : "dub"}`}
           className={`absolute left-2.5 top-2.5 z-10 inline-flex items-center gap-1.5 rounded px-2 py-1 text-[12.5px] font-semibold backdrop-blur transition-colors ${
-            live ? "bg-marker text-ink" : "bg-black/65 text-screen-text hover:bg-black/85"
+            live ? "bg-accent text-white" : "bg-black/65 text-screen-text hover:bg-black/85"
           }`}
-          style={{ "--focus": "#ffd84ab3" } as CSSProperties}
+          style={{ "--focus": "#818cf8cc" } as CSSProperties}
         >
           {live && <Volume2 size={13} aria-hidden="true" />}
           {isOriginal ? `Original, ${sourceName}` : `Dubbed, ${targetName}`}
@@ -305,9 +305,9 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
   return (
     <div>
       <section
-        className="rounded-card bg-screen p-3 text-screen-text sm:p-5"
+        className="rounded-card border border-line bg-screen p-3 text-screen-text sm:p-5"
         aria-label="Before and after comparison"
-        style={{ "--focus": "#ffd84ab3" } as CSSProperties}
+        style={{ "--focus": "#818cf8cc" } as CSSProperties}
       >
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3 sm:mb-4">
           <div className="flex items-center gap-3">
@@ -350,7 +350,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
           <button
             type="button"
             onClick={() => void togglePlay()}
-            className="btn btn-marker h-11 min-h-0 w-11 shrink-0 rounded-full p-0"
+            className="btn btn-primary h-11 min-h-0 w-11 shrink-0 rounded-full p-0"
             aria-label={playing ? "Pause comparison video" : "Play comparison video"}
           >
             {playing ? (
@@ -387,7 +387,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
               aria-pressed={captionsEnabled}
               aria-label={captionsEnabled ? "Hide subtitles" : "Show subtitles"}
               title={captionsEnabled ? "Hide subtitles" : "Show subtitles"}
-              className={`${screenKey} ${captionsEnabled ? "!text-marker" : ""}`}
+              className={`${screenKey} ${captionsEnabled ? "!text-accent-bright" : ""}`}
             >
               {captionsEnabled ? (
                 <Captions size={19} aria-hidden="true" />
@@ -411,7 +411,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
       <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_340px] lg:gap-10">
         {stems.length > 0 && (
           <section aria-labelledby="stems-title">
-            <h3 id="stems-title" className="display text-[24px]">
+            <h3 id="stems-title" className="display text-[20px]">
               Listen to the audio on its own
             </h3>
             <ul className="card mt-4 divide-y divide-line">
@@ -429,7 +429,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
         )}
 
         <section aria-labelledby="downloads-title">
-          <h3 id="downloads-title" className="display text-[24px]">
+          <h3 id="downloads-title" className="display text-[20px]">
             Download
           </h3>
           <a
@@ -456,7 +456,7 @@ export function CompareView({ job, languages, onEditScript }: CompareViewProps) 
                         rel="noopener noreferrer"
                         download={file.name}
                         aria-label={`Download ${row.label.toLowerCase()}, ${file.note.replace(".", "")}`}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-key px-2 text-muted transition-colors hover:bg-tint hover:text-ink"
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-key px-2 text-muted transition-colors hover:bg-tint hover:text-fg"
                       >
                         <span className="figure text-[12.5px]">{file.note}</span>
                         <Download size={15} aria-hidden="true" />

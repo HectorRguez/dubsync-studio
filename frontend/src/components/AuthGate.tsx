@@ -60,7 +60,7 @@ function ScreeningRoom() {
         className="pointer-events-none absolute inset-0"
         style={{
           background:
-            "radial-gradient(90% 60% at 70% 38%, #ffd84a14, #0000 70%), radial-gradient(60% 40% at 30% 70%, #ffffff0a, #0000 70%)",
+            "radial-gradient(90% 60% at 70% 38%, #6366f133, #0000 70%), radial-gradient(60% 40% at 30% 70%, #818cf814, #0000 70%)",
         }}
       />
       <p className="relative max-w-[30ch] text-[15px] text-screen-muted">
@@ -76,7 +76,7 @@ function ScreeningRoom() {
         <p className="spoken text-[22px] text-screen-muted">We open tomorrow at nine.</p>
         <p
           key={current.lang}
-          className="display mt-3 text-[clamp(34px,3.6vw,54px)] text-marker"
+          className="display mt-3 text-[clamp(34px,3.6vw,54px)] text-accent-text"
           style={{ animation: "subtitle-in 420ms ease-out", minHeight: "2.2em", textWrap: "balance" }}
           lang={current.lang === "Japanese" ? "ja" : undefined}
         >
@@ -89,7 +89,7 @@ function ScreeningRoom() {
       </figure>
 
       <div className="relative flex items-center gap-3 text-[13px] text-screen-muted">
-        <span className="h-2 w-2 rounded-full bg-marker" />
+        <span className="h-2 w-2 rounded-full bg-accent" />
         Nothing is rendered until you approve the voice and the script.
       </div>
     </div>
@@ -154,7 +154,7 @@ export function AuthGate({ auth, authError, signedInAs }: AuthGateProps) {
         <main className="mx-auto flex w-full max-w-[380px] flex-1 flex-col justify-center py-12">
           {mode === "sign-in" ? (
             <>
-              <h1 className="display text-[40px] sm:text-[46px]">Sign in to the studio</h1>
+              <h1 className="display text-[32px] sm:text-[38px]">Sign in to the studio</h1>
               <p className="mt-3 text-muted">This is a private workspace, open to invited accounts.</p>
 
               {shownError && (
@@ -190,7 +190,7 @@ export function AuthGate({ auth, authError, signedInAs }: AuthGateProps) {
                     </label>
                     <button
                       type="button"
-                      className="text-[13px] font-semibold text-muted underline decoration-line-strong underline-offset-4 hover:text-ink"
+                      className="text-[13px] font-semibold text-muted underline decoration-line-strong underline-offset-4 hover:text-fg"
                       onClick={() => switchMode("reset")}
                     >
                       Forgot it?
@@ -225,13 +225,13 @@ export function AuthGate({ auth, authError, signedInAs }: AuthGateProps) {
             <>
               <button
                 type="button"
-                className="mb-6 inline-flex items-center gap-1.5 self-start text-[13.5px] font-semibold text-muted hover:text-ink"
+                className="mb-6 inline-flex items-center gap-1.5 self-start text-[13.5px] font-semibold text-muted hover:text-fg"
                 onClick={() => switchMode("sign-in")}
               >
                 <ArrowLeft size={15} aria-hidden="true" />
                 Back to sign in
               </button>
-              <h1 className="display text-[40px] sm:text-[46px]">Reset your password</h1>
+              <h1 className="display text-[32px] sm:text-[38px]">Reset your password</h1>
               <p className="mt-3 text-muted">
                 Enter the email you sign in with and we'll send a link to choose a new one.
               </p>

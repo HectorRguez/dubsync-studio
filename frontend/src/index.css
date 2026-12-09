@@ -1,28 +1,43 @@
-/* DubSync Studio: a marked-up script on paper, and one dark screening room for the picture.
-   Newsreader for titles and spoken lines, Schibsted Grotesk for the interface,
-   IBM Plex Mono for timecodes and money. All three are bundled, nothing loads from a CDN. */
+/* DubSync Studio: deep navy surfaces with an indigo accent, and a darker screening room
+   for the picture. Schibsted Grotesk for the interface, IBM Plex Mono for timecodes and
+   money. Both are bundled, nothing loads from a CDN. */
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
   :root {
-    color-scheme: light;
-    --focus: #19171380;
+    color-scheme: dark;
+    --focus: #818cf8cc;
     font-synthesis: none;
     -webkit-text-size-adjust: 100%;
   }
 
   body {
-    @apply bg-paper font-sans text-ink antialiased;
+    @apply bg-canvas font-sans text-fg antialiased;
     min-height: 100dvh;
     font-size: 15px;
     line-height: 1.55;
   }
 
   ::selection {
-    background: #ffd84a;
-    color: #191713;
+    background: #6366f166;
+    color: #fff;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0d1018;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #283044;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3b4661;
   }
 
   :focus-visible {
@@ -61,34 +76,32 @@
 @layer components {
   /* ---------- Type ---------- */
   .display {
-    @apply font-serif;
-    font-weight: 500;
-    font-variation-settings: "opsz" 72;
-    line-height: 1.08;
-    letter-spacing: -0.022em;
+    font-weight: 650;
+    line-height: 1.1;
+    letter-spacing: -0.03em;
   }
+  /* A line somebody says: the voice sample, the dubbed example. */
   .spoken {
-    @apply font-serif;
-    font-style: italic;
-    font-variation-settings: "opsz" 20;
+    font-weight: 500;
     line-height: 1.4;
+    letter-spacing: -0.01em;
   }
   .figure {
     @apply font-mono;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.01em;
   }
-  /* A highlighter stroke: marks the dubbed line, and where you are. */
+  /* Marks the dubbed side of the script. */
   .mark {
-    padding: 0.04em 0.22em;
-    border-radius: 3px;
-    background: theme("colors.marker.DEFAULT");
-    color: theme("colors.ink");
+    padding: 0.12em 0.5em;
+    border-radius: 4px;
+    background: theme("colors.accent.soft");
+    color: theme("colors.accent.text");
     -webkit-box-decoration-break: clone;
     box-decoration-break: clone;
   }
 
-  /* ---------- Buttons: keys with a hard lower edge that gives when pressed ---------- */
+  /* ---------- Buttons ---------- */
   .btn {
     @apply inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-key font-semibold;
     min-height: 44px;
@@ -101,7 +114,6 @@
       background-color 140ms ease,
       border-color 140ms ease,
       color 140ms ease,
-      box-shadow 90ms ease,
       transform 90ms ease;
   }
   .btn:disabled {
@@ -113,42 +125,32 @@
   }
   .btn-primary {
     color: #fff;
-    background: theme("colors.ink");
-    box-shadow: 0 3px 0 #000;
-    margin-bottom: 3px;
+    background: theme("colors.accent.DEFAULT");
+    box-shadow:
+      inset 0 1px 0 #ffffff2e,
+      0 8px 20px -10px #6366f1b3;
   }
   .btn-primary:hover:not(:disabled) {
-    background: #2e2a23;
+    background: theme("colors.accent.bright");
   }
   .btn-secondary {
+    color: theme("colors.fg");
     border-color: theme("colors.line-strong");
-    background: theme("colors.sheet");
-    box-shadow: 0 3px 0 theme("colors.well");
-    margin-bottom: 3px;
-  }
-  .btn-secondary:hover:not(:disabled) {
     background: theme("colors.tint");
   }
-  .btn-marker {
-    color: theme("colors.ink");
-    background: theme("colors.marker.DEFAULT");
-    box-shadow: 0 3px 0 theme("colors.marker.edge");
-    margin-bottom: 3px;
-  }
-  .btn-marker:hover:not(:disabled) {
-    background: #ffe06e;
+  .btn-secondary:hover:not(:disabled) {
+    border-color: theme("colors.accent.bright");
+    background: theme("colors.well");
   }
   .btn-primary:active:not(:disabled),
-  .btn-secondary:active:not(:disabled),
-  .btn-marker:active:not(:disabled) {
-    box-shadow: 0 0 0 #0000;
-    transform: translateY(3px);
+  .btn-secondary:active:not(:disabled) {
+    transform: translateY(1px);
   }
   .btn-quiet {
     color: theme("colors.muted");
   }
   .btn-quiet:hover:not(:disabled) {
-    color: theme("colors.ink");
+    color: theme("colors.fg");
     background: theme("colors.tint");
   }
   .btn-danger-quiet {
@@ -176,16 +178,16 @@
     width: 100%;
   }
   .link {
-    @apply font-semibold text-ink underline decoration-line-strong underline-offset-4;
+    @apply font-semibold text-accent-bright underline decoration-accent/50 underline-offset-4;
     text-decoration-thickness: 1.5px;
   }
   .link:hover {
-    text-decoration-color: theme("colors.ink");
+    text-decoration-color: theme("colors.accent.bright");
   }
 
   /* ---------- Fields ---------- */
   .field-label {
-    @apply mb-1.5 block text-[13px] font-semibold text-ink;
+    @apply mb-1.5 block text-[13px] font-semibold text-fg;
   }
   .field-hint {
     @apply mt-1.5 text-[13px] text-muted;
@@ -193,7 +195,7 @@
   .input,
   .select,
   .textarea {
-    @apply w-full rounded-key border border-line-strong bg-white text-ink;
+    @apply w-full rounded-key border border-line-strong bg-inset text-fg;
     min-height: 44px;
     padding: 0 13px;
     font-size: 15px;
@@ -209,13 +211,13 @@
   }
   .input::placeholder,
   .textarea::placeholder {
-    color: #9a9386;
+    color: #64748b;
   }
   .input:focus-visible,
   .select:focus-visible,
   .textarea:focus-visible {
-    border-color: theme("colors.ink");
-    outline: 3px solid #1917131f;
+    border-color: theme("colors.accent.bright");
+    outline: 3px solid #6366f140;
     outline-offset: 0;
   }
   .input:disabled,
@@ -227,7 +229,7 @@
   .select {
     appearance: none;
     padding-right: 36px;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%236a645a' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     background-position: right 11px center;
     background-repeat: no-repeat;
     text-overflow: ellipsis;
@@ -275,12 +277,12 @@
     left: 2px;
     width: 20px;
     height: 20px;
-    box-shadow: 0 1px 2px #0000004d;
+    box-shadow: 0 1px 2px #00000080;
     transition: transform 140ms ease;
   }
   .switch input:checked + span {
-    border-color: theme("colors.ink");
-    background: theme("colors.ink");
+    border-color: theme("colors.accent.DEFAULT");
+    background: theme("colors.accent.DEFAULT");
   }
   .switch input:checked + span::after {
     transform: translateX(16px);
@@ -295,11 +297,11 @@
 
   /* ---------- Surfaces ---------- */
   .card {
-    @apply rounded-card border border-line bg-sheet;
+    @apply rounded-card border border-line bg-surface;
   }
   /* Card stock with rows, like a receipt. */
   .slip {
-    @apply rounded-key border border-line bg-paper;
+    @apply rounded-key border border-line bg-inset;
     margin: 0;
     padding: 4px 16px;
   }
@@ -309,13 +311,13 @@
     font-size: 14px;
   }
   .slip dd {
-    @apply m-0 text-right font-semibold text-ink;
+    @apply m-0 text-right font-semibold text-fg;
   }
   .slip .slip-total {
     padding: 13px 0;
   }
   .slip .slip-total dt {
-    @apply font-semibold text-ink;
+    @apply font-semibold text-fg;
   }
   .slip .slip-total dd {
     @apply font-mono;
@@ -330,14 +332,15 @@
   }
 
   .chip {
-    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-tint text-ink;
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-well text-fg;
     padding: 3px 10px;
     font-size: 12.5px;
     font-weight: 600;
     line-height: 1.4;
   }
   .chip-turn {
-    background: theme("colors.marker.DEFAULT");
+    background: theme("colors.warn.tint");
+    color: theme("colors.warn.DEFAULT");
   }
   .chip-good {
     background: theme("colors.good.tint");
@@ -349,50 +352,51 @@
   }
 
   .notice {
-    @apply flex items-start gap-3 rounded-card bg-sheet text-[14px];
+    @apply flex items-start gap-3 rounded-card bg-tint text-[14px];
     padding: 11px 14px 11px 16px;
     box-shadow:
-      0 0 0 1px theme("colors.line"),
-      0 10px 24px -14px #3a2a1a66;
+      0 0 0 1px theme("colors.line-strong"),
+      0 16px 32px -12px #000000cc;
   }
   .notice-error {
     color: theme("colors.danger.DEFAULT");
-    background: theme("colors.danger.tint");
-    box-shadow: 0 0 0 1px #b3261e33;
+    background: #2a121b;
+    box-shadow:
+      0 0 0 1px #f43f5e59,
+      0 16px 32px -12px #000000cc;
   }
 
   /* ---------- Dialogs ---------- */
   .dialog {
-    @apply m-auto rounded-card bg-sheet p-0 text-ink;
+    @apply m-auto rounded-card bg-surface p-0 text-fg;
     width: min(440px, calc(100vw - 24px));
     max-height: calc(100dvh - 24px);
-    border: 1px solid theme("colors.line");
-    box-shadow: 0 30px 70px -24px #1a120a8c;
+    border: 1px solid theme("colors.line-strong");
+    box-shadow: 0 30px 70px -20px #000000e6;
     overflow: auto;
   }
   .dialog-wide {
     width: min(620px, calc(100vw - 24px));
   }
   .dialog::backdrop {
-    background: #1917138c;
+    background: #05070bcc;
+    backdrop-filter: blur(2px);
   }
   .dialog[open] {
     animation: dialog-in 160ms ease-out;
   }
   .dialog-title {
-    @apply font-serif;
-    font-size: 26px;
-    font-weight: 500;
-    font-variation-settings: "opsz" 36;
-    line-height: 1.12;
-    letter-spacing: -0.018em;
+    font-size: 22px;
+    font-weight: 650;
+    line-height: 1.15;
+    letter-spacing: -0.025em;
   }
 
   /* ---------- Scrub bars ---------- */
   .scrub {
     --fill: 0%;
     --track: theme("colors.well");
-    --played: theme("colors.ink");
+    --played: theme("colors.accent.bright");
     appearance: none;
     width: 100%;
     height: 20px;
@@ -432,8 +436,6 @@
   }
   .scrub-screen {
     --track: #ffffff2e;
-    --played: theme("colors.marker.DEFAULT");
-    --focus: #ffd84ab3;
   }
 
   /* ---------- Segmented switchers ---------- */
@@ -453,16 +455,14 @@
       color 140ms ease;
   }
   .segmented button:hover {
-    color: theme("colors.ink");
+    color: theme("colors.fg");
   }
   .segmented button[aria-pressed="true"] {
-    color: theme("colors.ink");
-    background: theme("colors.sheet");
-    box-shadow: 0 1px 2px #1917132e;
+    color: theme("colors.fg");
+    background: theme("colors.line-strong");
   }
   .segmented-screen {
     background: #ffffff14;
-    --focus: #ffd84ab3;
   }
   .segmented-screen button {
     color: theme("colors.screen.muted");
@@ -471,9 +471,8 @@
     color: #fff;
   }
   .segmented-screen button[aria-pressed="true"] {
-    color: theme("colors.ink");
-    background: theme("colors.marker.DEFAULT");
-    box-shadow: none;
+    color: #fff;
+    background: theme("colors.accent.DEFAULT");
   }
 
   /* ---------- Script lines ---------- */
@@ -493,20 +492,20 @@
     border-color: theme("colors.line");
   }
   .line-edit:focus-visible {
-    border-color: theme("colors.ink");
-    background: #fff;
-    outline: 3px solid #1917131f;
+    border-color: theme("colors.accent.bright");
+    background: theme("colors.inset");
+    outline: 3px solid #6366f140;
     outline-offset: 0;
   }
   .line-edit::placeholder {
-    color: #a9a295;
+    color: #64748b;
   }
 
   .progress {
     @apply h-1.5 w-full overflow-hidden rounded-full bg-well;
   }
   .progress > span {
-    @apply block h-full rounded-full bg-ink;
+    @apply block h-full rounded-full bg-accent-bright;
     transition: width 500ms ease;
   }
 

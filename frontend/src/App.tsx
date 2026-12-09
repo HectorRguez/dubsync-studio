@@ -619,7 +619,7 @@ export default function App() {
               {actionError && (
                 <button
                   type="button"
-                  className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key hover:bg-black/5"
+                  className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key hover:bg-white/10"
                   aria-label="Dismiss"
                   onClick={() => setActionError(null)}
                 >
@@ -633,7 +633,7 @@ export default function App() {
               <span className="min-w-0 flex-1">{notice}</span>
               <button
                 type="button"
-                className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key text-muted hover:bg-tint hover:text-ink"
+                className="-my-1 -mr-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-key text-muted hover:bg-tint hover:text-fg"
                 aria-label="Dismiss"
                 onClick={() => setNotice(null)}
               >
@@ -712,7 +712,7 @@ export default function App() {
             />
           ) : activeJobQuery.isError ? (
             <div className="mx-auto max-w-md py-16 text-center">
-              <p className="display text-[30px]">This project isn't here</p>
+              <p className="display text-[26px]">This project isn't here</p>
               <p className="mt-2 text-muted">It may have been deleted, or the link is wrong.</p>
               <button type="button" className="btn btn-primary mt-6" onClick={() => navigate({ name: "projects" })}>
                 Go to projects

@@ -64,7 +64,7 @@ export function TechnicalDetails({ job, busy, onRunFrom }: TechnicalDetailsProps
     <section className="mt-14 border-t border-line">
       <button
         type="button"
-        className="flex min-h-[52px] w-full items-center justify-between text-left text-[14px] font-semibold text-muted hover:text-ink"
+        className="flex min-h-[52px] w-full items-center justify-between text-left text-[14px] font-semibold text-muted hover:text-fg"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
@@ -85,7 +85,7 @@ export function TechnicalDetails({ job, busy, onRunFrom }: TechnicalDetailsProps
             </dl>
 
             <h4 className="mb-2 mt-6 text-[13px] font-semibold">Stages</h4>
-            <ol className="divide-y divide-line rounded-key border border-line bg-sheet">
+            <ol className="divide-y divide-line rounded-key border border-line bg-surface">
               {job.stages.map((stage, idx) => (
                 <li key={stage.name} className="flex items-start gap-3 px-4 py-3">
                   <span className="figure pt-0.5 text-[13px] text-muted">{idx + 1}</span>
@@ -141,7 +141,7 @@ export function TechnicalDetails({ job, busy, onRunFrom }: TechnicalDetailsProps
         title="Re-run from this stage?"
         body={
           <>
-            Everything from <strong className="font-semibold text-ink">{rerun?.label}</strong> onward runs
+            Everything from <strong className="font-semibold text-fg">{rerun?.label}</strong> onward runs
             again, straight through to the finished video. Results from those stages are replaced.
           </>
         }

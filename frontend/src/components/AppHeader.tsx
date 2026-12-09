@@ -56,7 +56,7 @@ export function AppHeader({
 
   const navLink = (active: boolean) =>
     `relative inline-flex h-10 items-center gap-2 rounded-key px-3 text-[14.5px] font-semibold transition-colors ${
-      active ? "text-ink" : "text-muted hover:bg-tint hover:text-ink"
+      active ? "text-fg" : "text-muted hover:bg-tint hover:text-fg"
     }`;
 
   const nav = (
@@ -75,7 +75,7 @@ export function AppHeader({
         ) : (
           projectCount > 0 && <span className="figure text-[12.5px] text-muted">{projectCount}</span>
         )}
-        {onProjects && <span className="absolute inset-x-3 -bottom-px h-[3px] rounded-full bg-marker" />}
+        {onProjects && <span className="absolute inset-x-3 -bottom-px h-[3px] rounded-full bg-accent" />}
       </button>
       <button
         type="button"
@@ -85,13 +85,13 @@ export function AppHeader({
       >
         <Plus size={16} aria-hidden="true" />
         New dubbing
-        {onNew && <span className="absolute inset-x-3 -bottom-px h-[3px] rounded-full bg-marker" />}
+        {onNew && <span className="absolute inset-x-3 -bottom-px h-[3px] rounded-full bg-accent" />}
       </button>
     </>
   );
 
   return (
-    <header className="top-0 z-30 border-b border-line bg-paper/90 backdrop-blur-md md:sticky">
+    <header className="top-0 z-30 border-b border-line bg-canvas/90 backdrop-blur-md md:sticky">
       <div className="mx-auto flex h-16 max-w-page items-center justify-between gap-3 px-4 sm:px-8">
         <div className="flex min-w-0 items-center gap-7">
           <button
@@ -112,11 +112,11 @@ export function AppHeader({
             <button
               type="button"
               onClick={onOpenBalance}
-              className="group inline-flex h-10 items-center rounded-key border border-line bg-sheet pl-3 pr-1 transition-colors hover:border-line-strong"
+              className="group inline-flex h-10 items-center rounded-key border border-line bg-surface pl-3 pr-1 transition-colors hover:border-line-strong"
               aria-label={`Balance ${formatEur(balanceCents)}. Top up`}
             >
               <span className="figure text-[14px] font-medium">{formatEur(balanceCents)}</span>
-              <span className="ml-2.5 inline-flex h-8 items-center rounded-[4px] bg-tint px-2.5 text-[13px] font-semibold transition-colors group-hover:bg-marker">
+              <span className="ml-2.5 inline-flex h-8 items-center rounded-[4px] bg-tint px-2.5 text-[13px] font-semibold transition-colors group-hover:bg-accent">
                 Top up
               </span>
             </button>
@@ -129,7 +129,7 @@ export function AppHeader({
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               aria-label="Account menu"
-              className="grid h-10 w-10 place-items-center rounded-key bg-ink text-[15px] font-semibold text-white transition-colors hover:bg-[#2e2a23]"
+              className="grid h-10 w-10 place-items-center rounded-key border border-line-strong bg-tint text-[15px] font-semibold text-fg transition-colors hover:border-accent-bright hover:bg-well"
             >
               {initial}
             </button>
@@ -137,7 +137,7 @@ export function AppHeader({
               <div
                 role="menu"
                 className="card absolute right-0 top-12 w-max min-w-[15rem] max-w-[calc(100vw-2rem)] p-1.5"
-                style={{ boxShadow: "0 18px 40px -18px #1a120a73" }}
+                style={{ boxShadow: "0 18px 40px -12px #000000cc" }}
               >
                 {userEmail && (
                   <p className="truncate border-b border-line px-3 pb-2.5 pt-2 text-[13px] text-muted" title={userEmail}>
@@ -147,7 +147,7 @@ export function AppHeader({
                 <button
                   type="button"
                   role="menuitem"
-                  className="btn btn-quiet btn-sm mt-1 w-full justify-start !text-ink"
+                  className="btn btn-quiet btn-sm mt-1 w-full justify-start !text-fg"
                   onClick={() => {
                     setMenuOpen(false);
                     onRefresh();
@@ -159,7 +159,7 @@ export function AppHeader({
                 <button
                   type="button"
                   role="menuitem"
-                  className="btn btn-quiet btn-sm w-full justify-start !text-ink"
+                  className="btn btn-quiet btn-sm w-full justify-start !text-fg"
                   onClick={() => {
                     setMenuOpen(false);
                     onOpenStudioInfo();
@@ -172,7 +172,7 @@ export function AppHeader({
                   <button
                     type="button"
                     role="menuitem"
-                    className="btn btn-quiet btn-sm w-full justify-start !text-ink"
+                    className="btn btn-quiet btn-sm w-full justify-start !text-fg"
                     onClick={() => {
                       setMenuOpen(false);
                       onSignOut();

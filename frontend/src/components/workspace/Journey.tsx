@@ -30,10 +30,10 @@ export function Journey({ steps, viewing, onSelect }: JourneyProps) {
           <span
             className={`figure grid h-7 w-7 shrink-0 place-items-center rounded-full text-[13px] font-medium transition-colors ${
               step.state === "done"
-                ? "bg-ink text-white"
+                ? "bg-accent-soft text-accent-bright"
                 : step.state === "current"
-                  ? "bg-marker text-ink"
-                  : "border border-line-strong bg-paper text-muted"
+                  ? "bg-accent text-white"
+                  : "border border-line-strong bg-canvas text-muted"
             }`}
           >
             {step.busy ? (
@@ -48,12 +48,12 @@ export function Journey({ steps, viewing, onSelect }: JourneyProps) {
         const label = (
           <span
             className={`relative text-[12.5px] leading-tight sm:text-[14.5px] ${
-              isViewing || step.state === "current" ? "font-semibold text-ink" : "font-medium text-muted"
+              isViewing || step.state === "current" ? "font-semibold text-fg" : "font-medium text-muted"
             }`}
           >
             {step.label}
             {isViewing && (
-              <span className="absolute inset-x-0 -bottom-1.5 h-[3px] rounded-full bg-marker" aria-hidden="true" />
+              <span className="absolute inset-x-0 -bottom-1.5 h-[3px] rounded-full bg-accent-bright" aria-hidden="true" />
             )}
           </span>
         );
@@ -76,7 +76,7 @@ export function Journey({ steps, viewing, onSelect }: JourneyProps) {
               <button
                 type="button"
                 onClick={() => onSelect(step.key)}
-                className={`${layout} group max-sm:w-[66px] [&>span:last-child]:hover:text-ink`}
+                className={`${layout} group max-sm:w-[66px] [&>span:last-child]:hover:text-fg`}
               >
                 {inner}
               </button>
@@ -87,7 +87,7 @@ export function Journey({ steps, viewing, onSelect }: JourneyProps) {
               <span
                 aria-hidden="true"
                 className={`mx-0.5 mt-3.5 h-px min-w-3 flex-1 sm:mx-4 sm:mt-0 ${
-                  step.state === "done" ? "bg-ink" : "bg-line-strong"
+                  step.state === "done" ? "bg-accent/60" : "bg-line-strong"
                 }`}
               />
             )}

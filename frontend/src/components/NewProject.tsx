@@ -116,7 +116,7 @@ export function NewProject({
 
   return (
     <div className="mx-auto max-w-[760px]">
-      <h1 className="display text-[40px] sm:text-[52px]">Dub a video</h1>
+      <h1 className="display text-[32px] sm:text-[44px]">Dub a video</h1>
       <p className="mt-3 max-w-[52ch] text-[16.5px] text-muted">
         Upload a clip and choose a language.{" "}
         {guided
@@ -203,7 +203,7 @@ export function NewProject({
             </div>
 
             {billingEnabled && (
-              <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 border-t border-line bg-paper px-5 py-3.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 border-t border-line bg-canvas px-5 py-3.5">
                 <p className="figure text-[14px]">
                   {billedMin} min <span className="text-muted">×</span>{" "}
                   {formatEur(pricing.price_per_minute_cents)}/min <span className="text-muted">=</span>{" "}
@@ -212,12 +212,12 @@ export function NewProject({
                 <p className="text-[13.5px] text-muted">
                   {shortCents === 0 ? (
                     <>
-                      Covered by your <span className="figure text-ink">{formatEur(balanceCents)}</span>{" "}
+                      Covered by your <span className="figure text-fg">{formatEur(balanceCents)}</span>{" "}
                       balance
                     </>
                   ) : (
                     <>
-                      Your balance is <span className="figure text-ink">{formatEur(shortCents)}</span> short.{" "}
+                      Your balance is <span className="figure text-fg">{formatEur(shortCents)}</span> short.{" "}
                       <button type="button" className="link" onClick={() => onOpenTopUp(shortCents)}>
                         Top up
                       </button>
@@ -237,13 +237,13 @@ export function NewProject({
             onDrop={handleDrop}
             onClick={() => inputRef.current?.click()}
             className={`flex cursor-pointer flex-col items-center rounded-card border-2 border-dashed px-6 py-14 text-center transition-colors sm:py-[72px] ${
-              dragging ? "border-ink bg-marker-soft" : "border-line-strong bg-sheet hover:border-ink"
+              dragging ? "border-accent-bright bg-accent-soft" : "border-line-strong bg-surface hover:border-accent-bright"
             }`}
           >
-            <span className="grid h-14 w-14 place-items-center rounded-full bg-tint text-ink">
+            <span className="grid h-14 w-14 place-items-center rounded-full bg-tint text-fg">
               {dragging ? <Film size={24} aria-hidden="true" /> : <Upload size={24} aria-hidden="true" />}
             </span>
-            <p className="display mt-5 text-[26px]">
+            <p className="display mt-5 text-[21px]">
               {dragging ? "Let go to add it" : "Drop a video here"}
             </p>
             <p className="mt-1.5 text-[14.5px] text-muted">MP4, MOV, MKV or WebM</p>
@@ -259,7 +259,7 @@ export function NewProject({
             </button>
             {billingEnabled && (
               <p className="mt-6 text-[13.5px] text-muted">
-                <span className="figure text-ink">{formatEur(pricing.price_per_minute_cents)}</span> per started
+                <span className="figure text-fg">{formatEur(pricing.price_per_minute_cents)}</span> per started
                 minute. You see the exact fee before you pay.
               </p>
             )}

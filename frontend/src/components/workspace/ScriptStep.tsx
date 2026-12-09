@@ -121,7 +121,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
     <div className="mx-auto max-w-[960px]">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h2 className="display text-[32px] sm:text-[38px]">Read the script</h2>
+          <h2 className="display text-[26px] sm:text-[32px]">Read the script</h2>
           <p className="mt-2.5 max-w-[60ch] text-muted">
             Every line that will be spoken, next to what was said. Click any line to change it.
           </p>
@@ -139,7 +139,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
       )}
 
       <div className="card mt-7 overflow-hidden">
-        <div className="hidden grid-cols-[104px_1fr_1fr_44px] gap-5 border-b border-line bg-paper px-6 py-2.5 text-[13px] font-semibold text-muted md:grid">
+        <div className="hidden grid-cols-[104px_1fr_1fr_44px] gap-5 border-b border-line bg-canvas px-6 py-2.5 text-[13px] font-semibold text-muted md:grid">
           <span>Time</span>
           <span>Original, {sourceName}</span>
           <span>
@@ -154,7 +154,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
             const open = openRow === idx;
             const offset = seg.energy_offset_db ?? 0;
             return (
-              <li key={idx} className={open ? "bg-paper" : undefined}>
+              <li key={idx} className={open ? "bg-canvas" : undefined}>
                 <div className="grid grid-cols-[1fr_44px] gap-x-3 gap-y-2.5 px-4 py-4 md:grid-cols-[104px_1fr_1fr_44px] md:gap-x-5 md:px-6">
                   <div className="col-start-1 row-start-1 flex items-center gap-3 md:block md:pt-0.5">
                     <span className="figure text-[13px] text-muted">{formatCue(seg.start)}</span>
@@ -172,7 +172,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
                   <div className="col-span-2 min-w-0 md:col-span-1 md:col-start-2 md:row-start-1">
                     <AutoTextarea
                       aria-label={`Line ${idx + 1}, original`}
-                      className="line-edit text-[14.5px] leading-relaxed text-muted focus-visible:text-ink"
+                      className="line-edit text-[14.5px] leading-relaxed text-muted focus-visible:text-fg"
                       disabled={busy}
                       value={seg.text}
                       onChange={(e) => updateSeg(idx, { text: e.target.value })}
@@ -183,8 +183,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
                   <div className="col-span-2 min-w-0 md:col-span-1 md:col-start-3 md:row-start-1">
                     <AutoTextarea
                       aria-label={`Line ${idx + 1}, dubbed`}
-                      className="line-edit font-serif text-[18px] leading-snug"
-                      style={{ fontVariationSettings: '"opsz" 20' }}
+                      className="line-edit text-[16px] font-medium leading-snug text-fg"
                       disabled={busy}
                       value={seg.translated_text ?? ""}
                       onChange={(e) => updateSeg(idx, { translated_text: e.target.value })}
@@ -195,7 +194,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
                   <button
                     type="button"
                     className={`btn btn-quiet btn-icon col-start-2 row-start-1 -my-1.5 justify-self-end md:col-start-4 ${
-                      open ? "!bg-tint !text-ink" : ""
+                      open ? "!bg-tint !text-fg" : ""
                     }`}
                     aria-expanded={open}
                     aria-label={`Fine-tune line ${idx + 1}`}
@@ -332,7 +331,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
       </div>
 
       <div
-        className={`sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-paper/95 px-4 py-3.5 backdrop-blur sm:mx-0 sm:px-0 sm:py-4 ${
+        className={`sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-canvas/95 px-4 py-3.5 backdrop-blur sm:mx-0 sm:px-0 sm:py-4 ${
           finished && !dirty ? "hidden" : ""
         }`}
       >

@@ -5,31 +5,37 @@ export default {
     extend: {
       fontFamily: {
         sans: ['"Schibsted Grotesk Variable"', "system-ui", "sans-serif"],
-        serif: ['"Newsreader Variable"', "Georgia", "serif"],
         mono: ['"IBM Plex Mono"', "ui-monospace", "SFMono-Regular", "monospace"],
       },
       colors: {
-        // Script paper and the ink on it.
-        paper: "#f6f4ee",
-        sheet: "#ffffff",
-        ink: "#191713",
-        muted: "#6a645a",
-        line: "#e2ded3",
-        "line-strong": "#bdb6a6",
-        tint: "#eeebe3",
-        well: "#e2ded4",
-        // The highlighter an actor runs over their lines; also subtitle yellow.
-        marker: { DEFAULT: "#ffd84a", soft: "#fff3bf", edge: "#c9a41c", deep: "#735800" },
-        // The screening room: the only dark surface, reserved for picture.
-        screen: {
-          DEFAULT: "#16140f",
-          raised: "#25221b",
-          line: "#3b372e",
-          text: "#ece7da",
-          muted: "#a39c8c",
+        // The studio palette: deep navy surfaces with an indigo accent.
+        canvas: "#090b10",
+        surface: "#11151f",
+        tint: "#171c29",
+        well: "#1e2536",
+        inset: "#0c0f17",
+        line: "#232a3b",
+        "line-strong": "#36405a",
+        fg: "#f1f5f9",
+        muted: "#94a3b8",
+        accent: {
+          DEFAULT: "#6366f1",
+          bright: "#818cf8",
+          deep: "#4f46e5",
+          soft: "#6366f126",
+          text: "#c7d2fe",
         },
-        good: { DEFAULT: "#1f6b4a", tint: "#e4f1ea" },
-        danger: { DEFAULT: "#b3261e", tint: "#fbe7e4" },
+        // The screening room: the darkest surface, reserved for picture and logs.
+        screen: {
+          DEFAULT: "#05070b",
+          raised: "#0d1018",
+          line: "#232a3b",
+          text: "#f1f5f9",
+          muted: "#94a3b8",
+        },
+        good: { DEFAULT: "#6ee7b7", tint: "#10b98122" },
+        warn: { DEFAULT: "#fcd34d", tint: "#f59e0b22" },
+        danger: { DEFAULT: "#fda4af", tint: "#f43f5e22" },
       },
       borderRadius: {
         key: "6px",

@@ -48,7 +48,7 @@ export function speakerName(id: string | null | undefined): string {
 }
 
 /** One hue per speaker, so a voice can be followed down the script. */
-const SPEAKER_HUES = ["#0f6a6a", "#b0481c", "#3f6d1f", "#8a3b5c", "#2f5d8a", "#7a5d00"];
+const SPEAKER_HUES = ["#2dd4bf", "#fb923c", "#a3e635", "#f472b6", "#38bdf8", "#facc15"];
 export function speakerHue(index: number): string {
   return SPEAKER_HUES[((index % SPEAKER_HUES.length) + SPEAKER_HUES.length) % SPEAKER_HUES.length];
 }

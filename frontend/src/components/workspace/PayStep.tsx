@@ -32,7 +32,7 @@ export function PayStep({
 
   return (
     <div className="mx-auto max-w-[520px]">
-      <h2 className="display text-[32px] sm:text-[38px]">Confirm the dubbing fee</h2>
+      <h2 className="display text-[26px] sm:text-[32px]">Confirm the dubbing fee</h2>
       <p className="mt-2.5 text-muted">
         One fee covers the whole job: the voice sample, the script, the dubbed audio and the lip-synced video.
       </p>
@@ -73,11 +73,11 @@ export function PayStep({
         <dl className="mt-4 space-y-1.5 px-4 text-[14px]">
           <div className="flex justify-between gap-4 text-muted">
             <dt>Your balance</dt>
-            <dd className="figure text-ink">{formatEur(balanceCents)}</dd>
+            <dd className="figure text-fg">{formatEur(balanceCents)}</dd>
           </div>
           <div className="flex justify-between gap-4 text-muted">
             <dt>{hasEnough ? "Balance after paying" : "Short by"}</dt>
-            <dd className={`figure ${hasEnough ? "text-ink" : "text-danger"}`}>
+            <dd className={`figure ${hasEnough ? "text-fg" : "text-danger"}`}>
               {formatEur(hasEnough ? balanceCents - priceCents : missingCents)}
             </dd>
           </div>

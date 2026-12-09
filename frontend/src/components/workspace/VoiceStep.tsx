@@ -60,7 +60,7 @@ export function VoiceStep({
 
   return (
     <div className="mx-auto max-w-[760px]">
-      <h2 className="display text-[32px] sm:text-[38px]">
+      <h2 className="display text-[26px] sm:text-[32px]">
         {speakers.length > 1 ? "Listen to the voices" : "Listen to the voice"}
       </h2>
       <p className="mt-2.5 max-w-[58ch] text-muted">
@@ -98,7 +98,7 @@ export function VoiceStep({
               <div className="px-5 py-6 sm:px-6">
                 {recording ? (
                   <div className="flex items-center gap-4" role="status">
-                    <span className="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-marker">
+                    <span className="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-accent">
                       <Spinner size={22} />
                     </span>
                     <div>
@@ -134,7 +134,7 @@ export function VoiceStep({
                 )}
               </div>
 
-              <div className="border-t border-line bg-paper px-5 py-5 sm:px-6">
+              <div className="border-t border-line bg-canvas px-5 py-5 sm:px-6">
                 <label htmlFor={`voice-direction-${spk}`} className="field-label">
                   Voice direction
                 </label>
@@ -149,7 +149,7 @@ export function VoiceStep({
                 />
 
                 <details className="mt-3">
-                  <summary className="inline-block text-[13.5px] font-semibold text-muted underline decoration-line-strong underline-offset-4 hover:text-ink">
+                  <summary className="inline-block text-[13.5px] font-semibold text-muted underline decoration-line-strong underline-offset-4 hover:text-fg">
                     Try it on a different line
                   </summary>
                   <textarea
@@ -183,7 +183,7 @@ export function VoiceStep({
         })}
       </div>
 
-      <div className="sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-paper/95 px-4 py-4 backdrop-blur sm:mx-0 sm:px-0">
+      <div className="sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-canvas/95 px-4 py-4 backdrop-blur sm:mx-0 sm:px-0">
         <div className="flex flex-col-reverse items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-[13.5px] text-muted">
             {voiceApproved ? (

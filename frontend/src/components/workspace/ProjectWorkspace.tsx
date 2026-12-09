@@ -175,7 +175,7 @@ export function ProjectWorkspace({
       <button
         type="button"
         onClick={onBack}
-        className="-ml-1 inline-flex items-center gap-1.5 rounded-key px-1 text-[13.5px] font-semibold text-muted hover:text-ink"
+        className="-ml-1 inline-flex items-center gap-1.5 rounded-key px-1 text-[13.5px] font-semibold text-muted hover:text-fg"
       >
         <ArrowLeft size={15} aria-hidden="true" />
         Projects
@@ -183,7 +183,7 @@ export function ProjectWorkspace({
 
       <div className="mt-3 flex items-start justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="display break-words text-[30px] sm:text-[40px]" title={job.filename}>
+          <h1 className="display break-words text-[26px] sm:text-[32px]" title={job.filename}>
             {/* Let long file names wrap at their own punctuation instead of mid-word. */}
             {job.filename.replace(/([_\-.])/g, "$1\u200b")}
           </h1>
@@ -215,14 +215,14 @@ export function ProjectWorkspace({
         {stopped && (
           <div
             className={`mx-auto mb-8 max-w-[760px] rounded-card p-5 sm:p-6 ${
-              job.status === "failed" ? "bg-danger-tint" : "border border-line bg-sheet"
+              job.status === "failed" ? "bg-danger-tint" : "border border-line bg-surface"
             }`}
             role={job.status === "failed" ? "alert" : undefined}
           >
-            <h2 className="display text-[26px]">
+            <h2 className="display text-[21px]">
               {job.status === "failed" ? "The dub stopped before it finished" : "This dub was cancelled"}
             </h2>
-            <p className="mt-2 text-[14.5px] text-ink/80">
+            <p className="mt-2 text-[14.5px] text-fg/80">
               {job.status === "failed"
                 ? "Something went wrong on our side while processing. Any fee charged for it goes back to your balance automatically, and you can try again from where it stopped."
                 : "Nothing was lost. You can pick it up again from where it stopped."}
@@ -232,7 +232,7 @@ export function ProjectWorkspace({
                 <summary className="inline-block text-[13.5px] font-semibold text-danger underline decoration-danger/40 underline-offset-4">
                   Show the error
                 </summary>
-                <p className="figure mt-2 break-words rounded-key bg-white/60 p-3 text-[12.5px] leading-relaxed text-ink/80">
+                <p className="figure mt-2 break-words rounded-key bg-black/30 p-3 text-[12.5px] leading-relaxed text-fg/80">
                   {job.error}
                 </p>
               </details>
@@ -295,7 +295,7 @@ export function ProjectWorkspace({
         title="Delete this project?"
         body={
           <>
-            <strong className="font-semibold text-ink">{job.filename}</strong> and everything made from it,
+            <strong className="font-semibold text-fg">{job.filename}</strong> and everything made from it,
             including the dubbed video, will be removed. This can't be undone.
           </>
         }

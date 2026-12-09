@@ -47,12 +47,12 @@ export function ProcessingView({ job, cancelling, onCancel }: ProcessingViewProp
       <div className="card p-6 sm:p-9">
         <div className="flex items-center gap-2.5 text-[13.5px] font-semibold text-muted" role="status">
           <span
-            className="h-2 w-2 rounded-full bg-marker-edge"
+            className="h-2 w-2 rounded-full bg-accent-bright"
             style={{ animation: "pulse-dot 1.4s ease-in-out infinite" }}
           />
           {queued ? "In the queue" : "In progress"}
         </div>
-        <h2 className="display mt-3 text-[30px] sm:text-[38px]">{headline}</h2>
+        <h2 className="display mt-3 text-[26px] sm:text-[32px]">{headline}</h2>
         <p className="mt-3 text-muted">{detail}</p>
 
         <div className="mt-7 flex items-center gap-4">
@@ -77,7 +77,7 @@ export function ProcessingView({ job, cancelling, onCancel }: ProcessingViewProp
               <li key={stage.name} className="flex items-center gap-3">
                 <span
                   className={`grid h-6 w-6 shrink-0 place-items-center rounded-full ${
-                    done ? "bg-ink text-white" : active ? "bg-marker text-ink" : "border border-line-strong"
+                    done ? "bg-accent-soft text-accent-bright" : active ? "bg-accent text-white" : "border border-line-strong"
                   }`}
                 >
                   {done ? (
