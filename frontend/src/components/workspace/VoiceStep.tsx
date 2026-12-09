@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, RefreshCw } from "lucide-react";
 import { resolveArtifactUrl } from "../../api";
 import { speakerHue, speakerName, speakersOf } from "../../lib/format";
@@ -38,13 +38,38 @@ export function VoiceStep({
 }: VoiceStepProps) {
   const [casting, setCasting] = useState<Record<string, string>>(job.speaker_casting ?? {});
   const [sampleTexts, setSampleTexts] = useState<Record<string, string>>({});
+  // What has been typed here and not yet sent anywhere, per speaker.
+  const editedCasting = useRef<Set<string>>(new Set());
+  const editedSamples = useRef<Set<string>>(new Set());
+  const castingRef = useRef(casting);
+  castingRef.current = casting;
+  const onSavePlanRef = useRef(onSavePlan);
+  onSavePlanRef.current = onSavePlan;
 
+  // Take what the server has, but never over something still being typed: recording a new
+  // sample for one speaker must not wipe the direction written for another.
   useEffect(() => {
-    setCasting(job.speaker_casting ?? {});
-    const next: Record<string, string> = {};
-    for (const vp of job.voice_previews ?? []) next[vp.speaker_id] = vp.sample_text;
-    setSampleTexts(next);
+    setCasting((prev) => {
+      const next: Record<string, string> = { ...(job.speaker_casting ?? {}) };
+      for (const spk of editedCasting.current) if (prev[spk] !== undefined) next[spk] = prev[spk];
+      return next;
+    });
+    setSampleTexts((prev) => {
+      const next: Record<string, string> = {};
+      for (const vp of job.voice_previews ?? []) next[vp.speaker_id] = vp.sample_text;
+      for (const spk of editedSamples.current) if (prev[spk] !== undefined) next[spk] = prev[spk];
+      return next;
+    });
   }, [job.id, job.updated_at]);
+
+  // Leaving the step keeps any direction that was typed but not yet used.
+  useEffect(
+    () => () => {
+      if (editedCasting.current.size === 0) return;
+      void onSavePlanRef.current({ speaker_casting: castingRef.current }).catch(() => {});
+    },
+    [],
+  );
 
   const previews = new Map((job.voice_previews ?? []).map((vp) => [vp.speaker_id, vp]));
   const speakers = speakersOf(job);
@@ -55,7 +80,26 @@ export function VoiceStep({
 
   const approve = async () => {
     await onSavePlan({ speaker_casting: casting, voice_approved: true });
+    editedCasting.current.clear();
     onContinue();
+  };
+
+  const carryOn = async () => {
+    if (editedCasting.current.size > 0) {
+      await onSavePlan({ speaker_casting: casting });
+      editedCasting.current.clear();
+    }
+    onContinue();
+  };
+
+  const regenerate = async (spk: string, sampleText: string) => {
+    await onRegenerateVoice({
+      speaker_id: spk,
+      casting_prompt: casting[spk] ?? "",
+      sample_text: sampleText,
+    });
+    editedCasting.current.delete(spk);
+    editedSamples.current.delete(spk);
   };
 
   return (
@@ -144,7 +188,10 @@ export function VoiceStep({
                   className="textarea"
                   disabled={busy}
                   value={casting[spk] ?? ""}
-                  onChange={(e) => setCasting((prev) => ({ ...prev, [spk]: e.target.value }))}
+                  onChange={(e) => {
+                    editedCasting.current.add(spk);
+                    setCasting((prev) => ({ ...prev, [spk]: e.target.value }));
+                  }}
                   placeholder="Adult man in his thirties, warm baritone, natural Madrid cadence"
                 />
 
@@ -158,7 +205,10 @@ export function VoiceStep({
                     className="textarea mt-2.5"
                     disabled={busy}
                     value={sampleText}
-                    onChange={(e) => setSampleTexts((prev) => ({ ...prev, [spk]: e.target.value }))}
+                    onChange={(e) => {
+                      editedSamples.current.add(spk);
+                      setSampleTexts((prev) => ({ ...prev, [spk]: e.target.value }));
+                    }}
                   />
                 </details>
 
@@ -166,13 +216,7 @@ export function VoiceStep({
                   type="button"
                   className="btn btn-secondary mt-4"
                   disabled={busy}
-                  onClick={() =>
-                    void onRegenerateVoice({
-                      speaker_id: spk,
-                      casting_prompt: casting[spk] ?? "",
-                      sample_text: sampleText,
-                    }).catch(() => {})
-                  }
+                  onClick={() => void regenerate(spk, sampleText).catch(() => {})}
                 >
                   {recording ? <Spinner /> : <RefreshCw size={16} aria-hidden="true" />}
                   {recording ? "Recording" : url ? "Regenerate sample" : "Record a sample"}
@@ -198,7 +242,13 @@ export function VoiceStep({
             )}
           </p>
           {voiceApproved || finished ? (
-            <button type="button" className="btn btn-primary btn-lg" onClick={onContinue}>
+            <button
+              type="button"
+              className="btn btn-primary btn-lg"
+              disabled={busy}
+              onClick={() => void carryOn().catch(() => {})}
+            >
+              {saving && <Spinner />}
               Continue to script
               <ArrowRight size={18} aria-hidden="true" />
             </button>

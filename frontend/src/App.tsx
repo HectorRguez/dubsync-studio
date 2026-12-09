@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { onAuthStateChanged, type Auth, type User } from "firebase/auth";
 import { Check, X } from "lucide-react";
@@ -31,7 +31,8 @@ import { Wordmark } from "./components/ui/Logo";
 import { Spinner } from "./components/ui/bits";
 import { ProjectWorkspace } from "./components/workspace/ProjectWorkspace";
 import { initFirebaseAuth, signOutFirebase } from "./firebase";
-import { hasFinalCut } from "./lib/format";
+import { sendNotification, useTabTitle } from "./lib/attention";
+import { STAGE_COPY, hasFinalCut, isWorking } from "./lib/format";
 import { routeHash, useRoute } from "./lib/route";
 import type {
   JobRecord,
@@ -310,9 +311,65 @@ export default function App() {
     });
   }, [activeJobQuery.data, queryClient]);
 
+  // The tab says what is going on, so it can be read from another window.
+  const waitingOnYou = jobs.filter(
+    (j) => j.status === "awaiting_payment" || j.status === "awaiting_review",
+  ).length;
+  let tabTitle = waitingOnYou > 0 ? `(${waitingOnYou}) DubSync Studio` : "DubSync Studio";
+  if (route.name === "project" && activeJob) {
+    const stage = activeJob.stages.find((s) => s.status === "running")?.name ?? activeJob.current_stage;
+    if (activeJob.status === "running") {
+      tabTitle = `${Math.round(activeJob.progress)}% · ${stage ? STAGE_COPY[stage].now : "Dubbing"}`;
+    } else if (activeJob.status === "queued") {
+      tabTitle = `In the queue · ${activeJob.filename}`;
+    } else if (activeJob.status === "awaiting_review") {
+      tabTitle = `Ready for your check · ${activeJob.filename}`;
+    } else if (activeJob.status === "failed") {
+      tabTitle = `Stopped · ${activeJob.filename}`;
+    } else if (hasFinalCut(activeJob)) {
+      tabTitle = `Dub ready · ${activeJob.filename}`;
+    } else {
+      tabTitle = `${activeJob.filename} · DubSync Studio`;
+    }
+  }
+  useTabTitle(tabTitle);
+
+  // When a dub stops working (ready for a check, finished or failed), say so wherever the
+  // user is: a desktop notification if they asked for one, and a line in the app if they
+  // are looking at something else.
+  const lastStatusRef = useRef<Map<string, JobRecord["status"]>>(new Map());
+  useEffect(() => {
+    const last = lastStatusRef.current;
+    for (const job of jobs) {
+      const before = last.get(job.id);
+      last.set(job.id, job.status);
+      if (before !== "queued" && before !== "running") continue;
+      if (isWorking(job) || job.status === "cancelled") continue;
+      const message =
+        job.status === "awaiting_review"
+          ? "The voice and script are ready for you to check."
+          : job.status === "failed"
+            ? "The dub stopped before it finished."
+            : hasFinalCut(job)
+              ? "The dubbed video is ready."
+              : "This step is done.";
+      const watching = activeJobId === job.id && !document.hidden;
+      if (!watching) {
+        sendNotification(job.filename, message, `dubsync-${job.id}`, () =>
+          navigate({ name: "project", id: job.id }),
+        );
+        if (activeJobId !== job.id && job.status !== "failed") {
+          setNotice(`${job.filename}: ${message}`);
+        }
+      }
+    }
+  }, [jobs, activeJobId, navigate]);
+
   // 5. Mutations: upload, pay, voice sample, plan, run, cancel, delete
   const createMutation = useMutation({
-    mutationFn: async () => {
+    // `payUpToCents` is the fee the upload button showed. When set, the project is paid from
+    // the balance as soon as it exists, as long as the real fee is no higher than that.
+    mutationFn: async (_start: { payUpToCents: number | null }) => {
       if (!selectedFile) throw new Error("Choose a video first.");
       setUploadProgress(0);
       return createJob(
@@ -323,7 +380,7 @@ export default function App() {
         selectedDuration,
       );
     },
-    onSuccess: (created) => {
+    onSuccess: (created, start) => {
       setActionError(null);
       setNotice(null);
       setSelectedFile(null);
@@ -336,6 +393,14 @@ export default function App() {
       ]);
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       navigate({ name: "project", id: created.id });
+      if (
+        start.payUpToCents != null &&
+        created.status === "awaiting_payment" &&
+        created.price_cents != null &&
+        created.price_cents <= start.payUpToCents
+      ) {
+        checkoutMutation.mutate(created.id);
+      }
     },
     onError: (err) => {
       setUploadProgress(null);
@@ -347,7 +412,11 @@ export default function App() {
     mutationFn: (jobId: string) => checkoutJob(jobId),
     onSuccess: (res) => {
       setActionError(null);
-      setNotice(`Paid. ${formatEur(res.balance_cents)} left on your balance.`);
+      setNotice(
+        res.job?.price_cents
+          ? `${formatEur(res.job.price_cents)} paid. ${formatEur(res.balance_cents)} left on your balance.`
+          : `Paid. ${formatEur(res.balance_cents)} left on your balance.`,
+      );
       if (res.job) {
         queryClient.setQueryData(["job", res.job.id], res.job);
       }
@@ -355,10 +424,11 @@ export default function App() {
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       if (activeJobId) void queryClient.invalidateQueries({ queryKey: ["job", activeJobId] });
     },
-    onError: (err) => {
-      if (err instanceof ApiError && err.status === 402 && activeJob) {
+    onError: (err, jobId) => {
+      const unpaid = jobs.find((j) => j.id === jobId) ?? activeJob;
+      if (err instanceof ApiError && err.status === 402 && unpaid) {
         const bal = authMeQuery.data?.balance_cents ?? 0;
-        const cost = activeJob.price_cents ?? 100;
+        const cost = unpaid.price_cents ?? 100;
         setBalanceNeedCents(Math.max(100, cost - bal));
         setBalanceDialogOpen(true);
         return;
@@ -469,6 +539,17 @@ export default function App() {
       setActionError((err as Error).message || "The project could not be deleted.");
     },
   });
+
+  // Closing the tab in the middle of an upload throws the upload away.
+  useEffect(() => {
+    if (!createMutation.isPending) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [createMutation.isPending]);
 
   const handleTopUp = async (choice: TopUpChoice): Promise<string | void> => {
     try {
@@ -663,7 +744,7 @@ export default function App() {
             pricing={pricing}
             submitting={createMutation.isPending}
             uploadProgress={uploadProgress}
-            onSubmit={() => createMutation.mutate()}
+            onSubmit={(payUpToCents) => createMutation.mutate({ payUpToCents })}
             onOpenTopUp={openTopUp}
           />
         )}
@@ -688,7 +769,6 @@ export default function App() {
               requestedStep={route.step}
               onSelectStep={(step) => navigate({ name: "project", id: activeJob.id, step })}
               onBack={() => navigate({ name: "projects" })}
-              billingEnabled={billingEnabled}
               balanceCents={balanceCents}
               pricing={pricing}
               paying={checkoutMutation.isPending}

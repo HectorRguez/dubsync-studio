@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Check, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Pause, Play, Plus, SlidersHorizontal, Trash2, Volume2 } from "lucide-react";
 import { resolveArtifactUrl } from "../../api";
 import {
   formatCue,
@@ -13,11 +13,11 @@ import type { FaceSlot, JobRecord, LanguageOption, SpeechSegment, StageName } fr
 import { AudioPlayer } from "../ui/AudioPlayer";
 import { ConfirmDialog } from "../ui/Dialog";
 import { AutoTextarea, Spinner } from "../ui/bits";
+import { LinePreview, type PreviewKind, type PreviewRequest } from "./LinePreview";
 
 interface ScriptStepProps {
   job: JobRecord;
   languages: LanguageOption[];
-  saving: boolean;
   running: boolean;
   onSavePlan: (payload: {
     segments?: SpeechSegment[];
@@ -28,24 +28,122 @@ interface ScriptStepProps {
 }
 
 type RunChoice = { startFrom: StageName; stopAfter: StageName | null };
+type SaveState = "clean" | "pending" | "saving" | "saved" | "error";
 
-/** Step 3: the script as a two-column sheet. Read it, fix it, approve it. */
-export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunFrom }: ScriptStepProps) {
+/** Comfortable speaking rates, in characters per second, above which a line starts to sound rushed. */
+const DENSE_SCRIPTS = new Set(["ja", "zh", "ko"]);
+function rushedHint(seg: SpeechSegment, targetLang: string): string | null {
+  const text = (seg.translated_text ?? "").trim();
+  const seconds = seg.end - seg.start;
+  if (!text || seconds <= 0) return null;
+  const limit = DENSE_SCRIPTS.has(targetLang.slice(0, 2).toLowerCase()) ? 9 : 21;
+  if (text.length / seconds <= limit) return null;
+  return `A lot to say in ${seconds.toFixed(1)} s. It may sound rushed: shorten the line or give it more time.`;
+}
+
+/** Step 3: the script as a two-column sheet. Read it, hear it, fix it, approve it. */
+export function ScriptStep({ job, languages, running, onSavePlan, onRunFrom }: ScriptStepProps) {
   const [segments, setSegments] = useState<SpeechSegment[]>(job.segments);
-  const [dirty, setDirty] = useState(false);
-  const [savedFlash, setSavedFlash] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>("clean");
+  const [starting, setStarting] = useState(false);
   const [openRow, setOpenRow] = useState<number | null>(null);
   const [confirmRun, setConfirmRun] = useState<RunChoice | null>(null);
+  const [preview, setPreview] = useState<PreviewRequest | null>(null);
+  const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [syncTick, setSyncTick] = useState(0);
 
+  // Edits save by themselves a moment after typing stops. These refs let the save, the
+  // unmount flush and the run action all see the latest sheet without re-subscribing.
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+  const onSavePlanRef = useRef(onSavePlan);
+  onSavePlanRef.current = onSavePlan;
+  const versionRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+
+  // Signed media addresses change on every refresh. Keep the first one per file so a save
+  // never reloads the clip under the preview.
+  const stableUrlsRef = useRef<Record<string, string>>({});
+  const stableUrl = (name: string): string | undefined => {
+    const existing = stableUrlsRef.current[name];
+    if (existing) return existing;
+    const resolved = resolveArtifactUrl(job, name);
+    if (resolved) stableUrlsRef.current[name] = resolved;
+    return resolved;
+  };
+
+  // Take the server's copy whenever nothing here is waiting to be saved.
   useEffect(() => {
+    if (dirtyRef.current || inFlightRef.current) return;
     setSegments(job.segments);
-    setDirty(false);
-    setOpenRow(null);
-  }, [job.id, job.updated_at]);
+  }, [job.id, job.updated_at, syncTick]);
+
+  const flush = useCallback((): Promise<void> => {
+    window.clearTimeout(timerRef.current);
+    if (inFlightRef.current) {
+      return inFlightRef.current.then(() => (dirtyRef.current ? flush() : undefined));
+    }
+    if (!dirtyRef.current) return Promise.resolve();
+    const version = versionRef.current;
+    setSaveState("saving");
+    const saving = onSavePlanRef
+      .current({ segments: segmentsRef.current })
+      .then(() => {
+        inFlightRef.current = null;
+        if (versionRef.current === version) {
+          dirtyRef.current = false;
+          setSaveState("saved");
+          setSyncTick((t) => t + 1);
+        }
+      })
+      .catch((err) => {
+        inFlightRef.current = null;
+        setSaveState("error");
+        throw err;
+      });
+    inFlightRef.current = saving;
+    return saving;
+  }, []);
+
+  const touch = () => {
+    versionRef.current += 1;
+    dirtyRef.current = true;
+    setSaveState("pending");
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => void flush().catch(() => {}), 900);
+  };
+
+  // Leaving the step with something unsaved sends it on the way out.
+  useEffect(
+    () => () => {
+      window.clearTimeout(timerRef.current);
+      if (dirtyRef.current && !inFlightRef.current) {
+        void onSavePlanRef.current({ segments: segmentsRef.current }).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  // Closing the tab is the one exit that cannot wait for a save.
+  const unsaved = saveState === "pending" || saveState === "saving" || saveState === "error";
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsaved]);
 
   const finished = hasFinalCut(job);
+  const sourceUrl = stableUrl("source.mp4");
+  const finalUrl = stableUrl("final_dubbed.mp4");
   const dubbedAudioUrl = resolveArtifactUrl(job, "dubbed_audio.wav");
-  const busy = saving || running;
+  const dubUrl = finalUrl ?? stableUrl("dubbed_audio.wav");
+  const busy = running || starting;
   const sourceName = languageName(job.options.source_lang, languages);
   const targetName = languageName(job.options.target_lang, languages);
 
@@ -54,13 +152,14 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
 
   const updateSeg = (idx: number, patch: Partial<SpeechSegment>) => {
     setSegments((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
-    setDirty(true);
+    touch();
   };
 
   const removeSeg = (idx: number) => {
     setSegments((prev) => prev.filter((_, i) => i !== idx).map((s, i) => ({ ...s, index: i })));
     setOpenRow(null);
-    setDirty(true);
+    setPreview(null);
+    touch();
   };
 
   const addSeg = () => {
@@ -81,23 +180,27 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
       },
     ]);
     setOpenRow(segments.length);
-    setDirty(true);
-  };
-
-  const save = async () => {
-    await onSavePlan({ segments });
-    setDirty(false);
-    setSavedFlash(true);
-    window.setTimeout(() => setSavedFlash(false), 1800);
+    touch();
   };
 
   // Approving and starting are one action: save the sheet, mark both checks done, run.
   const run = async ({ startFrom, stopAfter }: RunChoice) => {
-    if (dirty || !job.voice_approved || !job.script_approved) {
-      await onSavePlan({ segments, voice_approved: true, script_approved: true });
-      setDirty(false);
+    setStarting(true);
+    try {
+      window.clearTimeout(timerRef.current);
+      await inFlightRef.current?.catch(() => {});
+      if (dirtyRef.current || !job.voice_approved || !job.script_approved) {
+        const version = versionRef.current;
+        await onSavePlan({ segments: segmentsRef.current, voice_approved: true, script_approved: true });
+        if (versionRef.current === version) {
+          dirtyRef.current = false;
+          setSaveState("saved");
+        }
+      }
+      await onRunFrom(startFrom, stopAfter);
+    } finally {
+      setStarting(false);
     }
-    await onRunFrom(startFrom, stopAfter);
   };
 
   const requestRun = (choice: RunChoice) => {
@@ -105,29 +208,58 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
     else void run(choice).catch(() => {});
   };
 
-  const saveButton = (
-    <button
-      type="button"
-      className="btn btn-secondary"
-      disabled={busy || !dirty}
-      onClick={() => void save().catch(() => {})}
-    >
-      {saving ? <Spinner /> : savedFlash ? <Check size={16} aria-hidden="true" /> : null}
-      {saving ? "Saving" : savedFlash ? "Saved" : finished ? "Save changes" : "Save draft"}
-    </button>
-  );
+  const playLine = (idx: number, kind: PreviewKind) => {
+    const seg = segments[idx];
+    if (!seg) return;
+    setPreview((prev) => ({
+      nonce: (prev?.nonce ?? 0) + 1,
+      idx,
+      kind,
+      start: seg.start,
+      end: Math.max(seg.end, seg.start + 0.15),
+    }));
+  };
+  const isPlaying = (idx: number, kind: PreviewKind) =>
+    previewPlaying && preview?.idx === idx && preview.kind === kind;
+
+  const rowGrid = dubUrl
+    ? "grid grid-cols-[1fr_auto] gap-x-3 gap-y-2.5 px-4 py-4 md:grid-cols-[112px_1fr_1fr_88px] md:gap-x-5 md:px-6"
+    : "grid grid-cols-[1fr_auto] gap-x-3 gap-y-2.5 px-4 py-4 md:grid-cols-[112px_1fr_1fr_44px] md:gap-x-5 md:px-6";
+  const headGrid = dubUrl
+    ? "hidden grid-cols-[112px_1fr_1fr_88px] gap-5 border-b border-line bg-canvas px-6 py-2.5 text-[13px] font-semibold text-muted md:grid"
+    : "hidden grid-cols-[112px_1fr_1fr_44px] gap-5 border-b border-line bg-canvas px-6 py-2.5 text-[13px] font-semibold text-muted md:grid";
 
   return (
     <div className="mx-auto max-w-[960px]">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="display text-[26px] sm:text-[32px]">Read the script</h2>
-          <p className="mt-2.5 max-w-[60ch] text-muted">
-            Every line that will be spoken, next to what was said. Click any line to change it.
+          <p className="mt-2.5 max-w-[62ch] text-muted">
+            Every line that will be spoken, next to what was said.{" "}
+            {sourceUrl ? "Press a time to hear that line in the clip. " : ""}
+            Click any line to change it; changes save as you type.
           </p>
         </div>
-        <p className="figure text-[13px] text-muted">
-          {segments.length} {segments.length === 1 ? "line" : "lines"}
+        <p className="flex items-center gap-3 text-[13px] text-muted" aria-live="polite">
+          {saveState === "error" ? (
+            <span className="inline-flex items-center gap-2 font-semibold text-danger">
+              Not saved
+              <button type="button" className="link" onClick={() => void flush().catch(() => {})}>
+                Try again
+              </button>
+            </span>
+          ) : saveState === "pending" || saveState === "saving" ? (
+            <span className="inline-flex items-center gap-1.5">
+              <Spinner size={13} /> Saving
+            </span>
+          ) : saveState === "saved" ? (
+            <span className="inline-flex items-center gap-1.5 text-good">
+              <Check size={14} strokeWidth={2.6} aria-hidden="true" /> Saved
+            </span>
+          ) : null}
+          <span className="figure">
+            {segments.length} {segments.length === 1 ? "line" : "lines"}
+          </span>
         </p>
       </div>
 
@@ -139,7 +271,7 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
       )}
 
       <div className="card mt-7 overflow-hidden">
-        <div className="hidden grid-cols-[104px_1fr_1fr_44px] gap-5 border-b border-line bg-canvas px-6 py-2.5 text-[13px] font-semibold text-muted md:grid">
+        <div className={headGrid}>
           <span>Time</span>
           <span>Original, {sourceName}</span>
           <span>
@@ -153,13 +285,49 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
             const spk = seg.speaker_id || "SPEAKER_00";
             const open = openRow === idx;
             const offset = seg.energy_offset_db ?? 0;
+            const playingOriginal = isPlaying(idx, "original");
+            const playingDub = isPlaying(idx, "dub");
+            const rushed = rushedHint(seg, job.options.target_lang);
+            const silent = !(seg.translated_text ?? "").trim();
             return (
-              <li key={idx} className={open ? "bg-canvas" : undefined}>
-                <div className="grid grid-cols-[1fr_44px] gap-x-3 gap-y-2.5 px-4 py-4 md:grid-cols-[104px_1fr_1fr_44px] md:gap-x-5 md:px-6">
-                  <div className="col-start-1 row-start-1 flex items-center gap-3 md:block md:pt-0.5">
-                    <span className="figure text-[13px] text-muted">{formatCue(seg.start)}</span>
+              <li
+                key={idx}
+                className={`${open ? "bg-canvas" : ""} ${
+                  playingOriginal || playingDub ? "shadow-[inset_3px_0_0_#818cf8]" : ""
+                }`}
+              >
+                <div className={rowGrid}>
+                  <div className="col-start-1 row-start-1 flex items-center gap-3 md:block">
+                    {sourceUrl ? (
+                      <button
+                        type="button"
+                        className="group -ml-1.5 inline-flex items-center gap-2 rounded-full py-0.5 pl-0.5 pr-2.5 transition-colors hover:bg-tint"
+                        aria-label={`${playingOriginal ? "Pause" : "Play"} line ${idx + 1} in the original`}
+                        title="Hear this line in the original clip"
+                        onClick={() => playLine(idx, "original")}
+                      >
+                        <span
+                          className={`grid h-7 w-7 shrink-0 place-items-center rounded-full transition-colors ${
+                            playingOriginal
+                              ? "bg-accent text-white"
+                              : "bg-well text-fg group-hover:bg-accent group-hover:text-white"
+                          }`}
+                        >
+                          {playingOriginal ? (
+                            <Pause size={11} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                          ) : (
+                            <Play size={11} fill="currentColor" strokeWidth={0} className="translate-x-px" aria-hidden="true" />
+                          )}
+                        </span>
+                        <span className="figure text-[13px] text-muted group-hover:text-fg">
+                          {formatCue(seg.start)}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="figure text-[13px] text-muted">{formatCue(seg.start)}</span>
+                    )}
                     {showSpeakers && (
-                      <span className="flex items-center gap-1.5 text-[12.5px] font-semibold md:mt-1.5">
+                      <span className="flex items-center gap-1.5 text-[12.5px] font-semibold md:mt-2">
                         <span
                           className="h-2 w-2 shrink-0 rounded-full"
                           style={{ background: speakerHue(speakers.indexOf(spk)) }}
@@ -189,24 +357,44 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
                       onChange={(e) => updateSeg(idx, { translated_text: e.target.value })}
                       placeholder="What will be said"
                     />
+                    {(rushed || silent) && (
+                      <p className="mt-2 text-[12.5px] leading-snug text-warn">
+                        {silent ? "No dubbed line yet. Nothing will be spoken here." : rushed}
+                      </p>
+                    )}
                   </div>
 
-                  <button
-                    type="button"
-                    className={`btn btn-quiet btn-icon col-start-2 row-start-1 -my-1.5 justify-self-end md:col-start-4 ${
-                      open ? "!bg-tint !text-fg" : ""
-                    }`}
-                    aria-expanded={open}
-                    aria-label={`Fine-tune line ${idx + 1}`}
-                    title="Timing, speaker and delivery"
-                    onClick={() => setOpenRow(open ? null : idx)}
-                  >
-                    <SlidersHorizontal size={16} aria-hidden="true" />
-                  </button>
+                  <div className="col-start-2 row-start-1 -my-1.5 flex items-start justify-self-end md:col-start-4">
+                    {dubUrl && (
+                      <button
+                        type="button"
+                        className={`btn btn-quiet btn-icon ${playingDub ? "!bg-accent !text-white" : ""}`}
+                        aria-label={`${playingDub ? "Pause" : "Play"} line ${idx + 1} in the dub`}
+                        title={finished ? "Hear this line in the dubbed video" : "Hear this line in the audio mix"}
+                        onClick={() => playLine(idx, "dub")}
+                      >
+                        {playingDub ? (
+                          <Pause size={15} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                        ) : (
+                          <Volume2 size={16} aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`btn btn-quiet btn-icon ${open ? "!bg-tint !text-fg" : ""}`}
+                      aria-expanded={open}
+                      aria-label={`Fine-tune line ${idx + 1}`}
+                      title="Timing, speaker and delivery"
+                      onClick={() => setOpenRow(open ? null : idx)}
+                    >
+                      <SlidersHorizontal size={16} aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
 
                 {open && (
-                  <div className="flex flex-wrap items-end gap-x-4 gap-y-3 border-t border-dashed border-line-strong px-4 py-4 md:pl-[148px] md:pr-6">
+                  <div className="flex flex-wrap items-end gap-x-4 gap-y-3 border-t border-dashed border-line-strong px-4 py-4 md:pl-[156px] md:pr-6">
                     <div className="w-[92px]">
                       <label htmlFor={`seg-start-${idx}`} className="field-label">
                         Starts at
@@ -330,20 +518,10 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
         </div>
       </div>
 
-      <div
-        className={`sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-canvas/95 px-4 py-3.5 backdrop-blur sm:mx-0 sm:px-0 sm:py-4 ${
-          finished && !dirty ? "hidden" : ""
-        }`}
-      >
-        {finished ? (
-          <div className="flex items-center gap-3">
-            {saveButton}
-            {dirty && <span className="text-[13.5px] text-muted">Unsaved changes</span>}
-          </div>
-        ) : (
+      {!finished && (
+        <div className="sticky bottom-0 z-10 -mx-4 mt-8 border-t border-line bg-canvas/95 px-4 py-3.5 backdrop-blur sm:mx-0 sm:px-0 sm:py-4">
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             <div className="order-2 flex flex-wrap items-center gap-x-2 gap-y-2 sm:order-1">
-              {saveButton}
               <button
                 type="button"
                 className="btn btn-quiet"
@@ -370,12 +548,12 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
               disabled={busy}
               onClick={() => requestRun({ startFrom: "voice", stopAfter: null })}
             >
-              {running && <Spinner />}
+              {busy && <Spinner />}
               Approve script and start dubbing
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {finished && (
         <section className="mt-6 flex flex-col gap-4 rounded-card border border-line p-5 sm:flex-row sm:items-center sm:justify-between">
@@ -404,6 +582,20 @@ export function ScriptStep({ job, languages, saving, running, onSavePlan, onRunF
             </button>
           </div>
         </section>
+      )}
+
+      {preview && (preview.kind === "original" ? sourceUrl : dubUrl) && (
+        <LinePreview
+          request={preview}
+          src={(preview.kind === "original" ? sourceUrl : dubUrl) as string}
+          hasPicture={preview.kind === "original" || Boolean(finalUrl)}
+          raised={!finished}
+          onPlayingChange={setPreviewPlaying}
+          onClose={() => {
+            setPreview(null);
+            setPreviewPlaying(false);
+          }}
+        />
       )}
 
       <ConfirmDialog

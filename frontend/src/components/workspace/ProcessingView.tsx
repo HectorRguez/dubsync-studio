@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Check, ChevronDown } from "lucide-react";
-import { STAGE_COPY, STAGE_ORDER } from "../../lib/format";
+import { Bell, BellOff, BellRing, Check, ChevronDown } from "lucide-react";
+import { useElapsed, useNotifyPreference } from "../../lib/attention";
+import { STAGE_COPY, STAGE_ORDER, formatClock } from "../../lib/format";
 import type { JobRecord, StageName } from "../../types";
 import { ConfirmDialog } from "../ui/Dialog";
 import { Spinner } from "../ui/bits";
@@ -31,6 +32,8 @@ export function ProcessingView({ job, cancelling, onCancel }: ProcessingViewProp
     return i >= Math.max(0, from) && i <= (until === -1 ? STAGE_ORDER.length - 1 : until);
   });
   const pausesForReview = untilName === "director";
+  const elapsed = useElapsed(queued ? null : runningStage?.started_at);
+  const [notify, setNotify] = useNotifyPreference();
   const progress = Math.max(2, Math.min(100, job.progress));
 
   const headline = queued
@@ -68,6 +71,11 @@ export function ProcessingView({ job, cancelling, onCancel }: ProcessingViewProp
           </div>
           <span className="figure w-11 shrink-0 text-right text-[14px]">{Math.round(job.progress)}%</span>
         </div>
+        {elapsed != null && (
+          <p className="mt-2 text-[13px] text-muted">
+            <span className="figure">{formatClock(elapsed)}</span> on this step so far
+          </p>
+        )}
 
         <ol className="mt-7 space-y-3.5">
           {stages.map((stage) => {
@@ -97,12 +105,43 @@ export function ProcessingView({ job, cancelling, onCancel }: ProcessingViewProp
           })}
         </ol>
 
-        <p className="mt-7 border-t border-line pt-5 text-[13.5px] text-muted">
-          {pausesForReview
-            ? "It pauses here when the voice sample and script are ready for you. "
-            : "The before and after comparison opens here when it's done. "}
-          You can close this tab; the work carries on without it.
-        </p>
+        <div className="mt-7 border-t border-line pt-5">
+          <p className="text-[13.5px] text-muted">
+            {pausesForReview
+              ? "It pauses here when the voice sample and script are ready for you. "
+              : "The before and after comparison opens here when it's done. "}
+            You don't have to wait on this page: the work carries on without it, and the tab title
+            shows the progress.
+          </p>
+          {notify !== "unsupported" && (
+            <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+              {notify === "on" ? (
+                <>
+                  <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-good">
+                    <BellRing size={16} aria-hidden="true" />
+                    You'll get a notification when it needs you
+                  </span>
+                  <button type="button" className="btn btn-quiet btn-sm" onClick={() => setNotify(false)}>
+                    <BellOff size={15} aria-hidden="true" />
+                    Turn off
+                  </button>
+                  <span className="basis-full text-[13px] text-muted">
+                    Keep this tab open in the background for it to arrive.
+                  </span>
+                </>
+              ) : notify === "blocked" ? (
+                <span className="text-[13.5px] text-muted">
+                  Notifications are blocked for this site in your browser settings.
+                </span>
+              ) : (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setNotify(true)}>
+                  <Bell size={15} aria-hidden="true" />
+                  Notify me when it needs me
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2">

@@ -17,7 +17,8 @@ interface NewProjectProps {
   pricing: PricingModelInfo;
   submitting: boolean;
   uploadProgress: number | null;
-  onSubmit: () => void;
+  /** `payUpToCents` set: pay this fee from the balance as soon as the upload is in. */
+  onSubmit: (payUpToCents: number | null) => void;
   onOpenTopUp: (needCents: number) => void;
 }
 
@@ -104,12 +105,19 @@ export function NewProject({
   const shortCents = Math.max(0, feeCents - balanceCents);
   const uploading = submitting && uploadProgress != null && uploadProgress < 100;
 
+  // With the length known and the balance covering it, one press uploads, pays and starts.
+  const payOnSubmit = billingEnabled && selectedDuration != null && shortCents === 0;
+
   const submitLabel = submitting
     ? uploading
       ? `Uploading ${uploadProgress}%`
-      : "Creating the project"
+      : payOnSubmit
+        ? "Starting the dub"
+        : "Creating the project"
     : billingEnabled
-      ? "Upload and continue to payment"
+      ? payOnSubmit
+        ? `Upload and start for ${formatEur(feeCents)}`
+        : "Upload and continue to payment"
       : guided
         ? "Upload and prepare voice and script"
         : "Upload and start dubbing";
@@ -447,9 +455,11 @@ export function NewProject({
         <p className="text-[13.5px] text-muted">
           {!selectedFile
             ? "Add a video to continue."
-            : billingEnabled
-              ? "Nothing is charged until you confirm the fee on the next screen."
-              : guided
+            : payOnSubmit
+              ? `${formatEur(feeCents)} comes off your balance when the upload is in. If the dub fails, it goes back.`
+              : billingEnabled
+                ? "Nothing is charged until you confirm the fee on the next screen."
+                : guided
                 ? "It pauses for your voice and script check before rendering."
                 : "You can follow the progress on the next screen."}
         </p>
@@ -457,7 +467,7 @@ export function NewProject({
           type="button"
           className="btn btn-primary btn-lg"
           disabled={!selectedFile || submitting}
-          onClick={onSubmit}
+          onClick={() => onSubmit(payOnSubmit ? feeCents : null)}
         >
           {submitting && <Spinner />}
           {submitLabel}

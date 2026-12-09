@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ArrowLeft, RotateCcw, Trash2 } from "lucide-react";
 import { formatEur } from "../../api";
 import {
+  STAGE_COPY,
   STAGE_ORDER,
   formatClock,
   hasFinalCut,
@@ -31,7 +32,6 @@ interface ProjectWorkspaceProps {
   requestedStep?: StepKey;
   onSelectStep: (step: StepKey) => void;
   onBack: () => void;
-  billingEnabled: boolean;
   balanceCents: number;
   pricing: PricingModelInfo;
   paying: boolean;
@@ -83,7 +83,6 @@ export function ProjectWorkspace({
   requestedStep,
   onSelectStep,
   onBack,
-  billingEnabled,
   balanceCents,
   pricing,
   paying,
@@ -106,7 +105,8 @@ export function ProjectWorkspace({
   const stopped = job.status === "failed" || job.status === "cancelled";
   const reviewable = !working && job.status !== "awaiting_payment" && job.segments.length > 0;
   const needsPay = job.status === "awaiting_payment";
-  const showPay = billingEnabled || needsPay || Boolean(job.paid);
+  // Paying is a step only while it is still to do; afterwards the fee shows under the title.
+  const showPay = needsPay;
 
   const available: Record<StepKey, boolean> = {
     pay: needsPay,
@@ -164,6 +164,12 @@ export function ProjectWorkspace({
   // Trying again before the review exists should still stop for the review.
   const resumeStop: StageName | null =
     STAGE_ORDER.indexOf(resumeStage) <= 1 && job.segments.length === 0 ? "director" : null;
+
+  const keptWork = job.segments.length > 0;
+  const failedWhile = failedStage ? STAGE_COPY[failedStage.name].now.toLowerCase() : null;
+  // Mirrors the server: a failed dub is refunded when it was paid from the balance and never
+  // delivered a final video.
+  const refundDue = Boolean(job.paid) && (job.balance_used_cents ?? 0) > 0 && !finished;
 
   const meta = [
     `${languageName(job.options.source_lang, languages)} to ${languageName(job.options.target_lang, languages)}`,
@@ -223,9 +229,19 @@ export function ProjectWorkspace({
               {job.status === "failed" ? "The dub stopped before it finished" : "This dub was cancelled"}
             </h2>
             <p className="mt-2 text-[14.5px] text-fg/80">
-              {job.status === "failed"
-                ? "Something went wrong on our side while processing. Any fee charged for it goes back to your balance automatically, and you can try again from where it stopped."
-                : "Nothing was lost. You can pick it up again from where it stopped."}
+              {job.status === "failed" ? (
+                <>
+                  Something went wrong on our side{failedWhile ? ` while ${failedWhile}` : ""}.{" "}
+                  {keptWork ? "The voice and script you checked are kept. " : ""}
+                  {refundDue ? "The fee goes back to your balance automatically. " : ""}
+                  You can try again from where it stopped.
+                </>
+              ) : (
+                <>
+                  {keptWork ? "The voice and script are kept. " : "Nothing was lost. "}
+                  You can pick it up again from where it stopped.
+                </>
+              )}
             </p>
             {job.status === "failed" && job.error && (
               <details className="mt-3">
@@ -244,7 +260,7 @@ export function ProjectWorkspace({
               onClick={() => void onRunFrom(resumeStage, resumeStop).catch(() => {})}
             >
               <RotateCcw size={16} aria-hidden="true" />
-              Try again
+              {job.status === "failed" ? "Try again" : "Pick it up again"}
             </button>
           </div>
         )}
@@ -274,7 +290,6 @@ export function ProjectWorkspace({
           <ScriptStep
             job={job}
             languages={languages}
-            saving={saving}
             running={running}
             onSavePlan={onSavePlan}
             onRunFrom={onRunFrom}
