@@ -44,26 +44,80 @@ _LANG_NAMES: dict[str, str] = {
     "zh": "Chinese (Mandarin)",
 }
 
-# How fast the Stage 3 voice speaks each target language, as (unit, units per second). Hydrogen
-# turns this into a per-clause budget so a translation takes about as long to say as the original.
-# Spanish is measured from production dubs (10 clauses: 0.10s + syllables / 7.7, plus the pauses
-# below). The other languages are published conversational speech rates, not yet checked against
-# the TTS voice; correct them here when a dub in that language shows a consistent tempo offset.
-_SPEECH_RATE: dict[str, tuple[str, float]] = {
-    "es": ("syllables", 7.7),
-    "ja": ("morae (one per kana)", 7.8),
-    "fr": ("syllables", 7.2),
-    "it": ("syllables", 7.0),
-    "pt": ("syllables", 7.0),
-    "ko": ("syllable blocks", 6.5),
-    "en": ("syllables", 6.2),
-    "de": ("syllables", 6.0),
-    "zh": ("characters", 5.2),
+@dataclass(frozen=True)
+class SpeechPace:
+    """How much text the Stage 3 voice says per second in one language."""
+
+    unit: str  # what Hydrogen counts for the budget
+    units_per_s: float
+    also: str  # the same pace in a measure that is easier to eyeball
+    timed_lines: tuple[tuple[float, str], ...]  # (seconds, line) as spoken by the voice
+
+
+# Measured on `gemini-3.8-flash-lite-tts` the way `scripts/calibrate_speech_rate.py` does it: six
+# differently cast voices per language over two runs, created with a moderate pace prompt like
+# `voice.VOICE_PACE_PROMPT`, each saying the same lines, with silence trimmed the way Stage 3
+# trims it. The rate is the middle of those voices. They differ:
+# from one voice to the next by about 10% (an energetic casting is faster, a calm or older one
+# slower), and one voice by about 10% from line to line. So a translation that hits its budget
+# exactly still needs the Stage 3 tempo stretch on roughly one clause in three; no wording here
+# removes that. Measure again when the TTS model or the pace prompt changes.
+_SPEECH_PACE: dict[str, SpeechPace] = {
+    "es": SpeechPace("syllables", 6.9, "about 3.5 words", (
+        (1.2, "Me gusta mucho este lugar."),
+        (2.4, "Hoy vamos a hablar de un tema muy importante."),
+        (4.7, "Cuando empezamos este proyecto nadie pensaba que llegaríamos tan lejos en tan poco tiempo."),
+    )),
+    "en": SpeechPace("syllables", 5.2, "about 4 words", (
+        (2.8, "Today we are going to talk about something important."),
+        (3.4, "Honestly I did not expect to see so many people here this morning."),
+        (4.8, "When we started this project nobody thought we would get this far in such a short amount of time."),
+    )),
+    "fr": SpeechPace("syllables", 6.5, "about 4 words", (
+        (1.3, "J'aime vraiment beaucoup cet endroit."),
+        (2.6, "Aujourd'hui nous allons parler d'un sujet très important."),
+        (4.6, "Quand nous avons commencé ce projet personne ne pensait que nous irions aussi loin en si peu de temps."),
+    )),
+    "de": SpeechPace("syllables", 6.0, "about 3.5 words", (
+        (1.7, "Mir gefällt dieser Ort wirklich sehr."),
+        (2.1, "Heute sprechen wir über ein sehr wichtiges Thema."),
+        (5.5, "Als wir dieses Projekt begonnen haben dachte niemand dass wir in so kurzer Zeit so weit kommen würden."),
+    )),
+    "it": SpeechPace("syllables", 6.9, "about 3 words", (
+        (1.4, "Mi piace molto questo posto."),
+        (2.4, "Oggi parliamo di un argomento molto importante."),
+        (5.9, "Quando abbiamo iniziato questo progetto nessuno pensava che saremmo arrivati così lontano in così poco tempo."),
+    )),
+    "pt": SpeechPace("syllables", 5.9, "about 3 words", (
+        (1.6, "Eu gosto muito deste lugar."),
+        (2.8, "Hoje vamos falar de um assunto muito importante."),
+        (5.4, "Quando começamos este projeto ninguém pensava que chegaríamos tão longe em tão pouco tempo."),
+    )),
+    "ja": SpeechPace("morae (one per kana of the reading)", 7.9, "about 7 written characters", (
+        (1.6, "この場所がとても好きです。"),
+        (3.5, "ファンはいつも次の回で何が起こるのか知りたがっています。"),
+        (6.0, "このプロジェクトを始めたとき誰もこんなに短い時間でここまで来られるとは思っていませんでした。"),
+    )),
+    "ko": SpeechPace("syllable blocks", 6.6, "about 2.5 words", (
+        (3.0, "오늘은 아주 중요한 주제에 대해 이야기하겠습니다."),
+        (3.6, "팬들은 항상 다음 회에서 무슨 일이 일어날지 알고 싶어 합니다."),
+        (5.7, "우리가 이 프로젝트를 시작했을 때 이렇게 짧은 시간에 여기까지 올 줄은 아무도 몰랐습니다."),
+    )),
+    "zh": SpeechPace("characters", 5.7, "", (
+        (1.6, "我真的很喜欢这个地方。"),
+        (2.6, "今天我们要聊一个非常重要的话题。"),
+        (5.7, "我们刚开始做这个项目的时候谁也没想到能在这么短的时间里走这么远。"),
+    )),
 }
-_SPEECH_RATE_DEFAULT: tuple[str, float] = ("syllables", 6.5)
-# Measured on the same dubs: the voice rests about 0.4s at a comma and 0.9s at a sentence mark.
-_COMMA_PAUSE_S = 0.4
-_SENTENCE_PAUSE_S = 0.9
+# A language that has not been measured gets the middle of the measured range and no timed lines.
+_SPEECH_PACE_DEFAULT = SpeechPace("syllables", 6.3, "", ())
+# Rests inside one clause, measured on real dubs of conversational speech: about 0.35s at a comma
+# that marks a hesitation, a list or an aside (a light grammatical comma costs less) and about
+# 0.7s at a full stop.
+_COMMA_PAUSE_S = 0.35
+_SENTENCE_PAUSE_S = 0.7
+# Clause lengths shown in the "how much text fits" table.
+_FIT_TABLE_SECONDS = (1.0, 2.0, 3.0, 4.5, 6.0)
 
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 
@@ -114,31 +168,47 @@ def transcode_director_proxy(
 
 
 def build_timing_rules(target_lang: str, tgt_name: str) -> str:
-    """The per-clause speaking-time budget: how many syllables fit, and how to reach that count."""
-    unit, rate = _SPEECH_RATE.get(target_lang.lower(), _SPEECH_RATE_DEFAULT)
+    """How much text fits in a clause, the per-clause budget, and how to reach it."""
+    pace = _SPEECH_PACE.get(target_lang.lower(), _SPEECH_PACE_DEFAULT)
+    unit, rate = pace.unit, pace.units_per_s
+    short_unit = unit.split(" (")[0]
     comma_units = round(_COMMA_PAUSE_S * rate)
     sentence_units = round(_SENTENCE_PAUSE_S * rate)
     example_s = 2.6
-    example_budget = round(example_s * rate)
+    fit_table = "".join(
+        f"    {seconds:.1f}s of speech = {round(seconds * rate)} {short_unit}\n"
+        for seconds in _FIT_TABLE_SECONDS
+    )
+    timed_lines = "".join(f'    {seconds:.1f}s: "{line}"\n' for seconds, line in pace.timed_lines)
+    also = f" ({pace.also} per second)" if pace.also else ""
     return (
         "TIMING RULES (each translated clause must take as long to say as the original clause):\n"
-        f"- The {tgt_name} voice speaks about {rate:.1f} {unit} per second. Inside a clause it also "
-        f"rests about {_COMMA_PAUSE_S:.1f}s at each comma (count {comma_units}) and about "
-        f"{_SENTENCE_PAUSE_S:.1f}s at each period, question mark or exclamation mark that is not the "
-        f"last character (count {sentence_units}).\n"
+        f"- Every dubbing voice speaks {tgt_name} at the same moderate pace, however fast or slow "
+        f"the original speaker is: about {rate:.1f} {unit} per second{also}. So the amount of "
+        "text that fits depends only on how long the clause lasts:\n"
+        f"{fit_table}"
+        + (
+            f"- Lines timed on this voice, to show how much {tgt_name} that is:\n{timed_lines}"
+            if timed_lines
+            else ""
+        )
+        + "- Pauses use up the clause too. Inside a clause the voice rests about "
+        f"{_COMMA_PAUSE_S:.2f}s at each comma (count {comma_units}) and about "
+        f"{_SENTENCE_PAUSE_S:.1f}s at each period, question mark or exclamation mark (count "
+        f"{sentence_units}). Punctuation at the very end of the clause counts nothing.\n"
         f"- For every clause set `syllable_budget` = round((end - start) x {rate:.1f}). Example: a "
-        f"clause lasting {example_s:.1f}s has a budget of {example_budget}.\n"
-        f"- Write `translated_text` so that its {unit} plus its pause counts land within 10% of "
-        "`syllable_budget`, and report the total you reached as `translated_syllables`. Count "
-        "them; do not estimate from the length of the source text.\n"
-        "- Too short is as wrong as too long. When the speaker is slow, hesitant or draws words "
-        "out, the budget is larger than a literal translation: choose the fuller natural phrasing "
-        "and reproduce their cadence by placing a comma (or the natural filler, when they say one) "
-        "exactly where they pause or hesitate. When the speaker is fast, choose the most compact "
-        "natural phrasing.\n"
-        "- Never add facts, never drop meaning, and never pad with words the speaker would not "
-        "say. If the budget cannot be met naturally, get as close as a native speaker plausibly "
-        "would.\n"
+        f"clause lasting {example_s:.1f}s has a budget of {round(example_s * rate)}.\n"
+        f"- Write `translated_text` so that its {short_unit} plus its pause counts land within "
+        "10% of `syllable_budget`, and report the total you reached as `translated_syllables`. "
+        "Count them; do not estimate from the length of the source text.\n"
+        "- Too short is as wrong as too long. When the speaker is slow or draws words out, the "
+        "budget is larger than a literal translation: say the same thing the fuller way a native "
+        "speaker would (spell out what is implied, keep the connecting words, prefer the longer "
+        "everyday wording). When the speaker is fast, the budget is smaller: say it the most "
+        "compact natural way.\n"
+        "- Do not use filler or hesitation words to reach the budget; write one only where the "
+        "speaker says one. Never add facts and never drop meaning. If the budget cannot be met "
+        "naturally, get as close as a native speaker plausibly would.\n"
         "- `end` is the instant the last word of the clause stops sounding, not the start of the "
         "next clause, so the budget measures speech and not the silence after it.\n"
     )
@@ -172,7 +242,8 @@ def build_hydrogen_director_prompt(
     )
 
     # Keep the schema example consistent with the budget rule: its clause runs 0.10s-2.35s.
-    example_budget = round(2.25 * _SPEECH_RATE.get(target_lang.lower(), _SPEECH_RATE_DEFAULT)[1])
+    pace = _SPEECH_PACE.get(target_lang.lower(), _SPEECH_PACE_DEFAULT)
+    example_budget = round(2.25 * pace.units_per_s)
 
     return (
         "Watch this video carefully (both visual lip movement and audio voices).\n"
@@ -186,7 +257,8 @@ def build_hydrogen_director_prompt(
         "timed sub-clauses so dubbed delivery mirrors the original speaker's exact cadence with "
         "zero awkward mid-sentence dead air.\n"
         "- For `speaker_casting`, describe each speaker's gender, age range, pitch, timbre, "
-        f"natural pacing (e.g. unhurried/relaxed vs brisk), and authentic native {accent} delivery.\n"
+        f"energy and authentic native {accent} delivery. Do not describe how fast they speak: "
+        "every voice is created at the same moderate pace, which the timing rules below rely on.\n"
         "- Use clean spoken punctuation (`¿?`, `¡!`, commas, periods) — NEVER put XML/SSML/bracket "
         "stage cues or trailing `...` ellipses inside `translated_text`.\n"
         "- Emit `energy_offset_db` in `[-2.0, 2.0]` (e.g. `0.0` normal, `-1.5` quiet backchannel, "
@@ -196,7 +268,7 @@ def build_hydrogen_director_prompt(
         "Output ONLY valid JSON matching this exact schema:\n"
         "{\n"
         '  "speaker_casting": {\n'
-        '    "SPEAKER_00": "Adult male, 30s, warm baritone, measured conversational pace, native speaker..."\n'
+        '    "SPEAKER_00": "Adult male, 30s, warm baritone, friendly and clear, native speaker..."\n'
         "  },\n"
         '  "segments": [\n'
         "    {\n"

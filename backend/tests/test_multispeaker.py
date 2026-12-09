@@ -29,7 +29,12 @@ from app.pipeline.multispeaker import (
     merge_speaker_active_spans,
 )
 from app.pipeline.stems import BS_ROFORMER_CHECKPOINT
-from app.pipeline.voice import VERTEX_TTS_MODEL_DEFAULT, run_voice_synthesis
+from app.pipeline.voice import (
+    VERTEX_TTS_MODEL_DEFAULT,
+    VOICE_PACE_PROMPT,
+    build_voice_design_prompt,
+    run_voice_synthesis,
+)
 from app.schemas import DubbingOptions, PipelineOptions, SpeechSegment
 
 
@@ -427,17 +432,36 @@ def test_director_prompt_gives_each_clause_a_syllable_budget() -> None:
     es = build_hydrogen_director_prompt(
         source_lang="en", target_lang="es", accent="Spain (Castilian Madrid)"
     )
-    assert "`syllable_budget` = round((end - start) x 7.7)" in es
-    assert '"translated_syllables": 17' in es  # the schema example runs 2.25s at 7.7/s
-    assert "chars/sec" not in es
+    assert "`syllable_budget` = round((end - start) x 6.9)" in es
+    assert '"translated_syllables": 16' in es  # the schema example runs 2.25s at 6.9/s
+    # It is told how much text fits: a table by clause length and lines timed on the voice.
+    assert "3.0s of speech = 21 syllables" in es
+    assert '1.2s: "Me gusta mucho este lugar."' in es
+    assert "each comma (count 2)" in es
+    assert "Do not use filler or hesitation words to reach the budget" in es
 
     # Languages that are not counted in syllables name their own unit and rate.
     zh = build_hydrogen_director_prompt(source_lang="en", target_lang="zh", accent="Mandarin")
-    assert "5.2 characters per second" in zh
+    assert "5.7 characters per second" in zh
+    assert "2.0s of speech = 11 characters" in zh
 
-    # An unlisted language still gets a budget, from the default rate.
+    # An unmeasured language still gets a budget, from the default rate, and no timed lines.
     nl = build_hydrogen_director_prompt(source_lang="en", target_lang="nl", accent="Dutch")
-    assert "6.5 syllables per second" in nl
+    assert "6.3 syllables per second" in nl
+    assert "Lines timed on this voice" not in nl
+
+
+def test_every_voice_is_created_at_the_pace_the_budget_assumes() -> None:
+    # The director must not describe speed, because Stage 3 sets one pace for every voice.
+    prompt = build_hydrogen_director_prompt(source_lang="en", target_lang="es", accent="Spain")
+    assert "Do not describe how fast they speak" in prompt
+
+    cast = build_voice_design_prompt("Spain", casting_instruction="Adult female, 30s, warm alto, Spain.")
+    assert cast.endswith(VOICE_PACE_PROMPT)
+    assert build_voice_design_prompt("Spain").endswith(VOICE_PACE_PROMPT)
+    # User style guidance still comes last, so it can override the pace on purpose.
+    styled = build_voice_design_prompt("Spain", accent_style_prompt="Fast sports commentary")
+    assert styled.index(VOICE_PACE_PROMPT) < styled.index("Fast sports commentary")
 
 
 def test_director_parser_accepts_the_budget_fields() -> None:

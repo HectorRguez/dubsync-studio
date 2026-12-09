@@ -45,6 +45,12 @@ from app.schemas import SpeechSegment, VoicePreviewRecord
 
 VERTEX_TTS_MODEL_DEFAULT = "gemini-3.8-flash-lite-tts"
 
+# Every voice is created with this pace. Left to the casting, the speaking rate ranges from about
+# 5 to 9 syllables per second, and energy words alone ("enthusiastic", "upbeat") add 10-20%. This
+# wording pulls such a voice back toward the rate Stage 2 sizes each translation for
+# (`director._SPEECH_PACE`); voices still differ by about 10%. Change the two together.
+VOICE_PACE_PROMPT = "Speaks at a steady, moderate pace: never rushed, never fast, even when excited."
+
 
 def build_voice_design_prompt(
     accent: str,
@@ -58,13 +64,14 @@ def build_voice_design_prompt(
     else:
         parts.append(
             f"Clear, natural studio voice of an authentic native {accent} speaker, "
-            "warm conversational cadence, measured natural pacing, crisp articulation, "
-            "zero foreign accent."
+            "warm conversational cadence, crisp articulation, zero foreign accent."
         )
 
     joined = " ".join(parts).lower()
     if accent.strip() and accent.strip().lower() not in joined:
         parts.append(f"Authentic native {accent} accent with zero foreign accent bleed.")
+
+    parts.append(VOICE_PACE_PROMPT)
 
     extra = accent_style_prompt.strip()
     if extra:
