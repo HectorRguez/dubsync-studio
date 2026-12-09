@@ -23,7 +23,6 @@ import { Journey, type JourneyStep } from "./Journey";
 import { PayStep } from "./PayStep";
 import { ProcessingView } from "./ProcessingView";
 import { ScriptStep } from "./ScriptStep";
-import { TechnicalDetails } from "./TechnicalDetails";
 import { VoiceStep } from "./VoiceStep";
 
 interface ProjectWorkspaceProps {
@@ -213,11 +212,11 @@ export function ProjectWorkspace({
         </button>
       </div>
 
-      <div className="mt-7 border-y border-line py-4 sm:py-5">
+      <div className="mt-8 sm:mt-9">
         <Journey steps={steps} viewing={viewing} onSelect={onSelectStep} />
       </div>
 
-      <div className="mt-8 sm:mt-10">
+      <div className="mt-9 sm:mt-11">
         {stopped && (
           <div
             className={`mx-auto mb-8 max-w-[760px] rounded-card p-5 sm:p-6 ${
@@ -298,12 +297,6 @@ export function ProjectWorkspace({
           <CompareView job={job} languages={languages} onEditScript={() => onSelectStep("script")} />
         ) : null}
       </div>
-
-      <TechnicalDetails
-        job={job}
-        busy={saving || running || paying || cancelling}
-        onRunFrom={(stage) => void onRunFrom(stage, null).catch(() => {})}
-      />
 
       <ConfirmDialog
         open={confirmDelete}

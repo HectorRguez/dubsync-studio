@@ -6,6 +6,8 @@ import { Wordmark } from "./ui/Logo";
 
 interface AppHeaderProps {
   route: Route;
+  /** Match the page below when it runs wider than the reading width. */
+  wide?: boolean;
   onNavigate: (route: Route) => void;
   projectCount: number;
   attentionCount: number;
@@ -20,6 +22,7 @@ interface AppHeaderProps {
 
 export function AppHeader({
   route,
+  wide = false,
   onNavigate,
   projectCount,
   attentionCount,
@@ -91,8 +94,12 @@ export function AppHeader({
   );
 
   return (
-    <header className="top-0 z-30 border-b border-line bg-canvas/90 backdrop-blur-md md:sticky">
-      <div className="mx-auto flex h-16 max-w-page items-center justify-between gap-3 px-4 sm:px-8">
+    <header className="top-0 z-30 bg-canvas/90 backdrop-blur-md md:sticky">
+      <div
+        className={`mx-auto flex h-16 items-center justify-between gap-3 px-4 sm:px-8 ${
+          wide ? "max-w-[1280px]" : "max-w-page"
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-7">
           <button
             type="button"
@@ -188,7 +195,7 @@ export function AppHeader({
         </div>
       </div>
 
-      <nav className="flex items-center gap-1 border-t border-line px-2.5 md:hidden" aria-label="Main">
+      <nav className="flex items-center gap-1 px-2.5 md:hidden" aria-label="Main">
         {nav}
       </nav>
     </header>

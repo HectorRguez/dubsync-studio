@@ -663,13 +663,15 @@ export default function App() {
     (j) => j.status === "awaiting_payment" || j.status === "awaiting_review",
   ).length;
   const shownError = actionError ?? (backendError ? `The studio can't be reached. ${backendError}` : null);
-  // The comparison player runs edge to edge; everything else keeps a reading width.
+  // The comparison player runs edge to edge; everything else keeps a reading width. The header
+  // follows the same width so its edges line up with the page under it.
   const wide = route.name === "project" && activeJob != null && hasFinalCut(activeJob);
 
   return (
     <div className="min-h-[100dvh]">
       <AppHeader
         route={route}
+        wide={wide}
         onNavigate={navigate}
         projectCount={jobs.length}
         attentionCount={attentionCount}
