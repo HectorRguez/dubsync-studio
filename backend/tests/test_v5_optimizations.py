@@ -787,4 +787,113 @@ def test_unified_single_h100_dubsync_worker_architecture(tmp_path: Path) -> None
     assert "_level_live_ambience" not in src_text
 
 
+def test_speaker_visuals_parsing_and_visual_gate_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage 2 speaker_visuals must parse cleanly and inject as GROUND TRUTH into the Hydrogen Visual Gate."""
+    from app.config import Settings
+    from app.pipeline import director as dmod
+
+    raw_json = json.dumps(
+        {
+            "speaker_casting": {"SPEAKER_00": "Gruff middle-aged male commander"},
+            "speaker_visuals": {
+                "SPEAKER_00": "Stocky man in red jacket with mechanical red eye implant",
+                "SPEAKER_01": "Young Black man behind stone columns aiming a rifle",
+            },
+            "speaker_layout": {"SPEAKER_00": 0.45, "SPEAKER_01": 0.50},
+            "segments": [
+                {
+                    "index": 0,
+                    "speaker_id": "SPEAKER_00",
+                    "start": 1.0,
+                    "end": 3.0,
+                    "source_text": "All systems go!",
+                    "translated_text": "¡Todos los sistemas en marcha!",
+                }
+            ],
+        }
+    )
+    visuals = dmod.parse_hydrogen_speaker_visuals(raw_json)
+    assert visuals["SPEAKER_00"] == "Stocky man in red jacket with mechanical red eye implant"
+    assert visuals["SPEAKER_01"] == "Young Black man behind stone columns aiming a rifle"
+
+    captured_payloads: list[dict] = []
+
+    def _fake_http(url: str, *, method: str, payload: dict, access_token: str, timeout_s: float) -> dict:
+        captured_payloads.append(payload)
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "overrides": [
+                                            {
+                                                "shot_id": 3,
+                                                "speaker_id": "SPEAKER_00",
+                                                "action": "render",
+                                                "track_id": 1,
+                                                "reason": "T1 is the red-jacket man with red eye implant",
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 40, "thoughtsTokenCount": 30},
+        }
+
+    monkeypatch.setattr(dmod, "resolve_gcp_access_token", lambda _tok="": "fake-token")
+    monkeypatch.setattr(dmod, "vertex_http_json", _fake_http)
+
+    settings = Settings(google_cloud_project="test-proj", vertex_location="global", mock_pipeline=False)
+    proposals = [
+        {
+            "shot_id": 3,
+            "time_range": "9.2s-14.7s",
+            "num_faces": 3,
+            "tracks": [{"track_id": 0, "x": 0.38}, {"track_id": 1, "x": 0.45}],
+            "proposals": [{"speaker_id": "SPEAKER_00", "track_id": 0, "action": "render", "sface_margin": 0.4}],
+        }
+    ]
+    overrides, usd, _ = dmod.validate_shot_routing_with_hydrogen(
+        b"\xff\xd8\xff\xd9",
+        proposals,
+        speaker_casting={"SPEAKER_00": "Gruff middle-aged male"},
+        speaker_visuals=visuals,
+        settings=settings,
+    )
+    assert len(overrides) == 1
+    assert overrides[0]["shot_id"] == 3 and overrides[0]["track_id"] == 1
+    assert usd > 0.0
+    prompt_text = captured_payloads[0]["contents"][0]["parts"][1]["text"]
+    assert "SPEAKER VISUAL IDENTITIES" in prompt_text
+    assert "mechanical red eye implant" in prompt_text
+
+
+def test_needs_visual_gate_triggers_on_crowded_3face_shots() -> None:
+    """Crowded 3+ face scenes should trigger the visual gate even when SFace had no skips."""
+    import importlib.util
+
+    run_path = Path(__file__).resolve().parents[2] / "deploy" / "run_dubsync.py"
+    spec = importlib.util.spec_from_file_location("run_dubsync_test_mod", run_path)
+    assert spec and spec.loader
+    # Check via AST/source or lightweight helper import without requiring modal installed in backend venv
+    ns: dict = {}
+    src = run_path.read_text(encoding="utf-8")
+    start = src.index("def _needs_visual_gate")
+    end = src.index("\ndef run_clip_unified")
+    exec(src[start:end], ns)
+    _needs_visual_gate = ns["_needs_visual_gate"]
+
+    assert _needs_visual_gate([{"num_faces": 2, "proposals": [{"sface_margin": 0.45}]}], []) is False
+    assert _needs_visual_gate([{"num_faces": 3, "proposals": [{"sface_margin": 0.45}]}], []) is True
+    assert _needs_visual_gate([{"num_faces": 1, "proposals": [{"sface_margin": 0.12}]}], []) is True
+
+
+
 

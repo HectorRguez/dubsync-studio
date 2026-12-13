@@ -220,10 +220,12 @@ def _stop_dubsync_modal_containers() -> int:
 
 
 def _needs_visual_gate(proposals: list[dict], skipped_sface_jobs: list[dict]) -> bool:
-    """Return True only when SFace encountered an ambiguous shot or cutaway worth Vision-checking."""
+    """Return True when SFace saw an ambiguous shot/cutaway or a crowded 3+ face scene worth Vision-checking."""
     if skipped_sface_jobs:
         return True
     for sh in proposals:
+        if int(sh.get("num_faces", 0) or 0) >= 3:
+            return True
         for pr in sh.get("proposals") or []:
             margin = pr.get("sface_margin")
             if margin is not None and abs(float(margin)) < 0.18:
@@ -534,6 +536,7 @@ def run_clip_unified(
                             sheet_jpg,
                             selected_props,
                             speaker_casting=dir_res.speaker_casting,
+                            speaker_visuals=dir_res.speaker_visuals,
                             settings=settings,
                             log_cb=_log,
                         )

@@ -166,6 +166,7 @@ class DirectorResult:
     segments: list[SpeechSegment]
     speaker_casting: dict[str, str] = field(default_factory=dict)
     speaker_layout: dict[str, float] = field(default_factory=dict)
+    speaker_visuals: dict[str, str] = field(default_factory=dict)
     model_id: str = VERTEX_HYDROGEN_MODEL_DEFAULT
     usage: dict[str, int] = field(default_factory=dict)
     estimated_cost_usd: float = 0.0
@@ -541,6 +542,10 @@ def build_hydrogen_director_prompt(
         "when a monologue exceeds ~12s. NEVER split mid-sentence across tiny 0.00-0.30s gaps "
         "(cutting mid-phrase breaks vocal continuity and pitch).\n"
         f"{casting_rule}"
+        "- For `speaker_visuals`, emit a short, unmistakable visual appearance description for each "
+        "speaker in English (clothing color/style, hair/beard, gender/age, glasses, or distinctive props "
+        "like a red jacket or cybernetic eye implant) so downstream face routing never confuses the "
+        "speaker with a silent bystander standing nearby.\n"
         "- For every segment, emit `delivery_style`: a concise English acting cue (2-6 words) "
         "capturing the speaker's exact emotional affect, warmth, resonance, and intensity as seen and "
         "heard in that moment (e.g., `'Warm, amused podcast banter'`, `'Earnest, leaning-in emphasis'`, "
@@ -562,6 +567,9 @@ def build_hydrogen_director_prompt(
         "{\n"
         '  "speaker_casting": {\n'
         '    "SPEAKER_00": "Adult male, early 30s, deep warm resonant baritone, charismatic storyteller, authentic native speaker..."\n'
+        "  },\n"
+        '  "speaker_visuals": {\n'
+        '    "SPEAKER_00": "Man in dark blazer with short brown hair and glasses"\n'
         "  },\n"
         '  "speaker_layout": {\n'
         '    "SPEAKER_00": 0.18\n'
@@ -725,6 +733,23 @@ def parse_hydrogen_director_payload(
     segments.sort(key=lambda s: (s.start, s.end, s.index))
     reindexed = [seg.model_copy(update={"index": idx}) for idx, seg in enumerate(segments)]
     return reindexed, speaker_casting, speaker_layout
+
+
+def parse_hydrogen_speaker_visuals(raw_content: str) -> dict[str, str]:
+    """Extract optional `speaker_visuals` map from a Gemini 4 Hydrogen Director JSON payload."""
+    try:
+        parsed = _extract_json_payload(raw_content)
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    if isinstance(parsed, dict):
+        raw_vis = parsed.get("speaker_visuals") or {}
+        if isinstance(raw_vis, dict):
+            for spk, desc in raw_vis.items():
+                txt = str(desc or "").strip()
+                if txt:
+                    out[str(spk).strip()] = txt
+    return out
 
 
 def parse_hydrogen_director_json(
@@ -1827,6 +1852,7 @@ def run_hydrogen_director_chunked(
         segments=segments,
         speaker_casting=speaker_casting,
         speaker_layout=speaker_layout,
+        speaker_visuals=dict(speaker_registry.get("speaker_visuals") or {}),
         model_id=model_id,
         usage=plan_doc["usage"],
         estimated_cost_usd=est_usd,
@@ -1956,6 +1982,7 @@ def run_hydrogen_director(
     segments, speaker_casting, speaker_layout = parse_hydrogen_director_payload(
         content, multi_speaker=multi_speaker
     )
+    speaker_visuals = parse_hydrogen_speaker_visuals(content)
 
     raw_usage = resp.get("usageMetadata") or {}
     in_tok = int(raw_usage.get("promptTokenCount", 0) or 0)
@@ -1978,6 +2005,7 @@ def run_hydrogen_director(
         "estimated_cost_usd": est_usd,
         "speaker_casting": speaker_casting,
         "speaker_layout": speaker_layout,
+        "speaker_visuals": speaker_visuals,
         "segments": [s.model_dump() for s in segments],
     }
     plan_path.write_text(json.dumps(plan_doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1993,6 +2021,7 @@ def run_hydrogen_director(
         segments=segments,
         speaker_casting=speaker_casting,
         speaker_layout=speaker_layout,
+        speaker_visuals=speaker_visuals,
         model_id=model_id,
         usage=plan_doc["usage"],
         estimated_cost_usd=est_usd,
@@ -2213,6 +2242,7 @@ def validate_shot_routing_with_hydrogen(
     shot_proposals: Sequence[dict],
     speaker_casting: dict[str, str] | None = None,
     *,
+    speaker_visuals: dict[str, str] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> tuple[list[dict], float, dict[str, int]]:
@@ -2232,6 +2262,7 @@ def validate_shot_routing_with_hydrogen(
     t0 = time.monotonic()
     img_b64 = base64.b64encode(contact_sheet_jpg).decode("ascii")
     casting_clean = {k: str(v)[:180] for k, v in (speaker_casting or {}).items()}
+    visuals_clean = {k: str(v)[:200] for k, v in (speaker_visuals or {}).items()}
     compact_props = []
     for sp in shot_proposals:
         compact_props.append(
@@ -2244,33 +2275,44 @@ def validate_shot_routing_with_hydrogen(
             }
         )
 
+    visual_section = (
+        "SPEAKER VISUAL IDENTITIES (GROUND TRUTH — match every colored face box T# against these visual descriptions FIRST!):\n"
+        f"{json.dumps(visuals_clean, ensure_ascii=False, indent=2)}\n\n"
+        if visuals_clean
+        else ""
+    )
+
     prompt = (
         "You are a visual quality-control gate auditing face-to-speaker lip-sync assignments BEFORE "
         "expensive GPU rendering.\n"
         "Look carefully at the attached annotated shot contact sheet. Each panel is labeled `S<shot_id>` "
         "with colored face boxes `T0`, `T1`, `T2`, ... and a header summarizing our automatic YuNet+SFace "
         "proposed speaker routing.\n\n"
-        "SPEAKER PROFILES (gender, age, role):\n"
+        f"{visual_section}"
+        "SPEAKER VOICE PROFILES (gender, age, role):\n"
         f"{json.dumps(casting_clean, ensure_ascii=False, indent=2)}\n\n"
         "AUTOMATIC ROUTING PROPOSALS TO AUDIT:\n"
         f"{json.dumps(compact_props, ensure_ascii=False, indent=2)}\n\n"
-        "AUDIT RULES (be precise and conservative — ONLY override clear errors!):\n"
+        "AUDIT RULES (trust SPEAKER VISUAL IDENTITIES over automatic SFace/spatial proposals!):\n"
         "1. SILENT REACTION CUTAWAY / WRONG PERSON ON CLOSE-UP: If a 1-face panel (`num_faces == 1`) "
-        "proposes `action: \"render\"` for `SPEAKER_X`, check whether the face shown is actually a "
-        "DIFFERENT person (e.g., wrong gender/person compared to other panels where `SPEAKER_X` speaks, "
-        "or a listener smiling silently while another speaker talks off-camera). If so, emit an override "
+        "proposes `action: \"render\"` for `SPEAKER_X`, check whether the face shown actually matches "
+        "`SPEAKER_X`'s visual identity (not a DIFFERENT person, off-camera voiceover B-roll, or a listener "
+        "smiling silently while `SPEAKER_X` speaks off-camera). If it is the wrong person, emit an override "
         "with `action: \"skip\", track_id: null`.\n"
         "2. OVER-CONSERVATIVE SFACE SKIP RESCUE: If a panel was marked `action: \"skip_sface\"` but you "
         "visually confirm the face box `T0` IS genuinely the speaking `speaker_id` (e.g. extreme side "
         "angle or lighting change fooled SFace), emit `action: \"render\", track_id: 0`.\n"
-        "3. MULTI-FACE TRACK SWAP: In a multi-face panel (`num_faces >= 2`), if `SPEAKER_X` was assigned "
-        "to the wrong face box (`T0` vs `T1` vs `T2`) — e.g. camera angle reversed left/right — emit "
-        "`action: \"render\", track_id: <correct_track_int>`, or `action: \"skip\", track_id: null` if "
-        "that speaker is not visible in the panel.\n"
-        "4. FALSE-POSITIVE FACE BOX: If a box `T#` sits on a poster, background TV screen, or non-speaking "
-        "bystander, emit `action: \"skip\", track_id: null`.\n"
-        "5. If all proposals are already correct, return `{\"overrides\": []}`.\n\n"
-        "Keep internal thinking brief (under 60 words) and output compact minified JSON ONLY:\n"
+        "3. MULTI-FACE TRACK SWAP / SYSTEMIC BYSTANDER CONFUSION: In any multi-face panel (`num_faces >= 2`), "
+        "check WHICH colored box (`T0`, `T1`, `T2`, ...) actually sits on the face matching `SPEAKER_X`'s "
+        "visual identity (clothing, hair, props, foreground speaking pose). Note that automatic routing can "
+        "systematically lock onto the WRONG person (e.g. a silent bystander standing next to or behind the "
+        "speaker across multiple panels!). Whenever `SPEAKER_X` is assigned to the wrong face box, emit "
+        "`action: \"render\", track_id: <correct_track_int>` for EVERY wrong panel — or `action: \"skip\", "
+        "track_id: null` if `SPEAKER_X` is not visible/facing the camera in that panel.\n"
+        "4. FALSE-POSITIVE FACE BOX: If a proposed box `T#` sits on the back of a head, silhouette, blurry "
+        "shoulder, poster, background TV screen, or non-speaking bystander, emit `action: \"skip\", track_id: null`.\n"
+        "5. If all proposals already point to the exact right visible face for every speaker, return `{\"overrides\": []}`.\n\n"
+        "Keep internal thinking concise (under 100 words) and output compact minified JSON ONLY:\n"
         '{"overrides": [{"shot_id": 14, "speaker_id": "SPEAKER_01", "action": "skip", "track_id": null, "reason": "..."}]}'
     )
 
