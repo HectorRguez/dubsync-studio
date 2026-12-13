@@ -93,29 +93,33 @@ def _should_run(stage: StageName, start_from: StageName, stop_after: StageName |
 def _attach_placed_timestamps(
     segments: list[SpeechSegment],
     aligned_clips: list[AlignedClip],
+    *,
+    segment_placements: dict[int, tuple[float, float]] | None = None,
+    updated_segment_texts: dict[int, str] | None = None,
 ) -> list[SpeechSegment]:
     by_idx = {clip.index: clip for clip in aligned_clips}
+    placements = segment_placements or {}
+    text_updates = updated_segment_texts or {}
     updated: list[SpeechSegment] = []
     for seg in segments:
+        patch: dict[str, object] = {}
+        if seg.index in text_updates and text_updates[seg.index].strip():
+            patch["translated_text"] = text_updates[seg.index].strip()
+        placed = placements.get(seg.index)
+        if placed is not None:
+            patch["placed_start"] = round(placed[0], 3)
+            patch["placed_end"] = round(placed[1], 3)
+            updated.append(seg.model_copy(update=patch))
+            continue
         clip = by_idx.get(seg.index)
         if clip is not None:
-            updated.append(
-                seg.model_copy(
-                    update={
-                        "placed_start": round(clip.start_s, 3),
-                        "placed_end": round(clip.end_s, 3),
-                    }
-                )
-            )
+            patch["placed_start"] = round(clip.start_s, 3)
+            patch["placed_end"] = round(clip.end_s, 3)
+            updated.append(seg.model_copy(update=patch))
         else:
-            updated.append(
-                seg.model_copy(
-                    update={
-                        "placed_start": round(seg.start, 3),
-                        "placed_end": round(seg.end, 3),
-                    }
-                )
-            )
+            patch["placed_start"] = round(seg.start, 3)
+            patch["placed_end"] = round(seg.end, 3)
+            updated.append(seg.model_copy(update=patch))
     return updated
 
 
@@ -471,6 +475,7 @@ def run_dubbing_pipeline(
     voice_previews_cb: VoicePreviewsCallback | None = None,
     initial_segments: list[SpeechSegment] | None = None,
     initial_casting: dict[str, str] | None = None,
+    initial_locked_voice_ids: dict[str, str] | None = None,
     initial_telemetry: JobTelemetry | None = None,
 ) -> PipelineArtifacts:
     """Execute the single commercial-safe 4-stage DubSync Studio v3 pipeline with full step control."""
@@ -536,6 +541,9 @@ def run_dubbing_pipeline(
     # Stage 2: Unified Native Video+Audio Director (Vertex AI Gemini 4 Hydrogen, 0 MB GPU VRAM)
     directed_segments: list[SpeechSegment] = list(initial_segments or [])
     speaker_casting: dict[str, str] = dict(initial_casting or {})
+    locked_voice_ids: dict[str, str] = {
+        k: v for k, v in (initial_locked_voice_ids or {}).items() if k and v
+    }
     if _should_run(StageName.DIRECTOR, start_from, stop_after):
         if _cancelled():
             raise PipelineCancelledError("Job cancelled before Stage 2")
@@ -582,6 +590,9 @@ def run_dubbing_pipeline(
                     )
                     for pname, ppath in preview_files:
                         _artifact(pname, ppath)
+                    for vp in voice_previews:
+                        if vp.voice_id:
+                            locked_voice_ids[vp.speaker_id] = vp.voice_id
                     _previews(voice_previews)
                     telemetry.vertex_tts_cost_usd = round(telemetry.vertex_tts_cost_usd + prev_usd, 5)
                     _tel(telemetry)
@@ -631,6 +642,8 @@ def run_dubbing_pipeline(
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,
                 speaker_casting=speaker_casting,
+                locked_voice_ids=locked_voice_ids or None,
+                cleanup_locked_voices=(stop_after != StageName.VOICE),
                 multi_speaker=options.multi_speaker,
                 mix_room_tone=options.mix_room_tone,
                 target_lufs=options.target_lufs,
@@ -639,7 +652,12 @@ def run_dubbing_pipeline(
                 log_cb=_log,
             )
             speaker_dry_tracks = dict(voice_res.speaker_dry_tracks)
-            directed_segments = _attach_placed_timestamps(directed_segments, voice_res.aligned_clips)
+            directed_segments = _attach_placed_timestamps(
+                directed_segments,
+                voice_res.aligned_clips,
+                segment_placements=voice_res.segment_placements,
+                updated_segment_texts=voice_res.updated_segment_texts,
+            )
             _segs(directed_segments)
             _artifact("dubbed_audio.wav", voice_res.dubbed_audio_wav)
             _artifact("dubbed_vocals_dry.wav", voice_res.dubbed_vocals_dry_wav)
@@ -652,6 +670,7 @@ def run_dubbing_pipeline(
                     directed_segments,
                     job_dir,
                     aligned_clips=voice_res.aligned_clips,
+                    segment_placements=voice_res.segment_placements,
                     include_speaker_labels=options.multi_speaker,
                 )
                 for p in (sub_artifacts.target_srt, sub_artifacts.target_vtt, sub_artifacts.source_srt, sub_artifacts.source_vtt):

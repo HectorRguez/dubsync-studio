@@ -20,7 +20,7 @@ from app.gcp.firestore_store import FirestoreJobStore, trigger_cloud_run_gpu_job
 from app.gcp.gcs_storage import GCSArtifactStore
 from app.pipeline.audio_utils import probe_media_duration
 from app.pipeline.runner import PipelineCancelledError, run_dubbing_pipeline
-from app.pipeline.voice import generate_speaker_voice_previews
+from app.pipeline.voice import delete_vertex_voices, generate_speaker_voice_previews
 from app.schemas import (
     JobRecord,
     JobStatus,
@@ -525,6 +525,7 @@ class JobManager:
                 multi_speaker=updated_options.multi_speaker,
                 only_speaker_id=speaker_id,
                 custom_sample_text=sample_text,
+                persist_voices=True,
                 settings=self.settings,
             )
             for pname, ppath in preview_files:
@@ -532,10 +533,24 @@ class JobManager:
                     self.gcs.upload_file(ppath, f"jobs/{job_id}/{pname}", content_type="audio/wav")
                 job.artifacts[pname] = f"/api/jobs/{job_id}/artifacts/{pname}"
 
+            superseded_voice_ids: list[str] = []
             by_spk = {vp.speaker_id: vp for vp in job.voice_previews}
+            locked = dict(job.locked_voice_ids)
             for vp in new_previews:
+                old_vp = by_spk.get(vp.speaker_id)
+                old_vid = (old_vp.voice_id if old_vp else "") or locked.get(vp.speaker_id, "")
+                if old_vid and old_vid != vp.voice_id:
+                    superseded_voice_ids.append(old_vid)
                 by_spk[vp.speaker_id] = vp
+                if vp.voice_id:
+                    locked[vp.speaker_id] = vp.voice_id
+                else:
+                    locked.pop(vp.speaker_id, None)
+            if superseded_voice_ids:
+                delete_vertex_voices(superseded_voice_ids, settings=self.settings)
+
             job.voice_previews = list(by_spk.values())
+            job.locked_voice_ids = locked
             job.speaker_casting = updated_casting
             job.options = updated_options
             job.voice_approved = False
@@ -598,10 +613,19 @@ class JobManager:
         if job is None:
             return None
         self._cancelled_ids.add(job_id)
+        stale_vids = list(
+            dict.fromkeys(
+                [v for v in job.locked_voice_ids.values() if v]
+                + [vp.voice_id for vp in job.voice_previews if vp.voice_id]
+            )
+        )
+        if stale_vids:
+            delete_vertex_voices(stale_vids, settings=self.settings)
         if job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.AWAITING_REVIEW):
             job.status = JobStatus.CANCELLED
             job.error = "Cancelled by user"
             job.current_stage = None
+            job.locked_voice_ids = {}
             job.updated_at = datetime.now(timezone.utc)
             with self._lock:
                 task = self._tasks.pop(job_id, None)
@@ -633,6 +657,17 @@ class JobManager:
         return self.gcs.sign_download_url(obj, expires_minutes=120)
 
     def delete_job(self, job_id: str) -> bool:
+        existing = self.get_job(job_id)
+        if existing is not None:
+            stale_vids = list(
+                dict.fromkeys(
+                    [v for v in existing.locked_voice_ids.values() if v]
+                    + [vp.voice_id for vp in existing.voice_previews if vp.voice_id]
+                )
+            )
+            if stale_vids:
+                delete_vertex_voices(stale_vids, settings=self.settings)
+
         with self._lock:
             task = self._tasks.pop(job_id, None)
             if task and not task.done():
@@ -762,6 +797,10 @@ class JobManager:
             options = job.options.model_copy(deep=True)
             init_segs = list(job.segments)
             init_cast = dict(job.speaker_casting)
+            init_locked_voices = {
+                **{vp.speaker_id: vp.voice_id for vp in job.voice_previews if vp.voice_id},
+                **{k: v for k, v in job.locked_voice_ids.items() if v},
+            }
             init_tel = job.telemetry.model_copy(deep=True)
 
         job_dir = self._job_dir(job_id)
@@ -793,6 +832,9 @@ class JobManager:
                 j = self._jobs.get(job_id)
                 if j:
                     j.voice_previews = list(previews)
+                    for vp in previews:
+                        if vp.voice_id:
+                            j.locked_voice_ids[vp.speaker_id] = vp.voice_id
                     self._refresh_artifacts(j)
                     self._persist(j)
 
@@ -812,6 +854,7 @@ class JobManager:
                 voice_previews_cb=on_voice_previews,
                 initial_segments=init_segs or None,
                 initial_casting=init_cast or None,
+                initial_locked_voice_ids=init_locked_voices or None,
                 initial_telemetry=init_tel,
             )
             with self._lock:
@@ -823,10 +866,14 @@ class JobManager:
                     j.speaker_casting = dict(result.speaker_casting)
                 if result.voice_previews:
                     j.voice_previews = list(result.voice_previews)
+                    for vp in result.voice_previews:
+                        if vp.voice_id:
+                            j.locked_voice_ids[vp.speaker_id] = vp.voice_id
                 j.telemetry = result.telemetry
                 j.status = JobStatus.AWAITING_REVIEW if result.paused_for_review else JobStatus.COMPLETED
                 if not result.paused_for_review:
                     j.progress = 100.0
+                    j.locked_voice_ids = {}
                 j.current_stage = None
                 j.updated_at = datetime.now(timezone.utc)
                 self._refresh_artifacts(j)

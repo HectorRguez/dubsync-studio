@@ -49,7 +49,9 @@ class SpeechSegment(BaseModel):
     text: str
     speaker_id: str = Field(default="SPEAKER_00")
     speaker_slot: FaceSlot = Field(default="auto")
+    speaker_x: float | None = Field(default=None, ge=0.0, le=1.0)
     translated_text: str | None = None
+    delivery_style: str = Field(default="")
     energy_offset_db: float = Field(default=0.0, ge=-3.0, le=3.0)
     placed_start: float | None = None
     placed_end: float | None = None
@@ -67,6 +69,8 @@ class SegmentOverride(BaseModel):
     source_text: str | None = None
     speaker_id: str = Field(default="SPEAKER_00")
     speaker_slot: FaceSlot = Field(default="auto")
+    speaker_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    delivery_style: str = Field(default="")
     energy_offset_db: float = Field(default=0.0, ge=-3.0, le=3.0)
 
 
@@ -137,6 +141,7 @@ class VoicePreviewRecord(BaseModel):
     speaker_id: str
     speaker_slot: FaceSlot = "auto"
     artifact_name: str
+    voice_id: str = ""
     sample_text: str = ""
     casting_prompt: str = ""
     duration_s: float = 0.0
@@ -166,6 +171,7 @@ class JobRecord(BaseModel):
     stripe_session_id: str = ""
     # Guided Step 1 (Voice Audition) & Step 2 (Script Approval)
     voice_previews: list[VoicePreviewRecord] = Field(default_factory=list)
+    locked_voice_ids: dict[str, str] = Field(default_factory=dict)
     voice_approved: bool = False
     script_approved: bool = False
     options: PipelineOptions = Field(default_factory=PipelineOptions)

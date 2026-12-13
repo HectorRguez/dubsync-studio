@@ -21,6 +21,8 @@ DEFAULT_MAX_CHARS_PER_LINE = 42
 DEFAULT_MAX_LINES = 2
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_VOCAL_TAG_RE = re.compile(r"<[^<>]{1,32}>")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,9 @@ def format_vtt_timestamp(seconds: float) -> str:
 
 
 def _clean_text(text: str) -> str:
-    return _WHITESPACE_RE.sub(" ", text).strip()
+    cleaned = _VOCAL_TAG_RE.sub(" ", text)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    return _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned).strip()
 
 
 def _split_long_word(word: str, max_chars: int) -> list[str]:
@@ -174,8 +178,8 @@ def _split_text_into_cue_chunks(
     return chunks
 
 
-def _speaker_label_prefix(seg: SpeechSegment) -> str:
-    if seg.speaker_slot in ("left", "right"):
+def _speaker_label_prefix(seg: SpeechSegment, *, unique_slots: bool = True) -> str:
+    if unique_slots and seg.speaker_slot in ("left", "right"):
         return f"[{seg.speaker_slot.upper()}] "
     spk = (seg.speaker_id or "").strip()
     return f"[{spk}] " if spk else ""
@@ -186,12 +190,21 @@ def build_subtitle_cues(
     *,
     use_translated: bool,
     aligned_clips: Sequence[AlignedClip] | None = None,
+    segment_placements: dict[int, tuple[float, float]] | None = None,
     include_speaker_labels: bool = False,
     max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
     max_lines: int = DEFAULT_MAX_LINES,
 ) -> list[SubtitleCue]:
     """Build ordered, non-overlapping subtitle cues from ASR or Voice-placed segments."""
     clip_by_index: dict[int, AlignedClip] = {c.index: c for c in (aligned_clips or [])}
+    placements = segment_placements or {}
+    # Use [LEFT]/[RIGHT] when each speaker owns a unique slot; for 3+ speakers, show [SPEAKER_XX]
+    spk_slots: dict[str, str] = {}
+    for s in segments:
+        if s.speaker_id:
+            spk_slots.setdefault(s.speaker_id, s.speaker_slot)
+    slot_vals = list(spk_slots.values())
+    unique_slots = len(spk_slots) <= 2 and len(set(slot_vals)) == len(slot_vals)
 
     raw_entries: list[tuple[float, float, str]] = []
     for seg in sorted(segments, key=lambda s: (s.start, s.index)):
@@ -200,11 +213,15 @@ def build_subtitle_cues(
         if not cleaned:
             continue
         if include_speaker_labels:
-            cleaned = f"{_speaker_label_prefix(seg)}{cleaned}"
+            cleaned = f"{_speaker_label_prefix(seg, unique_slots=unique_slots)}{cleaned}"
 
         if use_translated:
+            placed = placements.get(seg.index)
             clip = clip_by_index.get(seg.index)
-            if clip is not None:
+            if placed is not None:
+                start_s = max(0.0, float(placed[0]))
+                end_s = max(start_s + 0.05, float(placed[1]))
+            elif clip is not None:
                 start_s = max(0.0, float(clip.start_s))
                 end_s = max(start_s + 0.05, float(clip.end_s))
             elif seg.placed_start is not None and seg.placed_end is not None:
@@ -291,6 +308,7 @@ def generate_subtitle_files(
     job_dir: Path,
     *,
     aligned_clips: Sequence[AlignedClip] | None = None,
+    segment_placements: dict[int, tuple[float, float]] | None = None,
     include_speaker_labels: bool | None = None,
     max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
     max_lines: int = DEFAULT_MAX_LINES,
@@ -313,6 +331,7 @@ def generate_subtitle_files(
         segments,
         use_translated=True,
         aligned_clips=aligned_clips,
+        segment_placements=segment_placements,
         include_speaker_labels=include_speaker_labels,
         max_chars_per_line=max_chars_per_line,
         max_lines=max_lines,

@@ -220,3 +220,126 @@ def test_fit_segment_and_room_tone_mix_with_real_ffmpeg(tmp_path: Path) -> None:
     )
     assert master_wav.exists()
     assert probe_media_duration(master_wav) == pytest.approx(2.5, abs=0.15)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_runaway_silence_tail_with_eos_click_and_strict_slot_cap(tmp_path: Path) -> None:
+    import array
+    import math
+
+    sr = 24000
+    # 0.7s speech tone + 5.0s digital silence + 0.05s EOS click (reproduces TTS EOS hang)
+    samples = array.array("h")
+    for i in range(int(sr * 0.7)):
+        samples.append(int(12000 * math.sin(2.0 * math.pi * 440.0 * i / sr)))
+    samples.extend([0] * int(sr * 5.0))
+    for i in range(int(sr * 0.05)):
+        samples.append(int(16000 * math.sin(2.0 * math.pi * 880.0 * i / sr)))
+
+    raw_runaway = tmp_path / "runaway.wav"
+    with wave.open(str(raw_runaway), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samples.tobytes())
+
+    out_wav = tmp_path / "cleaned.wav"
+    _, ratio = fit_segment_to_window(
+        raw_runaway,
+        out_wav,
+        target_duration_s=0.65,
+        max_duration_s=0.75,
+    )
+    cleaned_dur = probe_media_duration(out_wav)
+    assert cleaned_dur <= 0.77
+    assert cleaned_dur >= 0.45
+    assert 0.88 <= ratio <= 1.38
+
+    # Overlong clip with 0.8s internal pause gets compressed + capped strictly to max_duration_s
+    paused = array.array("h")
+    for _ in range(3):
+        for i in range(int(sr * 0.5)):
+            paused.append(int(12000 * math.sin(2.0 * math.pi * 330.0 * i / sr)))
+        paused.extend([0] * int(sr * 0.7))
+    raw_paused = tmp_path / "paused.wav"
+    with wave.open(str(raw_paused), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(paused.tobytes())
+
+    capped_wav = tmp_path / "capped.wav"
+    _, ratio2 = fit_segment_to_window(
+        raw_paused,
+        capped_wav,
+        target_duration_s=1.40,
+        max_duration_s=1.50,
+    )
+    capped_dur = probe_media_duration(capped_wav)
+    assert capped_dur <= 1.52
+    assert capped_dur >= 1.00
+    assert ratio2 <= 1.38
+
+
+def test_run_voice_synthesis_retries_runaway_tts_clause(tmp_path: Path) -> None:
+    import base64
+    from unittest.mock import patch
+    from app.config import Settings
+    from app.pipeline.voice import run_voice_synthesis
+    from app.schemas import SpeechSegment
+
+    settings = Settings(
+        DUBSYNC_DATA_DIR=tmp_path / "jobs",
+        DUBSYNC_CACHE_DIR=tmp_path / "cache",
+        DUBSYNC_VENV_ROOT=tmp_path / "venvs",
+        GOOGLE_CLOUD_PROJECT="test-project",
+        VERTEX_ACCESS_TOKEN="fake-token",
+    )
+    segs = [
+        SpeechSegment(
+            index=0, start=0.2, end=0.8, text="Right?", translated_text="¿Me sigues?",
+            speaker_id="SPEAKER_00", speaker_slot="auto",
+        )
+    ]
+    # Attempt 1 returns 12s runaway PCM; Attempt 2 returns 0.7s clean PCM
+    long_b64 = base64.b64encode(b"\x01\x00" * (24000 * 12)).decode("ascii")
+    short_b64 = base64.b64encode(b"\x01\x00" * int(24000 * 0.7)).decode("ascii")
+    synth_attempts = []
+
+    def fake_http(url: str, *, method: str = "POST", payload=None, **_kw):
+        if method == "POST" and url.endswith("/voices"):
+            return {"id": "v-retry-1"}
+        if method == "POST" and ":generateContent" in url:
+            synth_attempts.append(payload["contents"][0]["parts"][0]["text"])
+            b64 = long_b64 if len(synth_attempts) == 1 else short_b64
+            return {
+                "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;rate=24000", "data": b64}}]}}],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 50},
+            }
+        if method == "DELETE":
+            return {}
+        raise AssertionError(f"Unexpected call {method} {url}")
+
+    def fake_fit(raw_wav, aligned_wav, **_kw):
+        aligned_wav.parent.mkdir(parents=True, exist_ok=True)
+        aligned_wav.write_bytes(raw_wav.read_bytes())
+        return aligned_wav, 1.0
+
+    def fake_assemble(_clips, *, output_wav, dry_vocals_out=None, **_kw):
+        output_wav.write_bytes(b"mix")
+        if dry_vocals_out:
+            dry_vocals_out.write_bytes(b"dry")
+        return output_wav
+
+    with (
+        patch("app.pipeline.voice.vertex_http_json", side_effect=fake_http),
+        patch("app.pipeline.voice.fit_segment_to_window", side_effect=fake_fit),
+        patch("app.pipeline.voice.assemble_timeline_and_mix", side_effect=fake_assemble),
+    ):
+        res = run_voice_synthesis(
+            segs, None, tmp_path / "job",
+            target_lang="es", accent="Spain (Castilian Madrid)",
+            total_duration_s=5.0, settings=settings,
+        )
+    assert len(synth_attempts) == 2
+    assert res.aligned_clips[0].end_s - res.aligned_clips[0].start_s < 1.0

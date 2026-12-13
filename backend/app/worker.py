@@ -181,11 +181,18 @@ def _process_one_job(
 
         def voice_previews_cb(previews: list[VoicePreviewRecord]) -> None:
             job.voice_previews = list(previews)
+            for vp in previews:
+                if vp.voice_id:
+                    job.locked_voice_ids[vp.speaker_id] = vp.voice_id
             flush_job(force=True)
 
         def cancel_check() -> bool:
             return store.is_cancelled(job.id)
 
+        init_locked_voices = {
+            **{vp.speaker_id: vp.voice_id for vp in job.voice_previews if vp.voice_id},
+            **{k: v for k, v in job.locked_voice_ids.items() if v},
+        }
         result = run_dubbing_pipeline(
             source_mp4,
             work_dir,
@@ -201,6 +208,7 @@ def _process_one_job(
             voice_previews_cb=voice_previews_cb,
             initial_segments=job.segments or None,
             initial_casting=job.speaker_casting or None,
+            initial_locked_voice_ids=init_locked_voices or None,
             initial_telemetry=job.telemetry,
         )
 
@@ -209,6 +217,9 @@ def _process_one_job(
             job.speaker_casting = dict(result.speaker_casting)
         if result.voice_previews:
             job.voice_previews = list(result.voice_previews)
+            for vp in result.voice_previews:
+                if vp.voice_id:
+                    job.locked_voice_ids[vp.speaker_id] = vp.voice_id
         job.telemetry = result.telemetry
         if result.paused_for_review:
             job.status = JobStatus.AWAITING_REVIEW
@@ -219,6 +230,7 @@ def _process_one_job(
         else:
             job.status = JobStatus.COMPLETED
             job.progress = 100.0
+            job.locked_voice_ids = {}
         job.current_stage = None
         job.queue_state = None
         job.queue_position = None
@@ -226,6 +238,17 @@ def _process_one_job(
         log.info("Job %s finished with status=%s", job.id, job.status.value)
 
     except PipelineCancelledError:
+        from app.pipeline.voice import delete_vertex_voices
+
+        stale_vids = list(
+            dict.fromkeys(
+                [v for v in job.locked_voice_ids.values() if v]
+                + [vp.voice_id for vp in job.voice_previews if vp.voice_id]
+            )
+        )
+        if stale_vids:
+            delete_vertex_voices(stale_vids, settings=settings)
+        job.locked_voice_ids = {}
         job.status = JobStatus.CANCELLED
         job.current_stage = None
         job.queue_state = None
