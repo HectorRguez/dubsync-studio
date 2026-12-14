@@ -234,9 +234,12 @@ def build_speaker_render_turns(
     pad_s: float = 0.28,
     merge_gap_s: float = 1.00,
 ) -> list[dict]:
-    """Build clean per-speaker active frame turns (`union(raw, placed)`) for Direct Vision Routing.
+    """Build per-speaker active frame turns (`union(raw, placed)`) + unpadded `src_turns` for ASD routing.
 
-    Every speaker gets `{"speaker_id": str, "turns": [[f0, f1], ...]}` — zero `seat_x`/`left`/`right` heuristics.
+    Every speaker gets:
+      - `turns`: padded `union(raw, placed)` frame spans for TBDub lip-sync rendering
+      - `src_turns`: unpadded original `[seg.start, seg.end]` source speech spans so Light-ASD
+        evaluates strictly over original spoken frames (never padded silent tails).
     """
     del speaker_layout, multi_speaker
     if total_frames <= 0 or not segments:
@@ -244,12 +247,19 @@ def build_speaker_render_turns(
 
     grouped = group_segments_by_speaker(segments)
     gap_frames = int(round(merge_gap_s * fps))
+    src_gap_frames = max(2, int(round(0.20 * fps)))
     payloads: list[dict] = []
 
     for spk_id, spk_segs in grouped.items():
         raw_turns: list[tuple[int, int]] = []
+        src_raw_turns: list[tuple[int, int]] = []
         for seg in spk_segs:
             raw_s, raw_e = float(seg.start), float(seg.end)
+            if raw_e > raw_s:
+                sf0 = max(0, int(math.floor(raw_s * fps)))
+                sf1 = min(total_frames, int(math.ceil(raw_e * fps)))
+                if sf1 > sf0:
+                    src_raw_turns.append((sf0, sf1))
             if seg.placed_start is not None and seg.placed_end is not None:
                 # Visual safety net: union(raw, placed) feeds silence on early-finish tails
                 # so TBDub closes the speaker's mouth cleanly instead of exposing source speech.
@@ -274,5 +284,12 @@ def build_speaker_render_turns(
             else:
                 merged.append([f0, f1])
 
-        payloads.append({"speaker_id": spk_id, "turns": merged})
+        merged_src: list[list[int]] = []
+        for sf0, sf1 in sorted(src_raw_turns):
+            if merged_src and sf0 <= merged_src[-1][1] + src_gap_frames:
+                merged_src[-1][1] = max(merged_src[-1][1], sf1)
+            else:
+                merged_src.append([sf0, sf1])
+
+        payloads.append({"speaker_id": spk_id, "turns": merged, "src_turns": merged_src or merged})
     return payloads

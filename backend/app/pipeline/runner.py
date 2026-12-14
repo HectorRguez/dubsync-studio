@@ -50,6 +50,7 @@ from app.pipeline.multispeaker import (
 from app.pipeline.shot_router import (
     build_contact_sheet_ffmpeg,
     build_shot_routing_candidates,
+    classify_shots_by_asd,
     resolve_render_jobs_from_vision,
     select_anchor_shots,
 )
@@ -944,26 +945,37 @@ def run_dubbing_pipeline(
             _consume_prepare()
 
         # =====================================================================
-        # PHASE 2: Voice (TTS + Feedback + Mix) || Route (Direct Vision Anchor)
+        # PHASE 2: Voice (TTS + Feedback + Mix) || Route (ASD-First + Vision Tiebreak)
         # =====================================================================
         vision_assignments: dict[tuple[int, str], int | None] | None = None
+        asd_route_stats: dict[str, Any] = {}
         route_pool: concurrent.futures.ThreadPoolExecutor | None = None
-        route_fut: concurrent.futures.Future[tuple[dict[tuple[int, str], int | None], float, float, int]] | None = None
+        route_fut: concurrent.futures.Future[
+            tuple[dict[tuple[int, str], int | None], float, float, int, dict[str, Any]]
+        ] | None = None
 
-        def _run_direct_vision_routing(segs_for_routing: list[SpeechSegment]) -> tuple[dict[tuple[int, str], int | None], float, float, int]:
+        def _run_asd_and_vision_routing(
+            segs_for_routing: list[SpeechSegment],
+        ) -> tuple[dict[tuple[int, str], int | None], float, float, int, dict[str, Any]]:
             assert raw_tracks is not None
             tr0 = time.monotonic()
             n_frames = int(raw_tracks.get("total_frames") or 0)
             turns = build_speaker_render_turns(segs_for_routing, total_frames=n_frames, fps=25.0)
             turns = [{**t, "audio_key": f"speaker_{str(t['speaker_id']).lower()}_dry.wav"} for t in turns]
             cands, _ = build_shot_routing_candidates(raw_tracks, turns, fps=25.0)
-            anchors = select_anchor_shots(cands, max_panels=24)
+            asd_assign, ambiguous_cands, asd_st = classify_shots_by_asd(cands)
+
+            if not ambiguous_cands:
+                return asd_assign, 0.0, round(time.monotonic() - tr0, 2), 0, asd_st
+
+            anchors = select_anchor_shots(ambiguous_cands, max_panels=24)
             if not anchors:
-                return {}, 0.0, round(time.monotonic() - tr0, 2), 0
+                return asd_assign, 0.0, round(time.monotonic() - tr0, 2), 0, asd_st
+
             sheet_jpg = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=settings.ffmpeg_bin)
             contact_sheet_path.write_bytes(sheet_jpg)
             _artifact("contact_sheet.jpg", contact_sheet_path)
-            assign_map, v_usd, _usage = assign_shots_with_hydrogen(
+            vis_map, v_usd, _usage = assign_shots_with_hydrogen(
                 sheet_jpg,
                 anchors,
                 speaker_visuals=speaker_visuals,
@@ -971,12 +983,13 @@ def run_dubbing_pipeline(
                 settings=settings,
                 log_cb=_log,
             )
-            return assign_map, v_usd, round(time.monotonic() - tr0, 2), len(anchors)
+            merged_assign = {**asd_assign, **vis_map}
+            return merged_assign, v_usd, round(time.monotonic() - tr0, 2), len(anchors), asd_st
 
         if will_run_lipsync and will_run_voice and raw_tracks is not None and segments:
-            _log("Launching Direct Vision Shot Routing in parallel with Stage 3 Voice...")
+            _log("Launching ASD-First Shot Routing (Vision tiebreak only if ambiguous) in parallel with Stage 3 Voice...")
             route_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            route_fut = route_pool.submit(_run_direct_vision_routing, segments)
+            route_fut = route_pool.submit(_run_asd_and_vision_routing, segments)
 
         # Stage 3: Voice Synthesis
         speaker_dry_tracks: dict[str, Path] = _discover_speaker_dry_tracks(job_dir)
@@ -1101,22 +1114,25 @@ def run_dubbing_pipeline(
                 f"Direct Vision Routing + TBDub V1.1 on {gpu.backend_name}...",
             )
 
-            # Collect overlapped Vision routing (or run synchronously if resumed straight at LIPSYNC)
+            # Collect overlapped ASD+Vision routing (or run synchronously if resumed straight at LIPSYNC)
             if route_fut is not None:
                 try:
-                    vision_assignments, v_usd, v_wall_s, n_anchors = route_fut.result()
+                    vision_assignments, v_usd, v_wall_s, n_anchors, asd_route_stats = route_fut.result()
                 finally:
                     if route_pool is not None:
                         route_pool.shutdown(wait=False)
             elif raw_tracks is not None and segments:
-                vision_assignments, v_usd, v_wall_s, n_anchors = _run_direct_vision_routing(segments)
+                vision_assignments, v_usd, v_wall_s, n_anchors, asd_route_stats = _run_asd_and_vision_routing(segments)
             else:
-                vision_assignments, v_usd, v_wall_s, n_anchors = {}, 0.0, 0.0, 0
+                vision_assignments, v_usd, v_wall_s, n_anchors, asd_route_stats = {}, 0.0, 0.0, 0, {}
 
             telemetry.vertex_director_cost_usd = round(telemetry.vertex_director_cost_usd + v_usd, 5)
             metrics["timings"]["vision_route_s"] = v_wall_s
             metrics["costs_usd"]["vision_route"] = v_usd
             metrics["vision_anchor_shots"] = n_anchors
+            metrics["asd_routing"] = {
+                k: v for k, v in asd_route_stats.items() if k != "per_shot"
+            }
 
             assert raw_tracks is not None
             n_frames = int(raw_tracks.get("total_frames") or 0)
@@ -1131,11 +1147,13 @@ def run_dubbing_pipeline(
                 total_frames=n_frames,
                 cut_indices=raw_tracks.get("cut_indices") or raw_tracks.get("cuts") or [],
             )
-            metrics["routing"] = route_stats
+            metrics["routing"] = {**route_stats, **metrics["asd_routing"]}
             _log(
-                f"Direct Vision Routing resolved {len(render_jobs)} span(s) "
-                f"(vision_render={route_stats['vision_rendered_shots']}, vision_skip={route_stats['vision_skipped_shots']}, "
-                f"sface_prop={route_stats['sface_propagated_shots']}, ${v_usd:.4f})."
+                f"ASD-First Shot Routing resolved {len(render_jobs)} span(s) "
+                f"(asd_shots={asd_route_stats.get('asd_resolved_shots', 0)}, "
+                f"asd_render={asd_route_stats.get('asd_rendered_pairs', 0)}, "
+                f"asd_skip={asd_route_stats.get('asd_skipped_pairs', 0)}, "
+                f"vision_tiebreak={n_anchors}, ${v_usd:.4f})."
             )
 
             # Encode only the needed dry tracks to compact lossless FLAC for H100 upload

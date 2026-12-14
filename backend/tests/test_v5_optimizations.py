@@ -750,166 +750,174 @@ def test_speaker_visuals_parsing_and_direct_vision_injection(monkeypatch: pytest
     assert "mechanical red eye implant" in prompt_text
 
 
-def test_associate_shot_face_tracks_crossing_actor_no_hijack(tmp_path: Path) -> None:
-    """Velocity-aware Hungarian tracker must keep identity when a foreground speaker walks across a stationary bystander."""
+def test_ocsort_tracker_crossing_actor_and_pan_profile_no_hijack(tmp_path: Path) -> None:
+    """25 fps OC-SORT tracker must preserve identity across actor crossings AND smooth camera pan/profile turns."""
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
     mw = _load_modal_worker_for_test(tmp_path)
     full_w = 1280
     n_frames = 140
     all_faces: list[list[tuple]] = [[] for _ in range(n_frames)]
 
-    def _mk_face(cx: float, cy: float, w: float, h: float) -> tuple:
-        return (cx, cy, cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0, 0.92, [0.0] * 14)
+    def _mk_face(cx: float, cy: float, w: float, h: float, sc: float = 0.92) -> tuple:
+        return (cx, cy, cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0, sc)
 
-    # Reproduces Tears of Steel S3 (9.2s-14.7s):
-    # - Foreground speaker starts at x=310 (left) for 54 frames, then walks briskly right to x=800
-    #   (growing slightly closer/larger: w=115 -> 135), briefly turning profile at f=48..54 and
-    #   occluding the stationary background bystander at x=590 (w=90) during f=66..78!
-    # - Woman stands peacefully on right at x=940 (w=78).
-    for f in range(0, n_frames, 3):
+    # Reproduces Tears of Steel S3 (25 fps):
+    # - Foreground speaker starts at x=310 (left) for 45 frames, turns briefly profile (low confidence 0.35),
+    #   then walks right across stationary bystander at x=590 (occluding bystander during f=66..78) to x=800.
+    # - Woman stands stationary on right at x=940.
+    for f in range(n_frames):
         faces_f: list[tuple] = []
-        # Foreground walker
         if f < 45:
-            wx, ww = 310.0, 112.0
-            faces_f.append(_mk_face(wx, 180.0, ww, ww * 1.25))
+            wx, ww, sc = 310.0, 112.0, 0.92
         elif f < 57:
-            # Brief 90-degree head turn while starting to step right -> missed by detector for 4 samples
-            pass
+            frac = (f - 45) / 12.0
+            wx, ww, sc = 310.0 + frac * 160.0, 115.0, 0.36  # Low-conf profile detection recovered by BYTE stage 2!
         else:
             frac = min(1.0, (f - 57) / 70.0)
-            wx = 470.0 + frac * 340.0
-            ww = 122.0 + frac * 14.0
-            faces_f.append(_mk_face(wx, 175.0, ww, ww * 1.25))
+            wx, ww, sc = 470.0 + frac * 340.0, 122.0 + frac * 14.0, 0.92
+        faces_f.append(_mk_face(wx, 180.0, ww, ww * 1.25, sc=sc))
 
-        # Stationary bystander in center (occluded when walker crosses x=590 at f=63..78)
         if not (63 <= f <= 78):
-            faces_f.append(_mk_face(590.0, 178.0, 88.0, 112.0))
-
-        # Stationary woman on right
-        faces_f.append(_mk_face(940.0, 210.0, 76.0, 96.0))
+            faces_f.append(_mk_face(590.0, 178.0, 88.0, 112.0, sc=0.90))
+        faces_f.append(_mk_face(940.0, 210.0, 76.0, 96.0, sc=0.91))
         all_faces[f] = faces_f
 
-    tracks = mw._associate_shot_face_tracks(all_faces, 0, n_frames, full_w, frame_stride=3)
-    assert len(tracks) == 3, f"Expected 3 clean tracks without splitting/hijack, got {len(tracks)}"
+    tracks = mw._track_shot_ocsort(all_faces, 0, n_frames, full_w)
+    assert len(tracks) == 3, f"Expected 3 clean OC-SORT tracks, got {len(tracks)}"
 
-    # Identify the walker track (present at f=0 near x=310): must STILL be on the walker at f=120 (x ~ 775)!
     walker = min(tracks, key=lambda tr: abs(tr["obs"][0][0] - 310.0) if 0 in tr["obs"] else 9999.0)
     bystander = min(tracks, key=lambda tr: abs(tr["obs"][0][0] - 590.0) if 0 in tr["obs"] else 9999.0)
     assert walker is not bystander
 
-    # Walker track starts at x=310 (f=0) AND ends near x=780+ (f>=120) — zero drop, zero swap!
+    # Walker stays locked from f=0 (x=310) through f>=120 (x>750) across profile turn + crossing!
     assert 0 in walker["obs"] and abs(walker["obs"][0][0] - 310.0) < 5.0
-    late_walker_xs = [walker["obs"][k][0] for k in walker["obs"] if k >= 115]
-    assert late_walker_xs and min(late_walker_xs) > 740.0, f"Walker lost track! late xs={late_walker_xs}"
+    late_xs = [walker["obs"][k][0] for k in walker["obs"] if k >= 120]
+    assert late_xs and min(late_xs) > 750.0, f"Walker lost track! late xs={late_xs}"
 
-    # Bystander track stays strictly anchored near x=590 across the entire shot — NEVER hijacks the walker!
+    # Bystander stays strictly anchored at x=590 across the occlusion — NEVER hijacks the walker!
     bystander_xs = [fc[0] for fc in bystander["obs"].values()]
     assert max(abs(x - 590.0) for x in bystander_xs) < 10.0, f"Bystander drifted/hijacked! xs={bystander_xs}"
 
 
-def test_split_and_stitch_tracks_by_sface_heals_occlusion_hijack(tmp_path: Path) -> None:
-    """When a walking actor turns 90deg profile and reappears directly over a bystander, SFace must split & stitch!"""
+def test_compute_mfcc_13_matches_light_asd_rate_and_finite(tmp_path: Path) -> None:
+    """Pure NumPy/SciPy 13-dim MFCC extractor must produce 100 Hz finite features matching Light-ASD."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+
     mw = _load_modal_worker_for_test(tmp_path)
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / float(sr)  # 1.0s audio -> ~100 frames (4x video 25 fps)
+    pcm_i16 = (8000.0 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.int16)
+    mfcc = mw._compute_mfcc_13(pcm_i16, sample_rate=sr)
+    assert mfcc.ndim == 2 and mfcc.shape[1] == 13
+    assert 98 <= mfcc.shape[0] <= 102
+    assert np.all(np.isfinite(mfcc))
+    # Energy cepstral bin c0 must reflect non-zero int16 signal power (positive log-energy)
+    assert float(np.mean(mfcc[:, 0])) > 5.0
 
-    def _mk_face(cx: float, w: float = 100.0) -> tuple:
-        return (cx, 180.0, cx - w / 2, 120.0, cx + w / 2, 240.0, 0.9, [0.0] * 14)
 
-    e_red = [1.0, 0.0, 0.0, 0.0]
-    e_grey = [0.0, 1.0, 0.0, 0.0]
-    e_woman = [0.0, 0.0, 1.0, 0.0]
+def test_classify_shots_by_asd_routes_cutaways_handoffs_and_crosstalk() -> None:
+    """ASD-first router must skip cutaways, solve sequential handoffs with 0 LLM calls, and escalate crosstalk."""
+    from app.pipeline.shot_router import classify_shots_by_asd
 
-    # Exact Tears of Steel S3 hijack pattern:
-    # - T0 observed red-suit man only in frames 0..42 (left, x=300), then lost him during head turn!
-    # - T1 observed grey-haired man in frames 0..60 (center, x=590, w=88), then HIJACKED red-suit man
-    #   at frame 66..135 (x=590 -> 800, w=125) when red-suit man turned frontal over x=590!
-    # - T2 observed woman continuously in frames 0..135 (right, x=940).
-    t0_obs = {f: _mk_face(300.0, 110.0) for f in range(0, 45, 3)}
-    t0_embs = [(f, e_red) for f in range(0, 45, 6)]
-
-    t1_obs = {}
-    t1_embs = []
-    for f in range(0, 63, 3):
-        t1_obs[f] = _mk_face(590.0, 88.0)
-        if f % 6 == 0:
-            t1_embs.append((f, e_grey))
-    for f in range(66, 138, 3):
-        t1_obs[f] = _mk_face(590.0 + (f - 66) * 3.0, 126.0)
-        if f % 6 == 0:
-            t1_embs.append((f, e_red))
-
-    t2_obs = {f: _mk_face(940.0, 78.0) for f in range(0, 138, 3)}
-    t2_embs = [(f, e_woman) for f in range(0, 138, 12)]
-
-    stitched, n_splits, n_merges = mw._split_and_stitch_tracks_by_sface(
-        [
-            {"obs": t0_obs, "emb_samples": t0_embs, "cx": 300.0},
-            {"obs": t1_obs, "emb_samples": t1_embs, "cx": 650.0},
-            {"obs": t2_obs, "emb_samples": t2_embs, "cx": 940.0},
+    # Shot 0: Silent cutaway (smiling listener, ASD = -1.8) -> skipped directly!
+    s0 = {
+        "shot_id": 0,
+        "s0": 0,
+        "s1": 50,
+        "num_faces": 1,
+        "tracks": [{"track_id": 0, "obs_range": [0, 49], "asd_scores": [-1.8] * 50}],
+        "active_speakers": [{"speaker_id": "SPEAKER_00", "spans": [(0, 50)], "src_spans": [(5, 45)], "total_f": 50}],
+    }
+    # Shot 1: NASA Mars Report pattern — SPEAKER_00 speaks 50..150 (T0 active), SPEAKER_01 speaks 160..250 (T1 active)
+    t0_asd = [2.4] * 105 + [-1.6] * 95
+    t1_asd = [-2.0] * 105 + [2.2] * 95
+    s1 = {
+        "shot_id": 1,
+        "s0": 50,
+        "s1": 250,
+        "num_faces": 2,
+        "tracks": [
+            {"track_id": 0, "obs_range": [0, 199], "asd_scores": t0_asd},
+            {"track_id": 1, "obs_range": [90, 199], "asd_scores": t1_asd},
         ],
-        min_obs=4,
-    )
-    assert n_splits == 1
-    assert n_merges == 1
-    assert len(stitched) == 3
-
-    red_tr = max(stitched, key=lambda t: t["embedding"][0])
-    grey_tr = max(stitched, key=lambda t: t["embedding"][1])
-    # Red-suit track now spans unbroken from frame 0 (x=300) ALL THE WAY to frame 135 (x=797)!
-    assert min(red_tr["obs"].keys()) == 0
-    assert max(red_tr["obs"].keys()) == 135
-    assert abs(red_tr["obs"][0][0] - 300.0) < 1.0
-    assert red_tr["obs"][135][0] > 780.0
-    # Grey-haired bystander track ONLY contains grey-haired frames (0..60) — zero hijack into red-suit!
-    assert max(grey_tr["obs"].keys()) <= 63
-    assert all(abs(fc[0] - 590.0) < 1.0 for fc in grey_tr["obs"].values())
-
-
-def test_pick_best_separated_keyframe_avoids_overlapping_crossing_frame(tmp_path: Path) -> None:
-    """Multi-face contact sheet keyframe must avoid frames where two faces overlap/stack during a walk-past."""
-    mw = _load_modal_worker_for_test(tmp_path)
-    # 3 frames: rel=0 well separated, rel=1 stacked right on top of each other (midpoint!), rel=2 well separated
-    t0 = [[300, 100, 400, 220], [580, 100, 680, 220], [340, 100, 440, 220]]
-    t1 = [[590, 100, 690, 220], [585, 100, 685, 220], [720, 100, 820, 220]]
-    obs = [{0: None, 1: None, 2: None}, {0: None, 1: None, 2: None}]
-    picked = mw._pick_best_separated_keyframe([t0, t1], obs, [0, 1, 2], default_rel=1)
-    assert picked != 1, "Must NOT pick stacked midpoint frame where boxes overlap!"
-    assert picked == 2, f"Expected max-separation frame 2 (dist=380 vs 290), got {picked}"
-
-
-def test_split_and_stitch_never_falsely_splits_smooth_camera_pan_profile_turn(tmp_path: Path) -> None:
-    """Reproduces NASA Mars Report Shot 0: host pans smoothly x=580->350 & turns 90deg profile while guest enters far right."""
-    mw = _load_modal_worker_for_test(tmp_path)
-
-    def _mk_face(cx: float, w: float = 95.0) -> tuple:
-        return (cx, 160.0, cx - w / 2, 100.0, cx + w / 2, 220.0, 0.9, [0.0] * 14)
-
-    e_frontal = [1.0, 0.0, 0.0, 0.0]
-    e_profile_noisy = [0.20, 0.98, 0.0, 0.0]  # Low cosine sim (0.20 < 0.35) purely from 90deg head turn!
-    e_guest = [0.0, 0.0, 1.0, 0.0]
-
-    # Host slides smoothly across 120 frames (stride=3, zero gap, zero scale jump, 500px away from guest!)
-    host_obs = {}
-    host_embs = []
-    for f in range(0, 120, 3):
-        cx = 580.0 - (f / 120.0) * 230.0
-        host_obs[f] = _mk_face(cx, 95.0)
-        if f % 12 == 0:
-            host_embs.append((f, e_frontal if f < 72 else e_profile_noisy))
-
-    # Guest enters far right at x=1020 starting at f=60 (500+ px away, never crosses host!)
-    guest_obs = {f: _mk_face(1020.0, 92.0) for f in range(60, 120, 3)}
-    guest_embs = [(f, e_guest) for f in range(60, 120, 12)]
-
-    stitched, n_splits, n_merges = mw._split_and_stitch_tracks_by_sface(
-        [
-            {"obs": host_obs, "emb_samples": host_embs, "cx": 465.0},
-            {"obs": guest_obs, "emb_samples": guest_embs, "cx": 1020.0},
+        "active_speakers": [
+            {"speaker_id": "SPEAKER_00", "spans": [(50, 155)], "src_spans": [(55, 145)], "total_f": 105},
+            {"speaker_id": "SPEAKER_01", "spans": [(155, 250)], "src_spans": [(165, 245)], "total_f": 95},
         ],
-        min_obs=4,
-        frame_stride=3,
-    )
-    assert n_splits == 0, f"Must NOT split smoothly tracked isolated speaker turning profile! splits={n_splits}"
-    assert len(stitched) == 2
-    assert min(stitched[0]["obs"].keys()) == 0 and max(stitched[0]["obs"].keys()) == 117
+    }
+    # Shot 2: Simultaneous crosstalk (both SPEAKER_00 and SPEAKER_01 talk at 260..320 with both mouths moving) -> Vision!
+    s2 = {
+        "shot_id": 2,
+        "s0": 250,
+        "s1": 350,
+        "num_faces": 2,
+        "tracks": [
+            {"track_id": 0, "obs_range": [0, 99], "asd_scores": [1.8] * 100},
+            {"track_id": 1, "obs_range": [0, 99], "asd_scores": [1.5] * 100},
+        ],
+        "active_speakers": [
+            {"speaker_id": "SPEAKER_00", "spans": [(250, 350)], "src_spans": [(260, 320)], "total_f": 100},
+            {"speaker_id": "SPEAKER_01", "spans": [(250, 350)], "src_spans": [(265, 325)], "total_f": 100},
+        ],
+    }
+
+    asd_assign, ambig, st = classify_shots_by_asd([s0, s1, s2])
+    assert asd_assign[(0, "SPEAKER_00")] is None  # Cutaway skipped with 0 Vision calls!
+    assert asd_assign[(1, "SPEAKER_00")] == 0     # Marina routed to T0 with 0 Vision calls!
+    assert asd_assign[(1, "SPEAKER_01")] == 1     # Tina routed to T1 with 0 Vision calls!
+    assert [c["shot_id"] for c in ambig] == [2]   # ONLY simultaneous crosstalk escalated to Vision!
+    assert st["asd_resolved_shots"] == 2
+    assert st["vision_tiebreak_shots"] == 1
+
+
+def test_classify_shots_by_asd_escalates_gray_zone_and_missing_scores() -> None:
+    """Borderline gray-zone ASD scores or legacy tracks without `asd_scores` must safely escalate to Vision."""
+    from app.pipeline.shot_router import classify_shots_by_asd
+
+    s_gray = {
+        "shot_id": 10,
+        "s0": 0,
+        "s1": 50,
+        "num_faces": 1,
+        "tracks": [{"track_id": 0, "obs_range": [0, 49], "asd_scores": [-0.08] * 50}],
+        "active_speakers": [{"speaker_id": "SPEAKER_00", "spans": [(0, 50)], "src_spans": [(5, 45)], "total_f": 50}],
+    }
+    s_legacy = {
+        "shot_id": 11,
+        "s0": 50,
+        "s1": 100,
+        "num_faces": 1,
+        "tracks": [{"track_id": 0, "obs_range": [0, 49]}],  # No asd_scores key
+        "active_speakers": [{"speaker_id": "SPEAKER_00", "spans": [(50, 100)], "src_spans": [(55, 95)], "total_f": 50}],
+    }
+    asd_assign, ambig, st = classify_shots_by_asd([s_gray, s_legacy])
+    assert asd_assign == {}
+    assert [c["shot_id"] for c in ambig] == [10, 11]
+    assert st["vision_tiebreak_shots"] == 2
+
+
+def test_build_speaker_render_turns_emits_unpadded_src_turns() -> None:
+    """`build_speaker_render_turns` must keep `turns` padded (visual safety net) and `src_turns` unpadded for ASD."""
+    from app.pipeline.multispeaker import build_speaker_render_turns
+
+    segs = [
+        SpeechSegment(
+            index=0,
+            start=2.0,
+            end=4.0,
+            placed_start=2.0,
+            placed_end=4.5,
+            text="Hello world",
+            translated_text="Hola mundo",
+            speaker_id="SPEAKER_00",
+        )
+    ]
+    turns = build_speaker_render_turns(segs, total_frames=200, fps=25.0, pad_s=0.28)
+    assert len(turns) == 1
+    assert turns[0]["turns"] == [[43, 120]]      # padded union(raw 2..4, placed 2..4.5) +- 0.28s
+    assert turns[0]["src_turns"] == [[50, 100]]  # exact unpadded original speech 2.0..4.0s
 
 
 def test_resolve_render_jobs_clips_to_track_obs_range() -> None:

@@ -1,16 +1,18 @@
-"""Unified Direct Vision-Anchored Shot Router for DubSync Studio.
+"""Unified ASD-First + Vision-Tiebreak Shot Router for DubSync Studio.
 
 Single universal routing flow for EVERY video (1 speaker, 2 speakers, N speakers,
 static studio podcasts, or moving multi-actor cinema):
-  1. `build_shot_routing_candidates`: pairs raw YuNet+SFace per-shot face tracks with
-     each speaker's active `[f0, f1)` turns (union of source + placed speech windows).
-  2. `select_anchor_shots` + `build_contact_sheet_ffmpeg`: builds an unbiased annotated
-     4-column JPEG contact sheet (max-separation keyframes, T0/T1/T2 boxes, active speakers).
-  3. `assign_shots_with_hydrogen` (in `director.py`): directly assigns every anchor
-     `(shot_id, speaker_id)` -> `track_id` or `None` (skip) using `speaker_visuals`.
-  4. `resolve_render_jobs_from_vision`: emits final TBDub render jobs; for long videos
-     with >24 active shots, propagates unpoisonable Vision-verified SFace prototypes
-     via simple cosine nearest-neighbor to remaining shots.
+  1. `build_shot_routing_candidates`: pairs 25 fps GPU RetinaFace-R34 + OC-SORT + Light-ASD
+     per-shot face tracks with each speaker's active `[f0, f1)` turns (`turns` + `src_turns`).
+  2. `classify_shots_by_asd`: directly routes every unambiguous `(shot_id, speaker_id)` using
+     audio-visual Light-ASD lip-motion scores over original `src_turns` (zero LLM calls, zero
+     cost — handles solo close-ups, silent listener cutaways, bystanders, and sequential
+     multi-speaker handoffs automatically!).
+  3. `select_anchor_shots` + `build_contact_sheet_ffmpeg` + `assign_shots_with_hydrogen`:
+     invoked ONLY on genuinely ambiguous simultaneous-crosstalk shots (where >=2 faces move
+     their lips concurrently during overlapping speech).
+  4. `resolve_render_jobs_from_vision`: emits final shot-aligned, `obs_range`-clipped TBDub
+     render jobs cleanly from the merged ASD + Vision assignments.
 """
 
 from __future__ import annotations
@@ -86,11 +88,19 @@ def build_shot_routing_candidates(
                     ivs.append((a, b))
             merged = _merge_frame_spans(ivs, n_frames=n_frames, gap_f=25)
             if merged:
+                src_ivs: list[tuple[int, int]] = []
+                for st in sj.get("src_turns") or sj.get("turns") or []:
+                    sa = max(s0, int(st[0]))
+                    sb = min(s1, int(st[1]))
+                    if sb - sa >= 2:
+                        src_ivs.append((sa, sb))
+                merged_src = _merge_frame_spans(src_ivs, n_frames=n_frames, gap_f=6) or merged
                 active_speakers.append(
                     {
                         "speaker_id": str(sj["speaker_id"]),
                         "audio_key": str(sj.get("audio_key") or f"spk_{sj['speaker_id']}.wav"),
                         "spans": merged,
+                        "src_spans": merged_src,
                         "total_f": sum(b - a for a, b in merged),
                     }
                 )
@@ -125,6 +135,202 @@ def build_shot_routing_candidates(
         "max_faces_in_shot": max((c["num_faces"] for c in candidates), default=0),
     }
     return candidates, stats
+
+
+def _spans_overlap_frames(
+    spans_a: Sequence[tuple[int, int]],
+    spans_b: Sequence[tuple[int, int]],
+) -> int:
+    total = 0
+    for a0, a1 in spans_a:
+        for b0, b1 in spans_b:
+            lo = max(int(a0), int(b0))
+            hi = min(int(a1), int(b1))
+            if hi > lo:
+                total += hi - lo
+    return total
+
+
+def score_track_asd_for_speaker(
+    track: dict,
+    src_spans: Sequence[tuple[int, int]],
+    s0: int,
+    *,
+    min_overlap_frames: int = 3,
+) -> float | None:
+    """Compute a track's audio-visual Light-ASD score strictly over a speaker's original `src_spans`.
+
+    Returns `0.5 * mean + 0.5 * p75` across observed frames overlapping `src_spans`, `-4.0` if the
+    track was not present for at least `min_overlap_frames` of that speech, or `None` if `asd_scores`
+    are absent (legacy tracks without Light-ASD).
+    """
+    asd_scores = track.get("asd_scores")
+    if not asd_scores:
+        return None
+
+    n_sc = len(asd_scores)
+    obs_rng = track.get("obs_range")
+    if isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2:
+        obs_lo = max(0, int(obs_rng[0]))
+        obs_hi = min(n_sc - 1, int(obs_rng[1]))
+    else:
+        obs_lo, obs_hi = 0, n_sc - 1
+
+    vals: list[float] = []
+    for a_abs, b_abs in src_spans:
+        ra = max(obs_lo, int(a_abs) - int(s0))
+        rb = min(obs_hi + 1, int(b_abs) - int(s0))
+        if rb > ra:
+            for k in range(ra, rb):
+                vals.append(float(asd_scores[k]))
+
+    if len(vals) < min_overlap_frames:
+        return -4.0
+
+    vals.sort()
+    mean_v = sum(vals) / float(len(vals))
+    p75_idx = min(len(vals) - 1, int(round(0.75 * (len(vals) - 1))))
+    p75_v = vals[p75_idx]
+    return round(0.5 * mean_v + 0.5 * p75_v, 3)
+
+
+def classify_shots_by_asd(
+    candidates: Sequence[dict],
+    *,
+    asd_active_thresh: float = 0.15,
+    asd_silent_thresh: float = -0.40,
+    clear_margin: float = 0.60,
+    crosstalk_min_frames: int = 6,
+) -> tuple[dict[tuple[int, str], int | None], list[dict], dict]:
+    """Resolve unambiguous `(shot_id, speaker_id) -> track_id | None` directly from Light-ASD scores.
+
+    3-band principled decision rule per shot:
+      - `score >= asd_active_thresh` and leads any runner-up by `>= clear_margin` -> direct track match.
+      - `top_score <= asd_silent_thresh` -> nobody on screen is speaking (cutaway / B-roll / off-screen) -> skip (`None`).
+      - Gray zone (`asd_silent_thresh < top_score < asd_active_thresh`), close multi-face tie, track
+        collision between two speakers, missing `asd_scores`, or genuine simultaneous crosstalk
+        (`>=2` speakers overlapping by `>= crosstalk_min_frames` with `>=2` active faces) -> escalate
+        ONLY that shot to `ambiguous_candidates` for Hydrogen Vision tiebreak.
+    """
+    asd_assignments: dict[tuple[int, str], int | None] = {}
+    ambiguous_candidates: list[dict] = []
+    asd_rendered = 0
+    asd_skipped = 0
+    per_shot_debug: list[dict] = []
+
+    for c in candidates:
+        sid = int(c["shot_id"])
+        s0 = int(c["s0"])
+        tracks = c.get("tracks") or []
+        active_spks = c.get("active_speakers") or []
+        if not tracks or not active_spks:
+            continue
+
+        # If any track lacks Light-ASD scores (e.g. legacy tracks or mock unit tests), delegate to Vision.
+        if any(not tr.get("asd_scores") for tr in tracks):
+            ambiguous_candidates.append(c)
+            per_shot_debug.append({"shot_id": sid, "decision": "vision_no_asd"})
+            continue
+
+        # Compute (speaker_id, track_id) -> ASD score over each speaker's original source speech spans
+        spk_scores: dict[str, list[tuple[int, float]]] = {}
+        for sp in active_spks:
+            spk = str(sp["speaker_id"])
+            src_spans = sp.get("src_spans") or sp.get("spans") or []
+            ranked: list[tuple[int, float]] = []
+            for tid, tr in enumerate(tracks):
+                sc = score_track_asd_for_speaker(tr, src_spans, s0)
+                ranked.append((tid, float(sc) if sc is not None else -4.0))
+            ranked.sort(key=lambda kv: kv[1], reverse=True)
+            spk_scores[spk] = ranked
+
+        # Check for true simultaneous crosstalk between >=2 distinct speakers inside this shot
+        has_crosstalk = False
+        if len(active_spks) >= 2 and len(tracks) >= 2:
+            for i in range(len(active_spks)):
+                sa = active_spks[i].get("src_spans") or active_spks[i].get("spans") or []
+                for j in range(i + 1, len(active_spks)):
+                    sb = active_spks[j].get("src_spans") or active_spks[j].get("spans") or []
+                    if _spans_overlap_frames(sa, sb) >= crosstalk_min_frames:
+                        # Only ambiguous if >=2 tracks actually show lip activity during the shot
+                        active_tids = {
+                            tid
+                            for ranked in spk_scores.values()
+                            for tid, sc in ranked
+                            if sc >= asd_silent_thresh
+                        }
+                        if len(active_tids) >= 2:
+                            has_crosstalk = True
+                            break
+                if has_crosstalk:
+                    break
+
+        if has_crosstalk:
+            ambiguous_candidates.append(c)
+            per_shot_debug.append({"shot_id": sid, "decision": "vision_crosstalk", "scores": spk_scores})
+            continue
+
+        shot_tentative: dict[tuple[int, str], int | None] = {}
+        claimed_tids: dict[int, str] = {}
+        shot_ambiguous = False
+        ambig_reason = ""
+
+        for sp in active_spks:
+            spk = str(sp["speaker_id"])
+            ranked = spk_scores[spk]
+            top_tid, top_sc = ranked[0]
+            second_sc = ranked[1][1] if len(ranked) >= 2 else -4.0
+
+            if top_sc <= asd_silent_thresh:
+                shot_tentative[(sid, spk)] = None
+            elif top_sc >= asd_active_thresh:
+                # Clearly active! Accept if only 1 track is active or top beats runner-up by clear_margin
+                if second_sc <= asd_silent_thresh or (top_sc - second_sc) >= clear_margin:
+                    if top_tid in claimed_tids:
+                        shot_ambiguous = True
+                        ambig_reason = f"track_collision_T{top_tid}"
+                        break
+                    claimed_tids[top_tid] = spk
+                    shot_tentative[(sid, spk)] = top_tid
+                else:
+                    shot_ambiguous = True
+                    ambig_reason = f"close_margin_{top_sc:.2f}_vs_{second_sc:.2f}"
+                    break
+            else:
+                # Narrow gray zone (asd_silent_thresh < top_sc < asd_active_thresh) -> Vision tiebreak
+                shot_ambiguous = True
+                ambig_reason = f"gray_zone_{top_sc:.2f}"
+                break
+
+        if shot_ambiguous:
+            ambiguous_candidates.append(c)
+            per_shot_debug.append(
+                {"shot_id": sid, "decision": f"vision_{ambig_reason}", "scores": spk_scores}
+            )
+        else:
+            for k, v in shot_tentative.items():
+                asd_assignments[k] = v
+                if v is None:
+                    asd_skipped += 1
+                else:
+                    asd_rendered += 1
+            per_shot_debug.append(
+                {
+                    "shot_id": sid,
+                    "decision": "asd_resolved",
+                    "assignments": {spk: tid for (_, spk), tid in shot_tentative.items()},
+                    "scores": spk_scores,
+                }
+            )
+
+    stats = {
+        "asd_resolved_shots": len(candidates) - len(ambiguous_candidates),
+        "asd_rendered_pairs": asd_rendered,
+        "asd_skipped_pairs": asd_skipped,
+        "vision_tiebreak_shots": len(ambiguous_candidates),
+        "per_shot": per_shot_debug,
+    }
+    return asd_assignments, ambiguous_candidates, stats
 
 
 def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> list[dict]:
