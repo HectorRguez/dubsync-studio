@@ -209,10 +209,12 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
     async def stems_ep(
         request: Request,
         return_flac_bg_only: bool = Query(True),
+        stage_job_id: str | None = Query(None),
     ) -> Response:
         audio_bytes = await request.body()
         mw = _get_mw()
         gpu_key, _, _ = _detect_gpu_key()
+        clean_vox_44k = (jobs_dir / stage_job_id / "clean_vocals_44k.wav") if stage_job_id else None
         with gpu_lock:
             if state["active_engine"] != "stems":
                 _unload_gpu_models()
@@ -227,6 +229,7 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
                 gpu_key,
                 preloaded_seps=state["stems_seps"],
                 return_flac_bg_only=return_flac_bg_only,
+                save_clean_vocals_44k_path=clean_vox_44k,
             )
             # Zero Modal USD cost on Colab!
             stats["usd"] = 0.0
@@ -235,6 +238,39 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
             content=bg_bytes,
             media_type="application/octet-stream",
             headers={"X-Stems-Stats": json.dumps(stats)},
+        )
+
+    @app.post("/convert_voices")
+    async def convert_voices_ep(request: Request) -> JSONResponse:
+        payload = await request.json()
+        mw = _get_mw()
+        stage_id = payload.get("stage_job_id")
+        tau = float(payload.get("tau", 0.3))
+        speaker_ref_windows = payload.get("speaker_ref_windows") or {}
+        clips_by_speaker = {
+            spk: [(str(k), base64.b64decode(v)) for k, v in items]
+            for spk, items in (payload.get("clips_by_speaker_b64") or {}).items()
+        }
+        ref_path = (jobs_dir / stage_id / "clean_vocals_44k.wav") if stage_id else None
+        if ref_path is None or not ref_path.exists():
+            return JSONResponse(status_code=404, content={"error": "clean_vocals_44k.wav missing"})
+        with gpu_lock:
+            ov_repo, ov_cfg, ov_ckpt = mw._ensure_openvoice_v2_weights(models_dir)
+            conv = mw._OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
+            converted, stats = conv.convert_speaker_clips(
+                ref_path,
+                speaker_ref_windows,
+                clips_by_speaker,
+                tau=tau,
+            )
+            del conv
+            stats["usd"] = 0.0
+            stats["backend"] = "colab"
+        return JSONResponse(
+            content={
+                "converted_b64": {k: base64.b64encode(v).decode("ascii") for k, v in converted.items()},
+                "stats": stats,
+            }
         )
 
     @app.post("/track")

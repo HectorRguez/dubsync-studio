@@ -947,6 +947,49 @@ def test_resolve_render_jobs_clips_to_track_obs_range() -> None:
     assert len(rjs[0]["bboxes"]) == 86
 
 
+def test_build_speaker_reference_windows_excludes_crosstalk_and_caps_duration() -> None:
+    """Voice-cloning reference extractor must exclude multi-speaker overlaps and select up to `max_total_s`."""
+    from app.pipeline.multispeaker import build_speaker_reference_windows
+
+    segs = [
+        # SPEAKER_00 speaks 0.0-10.0s, overlapped by SPEAKER_01 at 8.0-10.0s -> clean 0.05-7.95s (7.9s)
+        SpeechSegment(index=0, start=0.0, end=10.0, text="Intro", speaker_id="SPEAKER_00"),
+        # SPEAKER_01 speaks 8.0-15.0s -> clean 10.05-14.95s (4.9s)
+        SpeechSegment(index=1, start=8.0, end=15.0, text="Reply", speaker_id="SPEAKER_01"),
+        # SPEAKER_00 speaks 16.0-32.0s (15.9s clean) -> capped so SPEAKER_00 total <= 20.0s
+        SpeechSegment(index=2, start=16.0, end=32.0, text="Long follow-up", speaker_id="SPEAKER_00"),
+        # SPEAKER_02 only has 0.2s blurb -> skipped (< min_seg_s)
+        SpeechSegment(index=3, start=33.0, end=33.2, text="Uh", speaker_id="SPEAKER_02"),
+    ]
+    refs = build_speaker_reference_windows(segs, max_total_s=20.0, min_seg_s=0.35, edge_trim_s=0.05)
+
+    assert "SPEAKER_00" in refs
+    assert "SPEAKER_01" in refs
+    assert "SPEAKER_02" not in refs
+
+    # Verify zero overlap with crosstalk [8.0, 10.0]
+    for a, b in refs["SPEAKER_00"]:
+        assert b <= 8.01 or a >= 9.99, f"SPEAKER_00 ref leaked into crosstalk: {[a, b]}"
+    for a, b in refs["SPEAKER_01"]:
+        assert b <= 8.01 or a >= 9.99, f"SPEAKER_01 ref leaked into crosstalk: {[a, b]}"
+
+    # Total reference duration per speaker is strictly capped at max_total_s
+    tot_0 = sum(b - a for a, b in refs["SPEAKER_00"])
+    assert 19.5 <= tot_0 <= 20.05, f"Expected ~20s capped ref for SPEAKER_00, got {tot_0:.2f}s"
+    # Chronological order preserved
+    assert refs["SPEAKER_00"] == sorted(refs["SPEAKER_00"], key=lambda iv: iv[0])
+
+
+def test_pipeline_options_voice_cloning_defaults() -> None:
+    """Setup A (OpenVoice v2 MIT tone-color cloning) must be enabled by default at tau=0.3."""
+    from app.schemas import PipelineOptions
+
+    opts = PipelineOptions()
+    assert opts.enable_voice_cloning is True
+    assert abs(opts.voice_cloning_tau - 0.3) < 1e-6
+
+
+
 
 
 

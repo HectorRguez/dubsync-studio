@@ -447,6 +447,7 @@ class VoiceResult:
     segment_placements: dict[int, tuple[float, float]] = field(default_factory=dict)
     updated_segment_texts: dict[int, str] = field(default_factory=dict)
     feedback_stats: dict[str, object] = field(default_factory=dict)
+    voice_cloning_stats: dict[str, object] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     tts_model: str = VERTEX_TTS_MODEL_DEFAULT
     estimated_cost_usd: float = 0.0
@@ -469,6 +470,7 @@ def run_voice_synthesis(
     target_lufs: float = -16.0,
     total_duration_s: float,
     bg_stem_resolver: Callable[[], Path | None] | None = None,
+    voice_converter: Callable[[list[AlignedClip], list[SpeechSegment]], tuple[list[AlignedClip], dict[str, object]]] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
@@ -1104,6 +1106,15 @@ def run_voice_synthesis(
                 )
         timings["fit_s"] = round(time.monotonic() - t_fit0, 2)
 
+        # 3.5 Optional OpenVoice v2 (MIT) Tone-Color Adaptation BEFORE mastering & per-speaker isolation!
+        # Runs strictly over active fitted speech clips so BOTH `dubbed_audio.wav` AND per-speaker
+        # TBDub dry tracks share exact cloned vocal timbre with zero timing drift and zero silence hiss.
+        voice_cloning_stats: dict[str, object] = {}
+        if voice_converter is not None and aligned_clips:
+            t_vc0 = time.monotonic()
+            aligned_clips, voice_cloning_stats = voice_converter(aligned_clips, ordered_segments)
+            timings["voice_clone_s"] = round(time.monotonic() - t_vc0, 2)
+
         # 4 & 5. Run per-speaker dry vocal track isolation AND master broadcast mix IN PARALLEL!
         # Resolve deferred bg_stem_wav only right here so TTS + feedback never block on Stage 1 stems!
         if bg_stem_wav is None and bg_stem_resolver is not None:
@@ -1192,6 +1203,7 @@ def run_voice_synthesis(
         segment_placements=segment_placements,
         updated_segment_texts=updated_segment_texts,
         feedback_stats=feedback_stats,
+        voice_cloning_stats=voice_cloning_stats,
         timings=timings,
         tts_model=tts_model,
         estimated_cost_usd=est_usd,

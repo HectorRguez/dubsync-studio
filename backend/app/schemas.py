@@ -93,6 +93,16 @@ class PipelineOptions(BaseModel):
         default=True,
         description="Mix Stage 1 preserved Music + SFX + Crowd Ambience stem under dubbed vocals.",
     )
+    enable_voice_cloning: bool = Field(
+        default=True,
+        description="Adapt Gemini Native TTS tone color to match each original speaker's voice via OpenVoice v2 (MIT).",
+    )
+    voice_cloning_tau: float = Field(
+        default=0.3,
+        ge=0.1,
+        le=0.7,
+        description="OpenVoice v2 tone-color conversion temperature (0.3 recommended for crisp native accent + strong timbre).",
+    )
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)
     burn_subtitles: bool = Field(default=False)

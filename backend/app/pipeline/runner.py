@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +44,7 @@ from app.pipeline.director import (
 from app.pipeline.gpu_client import GPUWorkerClient, create_gpu_client
 from app.pipeline.multispeaker import (
     build_speaker_profiles,
+    build_speaker_reference_windows,
     build_speaker_render_turns,
     isolate_speaker_audio_track,
 )
@@ -204,7 +205,40 @@ def _decode_bg_flac_to_wav(bg_flac_bytes: bytes, bg_wav: Path, *, ffmpeg_bin: st
     return bg_wav
 
 
-def _encode_wav_to_flac_bytes(wav_path: Path, *, ffmpeg_bin: str = "ffmpeg") -> bytes:
+def _decode_mono_flac_to_wav(flac_bytes: bytes, out_wav: Path, *, ffmpeg_bin: str = "ffmpeg") -> Path:
+    tmp_flac = out_wav.with_suffix(".tmp_ov2.flac")
+    tmp_flac.write_bytes(flac_bytes)
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(tmp_flac),
+                "-ac",
+                "1",
+                "-ar",
+                "44100",
+                "-c:a",
+                "pcm_s16le",
+                str(out_wav),
+            ],
+            check=True,
+        )
+    finally:
+        tmp_flac.unlink(missing_ok=True)
+    return out_wav
+
+
+def _encode_wav_to_flac_bytes(
+    wav_path: Path,
+    *,
+    sample_rate: int = 16000,
+    ffmpeg_bin: str = "ffmpeg",
+) -> bytes:
     flac_path = wav_path.with_suffix(".tmp_upload.flac")
     try:
         subprocess.run(
@@ -219,7 +253,7 @@ def _encode_wav_to_flac_bytes(wav_path: Path, *, ffmpeg_bin: str = "ffmpeg") -> 
                 "-ac",
                 "1",
                 "-ar",
-                "16000",
+                str(int(sample_rate)),
                 "-c:a",
                 "flac",
                 "-compression_level",
@@ -774,7 +808,7 @@ def run_dubbing_pipeline(
                     StageName.STEMS,
                     StageStatus.RUNNING,
                     10.0,
-                    f"Prepare on {gpu.backend_name}: BS-RoFormer stems + YuNet/SFace face tracking...",
+                    f"Prepare on {gpu.backend_name}: 3-pass stems/denoise + 25fps RetinaFace/OC-SORT/Light-ASD...",
                 )
             _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id}) in parallel with Stage 2...")
             prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -1017,6 +1051,66 @@ def run_dubbing_pipeline(
                     if precreate_pool is not None:
                         precreate_pool.shutdown(wait=False)
 
+            def _convert_aligned_clips_openvoice(
+                clips: list[AlignedClip],
+                ordered_segs: list[SpeechSegment],
+            ) -> tuple[list[AlignedClip], dict[str, Any]]:
+                ref_windows = build_speaker_reference_windows(ordered_segs, max_total_s=20.0)
+                if not ref_windows:
+                    return clips, {"enabled": True, "clips_converted": 0, "skipped_reason": "no_clean_ref_windows"}
+
+                clips_by_speaker: dict[str, list[tuple[str, bytes]]] = {}
+                for clip in clips:
+                    if not clip.audio_path.exists():
+                        continue
+                    spk = (clip.speaker_id or "SPEAKER_00").strip() or "SPEAKER_00"
+                    key = f"clip_{clip.index:04d}"
+                    flac_b = _encode_wav_to_flac_bytes(
+                        clip.audio_path,
+                        sample_rate=24000,
+                        ffmpeg_bin=settings.ffmpeg_bin,
+                    )
+                    clips_by_speaker.setdefault(spk, []).append((key, flac_b))
+
+                if not clips_by_speaker:
+                    return clips, {"enabled": True, "clips_converted": 0}
+
+                _log(
+                    f"Adapting vocal timbre via OpenVoice v2 (MIT, tau={options.voice_cloning_tau:.2f}) "
+                    f"across {len(clips_by_speaker)} speaker(s)..."
+                )
+                converted_map, vc_stats = gpu.convert_voices(
+                    ref_windows,
+                    clips_by_speaker,
+                    stage_job_id=run_id,
+                    fallback_video_bytes=video_bytes,
+                    tau=float(options.voice_cloning_tau),
+                )
+                updated_clips: list[AlignedClip] = []
+                for clip in clips:
+                    key = f"clip_{clip.index:04d}"
+                    conv_flac = converted_map.get(key)
+                    if conv_flac:
+                        cloned_wav = clip.audio_path.with_name(f"cloned_{clip.index:04d}.wav")
+                        _decode_mono_flac_to_wav(conv_flac, cloned_wav, ffmpeg_bin=settings.ffmpeg_bin)
+                        updated_clips.append(replace(clip, audio_path=cloned_wav))
+                    else:
+                        updated_clips.append(clip)
+                vc_stats["enabled"] = True
+                _log(
+                    f"OpenVoice v2 adapted {vc_stats.get('clips_converted', 0)}/{len(clips)} clip(s) "
+                    f"in {vc_stats.get('wall_s', vc_stats.get('convert_s', 0.0))}s "
+                    f"(cloned={vc_stats.get('speakers_cloned', [])}, skipped={vc_stats.get('speakers_skipped', {})}, "
+                    f"${float(vc_stats.get('usd') or 0.0):.4f})."
+                )
+                return updated_clips, vc_stats
+
+            use_voice_converter = (
+                _convert_aligned_clips_openvoice
+                if (options.enable_voice_cloning and hasattr(gpu, "convert_voices"))
+                else None
+            )
+
             voices_handed_to_stage3 = True
             voice_res = run_voice_synthesis(
                 segments,
@@ -1033,6 +1127,7 @@ def run_dubbing_pipeline(
                 mix_room_tone=options.mix_room_tone,
                 target_lufs=options.target_lufs,
                 total_duration_s=duration_s,
+                voice_converter=use_voice_converter,
                 settings=settings,
                 log_cb=_log,
             )
@@ -1068,13 +1163,20 @@ def run_dubbing_pipeline(
                     if p and p.exists():
                         _artifact(p.name, p)
 
+            vc_gpu_s = float(voice_res.voice_cloning_stats.get("wall_s") or voice_res.voice_cloning_stats.get("convert_s") or 0.0)
+            vc_gpu_usd = float(voice_res.voice_cloning_stats.get("usd") or 0.0)
             telemetry.vertex_tts_cost_usd = round(
                 telemetry.vertex_tts_cost_usd + voice_res.estimated_cost_usd + precreate_cost_usd, 5
             )
+            if vc_gpu_s > 0.0:
+                telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + vc_gpu_s, 2)
             _telemetry(telemetry)
             metrics["timings"]["voice_s"] = voice_wall_s
+            metrics["timings"]["voice_clone_s"] = round(vc_gpu_s, 2)
             metrics["costs_usd"]["voice"] = round(voice_res.estimated_cost_usd + precreate_cost_usd, 5)
+            metrics["costs_usd"]["voice_clone_gpu"] = round(vc_gpu_usd, 5)
             metrics["voice_feedback"] = voice_res.feedback_stats
+            metrics["voice_cloning"] = voice_res.voice_cloning_stats
 
             _stage(
                 StageName.VOICE,

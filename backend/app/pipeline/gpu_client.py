@@ -13,7 +13,7 @@ from app.config import Settings
 
 
 class GPUWorkerClient(Protocol):
-    """Minimal 3-method interface for GPU Stems + Tracking + TBDub rendering."""
+    """Minimal 4-method interface for GPU Stems/ASD + OpenVoice v2 Cloning + TBDub Rendering."""
 
     backend_name: str
     default_mode: str
@@ -28,6 +28,16 @@ class GPUWorkerClient(Protocol):
         score_thresh: float = 0.45,
         already_25fps: bool = False,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]: ...
+
+    def convert_voices(
+        self,
+        speaker_ref_windows: dict[str, list[list[float]]],
+        clips_by_speaker: dict[str, list[tuple[str, bytes]]],
+        *,
+        stage_job_id: str,
+        fallback_video_bytes: bytes = b"",
+        tau: float = 0.3,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
 
     def render(
         self,
@@ -82,6 +92,37 @@ class ModalH100Client:
             stage_to_volume=False,
         )
         return bytes(bg_flac), dict(stems_stats), dict(raw_tracks)
+
+    def convert_voices(
+        self,
+        speaker_ref_windows: dict[str, list[list[float]]],
+        clips_by_speaker: dict[str, list[tuple[str, bytes]]],
+        *,
+        stage_job_id: str,
+        fallback_video_bytes: bytes = b"",
+        tau: float = 0.3,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
+        worker = self._get_worker()
+        try:
+            converted, stats = worker.convert_speaker_voices.remote(
+                speaker_ref_windows,
+                clips_by_speaker,
+                stage_job_id=stage_job_id,
+                fallback_video_bytes=b"",
+                tau=tau,
+            )
+            return {str(k): bytes(v) for k, v in converted.items()}, dict(stats)
+        except Exception as exc:
+            if fallback_video_bytes and ("FileNotFoundError" in repr(exc) or "clean_vocals_44k.wav missing" in str(exc)):
+                converted, stats = worker.convert_speaker_voices.remote(
+                    speaker_ref_windows,
+                    clips_by_speaker,
+                    stage_job_id=None,
+                    fallback_video_bytes=fallback_video_bytes,
+                    tau=tau,
+                )
+                return {str(k): bytes(v) for k, v in converted.items()}, dict(stats)
+            raise
 
     def render(
         self,
@@ -163,7 +204,7 @@ class ColabHTTPClient:
         with httpx.Client(timeout=self.timeout_s) as client:
             r_stems = client.post(
                 f"{self.base_url}/stems",
-                params={"return_flac_bg_only": "true"},
+                params={"return_flac_bg_only": "true", "stage_job_id": stage_job_id},
                 content=video_bytes,
             )
             r_stems.raise_for_status()
@@ -188,6 +229,32 @@ class ColabHTTPClient:
             if "keyframe_jpg_b64" in shot:
                 shot["keyframe_jpg"] = base64.b64decode(shot.pop("keyframe_jpg_b64"))
         return bg_flac, stems_stats, raw_tracks
+
+    def convert_voices(
+        self,
+        speaker_ref_windows: dict[str, list[list[float]]],
+        clips_by_speaker: dict[str, list[tuple[str, bytes]]],
+        *,
+        stage_job_id: str,
+        fallback_video_bytes: bytes = b"",
+        tau: float = 0.3,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
+        del fallback_video_bytes
+        payload = {
+            "stage_job_id": stage_job_id,
+            "tau": tau,
+            "speaker_ref_windows": speaker_ref_windows,
+            "clips_by_speaker_b64": {
+                spk: [[k, base64.b64encode(v).decode("ascii")] for k, v in entries]
+                for spk, entries in clips_by_speaker.items()
+            },
+        }
+        with httpx.Client(timeout=self.timeout_s) as client:
+            resp = client.post(f"{self.base_url}/convert_voices", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        converted = {k: base64.b64decode(v) for k, v in (data.get("converted_b64") or {}).items()}
+        return converted, dict(data.get("stats") or {})
 
     def render(
         self,

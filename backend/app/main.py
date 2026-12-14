@@ -119,10 +119,10 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     StackComponentInfo(
         stage=StageName.STEMS,
-        name="Prepare: 2-Pass Stems & Face Tracking (1x H100)",
-        model="BS-RoFormer ep_317 + Mel-Band RoFormer Crowd + YuNet (MIT) + SFace (Apache-2.0)",
+        name="Prepare: 3-Pass Stems, Speech Denoise & 25fps Vision/ASD (1x H100)",
+        model="BS-RoFormer ep_317 + Crowd-RoFormer + Resemble-Enhance Denoiser (MIT) + RetinaFace-R34 (MIT) + OC-SORT (MIT) + Light-ASD (MIT)",
         license="MIT / Apache 2.0",
-        description="Single H100 RPC: concurrent GPU stems separation + velocity-Hungarian YuNet/SFace tracklet split-and-stitch cached on local NVMe.",
+        description="Single H100 RPC: 3-pass audio separation + pure-PyTorch FP16 RetinaFace-R34, OC-SORT tracking & audio-visual Light-ASD cached on local NVMe.",
     ),
     StackComponentInfo(
         stage=StageName.DIRECTOR,
@@ -133,17 +133,17 @@ COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Voice: Native TTS, Duration Feedback & Mastering",
-        model="gemini-3.8-flash-lite-tts (Vertex AI)",
-        license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: locked prompted voices (auto-deleted), 1-pass Hydrogen duration feedback, per-speaker dry tracks & C-speed -16 LUFS mix.",
+        name="Voice: Native TTS + OpenVoice v2 Timbre Adaptation (1x H100)",
+        model="gemini-3.8-flash-lite-tts (Vertex AI) + OpenVoice v2 ToneColorConverter (MIT)",
+        license="Google Cloud Vertex AI / MIT",
+        description="Native target-language TTS with 1-pass duration feedback, OpenVoice v2 timbre cloning from studio-clean Stage 1 vocals, per-speaker dry tracks & -16 LUFS mix.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,
-        name="Route & Render: Direct Vision Routing + TBDub (1x H100)",
-        model="Alibaba TBDub V1.1 2-Step Student FP8+SageAttention + Wan2.2_VAE + V3_CRISP",
+        name="Route & Render: ASD-First Routing + TBDub V1.1 (1x H100)",
+        model="Light-ASD (MIT) + Hydrogen Vision tiebreak + Alibaba TBDub V1.1 FP8+SageAttention + Wan2.2_VAE + V3_CRISP",
         license="Apache 2.0 / MIT",
-        description="Direct Hydrogen Vision shot-to-face assignment overlapping Stage 3 + single H100 FP8/SageAttention lip-sync with 5-frame cut pre-roll.",
+        description="ASD-first shot routing (Vision tiebreak only on crosstalk/gray-zone shots) + single H100 FP8/SageAttention lip-sync with 5-frame cut pre-roll.",
     ),
 ]
 

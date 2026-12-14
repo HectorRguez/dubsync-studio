@@ -74,6 +74,60 @@ def detect_overlapping_intervals(segments: Sequence[SpeechSegment]) -> list[tupl
     return _merge_intervals(overlaps)
 
 
+def build_speaker_reference_windows(
+    segments: Sequence[SpeechSegment],
+    *,
+    max_total_s: float = 20.0,
+    min_seg_s: float = 0.35,
+    edge_trim_s: float = 0.05,
+) -> dict[str, list[list[float]]]:
+    """Select up to `max_total_s` of clean non-overlapping source intervals per speaker for voice timbre extraction."""
+    if not segments:
+        return {}
+
+    overlaps = detect_overlapping_intervals(segments)
+    grouped = group_segments_by_speaker(segments)
+    out: dict[str, list[list[float]]] = {}
+
+    for spk_id, spk_segs in grouped.items():
+        clean_pieces: list[tuple[float, float]] = []
+        for seg in spk_segs:
+            pieces = [(float(seg.start), float(seg.end))]
+            for ov_s, ov_e in overlaps:
+                next_pieces: list[tuple[float, float]] = []
+                for a, b in pieces:
+                    if ov_e <= a or ov_s >= b:
+                        next_pieces.append((a, b))
+                    else:
+                        if ov_s > a:
+                            next_pieces.append((a, ov_s))
+                        if ov_e < b:
+                            next_pieces.append((ov_e, b))
+                pieces = next_pieces
+            for a, b in pieces:
+                if b - a > 0.60:
+                    a += edge_trim_s
+                    b -= edge_trim_s
+                if b - a >= min_seg_s:
+                    clean_pieces.append((round(a, 3), round(b, 3)))
+
+        # Prefer longest clean utterances first up to max_total_s, then sort chronologically
+        clean_pieces.sort(key=lambda iv: iv[1] - iv[0], reverse=True)
+        picked: list[tuple[float, float]] = []
+        acc = 0.0
+        for a, b in clean_pieces:
+            if acc >= max_total_s:
+                break
+            take = min(b - a, max_total_s - acc)
+            if take >= min_seg_s:
+                picked.append((round(a, 3), round(a + take, 3)))
+                acc += take
+        picked.sort(key=lambda iv: iv[0])
+        if picked:
+            out[spk_id] = [[a, b] for a, b in picked]
+    return out
+
+
 def resolve_speaker_slot(
     speaker_id: str,
     spk_segments: Sequence[SpeechSegment],
