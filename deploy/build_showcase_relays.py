@@ -39,9 +39,9 @@ RELAY_SPECS = [
         "title": "Tears of Steel (CC-BY 3.0 Blender Foundation)",
         "duration_s": 28.00,
         "segments": [
-            ("en_original", 0.00, 4.20),
-            ("es", 4.20, 8.72),
-            ("fr", 8.72, 16.95),
+            ("en_original", 0.00, 4.70),
+            ("es", 4.70, 8.80),
+            ("fr", 8.80, 16.95),
             ("zh", 16.95, 28.00),
         ],
     },

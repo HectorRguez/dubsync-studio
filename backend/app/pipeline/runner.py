@@ -47,6 +47,7 @@ from app.pipeline.multispeaker import (
     build_speaker_reference_windows,
     build_speaker_render_turns,
     isolate_speaker_audio_track,
+    snap_segments_to_source_vad,
 )
 from app.pipeline.shot_router import (
     build_contact_sheet_ffmpeg,
@@ -977,6 +978,24 @@ def run_dubbing_pipeline(
         # Consume Prepare now (almost always already done behind Stage 2)
         if need_prepare and not prepare_consumed:
             _consume_prepare()
+
+        # Snap LLM-estimated Director boundaries onto exact Stage 1 clean-vocal energy onsets/tails
+        if (
+            segments
+            and not options.segments_override
+            and bg_wav.exists()
+            and will_run_voice
+        ):
+            segments, vad_snapped = snap_segments_to_source_vad(
+                segments,
+                source_video,
+                bg_wav,
+                ffmpeg_bin=settings.ffmpeg_bin,
+                fps=25.0,
+            )
+            if vad_snapped > 0:
+                _log(f"Source-VAD snapped {vad_snapped}/{len(segments)} clause boundary(s) onto exact clean-vocal onsets/tails.")
+                _segments(segments)
 
         # =====================================================================
         # PHASE 2: Voice (TTS + Feedback + Mix) || Route (ASD-First + Vision Tiebreak)

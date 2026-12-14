@@ -347,3 +347,168 @@ def build_speaker_render_turns(
 
         payloads.append({"speaker_id": spk_id, "turns": merged, "src_turns": merged_src or merged})
     return payloads
+
+
+def snap_segments_to_vocal_envelope(
+    segments: Sequence[SpeechSegment],
+    vocal_rms_db: Sequence[float],
+    *,
+    fps: float = 25.0,
+) -> tuple[list[SpeechSegment], int]:
+    """Align Director clause boundaries to the actual Stage 1 clean-vocal energy envelope.
+
+    A 1-2 fps video LLM can drift ±0.5s on short utterances inside noisy scenes (causing early speech
+    during non-speaking motion or leaving an un-dubbed tail mouth). Using the studio-clean denoised
+    foreground vocal envelope (`orig - bg_stem` at 25 fps, zero extra GPU/API cost):
+      - Trims dead-silence leading drift onto the true vocal onset (`-0.04s` breath pad).
+      - Extends cut-off tails cleanly across active speech into unallocated gap before `next.start`.
+      - Pulls back mid-word late starts into unallocated gap after `prev.end`.
+      - Never violates ordering, never steals neighbor speech, never shrinks a clause below 0.45s/50%.
+    """
+    if not segments or not vocal_rms_db or fps <= 0:
+        return list(segments), 0
+
+    n_f = len(vocal_rms_db)
+    total_dur = n_f / float(fps)
+    sorted_db = sorted(float(x) for x in vocal_rms_db)
+    p95_db = sorted_db[int(0.95 * (n_f - 1))]
+    if p95_db < -60.0:
+        return list(segments), 0
+
+    speech_thresh_db = max(-58.0, p95_db - 22.0)
+    raw_sp = [float(d) >= speech_thresh_db for d in vocal_rms_db]
+    # Bridge brief <=80ms (2-frame) plosive closures inside words
+    sp = list(raw_sp)
+    for idx in range(1, n_f - 2):
+        if raw_sp[idx - 1] and (raw_sp[idx + 1] or raw_sp[idx + 2]):
+            sp[idx] = True
+
+    out = [seg.model_copy(deep=True) for seg in segments]
+    snapped_count = 0
+
+    for i, seg in enumerate(out):
+        s0, s1 = float(seg.start), float(seg.end)
+        if s1 <= s0:
+            continue
+        prev_end = float(out[i - 1].end) if i > 0 else 0.0
+        next_start = float(out[i + 1].start) if i + 1 < len(out) else total_dur
+        f0 = max(0, min(n_f - 1, int(round(s0 * fps))))
+        f1 = max(0, min(n_f - 1, int(round(s1 * fps))))
+        new_s0, new_s1 = s0, s1
+
+        # Rule A: Leading dead silence -> advance start to actual vocal onset
+        if not any(sp[f0 : min(n_f, f0 + 3)]):
+            lim_f = min(n_f - 1, int(round(min(s1 - 0.35, s0 + 0.90) * fps)))
+            for f in range(f0, lim_f + 1):
+                if sp[f]:
+                    cand = max(s0, f / fps - 0.04)
+                    if cand - s0 >= 0.12:
+                        new_s0 = round(cand, 3)
+                    break
+        # Rule C: Mid-word late start -> pull back cleanly if silence precedes before prev_end
+        elif sp[f0] and (s0 - prev_end) >= 0.12:
+            lim_b = max(int(round((prev_end + 0.04) * fps)), int(round((s0 - 0.50) * fps)))
+            f_scan = f0
+            found_sil = False
+            while f_scan > lim_b:
+                if not any(sp[max(0, f_scan - 3) : f_scan]):
+                    found_sil = True
+                    break
+                f_scan -= 1
+            if found_sil and (f0 - f_scan) >= 3:
+                new_s0 = round(max(prev_end + 0.04, f_scan / fps - 0.04), 3)
+
+        # Rule B: Mid-word cut-off end -> extend across active speech tail into gap before next_start
+        if sp[f1] and (next_start - s1) >= 0.12:
+            lim_e = min(n_f - 1, int(round(min(next_start - 0.04, s1 + 0.85) * fps)))
+            f_scan = f1
+            found_sil = False
+            while f_scan < lim_e:
+                if not any(sp[f_scan : min(n_f, f_scan + 3)]):
+                    found_sil = True
+                    break
+                f_scan += 1
+            if found_sil and (f_scan - f1) >= 2:
+                new_s1 = round(min(next_start - 0.04, f_scan / fps + 0.04), 3)
+
+        if (
+            new_s0 >= prev_end - 1e-3
+            and new_s1 <= next_start + 1e-3
+            and (new_s1 - new_s0) >= max(0.45, 0.50 * (s1 - s0))
+            and (abs(new_s0 - s0) >= 0.04 or abs(new_s1 - s1) >= 0.04)
+        ):
+            seg.start = round(max(prev_end, new_s0), 3)
+            seg.end = round(min(next_start, new_s1), 3)
+            snapped_count += 1
+
+    return out, snapped_count
+
+
+def snap_segments_to_source_vad(
+    segments: Sequence[SpeechSegment],
+    source_video: Path,
+    bg_wav: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    fps: float = 25.0,
+) -> tuple[list[SpeechSegment], int]:
+    """Compute the 25 fps clean-vocal envelope (`orig - bg_stem`) and snap Director timestamps."""
+    import array
+    import subprocess
+    import tempfile
+    import wave
+
+    if not segments or not source_video.exists() or not bg_wav.exists():
+        return list(segments), 0
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="dubsync_vad_") as tmp:
+            orig_wav = Path(tmp) / "orig_44k.wav"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(source_video),
+                    "-vn",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(orig_wav),
+                ],
+                check=True,
+            )
+
+            def _read_mono(path: Path) -> tuple[int, list[float]]:
+                with wave.open(str(path), "rb") as wf:
+                    sr, ch, nf = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+                    buf = array.array("h")
+                    buf.frombytes(wf.readframes(nf))
+                if ch == 2:
+                    return sr, [0.5 * (buf[k] + buf[k + 1]) / 32768.0 for k in range(0, len(buf) - 1, 2)]
+                return sr, [x / 32768.0 for x in buf]
+
+            sr_o, mono_o = _read_mono(orig_wav)
+            sr_b, mono_b = _read_mono(bg_wav)
+            if sr_o != sr_b or not mono_o or not mono_b:
+                return list(segments), 0
+            n = min(len(mono_o), len(mono_b))
+            win = max(1, int(round(sr_o / float(fps))))
+            rms_db: list[float] = []
+            for start_i in range(0, n - win + 1, win):
+                acc = 0.0
+                for k in range(start_i, start_i + win):
+                    diff = mono_o[k] - mono_b[k]
+                    acc += diff * diff
+                rms = math.sqrt(acc / float(win)) + 1e-12
+                rms_db.append(20.0 * math.log10(rms))
+    except Exception:
+        return list(segments), 0
+
+    return snap_segments_to_vocal_envelope(segments, rms_db, fps=fps)

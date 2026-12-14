@@ -981,12 +981,49 @@ def test_build_speaker_reference_windows_excludes_crosstalk_and_caps_duration() 
 
 
 def test_pipeline_options_voice_cloning_defaults() -> None:
-    """Setup A (OpenVoice v2 MIT tone-color cloning) must be enabled by default at tau=0.3."""
+    """ChatterboxVC MIT voice cloning must be enabled by default."""
     from app.schemas import PipelineOptions
 
     opts = PipelineOptions()
     assert opts.enable_voice_cloning is True
     assert abs(opts.voice_cloning_tau - 0.3) < 1e-6
+
+
+def test_snap_segments_to_vocal_envelope_fixes_early_drift_and_rescues_tail() -> None:
+    """Source-VAD snap trims leading silence drift and extends cut-off speech tails without overlap."""
+    from app.pipeline.multispeaker import snap_segments_to_vocal_envelope
+    from app.schemas import SpeechSegment
+
+    fps = 25.0
+    # 10s clip (250 frames): silent (-75 dB) except speech at [0.80..3.40s] and [5.12..6.20s] and [6.80..8.40s]
+    rms_db = [-75.0] * 250
+    for f in range(int(0.80 * fps), int(3.40 * fps)):
+        rms_db[f] = -18.0
+    for f in range(int(5.12 * fps), int(6.20 * fps)):
+        rms_db[f] = -16.0
+    for f in range(int(6.80 * fps), int(8.40 * fps)):
+        rms_db[f] = -20.0
+
+    # Clause #1 drifted 0.65s early (4.45..5.85 instead of real 5.12..6.20)
+    segs = [
+        SpeechSegment(index=0, start=0.80, end=3.40, text="Intro", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=4.45, end=5.85, text="Walkie check", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=2, start=6.30, end=8.40, text="Reply", speaker_id="SPEAKER_01"),
+    ]
+    snapped, n_changed = snap_segments_to_vocal_envelope(segs, rms_db, fps=fps)
+
+    assert n_changed >= 2
+    # Clause #0 already accurate -> unchanged
+    assert abs(snapped[0].start - 0.80) < 0.05
+    assert abs(snapped[0].end - 3.40) < 0.05
+    # Clause #1 snapped onto true [~5.08..~6.24] window
+    assert 5.04 <= snapped[1].start <= 5.16
+    assert 6.18 <= snapped[1].end <= 6.26
+    # Clause #2 leading silence trimmed to ~6.76 without colliding with Clause #1
+    assert snapped[1].end < snapped[2].start
+    assert 6.72 <= snapped[2].start <= 6.84
+    assert abs(snapped[2].end - 8.40) < 0.05
+
 
 
 
