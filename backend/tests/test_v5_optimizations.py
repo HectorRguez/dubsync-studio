@@ -895,5 +895,62 @@ def test_needs_visual_gate_triggers_on_crowded_3face_shots() -> None:
     assert _needs_visual_gate([{"num_faces": 1, "proposals": [{"sface_margin": 0.12}]}], []) is True
 
 
+def test_associate_shot_face_tracks_crossing_actor_no_hijack(tmp_path: Path) -> None:
+    """Velocity-aware Hungarian tracker must keep identity when a foreground speaker walks across a stationary bystander."""
+    mw = _load_modal_worker_for_test(tmp_path)
+    full_w = 1280
+    n_frames = 140
+    all_faces: list[list[tuple]] = [[] for _ in range(n_frames)]
+
+    def _mk_face(cx: float, cy: float, w: float, h: float) -> tuple:
+        return (cx, cy, cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0, 0.92, [0.0] * 14)
+
+    # Reproduces Tears of Steel S3 (9.2s-14.7s):
+    # - Foreground speaker starts at x=310 (left) for 54 frames, then walks briskly right to x=800
+    #   (growing slightly closer/larger: w=115 -> 135), briefly turning profile at f=48..54 and
+    #   occluding the stationary background bystander at x=590 (w=90) during f=66..78!
+    # - Woman stands peacefully on right at x=940 (w=78).
+    for f in range(0, n_frames, 3):
+        faces_f: list[tuple] = []
+        # Foreground walker
+        if f < 45:
+            wx, ww = 310.0, 112.0
+            faces_f.append(_mk_face(wx, 180.0, ww, ww * 1.25))
+        elif f < 57:
+            # Brief 90-degree head turn while starting to step right -> missed by detector for 4 samples
+            pass
+        else:
+            frac = min(1.0, (f - 57) / 70.0)
+            wx = 470.0 + frac * 340.0
+            ww = 122.0 + frac * 14.0
+            faces_f.append(_mk_face(wx, 175.0, ww, ww * 1.25))
+
+        # Stationary bystander in center (occluded when walker crosses x=590 at f=63..78)
+        if not (63 <= f <= 78):
+            faces_f.append(_mk_face(590.0, 178.0, 88.0, 112.0))
+
+        # Stationary woman on right
+        faces_f.append(_mk_face(940.0, 210.0, 76.0, 96.0))
+        all_faces[f] = faces_f
+
+    tracks = mw._associate_shot_face_tracks(all_faces, 0, n_frames, full_w, frame_stride=3)
+    assert len(tracks) == 3, f"Expected 3 clean tracks without splitting/hijack, got {len(tracks)}"
+
+    # Identify the walker track (present at f=0 near x=310): must STILL be on the walker at f=120 (x ~ 775)!
+    walker = min(tracks, key=lambda tr: abs(tr["obs"][0][0] - 310.0) if 0 in tr["obs"] else 9999.0)
+    bystander = min(tracks, key=lambda tr: abs(tr["obs"][0][0] - 590.0) if 0 in tr["obs"] else 9999.0)
+    assert walker is not bystander
+
+    # Walker track starts at x=310 (f=0) AND ends near x=780+ (f>=120) — zero drop, zero swap!
+    assert 0 in walker["obs"] and abs(walker["obs"][0][0] - 310.0) < 5.0
+    late_walker_xs = [walker["obs"][k][0] for k in walker["obs"] if k >= 115]
+    assert late_walker_xs and min(late_walker_xs) > 740.0, f"Walker lost track! late xs={late_walker_xs}"
+
+    # Bystander track stays strictly anchored near x=590 across the entire shot — NEVER hijacks the walker!
+    bystander_xs = [fc[0] for fc in bystander["obs"].values()]
+    assert max(abs(x - 590.0) for x in bystander_xs) < 10.0, f"Bystander drifted/hijacked! xs={bystander_xs}"
+
+
+
 
 

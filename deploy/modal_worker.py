@@ -603,6 +603,169 @@ def _merge_scene_cuts(
     return cuts
 
 
+def _min_cost_assign_small(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
+    """Exact minimum-cost bipartite assignment (Hungarian algorithm, pure Python, O(n^3))."""
+    n_rows = len(cost_matrix)
+    n_cols = len(cost_matrix[0]) if n_rows else 0
+    if n_rows == 0 or n_cols == 0:
+        return []
+    transposed = n_rows > n_cols
+    mat = (
+        [[cost_matrix[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        if transposed
+        else cost_matrix
+    )
+    nr, nc = len(mat), len(mat[0])
+    u = [0.0] * (nr + 1)
+    v = [0.0] * (nc + 1)
+    p = [0] * (nc + 1)
+    way = [0] * (nc + 1)
+    for i in range(1, nr + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (nc + 1)
+        used = [False] * (nc + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            row_i0 = mat[i0 - 1]
+            for j in range(1, nc + 1):
+                if not used[j]:
+                    cur = row_i0[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(nc + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    pairs: list[tuple[int, int]] = []
+    for j in range(1, nc + 1):
+        if p[j] > 0:
+            r_idx, c_idx = (j - 1, p[j] - 1) if transposed else (p[j] - 1, j - 1)
+            pairs.append((r_idx, c_idx))
+    return pairs
+
+
+def _associate_shot_face_tracks(
+    all_frame_faces: list[list[tuple]],
+    s0: int,
+    s1: int,
+    full_w: int,
+    *,
+    frame_stride: int = 3,
+) -> list[dict]:
+    """Associate per-frame YuNet faces into identity-consistent tracks within shot `[s0, s1)`.
+
+    Uses last-observed position + damped velocity prediction + face-scale consistency + exact
+    minimum-cost Hungarian assignment so walking/crossing actors never swap tracks with
+    stationary bystanders (fixing the running-average anchor drift bug).
+    """
+    slen = max(0, int(s1) - int(s0))
+    sampled_frames = max(1, (slen + max(1, int(frame_stride)) - 1) // max(1, int(frame_stride)))
+    tracks: list[dict] = []
+    unmatched_cost = float(max(full_w, 640)) * 2.0
+    max_vel = float(max(full_w, 640)) * 0.04
+
+    for rel_i, f_idx in enumerate(range(s0, s1)):
+        faces = all_frame_faces[f_idx]
+        if not faces:
+            continue
+        face_sizes = [
+            math.sqrt(max(8.0, float(fc[4]) - float(fc[2])) * max(8.0, float(fc[5]) - float(fc[3])))
+            for fc in faces
+        ]
+        matched_faces: set[int] = set()
+        if tracks:
+            cost_mat: list[list[float]] = []
+            for tr in tracks:
+                dt = max(1, rel_i - tr["last_rel"])
+                eff_dt = min(dt, 8)
+                pred_cx = tr["last_cx"] + tr["vx"] * eff_dt * 0.75
+                pred_cy = tr["last_cy"] + tr["vy"] * eff_dt * 0.75
+                max_gate = min(
+                    full_w * 0.28,
+                    max(90.0, full_w * 0.12, tr["last_size"] * 1.4) + min(dt, 18) * (full_w * 0.012),
+                )
+                row: list[float] = []
+                for fi, fc in enumerate(faces):
+                    d_pos = math.hypot(float(fc[0]) - pred_cx, float(fc[1]) - pred_cy)
+                    if d_pos > max_gate:
+                        row.append(unmatched_cost)
+                    else:
+                        scale_pen = abs(math.log(max(face_sizes[fi], 8.0) / max(tr["last_size"], 8.0))) * (
+                            full_w * 0.09
+                        )
+                        age_pen = max(0, dt - 3) * 1.5
+                        row.append(d_pos + scale_pen + age_pen)
+                cost_mat.append(row)
+
+            for ti, fi in _min_cost_assign_small(cost_mat):
+                if cost_mat[ti][fi] < unmatched_cost * 0.99:
+                    tr = tracks[ti]
+                    fc = faces[fi]
+                    cx, cy = float(fc[0]), float(fc[1])
+                    dt = max(1, rel_i - tr["last_rel"])
+                    if dt <= 12:
+                        ivx = max(-max_vel, min(max_vel, (cx - tr["last_cx"]) / dt))
+                        ivy = max(-max_vel, min(max_vel, (cy - tr["last_cy"]) / dt))
+                        tr["vx"] = 0.55 * tr["vx"] + 0.45 * ivx
+                        tr["vy"] = 0.55 * tr["vy"] + 0.45 * ivy
+                    else:
+                        tr["vx"] *= 0.5
+                        tr["vy"] *= 0.5
+                    tr["last_rel"] = rel_i
+                    tr["last_cx"] = cx
+                    tr["last_cy"] = cy
+                    tr["last_size"] = 0.6 * tr["last_size"] + 0.4 * face_sizes[fi]
+                    tr["cx_sum"] += cx
+                    tr["obs"][rel_i] = fc
+                    matched_faces.add(fi)
+
+        for fi, fc in enumerate(faces):
+            if fi in matched_faces:
+                continue
+            cx, cy = float(fc[0]), float(fc[1])
+            tracks.append(
+                {
+                    "last_rel": rel_i,
+                    "last_cx": cx,
+                    "last_cy": cy,
+                    "last_size": face_sizes[fi],
+                    "vx": 0.0,
+                    "vy": 0.0,
+                    "cx_sum": cx,
+                    "cx": cx,
+                    "obs": {rel_i: fc},
+                }
+            )
+
+    min_obs = max(2, int(0.15 * sampled_frames))
+    valid_tracks: list[dict] = []
+    for tr in tracks:
+        if len(tr["obs"]) >= min_obs:
+            tr["cx"] = tr["cx_sum"] / float(len(tr["obs"]))
+            valid_tracks.append(tr)
+    valid_tracks.sort(key=lambda tr: tr["cx"])
+    return valid_tracks
+
+
 def _extract_raw_tracks_fast(
     video_25fps_path: str,
     yunet_path: Path,
@@ -721,38 +884,13 @@ def _extract_raw_tracks_fast(
             raw_shots.append({"shot_id": shot_id, "s0": s0, "s1": s1, "keyframe_idx": (s0 + s1) // 2, "tracks": []})
             continue
 
-        tracks: list[dict] = []
-        match_dist = max(80.0, full_w * 0.14)
-        for rel_i, f_idx in enumerate(range(s0, s1)):
-            faces = all_frame_faces[f_idx]
-            if not faces:
-                continue
-            used_tracks: set[int] = set()
-            for face in faces:
-                cx, cy = face[0], face[1]
-                best_ti = -1
-                best_d = match_dist
-                for ti, tr in enumerate(tracks):
-                    if ti in used_tracks:
-                        continue
-                    d = math.hypot(cx - tr["cx"], cy - tr["cy"])
-                    if d < best_d:
-                        best_d = d
-                        best_ti = ti
-                if best_ti >= 0:
-                    tr = tracks[best_ti]
-                    n_prev = len(tr["obs"])
-                    tr["cx"] = (tr["cx"] * n_prev + cx) / (n_prev + 1)
-                    tr["cy"] = (tr["cy"] * n_prev + cy) / (n_prev + 1)
-                    tr["obs"][rel_i] = face
-                    used_tracks.add(best_ti)
-                else:
-                    tracks.append({"cx": cx, "cy": cy, "obs": {rel_i: face}})
-                    used_tracks.add(len(tracks) - 1)
-
-        min_obs = max(2, int(0.15 * sampled_frames))
-        valid_tracks = [tr for tr in tracks if len(tr["obs"]) >= min_obs]
-        valid_tracks.sort(key=lambda tr: tr["cx"])
+        valid_tracks = _associate_shot_face_tracks(
+            all_frame_faces,
+            s0,
+            s1,
+            full_w,
+            frame_stride=frame_stride,
+        )
         if len(valid_tracks) >= 2:
             multiface_shots += 1
 
