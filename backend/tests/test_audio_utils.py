@@ -19,7 +19,6 @@ from app.pipeline.audio_utils import (
     split_words_on_pauses,
 )
 from app.pipeline.director import parse_hydrogen_director_json
-from app.pipeline.stems import should_apply_ambience_leveler
 from app.pipeline.vertex_auth import resolve_bcp47_language_code, vertex_api_base
 from app.pipeline.voice import build_voice_design_prompt, write_vertex_audio_payload
 from app.schemas import WordTimestamp
@@ -154,13 +153,25 @@ def test_voice_design_prompt_and_wav_payload_writer(tmp_path: Path) -> None:
     assert direct_out.read_bytes() == wav_bytes
 
 
-def test_conditional_broadcast_ambience_leveler_rules() -> None:
-    # Live convention interview: low music stem + audible crowd -> leveler ON
-    assert should_apply_ambience_leveler(music_rms_db=-42.5, crowd_rms_db=-38.6) is True
-    # Music + SFX video: loud music stem -> leveler OFF (preserve 100% musical dynamics)
-    assert should_apply_ambience_leveler(music_rms_db=-18.0, crowd_rms_db=-40.0) is False
-    # Clean studio podcast: quiet noise floor -> leveler OFF (never boost studio hiss)
-    assert should_apply_ambience_leveler(music_rms_db=-56.0, crowd_rms_db=-58.0) is False
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_pcm_timeline_mix_handles_24khz_mono_clips_without_amix_fallback(tmp_path: Path) -> None:
+    clip_24k = tmp_path / "tts_24k_mono.wav"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "sine=frequency=520:duration=0.7:sample_rate=24000",
+            "-ac", "1", "-c:a", "pcm_s16le", str(clip_24k),
+        ]
+    )
+    out_wav = tmp_path / "mix_24k.wav"
+    assemble_timeline_and_mix(
+        [AlignedClip(index=0, start_s=0.3, end_s=1.0, audio_path=clip_24k, speaker_id="SPEAKER_00")],
+        total_duration_s=1.6,
+        output_wav=out_wav,
+        mix_room_tone=False,
+        target_lufs=-16.0,
+    )
+    assert out_wav.exists()
+    assert probe_media_duration(out_wav) == pytest.approx(1.6, abs=0.1)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")

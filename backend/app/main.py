@@ -119,31 +119,31 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     StackComponentInfo(
         stage=StageName.STEMS,
-        name="2-Pass Audio Separation (C++20/CUDA)",
-        model="BS-RoFormer ep_317 + Mel-Band RoFormer Crowd (ONNX Runtime CUDA + FFTW3)",
-        license="MIT",
-        description="Zero-PyTorch C++20 engine: 18.23 dB Music+SFX preservation + crowd recovery + conditional broadcast ambience leveler.",
+        name="Prepare: 2-Pass Stems & Face Tracking (1x H100)",
+        model="BS-RoFormer ep_317 + Mel-Band RoFormer Crowd + YuNet (MIT) + SFace (Apache-2.0)",
+        license="MIT / Apache 2.0",
+        description="Single H100 RPC: concurrent GPU stems separation + velocity-Hungarian YuNet/SFace tracklet split-and-stitch cached on local NVMe.",
     ),
     StackComponentInfo(
         stage=StageName.DIRECTOR,
-        name="Unified Video+Audio Director",
+        name="Direct: Multimodal Translation & Casting",
         model="gemini-4-hydrogen (Vertex AI)",
         license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: 1-call native video+audio ASR, [LEFT]/[RIGHT] diarization, >=0.30s pause splits, casting & duration-matched translation.",
+        description="0 MB GPU VRAM: native video+audio ASR, speaker voice casting, visual appearance descriptions, pause splits & duration-matched translation.",
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Native Voice Design & Mastering",
+        name="Voice: Native TTS, Duration Feedback & Mastering",
         model="gemini-3.8-flash-lite-tts (Vertex AI)",
         license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: locked per-speaker prompted voices (auto-deleted), bounded atempo [0.88x-1.18x], isolated dry tracks & -16 LUFS mix.",
+        description="0 MB GPU VRAM: locked prompted voices (auto-deleted), 1-pass Hydrogen duration feedback, per-speaker dry tracks & C-speed -16 LUFS mix.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,
-        name="Visual Dubbing & Remux (C++20/GGML CUDA)",
-        model="Alibaba TBDub V1.1 2-Step Student Q8_0 + Wan2.2_VAE + HuBERT + YuNet/478-pt",
+        name="Route & Render: Direct Vision Routing + TBDub (1x H100)",
+        model="Alibaba TBDub V1.1 2-Step Student FP8+SageAttention + Wan2.2_VAE + V3_CRISP",
         license="Apache 2.0 / MIT",
-        description="Zero-PyTorch C++20/GGML CUDA sm_89 engine: 100% GPU-resident on Cloud Run L4 (~9.5 GB VRAM), active-span 6-frame cosine compositing & LAB match.",
+        description="Direct Hydrogen Vision shot-to-face assignment overlapping Stage 3 + single H100 FP8/SageAttention lip-sync with 5-frame cut pre-roll.",
     ),
 ]
 

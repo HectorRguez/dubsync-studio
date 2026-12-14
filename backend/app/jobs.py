@@ -42,10 +42,9 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
     "vocals_stem.wav": "audio/wav",
     "bg_stem.wav": "audio/wav",
     "dubbed_vocals_dry.wav": "audio/wav",
-    "speaker_left_dry.wav": "audio/wav",
-    "speaker_right_dry.wav": "audio/wav",
     "dubbed_audio.wav": "audio/wav",
     "final_dubbed.mp4": "video/mp4",
+    "contact_sheet.jpg": "image/jpeg",
     "subtitles_target.srt": "application/x-subrip",
     "subtitles_target.vtt": "text/vtt",
     "subtitles_source.srt": "application/x-subrip",
@@ -56,13 +55,11 @@ ALLOWED_ARTIFACTS: dict[str, str] = {
 def artifact_media_type(name: str) -> str | None:
     if name in ALLOWED_ARTIFACTS:
         return ALLOWED_ARTIFACTS[name]
-    if (
-        name.startswith("voice_preview_")
-        and name.endswith(".wav")
-        and "/" not in name
-        and "\\" not in name
-        and ".." not in name
-    ):
+    if "/" in name or "\\" in name or ".." in name:
+        return None
+    if name.startswith("voice_preview_") and name.endswith(".wav"):
+        return "audio/wav"
+    if name.startswith("speaker_") and name.endswith("_dry.wav"):
         return "audio/wav"
     return None
 

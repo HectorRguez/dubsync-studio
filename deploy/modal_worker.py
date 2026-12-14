@@ -114,22 +114,14 @@ gpu_image = (
     )
 )
 
-# Modal official per-second rates (USD/s)
-GPU_RATE_PER_S = {
-    "L4": 0.000206,
-    "L40S": 0.000553,
-    "A100-40GB": 0.000608,
-    "A100-80GB": 0.000747,
-    "RTX-PRO-6000": 0.000942,
-    "H100": 0.001192,
-    "B200": 0.002081,
-}
+# Modal official per-second rates (USD/s) for single unified H100 container
+H100_RATE_PER_S = 0.001192
 MODAL_CPU_PER_CORE_S = 0.0000131
 MODAL_MEM_PER_GIB_S = 0.00000222
 
 
-def _container_rate_per_s(gpu_key: str, cpu_cores: float = 8.0, mem_gib: float = 32.0) -> float:
-    return GPU_RATE_PER_S[gpu_key] + cpu_cores * MODAL_CPU_PER_CORE_S + mem_gib * MODAL_MEM_PER_GIB_S
+def _container_rate_per_s(cpu_cores: float = 8.0, mem_gib: float = 32.0) -> float:
+    return H100_RATE_PER_S + cpu_cores * MODAL_CPU_PER_CORE_S + mem_gib * MODAL_MEM_PER_GIB_S
 
 
 YUNET_URL = (
@@ -439,7 +431,7 @@ def _run_stems_impl(
             "music_rms_db": round(music_db, 2),
             "crowd_rms_db": round(crowd_db, 2),
             "ambience_leveler_applied": leveler_applied,
-            "usd": round(total_s * _container_rate_per_s(gpu_key, cpu_cores=4.0, mem_gib=16.0), 5),
+            "usd": round(total_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
         },
     )
 
@@ -2100,20 +2092,18 @@ def _compute_span_preroll(
 def _run_fast_tbdub_span(
     pipeline,
     fast_model_fn,
-    prompt_embedding,
     span_rgb: list,
     span_bboxes: list[list[int]],
     span_wav: str,
     *,
-    mode: str,
+    mode: str = "fast_fp8_sage_compile",
     seed: int = 42,
     apply_post: bool = True,
     preroll_frames: int = 0,
-) -> tuple[list, list[float], float, float]:
-    """Run one shot-clean lip-sync span using FastDiT + Chunked GPU VAE + v3 Virtual-Padded Compositing."""
+) -> tuple[list, list, list[float], float, float]:
+    """Run one shot-clean lip-sync span using FastDiT + Chunked GPU VAE + V3_CRISP GPU compositing."""
     import numpy as np
     import torch
-    from PIL import Image
 
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.pipelines.tbdub import replace_latent_borders
@@ -2124,7 +2114,6 @@ def _run_fast_tbdub_span(
     MOTION_LATENT_NUM_FRAMES = 2
     stride = CLIP_NUM_FRAMES - MOTION_NUM_FRAMES  # 72
 
-    span_len = len(span_rgb)
     preroll = max(0, int(preroll_frames))
     full_h, full_w = span_rgb[0].shape[:2]
     span_ref_np = [
@@ -2149,73 +2138,7 @@ def _run_fast_tbdub_span(
     clip_times: list[float] = []
     latent_segments = []
 
-    if mode == "bf16_eager":
-        # Exact unpatched upstream baseline (used as PSNR ground-truth reference in benchmarks)
-        model_ref_pil = [Image.fromarray(a) for a in model_ref_np]
-        motion_video = model_ref_pil[:MOTION_NUM_FRAMES]
-        motion_latents = None
-        hubert_features = None
-        clip_start = 0
-        for clip_idx in range(num_clips):
-            torch.cuda.synchronize()
-            tc0 = time.monotonic()
-            audio_start = clip_start - MOTION_NUM_FRAMES
-            ref_clip = model_ref_pil[clip_start : clip_start + CLIP_NUM_FRAMES]
-            with torch.no_grad():
-                _, outputs = pipeline(
-                    ref_video=ref_clip,
-                    start_idx=audio_start,
-                    audio_npy_path=None,
-                    audio_wav_path=span_wav,
-                    hubert_feat=hubert_features,
-                    per_chunk_audio=False,
-                    prompt="",
-                    prompt_emb=prompt_embedding,
-                    motion_video=motion_video,
-                    motion_latents=motion_latents,
-                    height=512,
-                    width=512,
-                    num_frames=CLIP_NUM_FRAMES,
-                    motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
-                    ref_cfg_scale=2.0,
-                    audio_cfg_scale=6.0,
-                    num_inference_steps=2,
-                    sigma_shift=1.0,
-                    seed=seed + clip_idx,
-                    use_dynamic_cfg=False,
-                    cfg_merge=False,
-                    replace_border_latents=True,
-                    replace_border_latents_width=1,
-                    replace_border_each_step=False,
-                    decode_output=False,
-                )
-            torch.cuda.synchronize()
-            clip_times.append(round(time.monotonic() - tc0, 3))
-            if hubert_features is None:
-                hubert_features = outputs.get("hubert_feat")
-            output_latents = outputs["latents"]
-            motion_video = None
-            motion_latents = output_latents[:, :, -MOTION_LATENT_NUM_FRAMES:].clone()
-            latent_segments.append(
-                output_latents if clip_idx == 0 else output_latents[:, :, MOTION_LATENT_NUM_FRAMES:]
-            )
-            clip_start += stride
-
-        full_latents = torch.cat(latent_segments, dim=2)
-        out_frames, out_masks, vae_s, post_s = _fast_vae_decode_streaming_gpu(
-            pipeline.vae,
-            full_latents,
-            span_ref_np,
-            span_bboxes,
-            full_w,
-            full_h,
-            motion_drop_frames=MOTION_NUM_FRAMES + preroll,
-            chunk_t=12,
-            apply_post=apply_post,
-        )
-        return out_frames, out_masks, clip_times, vae_s, post_s
-
-    # ---- ULTRA-FAST GPU-NATIVE PATH (Zero PIL, Direct GPU VAE Encode, FastDiT, Streaming VAE Decode) ----
+    # ---- GPU-NATIVE FAST PATH (Zero PIL, Direct GPU VAE Encode, FastDiT, Streaming VAE Decode) ----
     # Pre-extract HuBERT audio features ONCE per span
     with torch.no_grad():
         hubert_full = pipeline.hubert_processor.audio2feat(span_wav, use_cache=True)
@@ -2326,65 +2249,37 @@ def _encode_rgb_frames_mp4(
     out_path: Path,
     fps: int = 25,
     *,
-    concat_safe: bool = False,
-    prefer_nvenc: bool = True,
-    crf: int = 17,
+    crf: int = 18,
 ) -> tuple[str, float]:
-    """Encode RGB24 frames to BT.709 MP4 using hardware `h264_nvenc` with `libx264` fallback.
-
-    When `concat_safe=True`, enforces identical H.264 profile/level/GOP/timescale across slices
-    so `ffmpeg -f concat -c copy` produces a 100% seamless, frame-exact MP4 in ~0.1s.
-    """
+    """Encode RGB24 frames to a single clean BT.709 H.264 MP4 stream via `libx264`."""
     t0 = time.monotonic()
     h, w = comp_frames_rgb[0].shape[:2]
-    bt709_args = [
-        "-vf", "scale=out_color_matrix=bt709:out_range=tv",
-        "-pix_fmt", "yuv420p",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-        "-color_range", "tv",
-    ]
-    concat_nvenc = ["-profile:v", "high", "-level", "4.1", "-g", str(fps), "-video_track_timescale", "12800"] if concat_safe else []
-    concat_x264 = [
-        "-profile:v", "high", "-level", "4.1", "-g", str(fps), "-keyint_min", str(fps),
-        "-sc_threshold", "0", "-video_track_timescale", "12800",
-    ] if concat_safe else []
-    nvenc_cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
-        "-i", "pipe:0",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-b:v", "0",
-        *concat_nvenc,
-        *bt709_args,
-        str(out_path),
-    ]
-    x264_cmd = [
+    cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
         "-i", "pipe:0",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
-        *concat_x264,
-        *bt709_args,
+        "-profile:v", "high", "-level", "4.1",
+        "-g", str(fps), "-keyint_min", str(fps), "-sc_threshold", "0",
+        "-video_track_timescale", "12800",
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+        "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         str(out_path),
     ]
-    encoders = (("h264_nvenc", nvenc_cmd), ("libx264", x264_cmd)) if prefer_nvenc else (("libx264", x264_cmd),)
-    for encoder_name, cmd in encoders:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        try:
-            for fr in comp_frames_rgb:
-                proc.stdin.write(fr.tobytes())
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait()
-        if rc == 0 and out_path.exists() and out_path.stat().st_size > 1000:
-            return encoder_name, time.monotonic() - t0
-        if encoder_name == "h264_nvenc":
-            print(f"[encode] h264_nvenc fallback (rc={rc}): {stderr_out.strip()[:200]}", flush=True)
-    raise RuntimeError("Both h264_nvenc and libx264 encoding failed.")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for fr in comp_frames_rgb:
+            proc.stdin.write(fr.tobytes())
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+    rc = proc.wait()
+    if rc == 0 and out_path.exists() and out_path.stat().st_size > 1000:
+        return "libx264", time.monotonic() - t0
+    raise RuntimeError(f"libx264 encoding failed (rc={rc}): {stderr_out.strip()[:300]}")
 
 
 def _load_tbdub_pipeline():
@@ -2404,7 +2299,7 @@ def _load_tbdub_pipeline():
     from diffsynth.models import tbdub_dit as _tbdub_dit_mod
     from diffsynth.pipelines.tbdub import TBDubPipeline
 
-    # Ensure upstream bf16_eager uses exact BF16 SDPA (never INT8 SageAttn on 8-token audio cross-attn!)
+    # Ensure upstream DiffSynth DiT uses exact BF16 SDPA on 8-token audio cross-attention
     _tbdub_dit_mod.SAGE_ATTN_AVAILABLE = False
 
     t0 = time.monotonic()
@@ -2524,17 +2419,13 @@ def _run_tbdub_slice_impl(
     gpu_name = torch.cuda.get_device_name(0)
 
     if preloaded is not None:
-        pipeline, prompt_embedding, fast_model_fn = preloaded[:3]
+        pipeline, _prompt_embedding, fast_model_fn = preloaded[:3]
         load_s = 0.0
     else:
         pipeline, prompt_embedding, load_s = _load_tbdub_pipeline()
         use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
-        fast_model_fn = (
-            None
-            if mode == "bf16_eager"
-            else _build_fast_dit_engine(
-                pipeline, prompt_embedding, use_sage=use_sage, use_fp8=use_fp8, use_compile=use_compile
-            )
+        fast_model_fn = _build_fast_dit_engine(
+            pipeline, prompt_embedding, use_sage=use_sage, use_fp8=use_fp8, use_compile=use_compile
         )
 
     with tempfile.TemporaryDirectory(prefix=f"modal_slice_{chunk_index}_") as tmp:
@@ -2543,22 +2434,38 @@ def _run_tbdub_slice_impl(
         t_dec0 = time.monotonic()
         frames_rgb: list[np.ndarray] = []
 
-        if stage_job_id and frame_range is not None and not video_slice_bytes:
-            staged_v25: Path | None = None
+        staged_v25: Path | None = None
+        if stage_job_id and not video_slice_bytes:
             if local_v25_path and Path(local_v25_path).exists():
                 staged_v25 = Path(local_v25_path)
             else:
-                jobs_vol.reload()
-                staged_v25 = Path(JOBS_MOUNT) / stage_job_id / "source_25fps.mp4"
-            c0, c1 = int(frame_range[0]), int(frame_range[1])
+                try:
+                    jobs_vol.reload()
+                except Exception:
+                    pass
+                vol_v25 = Path(JOBS_MOUNT) / stage_job_id / "source_25fps.mp4"
+                if vol_v25.exists():
+                    staged_v25 = vol_v25
+            if staged_v25 is None:
+                raise FileNotFoundError(
+                    f"Staged 25fps video missing for job '{stage_job_id}'; resend with video_slice_bytes."
+                )
             cap = cv2.VideoCapture(str(staged_v25))
-            if c0 > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, c0)
-            for _ in range(max(0, c1 - c0)):
-                ok, bgr = cap.read()
-                if not ok:
-                    break
-                frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            if frame_range is not None:
+                c0, c1 = int(frame_range[0]), int(frame_range[1])
+                if c0 > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, c0)
+                for _ in range(max(0, c1 - c0)):
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            else:
+                while True:
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
             cap.release()
         else:
             in_mp4 = work / "slice_in.mp4"
@@ -2639,7 +2546,6 @@ def _run_tbdub_slice_impl(
             blended, masks, ctimes, vs, ps = _run_fast_tbdub_span(
                 pipeline,
                 fast_model_fn,
-                prompt_embedding,
                 frames_rgb[f0:f1],
                 span_bboxes,
                 span_wav,
@@ -2670,20 +2576,16 @@ def _run_tbdub_slice_impl(
             spans_rendered += 1
 
         raw_out = work / f"slice_{chunk_index:02d}.mp4"
-        # Use uniform libx264 when concat_safe=True so heterogeneous GPU slices (B200 + H100 + RTX6000)
-        # share bit-identical H.264 SPS/PPS headers for seamless `-f concat -c copy`!
         enc_name, enc_s = _encode_rgb_frames_mp4(
             comp_frames_rgb,
             raw_out,
             fps=FPS,
-            concat_safe=True,
-            prefer_nvenc=False,
             crf=18,
         )
         out_bytes = raw_out.read_bytes()
 
     total_s = time.monotonic() - t_total0
-    rate_s = _container_rate_per_s(gpu_key, cpu_cores=8.0, mem_gib=32.0)
+    rate_s = _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0)
     steady = clip_times[1:] if len(clip_times) > 1 else clip_times
     avg_clip_s = sum(steady) / max(1, len(steady)) if steady else 0.0
     stats = {
@@ -2728,7 +2630,7 @@ def extract_raw_tracks_cpu(
     already_25fps: bool = False,
     stage_job_id: str | None = None,
     local_stage_dir: Path | None = None,
-    stage_to_volume: bool = True,
+    stage_to_volume: bool = False,
 ) -> dict:
     """Zero-RAM streaming YuNet (MIT) + SFace (Apache-2.0) tracker + 25fps BT.709 normalization.
 
@@ -2853,16 +2755,16 @@ def cleanup_staged_job_cpu(stage_job_id: str, local_stage_dir: Path | None = Non
     cpu=8.0,
     memory=32768,
     timeout=3600,
-    scaledown_window=75,
+    scaledown_window=120,
 )
 class DubSyncWorker:
     """Single unified H100 worker holding BS-RoFormer Stems (~3 GB) + TBDub V1.1 (~30 GB) together.
 
-    Replaces the legacy 6-class multi-GPU pool with one clean, self-contained H100 container:
+    One universal container handles every clip length and speaker count:
       - `prepare_media_and_stems`: runs Stage 1 GPU Stems + CPU 25fps normalize & YuNet/SFace tracking
         concurrently inside the same container and caches `source_25fps.mp4` on local NVMe SSD.
-      - `run_lipsync_slice`: renders the full video (K=1) or a shot-aligned slice (K>1) directly from
-        the local NVMe cache using `fast_fp8_sage_compile` (53.35 dB PSNR) with 5-frame camera-cut pre-roll.
+      - `run_lipsync_slice`: renders the video directly from local NVMe cache using
+        `fast_fp8_sage_compile` (53.35 dB PSNR) with 5-frame camera-cut pre-roll + V3_CRISP compositing.
     """
 
     @modal.enter()
@@ -2885,19 +2787,15 @@ class DubSyncWorker:
             flush=True,
         )
 
-    def _ensure_mode(self, mode: str) -> None:
+    def _ensure_mode(self, mode: str = "fast_fp8_sage_compile") -> None:
         if self._active_mode != mode:
             use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
-            self._fast_model_fn = (
-                None
-                if mode == "bf16_eager"
-                else _build_fast_dit_engine(
-                    self.pipeline,
-                    self.prompt_embedding,
-                    use_sage=use_sage,
-                    use_fp8=use_fp8,
-                    use_compile=use_compile,
-                )
+            self._fast_model_fn = _build_fast_dit_engine(
+                self.pipeline,
+                self.prompt_embedding,
+                use_sage=use_sage,
+                use_fp8=use_fp8,
+                use_compile=use_compile,
             )
             self._active_mode = mode
 
@@ -2917,21 +2815,6 @@ class DubSyncWorker:
         return {"gpu": "H100", "mode": mode, "warmup_s": ws, "task_id": os.environ.get("MODAL_TASK_ID", "")}
 
     @modal.method()
-    def run_stems(
-        self,
-        source_audio_bytes: bytes = b"",
-        stage_job_id: str | None = None,
-        return_flac_bg_only: bool = True,
-    ) -> tuple[bytes, bytes, dict]:
-        return _run_stems_impl(
-            source_audio_bytes,
-            "H100",
-            preloaded_seps=(self.sep1, self.sep2),
-            stage_job_id=stage_job_id,
-            return_flac_bg_only=return_flac_bg_only,
-        )
-
-    @modal.method()
     def prepare_media_and_stems(
         self,
         video_bytes: bytes,
@@ -2941,7 +2824,7 @@ class DubSyncWorker:
         score_thresh: float = 0.45,
         already_25fps: bool = False,
         stage_job_id: str | None = None,
-        stage_to_volume: bool = True,
+        stage_to_volume: bool = False,
     ) -> tuple[bytes, dict, dict]:
         """Run GPU Stage 1 Stems + CPU 25fps normalize & YuNet/SFace tracking concurrently in 1 RPC."""
         import concurrent.futures
@@ -2980,7 +2863,7 @@ class DubSyncWorker:
             raw_tracks = f_track.result()
 
         wall_s = round(time.monotonic() - t0, 2)
-        rate_s = _container_rate_per_s("H100", cpu_cores=8.0, mem_gib=32.0)
+        rate_s = _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0)
         stems_stats["combined_prepare_s"] = wall_s
         stems_stats["usd"] = round(wall_s * rate_s, 5)
         stems_stats["task_id"] = os.environ.get("MODAL_TASK_ID", "")

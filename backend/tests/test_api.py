@@ -209,8 +209,8 @@ def test_multispeaker_mock_job_emits_isolated_tracks_and_speaker_subtitles(
     assert job["status"] == "completed", f"Job failed: {job.get('error')}"
     assert [s["speaker_slot"] for s in job["segments"]] == ["left", "right"]
     if shutil.which("ffmpeg"):
-        assert "speaker_left_dry.wav" in job["artifacts"]
-        assert "speaker_right_dry.wav" in job["artifacts"]
+        assert "speaker_speaker_00_dry.wav" in job["artifacts"]
+        assert "speaker_speaker_01_dry.wav" in job["artifacts"]
 
     srt = client.get(f"/api/jobs/{job_id}/artifacts/subtitles_target.srt")
     assert srt.status_code == 200

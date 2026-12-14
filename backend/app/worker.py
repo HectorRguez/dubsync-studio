@@ -105,18 +105,22 @@ def _process_one_job(
         log.info("Downloading source video gs://%s/%s...", gcs.bucket_name, src_obj)
         gcs.download_file(src_obj, source_mp4)
 
-        for name in (
+        download_names = [
             "vocals_stem.wav",
             "bg_stem.wav",
             "dubbed_audio.wav",
             "dubbed_vocals_dry.wav",
-            "speaker_left_dry.wav",
-            "speaker_right_dry.wav",
             "subtitles_target.srt",
             "subtitles_target.vtt",
             "subtitles_source.srt",
             "subtitles_source.vtt",
-        ):
+            *[
+                k
+                for k in job.artifacts
+                if k.startswith("speaker_") and k.endswith("_dry.wav")
+            ],
+        ]
+        for name in dict.fromkeys(download_names):
             if name in job.artifacts:
                 obj = f"jobs/{job.id}/{name}"
                 if gcs.exists(obj):
@@ -297,25 +301,12 @@ def main() -> None:
     )
     gcs = GCSArtifactStore(settings.gcs_bucket, project_id=project_id)
 
-    # Use mounted Cloud Run GCS FUSE models directly (zero startup download!), or sync to local tmpfs
-    if not settings.mock_pipeline:
-        sentinel = settings.cpp_models_dir / "tbdub_student-q8_0.gguf"
-        if sentinel.exists():
-            log.info(
-                "Using mounted C++20/CUDA engine models directly at %s (0s GCS copy cold start).",
-                settings.cpp_models_dir,
-            )
-        else:
-            log.info(
-                "Syncing C++20/CUDA engine models from gs://%s/%s -> %s...",
-                settings.gcs_bucket,
-                settings.models_gcs_prefix,
-                settings.cpp_models_dir,
-            )
-            gcs.sync_models_to_local(settings.models_gcs_prefix, settings.cpp_models_dir, max_workers=6)
-
     cold_start_s = time.monotonic() - t_boot
-    log.info("L4 GPU worker ready in %.2fs (Zero-PyTorch C++20/CUDA engines).", cold_start_s)
+    log.info(
+        "Worker ready in %.2fs (Modal H100 app=%s).",
+        cold_start_s,
+        settings.modal_app_name,
+    )
 
     execution_name = os.environ.get("CLOUD_RUN_EXECUTION", "")
     explicit_job = os.environ.get("DUBSYNC_TARGET_JOB_ID", "").strip()

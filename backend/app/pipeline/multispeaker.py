@@ -234,97 +234,45 @@ def build_speaker_render_turns(
     pad_s: float = 0.28,
     merge_gap_s: float = 1.00,
 ) -> list[dict]:
-    """Build generalized N-speaker Stage 4 routing payloads (supports 1, 2, 3, 4+ speakers).
+    """Build clean per-speaker active frame turns (`union(raw, placed)`) for Direct Vision Routing.
 
-    Each returned item has:
-      {
-        "speaker_id": str,
-        "seat_x": float | None,          # normalized wide-shot seat position in [0.0, 1.0]
-        "turns": [[f0, f1, x_or_none]],  # per-turn frame span + on-screen x (None = off-camera)
-      }
+    Every speaker gets `{"speaker_id": str, "turns": [[f0, f1], ...]}` — zero `seat_x`/`left`/`right` heuristics.
     """
+    del speaker_layout, multi_speaker
     if total_frames <= 0 or not segments:
         return []
 
-    layout = speaker_layout or {}
     grouped = group_segments_by_speaker(segments)
-    has_any_explicit_x = any(s.speaker_x is not None for s in segments)
-    is_multi = multi_speaker or len(grouped) > 1
-
-    def _fallback_seat_x(spk_id: str, spk_segs: Sequence[SpeechSegment]) -> float | None:
-        if spk_id in layout:
-            return round(max(0.0, min(1.0, float(layout[spk_id]))), 3)
-        xs = [s.speaker_x for s in spk_segs if s.speaker_x is not None]
-        if xs:
-            xs_sorted = sorted(xs)
-            return round(float(xs_sorted[len(xs_sorted) // 2]), 3)
-        if not is_multi:
-            return 0.5
-        slot = resolve_speaker_slot(spk_id, spk_segs, 0)
-        if slot == "left":
-            return 0.25
-        if slot == "right":
-            return 0.75
-        return 0.5
-
+    gap_frames = int(round(merge_gap_s * fps))
     payloads: list[dict] = []
+
     for spk_id, spk_segs in grouped.items():
-        seat_x = _fallback_seat_x(spk_id, spk_segs)
-        raw_turns: list[tuple[int, int, float | None]] = []
+        raw_turns: list[tuple[int, int]] = []
         for seg in spk_segs:
             raw_s, raw_e = float(seg.start), float(seg.end)
             if seg.placed_start is not None and seg.placed_end is not None:
-                # Visual safety net: union(raw, placed) covers any early-finish tail with silent
-                # dry audio through TBDub so the mouth closes naturally instead of exposing source speech.
+                # Visual safety net: union(raw, placed) feeds silence on early-finish tails
+                # so TBDub closes the speaker's mouth cleanly instead of exposing source speech.
                 s_sec = min(raw_s, float(seg.placed_start))
                 e_sec = max(raw_e, float(seg.placed_end))
             else:
                 s_sec, e_sec = raw_s, raw_e
             if e_sec <= s_sec:
                 continue
-            f0 = max(0, int(math.floor((float(s_sec) - pad_s) * fps)))
-            f1 = min(total_frames, int(math.ceil((float(e_sec) + pad_s) * fps)))
-            if f1 <= f0:
-                continue
-            if seg.speaker_x is not None:
-                tx: float | None = round(float(seg.speaker_x), 3)
-            elif not is_multi:
-                tx = 0.5
-            elif not has_any_explicit_x:
-                # Legacy plan with no speaker_x annotations -> assume on-camera at fallback seat
-                tx = seat_x
-            else:
-                # Explicit null in an annotated plan means genuinely off-camera
-                tx = None
-            raw_turns.append((f0, f1, tx))
+            f0 = max(0, int(math.floor((s_sec - pad_s) * fps)))
+            f1 = min(total_frames, int(math.ceil((e_sec + pad_s) * fps)))
+            if f1 > f0:
+                raw_turns.append((f0, f1))
 
         if not raw_turns:
             continue
 
-        # Merge nearby turns for the SAME speaker only when visibility matches (on-screen with on-screen)
-        gap_frames = int(round(merge_gap_s * fps))
-        merged: list[list] = []
-        for f0, f1, tx in sorted(raw_turns, key=lambda r: (r[0], r[1])):
-            if not merged:
-                merged.append([f0, f1, tx])
-                continue
-            prev = merged[-1]
-            same_vis = (prev[2] is None) == (tx is None)
-            same_pos = same_vis and (
-                tx is None or prev[2] is None or abs(float(prev[2]) - float(tx)) <= 0.22
-            )
-            if same_pos and f0 <= prev[1] + gap_frames:
-                prev[1] = max(prev[1], f1)
-                if tx is not None and prev[2] is not None:
-                    prev[2] = round(0.5 * (float(prev[2]) + float(tx)), 3)
+        merged: list[list[int]] = []
+        for f0, f1 in sorted(raw_turns):
+            if merged and f0 <= merged[-1][1] + gap_frames:
+                merged[-1][1] = max(merged[-1][1], f1)
             else:
-                merged.append([f0, f1, tx])
+                merged.append([f0, f1])
 
-        payloads.append(
-            {
-                "speaker_id": spk_id,
-                "seat_x": seat_x,
-                "turns": merged,
-            }
-        )
+        payloads.append({"speaker_id": spk_id, "turns": merged})
     return payloads

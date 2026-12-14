@@ -255,6 +255,8 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
             score_thresh=score_thresh,
             already_25fps=already_25fps,
             stage_job_id=stage_job_id,
+            local_stage_dir=jobs_dir,
+            stage_to_volume=False,
         )
         # Base64-encode per-shot keyframe JPEGs cleanly for JSON transport
         shots_out = []
@@ -298,19 +300,17 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
                 state["active_engine"] = "tbdub"
             if state["tbdub_mode"] != req_mode:
                 use_sage, use_fp8, use_compile = mw._parse_mode_flags(req_mode)
-                state["tbdub_fast_fn"] = (
-                    None
-                    if req_mode == "bf16_eager"
-                    else mw._build_fast_dit_engine(
-                        state["tbdub_pipeline"],
-                        state["tbdub_prompt_emb"],
-                        use_sage=use_sage,
-                        use_fp8=use_fp8,
-                        use_compile=use_compile,
-                    )
+                state["tbdub_fast_fn"] = mw._build_fast_dit_engine(
+                    state["tbdub_pipeline"],
+                    state["tbdub_prompt_emb"],
+                    use_sage=use_sage,
+                    use_fp8=use_fp8,
+                    use_compile=use_compile,
                 )
                 state["tbdub_mode"] = req_mode
 
+            stage_id = payload.get("stage_job_id")
+            local_v25 = str(jobs_dir / stage_id / "source_25fps.mp4") if stage_id else None
             mp4_bytes, stats = mw._run_tbdub_slice_impl(
                 vid_bytes,
                 payload.get("local_render_jobs") or [],
@@ -319,9 +319,10 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
                 gpu_key=gpu_key,
                 already_25fps=bool(payload.get("already_25fps", True)),
                 chunk_index=int(payload.get("chunk_index", 0)),
-                stage_job_id=payload.get("stage_job_id"),
+                stage_job_id=stage_id,
                 frame_range=frame_range,
                 preloaded=(state["tbdub_pipeline"], state["tbdub_prompt_emb"], state["tbdub_fast_fn"]),
+                local_v25_path=local_v25,
                 audio_offset_frames=int(payload.get("audio_offset_frames", 0)),
             )
             stats["actual_run_usd"] = 0.0

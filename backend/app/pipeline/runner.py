@@ -1,12 +1,31 @@
-"""End-to-end 4-stage pipeline orchestrator for DubSync Studio v3 (Granular Step Control + C++20/CUDA)."""
+"""Unified Single-Pipeline Orchestrator for DubSync Studio.
+
+One universal 5-step DAG for every clip length, speaker count, web UI run, or CLI run:
+  1. Prepare (1x H100 `DubSyncWorker`): BS-RoFormer + Crowd-RoFormer stems + streaming YuNet/SFace
+     face tracking cached on local NVMe (runs concurrently with Stage 2 Direct).
+  2. Direct (`gemini-4-hydrogen`): native video+audio ASR, casting, `speaker_visuals`, pause-aligned
+     duration-matched translation (1 pass <= 60s; parallel silence-aligned chunks > 60s).
+  3. Voice (`gemini-3.8-flash-lite-tts`): coalesced TTS + 1-pass Hydrogen duration feedback +
+     C-speed PCM16 mastering + per-`speaker_id` dry tracks (runs concurrently with Step 4 Route).
+  4. Route (Direct Vision-Anchored Routing): unbiased max-separation contact sheet -> Hydrogen Vision
+     direct `(shot, speaker) -> track_id | None` (+ Vision-verified SFace 1-NN propagation if >24 shots).
+  5. Render (1x H100 `DubSyncWorker`): TBDub V1.1 `fast_fp8_sage_compile` + 5-frame cut pre-roll +
+     V3_CRISP compositing + lossless AAC/subtitle remux.
+"""
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
+import math
+import pickle
 import shutil
+import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from app.config import Settings
 from app.pipeline.audio_utils import (
@@ -17,16 +36,30 @@ from app.pipeline.audio_utils import (
     remux_high_quality_audio,
     run_ffmpeg,
 )
-from app.pipeline.director import apply_segments_override, run_hydrogen_director
-from app.pipeline.lipsync import run_lipsync
-from app.pipeline.multispeaker import build_speaker_profiles, isolate_speaker_audio_track
-from app.pipeline.stems import (
-    BS_ROFORMER_CHECKPOINT,
-    CROWD_ROFORMER_CHECKPOINT,
-    run_stem_separation,
+from app.pipeline.director import (
+    apply_segments_override,
+    assign_shots_with_hydrogen,
+    run_hydrogen_director,
+)
+from app.pipeline.gpu_client import GPUWorkerClient, create_gpu_client
+from app.pipeline.multispeaker import (
+    build_speaker_profiles,
+    build_speaker_render_turns,
+    isolate_speaker_audio_track,
+)
+from app.pipeline.shot_router import (
+    build_contact_sheet_ffmpeg,
+    build_shot_routing_candidates,
+    resolve_render_jobs_from_vision,
+    select_anchor_shots,
 )
 from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
-from app.pipeline.voice import generate_speaker_voice_previews, run_voice_synthesis
+from app.pipeline.voice import (
+    delete_vertex_voices,
+    generate_speaker_voice_previews,
+    precreate_vertex_voices,
+    run_voice_synthesis,
+)
 from app.schemas import (
     JobTelemetry,
     PipelineOptions,
@@ -66,6 +99,7 @@ class PipelineArtifacts:
     final_dubbed_mp4: Path | None = None
     segments: list[SpeechSegment] = field(default_factory=list)
     speaker_casting: dict[str, str] = field(default_factory=dict)
+    speaker_visuals: dict[str, str] = field(default_factory=dict)
     voice_previews: list[VoicePreviewRecord] = field(default_factory=list)
     dubbed_vocals_dry_wav: Path | None = None
     speaker_dry_tracks: dict[str, Path] = field(default_factory=dict)
@@ -75,6 +109,7 @@ class PipelineArtifacts:
     subtitles_source_vtt: Path | None = None
     paused_for_review: bool = False
     telemetry: JobTelemetry = field(default_factory=JobTelemetry)
+    metrics: dict[str, Any] = field(default_factory=dict)
 
 
 def _stage_index(stage: StageName) -> int:
@@ -140,6 +175,89 @@ def _write_minimal_wav(path: Path, duration_s: float = 1.0, sample_rate: int = 1
         wf.writeframes(struct.pack("<h", 0) * n_frames)
 
 
+def _decode_bg_flac_to_wav(bg_flac_bytes: bytes, bg_wav: Path, *, ffmpeg_bin: str = "ffmpeg") -> Path:
+    bg_flac = bg_wav.with_suffix(".flac")
+    bg_flac.write_bytes(bg_flac_bytes)
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(bg_flac),
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+                "-c:a",
+                "pcm_s16le",
+                str(bg_wav),
+            ],
+            check=True,
+        )
+    finally:
+        bg_flac.unlink(missing_ok=True)
+    return bg_wav
+
+
+def _encode_wav_to_flac_bytes(wav_path: Path, *, ffmpeg_bin: str = "ffmpeg") -> bytes:
+    flac_path = wav_path.with_suffix(".tmp_upload.flac")
+    try:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "flac",
+                "-compression_level",
+                "3",
+                str(flac_path),
+            ],
+            check=True,
+        )
+        return flac_path.read_bytes()
+    finally:
+        flac_path.unlink(missing_ok=True)
+
+
+def _discover_speaker_dry_tracks(job_dir: Path) -> dict[str, Path]:
+    """Locate existing `speaker_<id>_dry.wav` files on disk (for step-pause resume)."""
+    out: dict[str, Path] = {}
+    if not job_dir.exists():
+        return out
+    for path in sorted(job_dir.glob("speaker_*_dry.wav")):
+        stem = path.name[len("speaker_") : -len("_dry.wav")].upper()
+        if stem:
+            out[stem] = path
+    return out
+
+
+def _attach_audio_keys(
+    turns: list[dict[str, Any]],
+    speaker_dry_tracks: dict[str, Path],
+) -> list[dict[str, Any]]:
+    """Attach `audio_key` to every speaker turn payload for `shot_router`."""
+    enriched: list[dict[str, Any]] = []
+    for item in turns:
+        spk_id = str(item["speaker_id"])
+        track_path = speaker_dry_tracks.get(spk_id) or speaker_dry_tracks.get(spk_id.lower())
+        audio_key = track_path.name if track_path is not None else "dubbed_vocals_dry.wav"
+        enriched.append({**item, "audio_key": audio_key})
+    return enriched
+
+
 def _run_mock_pipeline(
     source_video: Path,
     job_dir: Path,
@@ -175,21 +293,27 @@ def _run_mock_pipeline(
         except Exception:
             has_ffmpeg = False
 
-    # Stage 1: Stems
+    # Stage 1: Prepare (Stems + Face Tracking)
     if _should_run(StageName.STEMS, start_from, stop_after):
         if cancel_check():
             raise PipelineCancelledError("Job cancelled before Stage 1")
-        stage_cb(StageName.STEMS, StageStatus.RUNNING, 15.0, "[MOCK] 2-pass separation (BS-RoFormer + Crowd)")
-        log_cb(f"[MOCK] Stage 1: Simulating C++20 2-pass separation ({BS_ROFORMER_CHECKPOINT} -> {CROWD_ROFORMER_CHECKPOINT})...")
+        stage_cb(StageName.STEMS, StageStatus.RUNNING, 15.0, "[MOCK] 2-pass separation + YuNet/SFace tracking")
+        log_cb("[MOCK] Stage 1: Simulating H100 prepare (BS-RoFormer + Crowd-RoFormer + YuNet/SFace)...")
         time.sleep(0.05)
         if has_ffmpeg:
             try:
                 extract_audio_wav(source_video, vocals_wav, ffmpeg_bin=settings.ffmpeg_bin)
                 run_ffmpeg(
                     [
-                        "-f", "lavfi",
-                        "-i", f"anoisesrc=d={duration_s:.3f}:c=pink:r=44100:a=0.008",
-                        "-ac", "2", "-c:a", "pcm_s16le", str(bg_wav),
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"anoisesrc=d={duration_s:.3f}:c=pink:r=44100:a=0.008",
+                        "-ac",
+                        "2",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(bg_wav),
                     ],
                     ffmpeg_bin=settings.ffmpeg_bin,
                 )
@@ -205,7 +329,7 @@ def _run_mock_pipeline(
         telemetry.music_rms_db = -38.5
         telemetry.crowd_rms_db = -56.0
         telemetry_cb(telemetry)
-        stage_cb(StageName.STEMS, StageStatus.COMPLETED, 100.0, "[MOCK] Foreground speech + BG stems ready")
+        stage_cb(StageName.STEMS, StageStatus.COMPLETED, 100.0, "[MOCK] Stems + face tracks ready")
         if stop_after == StageName.STEMS:
             return PipelineArtifacts(
                 source_mp4=source_video,
@@ -218,10 +342,16 @@ def _run_mock_pipeline(
     # Stage 2: Director
     segments: list[SpeechSegment] = list(initial_segments or [])
     speaker_casting: dict[str, str] = dict(initial_casting or {})
+    speaker_visuals: dict[str, str] = {}
     if _should_run(StageName.DIRECTOR, start_from, stop_after):
         if cancel_check():
             raise PipelineCancelledError("Job cancelled before Stage 2")
-        stage_cb(StageName.DIRECTOR, StageStatus.RUNNING, 30.0, f"[MOCK] Gemini 4 Hydrogen ({options.source_lang} -> {options.target_lang})")
+        stage_cb(
+            StageName.DIRECTOR,
+            StageStatus.RUNNING,
+            30.0,
+            f"[MOCK] Gemini 4 Hydrogen ({options.source_lang} -> {options.target_lang})",
+        )
         log_cb(f"[MOCK] Stage 2: Directing video+audio via {settings.vertex_hydrogen_model}...")
         time.sleep(0.05)
         if options.segments_override:
@@ -231,13 +361,17 @@ def _run_mock_pipeline(
             pause_end = round(min(duration_s * 0.55, mid + 0.35), 2)
             base_segments = [
                 SpeechSegment(
-                    index=0, start=0.1, end=max(0.5, mid),
+                    index=0,
+                    start=0.1,
+                    end=max(0.5, mid),
                     text="Welcome to DubSync Studio.",
                     speaker_id="SPEAKER_00",
                     speaker_slot="left" if options.multi_speaker else "auto",
                 ),
                 SpeechSegment(
-                    index=1, start=max(0.6, pause_end), end=max(1.2, round(duration_s - 0.1, 2)),
+                    index=1,
+                    start=max(0.6, pause_end),
+                    end=max(1.2, round(duration_s - 0.1, 2)),
                     text="Zero accent bleed with constant ambience and Alibaba TBDub visual dubbing.",
                     speaker_id="SPEAKER_01" if options.multi_speaker else "SPEAKER_00",
                     speaker_slot="right" if options.multi_speaker else "auto",
@@ -275,8 +409,12 @@ def _run_mock_pipeline(
             speaker_casting = {
                 "SPEAKER_00": f"Adult male, 30s, warm baritone, crisp conversational delivery, authentic native {options.accent}.",
             }
+            speaker_visuals = {"SPEAKER_00": "man in dark jacket on left"}
             if options.multi_speaker:
-                speaker_casting["SPEAKER_01"] = f"Adult female, late 20s, bright expressive alto, natural conversational pace, authentic native {options.accent}."
+                speaker_casting["SPEAKER_01"] = (
+                    f"Adult female, late 20s, bright expressive alto, natural conversational pace, authentic native {options.accent}."
+                )
+                speaker_visuals["SPEAKER_01"] = "woman in light blazer on right"
         segments_cb(segments)
         casting_cb(speaker_casting)
         telemetry.vertex_director_cost_usd = 0.008
@@ -306,6 +444,7 @@ def _run_mock_pipeline(
                 bg_stem_wav=bg_wav if bg_wav.exists() else None,
                 segments=segments,
                 speaker_casting=speaker_casting,
+                speaker_visuals=speaker_visuals,
                 voice_previews=voice_previews,
                 paused_for_review=True,
                 telemetry=telemetry,
@@ -318,8 +457,13 @@ def _run_mock_pipeline(
     if _should_run(StageName.VOICE, start_from, stop_after):
         if cancel_check():
             raise PipelineCancelledError("Job cancelled before Stage 3")
-        stage_cb(StageName.VOICE, StageStatus.RUNNING, 35.0, f"[MOCK] Gemini 3.8 Flash-Lite TTS ({options.target_lufs:.0f} LUFS)")
-        log_cb(f"[MOCK] Stage 3: Simulating Vertex {settings.vertex_tts_model} + surgical BG mix...")
+        stage_cb(
+            StageName.VOICE,
+            StageStatus.RUNNING,
+            35.0,
+            f"[MOCK] Gemini 3.8 Flash-Lite TTS ({options.target_lufs:.0f} LUFS)",
+        )
+        log_cb(f"[MOCK] Stage 3: Simulating Vertex {settings.vertex_tts_model} + C-speed PCM16 mix...")
         time.sleep(0.05)
         if not vocals_wav.exists():
             _write_minimal_wav(vocals_wav, duration_s=2.0)
@@ -335,10 +479,17 @@ def _run_mock_pipeline(
                     clip_dur = max(0.25, seg.duration)
                     run_ffmpeg(
                         [
-                            "-f", "lavfi",
-                            "-i", f"sine=frequency={freq}:duration={clip_dur:.3f}:sample_rate=44100",
-                            "-af", "volume=-14dB,afade=t=in:d=0.02,afade=t=out:st=0.2:d=0.05",
-                            "-ac", "2", "-c:a", "pcm_s16le", str(clip_wav),
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            f"sine=frequency={freq}:duration={clip_dur:.3f}:sample_rate=44100",
+                            "-af",
+                            "volume=-14dB,afade=t=in:d=0.02,afade=t=out:st=0.2:d=0.05",
+                            "-ac",
+                            "2",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(clip_wav),
                         ],
                         ffmpeg_bin=settings.ffmpeg_bin,
                     )
@@ -362,17 +513,20 @@ def _run_mock_pipeline(
                     bg_gain_db=settings.audio_bg_gain_db,
                     ffmpeg_bin=settings.ffmpeg_bin,
                 )
-                if options.multi_speaker:
-                    profiles = build_speaker_profiles(segments, multi_speaker=True)
-                    for spk_id, profile in profiles.items():
-                        slot_key = profile.speaker_slot if profile.speaker_slot in ("left", "right") else spk_id.lower()
-                        spk_dry = job_dir / f"speaker_{slot_key}_dry.wav"
+                profiles = build_speaker_profiles(segments, multi_speaker=options.multi_speaker)
+                if len(profiles) > 1 or options.multi_speaker:
+                    for spk_id in profiles:
+                        spk_dry = job_dir / f"speaker_{spk_id.lower()}_dry.wav"
                         isolate_speaker_audio_track(
-                            spk_id, mock_clips, segments,
-                            total_duration_s=duration_s, output_wav=spk_dry,
-                            target_lufs=options.target_lufs, ffmpeg_bin=settings.ffmpeg_bin,
+                            spk_id,
+                            mock_clips,
+                            segments,
+                            total_duration_s=duration_s,
+                            output_wav=spk_dry,
+                            target_lufs=options.target_lufs,
+                            ffmpeg_bin=settings.ffmpeg_bin,
                         )
-                        speaker_dry_tracks[slot_key] = spk_dry
+                        speaker_dry_tracks[spk_id] = spk_dry
                         artifact_cb(spk_dry.name, spk_dry)
             except Exception:
                 shutil.copy2(vocals_wav, dubbed_vocals_dry_wav)
@@ -387,10 +541,17 @@ def _run_mock_pipeline(
         segments_cb(segments)
         if options.enable_subtitles and segments:
             sub_artifacts = generate_subtitle_files(
-                segments, job_dir, aligned_clips=mock_clips or None,
+                segments,
+                job_dir,
+                aligned_clips=mock_clips or None,
                 include_speaker_labels=options.multi_speaker,
             )
-            for p in (sub_artifacts.target_srt, sub_artifacts.target_vtt, sub_artifacts.source_srt, sub_artifacts.source_vtt):
+            for p in (
+                sub_artifacts.target_srt,
+                sub_artifacts.target_vtt,
+                sub_artifacts.source_srt,
+                sub_artifacts.source_vtt,
+            ):
                 if p and p.exists():
                     artifact_cb(p.name, p)
         telemetry.vertex_tts_cost_usd = 0.012
@@ -406,6 +567,7 @@ def _run_mock_pipeline(
                 speaker_dry_tracks=speaker_dry_tracks,
                 segments=segments,
                 speaker_casting=speaker_casting,
+                speaker_visuals=speaker_visuals,
                 subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
                 subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
                 subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,
@@ -414,18 +576,20 @@ def _run_mock_pipeline(
                 telemetry=telemetry,
             )
 
-    # Stage 4: Lip-sync
+    # Stage 4: Route & Render
     if _should_run(StageName.LIPSYNC, start_from, stop_after):
         if cancel_check():
             raise PipelineCancelledError("Job cancelled before Stage 4")
-        stage_cb(StageName.LIPSYNC, StageStatus.RUNNING, 40.0, "[MOCK] Alibaba TBDub V1.1 C++20/CUDA")
-        log_cb("[MOCK] Stage 4: Simulating C++20/CUDA TBDub V1.1 + AAC remux...")
+        stage_cb(StageName.LIPSYNC, StageStatus.RUNNING, 40.0, "[MOCK] Direct Vision Routing + H100 TBDub V1.1")
+        log_cb("[MOCK] Stage 4: Simulating Direct Vision Routing + H100 TBDub V1.1 + AAC remux...")
         time.sleep(0.05)
         srt_path = job_dir / "subtitles_target.srt"
         if has_ffmpeg and dubbed_wav.exists():
             try:
                 remux_high_quality_audio(
-                    source_video, dubbed_wav, final_mp4,
+                    source_video,
+                    dubbed_wav,
+                    final_mp4,
                     subtitle_srt=srt_path if (options.enable_subtitles and srt_path.exists()) else None,
                     burn_subtitles=options.burn_subtitles,
                     subtitle_lang=options.target_lang,
@@ -450,6 +614,7 @@ def _run_mock_pipeline(
         final_dubbed_mp4=final_mp4 if final_mp4.exists() else None,
         segments=segments,
         speaker_casting=speaker_casting,
+        speaker_visuals=speaker_visuals,
         subtitles_target_srt=(job_dir / "subtitles_target.srt") if (job_dir / "subtitles_target.srt").exists() else None,
         subtitles_target_vtt=(job_dir / "subtitles_target.vtt") if (job_dir / "subtitles_target.vtt").exists() else None,
         subtitles_source_srt=(job_dir / "subtitles_source.srt") if (job_dir / "subtitles_source.srt").exists() else None,
@@ -477,79 +642,223 @@ def run_dubbing_pipeline(
     initial_casting: dict[str, str] | None = None,
     initial_locked_voice_ids: dict[str, str] | None = None,
     initial_telemetry: JobTelemetry | None = None,
+    gpu_client: GPUWorkerClient | None = None,
+    stage_job_id: str | None = None,
+    det_max_width: int = 640,
+    frame_stride: int = 3,
+    score_thresh: float = 0.45,
+    chunk_target_s: float = 45.0,
+    enable_duration_feedback: bool = True,
 ) -> PipelineArtifacts:
-    """Execute the single commercial-safe 4-stage DubSync Studio v3 pipeline with full step control."""
+    """Execute the single universal DubSync 5-step pipeline end-to-end (or with step checkpoints)."""
     _stage = stage_cb or (lambda *_args: None)
-    _log = log_cb or (lambda *_args: None)
-    _segs = segments_cb or (lambda *_args: None)
-    _cast = casting_cb or (lambda *_args: None)
-    _tel = telemetry_cb or (lambda *_args: None)
+    _log = log_cb or (lambda _msg: None)
+    _segments = segments_cb or (lambda _segs: None)
+    _casting = casting_cb or (lambda _cast: None)
+    _telemetry = telemetry_cb or (lambda _tel: None)
     _cancelled = cancel_check or (lambda: False)
-    _artifact = artifact_cb or (lambda *_args: None)
-    _previews = voice_previews_cb or (lambda *_args: None)
+    _artifact = artifact_cb or (lambda _name, _path: None)
+    _previews = voice_previews_cb or (lambda _vp: None)
 
+    job_dir.mkdir(parents=True, exist_ok=True)
     if settings.mock_pipeline:
         return _run_mock_pipeline(
-            source_video, job_dir, options, settings,
-            _stage, _log, _segs, _cast, _tel, _cancelled, _artifact, _previews,
-            initial_segments=initial_segments, initial_casting=initial_casting,
+            source_video,
+            job_dir,
+            options,
+            settings,
+            _stage,
+            _log,
+            _segments,
+            _casting,
+            _telemetry,
+            _cancelled,
+            _artifact,
+            _previews,
+            initial_segments=initial_segments,
+            initial_casting=initial_casting,
         )
 
-    total_duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
+    t_pipe0 = time.monotonic()
+    gpu = gpu_client or create_gpu_client(settings)
     start_from = options.start_from_stage
     stop_after = options.stop_after_stage
-    telemetry = initial_telemetry.model_copy(deep=True) if initial_telemetry else JobTelemetry()
-    telemetry.engine_mode = (
-        "cpp20_cuda_l4" if (settings.stems_cpp_bin.exists() and settings.tbdub_cpp_bin.exists())
-        else "python_fallback"
-    )
+    run_id = stage_job_id or f"ds_{uuid.uuid4().hex[:10]}"
 
-    vocals_wav = job_dir / "vocals_stem.wav"
+    telemetry = (
+        initial_telemetry.model_copy(deep=True)
+        if initial_telemetry is not None
+        else JobTelemetry()
+    )
+    telemetry.engine_mode = gpu.backend_name
+    _telemetry(telemetry)
+
     bg_wav = job_dir / "bg_stem.wav"
     dubbed_wav = job_dir / "dubbed_audio.wav"
     dubbed_vocals_dry_wav = job_dir / "dubbed_vocals_dry.wav"
     final_mp4 = job_dir / "final_dubbed.mp4"
+    raw_tracks_pkl = job_dir / "raw_tracks.pkl"
+    visuals_json = job_dir / "speaker_visuals.json"
+    contact_sheet_path = job_dir / "contact_sheet.jpg"
 
-    # Stage 1: 2-Pass Surgical Audio Separation (Zero-PyTorch C++20/CUDA `dubsync_stems`)
-    if _should_run(StageName.STEMS, start_from, stop_after):
-        if _cancelled():
-            raise PipelineCancelledError("Job cancelled before Stage 1")
-        _stage(StageName.STEMS, StageStatus.RUNNING, 10.0, "2-pass RoFormer separation (C++20/CUDA)")
-        t_s1 = time.monotonic()
+    duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
+    video_bytes = source_video.read_bytes()
+
+    will_run_stems = _should_run(StageName.STEMS, start_from, stop_after)
+    will_run_director = _should_run(StageName.DIRECTOR, start_from, stop_after)
+    will_run_voice = _should_run(StageName.VOICE, start_from, stop_after)
+    will_run_lipsync = _should_run(StageName.LIPSYNC, start_from, stop_after)
+
+    segments: list[SpeechSegment] = list(initial_segments or [])
+    speaker_casting: dict[str, str] = dict(initial_casting or {})
+    speaker_visuals: dict[str, str] = {}
+    if visuals_json.exists():
         try:
-            stems = run_stem_separation(source_video, job_dir, settings=settings, log_cb=_log)
-            gpu_dt = time.monotonic() - t_s1
-            telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + gpu_dt, 2)
-            telemetry.l4_estimated_cost_usd = round(telemetry.l4_gpu_s * (0.85 / 3600.0), 4)
-            telemetry.ambience_leveler_applied = stems.ambience_leveler_applied
-            telemetry.music_rms_db = stems.music_rms_db
-            telemetry.crowd_rms_db = stems.crowd_rms_db
-            _artifact("vocals_stem.wav", stems.vocals_wav)
-            _artifact("bg_stem.wav", stems.bg_wav)
-            _tel(telemetry)
-            level_note = " + ambience leveled" if stems.ambience_leveler_applied else ""
-            _stage(StageName.STEMS, StageStatus.COMPLETED, 100.0, f"Foreground speech + Music/SFX/Crowd BG{level_note}")
-        except Exception as exc:
-            _stage(StageName.STEMS, StageStatus.FAILED, 0.0, str(exc))
-            raise
-        if stop_after == StageName.STEMS:
+            speaker_visuals = json.loads(visuals_json.read_text(encoding="utf-8"))
+        except Exception:
+            speaker_visuals = {}
+
+    raw_tracks: dict[str, Any] | None = None
+    if raw_tracks_pkl.exists() and not will_run_stems:
+        try:
+            raw_tracks = pickle.loads(raw_tracks_pkl.read_bytes())
+        except Exception:
+            raw_tracks = None
+
+    metrics: dict[str, Any] = {
+        "backend": gpu.backend_name,
+        "stage_job_id": run_id,
+        "duration_s": round(duration_s, 2),
+        "timings": {},
+        "costs_usd": {},
+    }
+
+    precreated_voice_ids: dict[str, str] = {}
+    precreate_cost_usd = 0.0
+    precreate_fut: concurrent.futures.Future[tuple[dict[str, str], float]] | None = None
+    precreate_pool: concurrent.futures.ThreadPoolExecutor | None = None
+    prepare_staged_remote = False
+    voices_handed_to_stage3 = False
+
+    def _run_prepare_task() -> tuple[dict[str, Any], dict[str, Any]]:
+        nonlocal prepare_staged_remote
+        tp0 = time.monotonic()
+        bg_flac, stems_stats, tracks = gpu.prepare(
+            video_bytes,
+            stage_job_id=run_id,
+            det_max_width=det_max_width,
+            frame_stride=frame_stride,
+            score_thresh=score_thresh,
+        )
+        prepare_staged_remote = True
+        _decode_bg_flac_to_wav(bg_flac, bg_wav, ffmpeg_bin=settings.ffmpeg_bin)
+        raw_tracks_pkl.write_bytes(pickle.dumps(tracks))
+        stems_stats["client_wall_s"] = round(time.monotonic() - tp0, 2)
+        return stems_stats, tracks
+
+    try:
+        # =====================================================================
+        # PHASE 1: Prepare (1x H100 Stems + YuNet/SFace) || Direct (Hydrogen)
+        # =====================================================================
+        need_prepare = will_run_stems or (will_run_lipsync and raw_tracks is None)
+        prep_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        prep_fut: concurrent.futures.Future[tuple[dict[str, Any], dict[str, Any]]] | None = None
+        prepare_consumed = False
+
+        if need_prepare:
+            if _cancelled():
+                raise PipelineCancelledError("Job cancelled before Stage 1 Prepare")
+            if will_run_stems:
+                _stage(
+                    StageName.STEMS,
+                    StageStatus.RUNNING,
+                    10.0,
+                    f"Prepare on {gpu.backend_name}: BS-RoFormer stems + YuNet/SFace face tracking...",
+                )
+            _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id}) in parallel with Stage 2...")
+            prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            prep_fut = prep_pool.submit(_run_prepare_task)
+
+        def _consume_prepare() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            nonlocal raw_tracks, prepare_consumed
+            if prep_fut is None or prepare_consumed:
+                return None, raw_tracks
+            try:
+                stems_stats, tracks = prep_fut.result()
+            finally:
+                prepare_consumed = True
+                if prep_pool is not None:
+                    prep_pool.shutdown(wait=False)
+            raw_tracks = tracks
+            _artifact("bg_stem.wav", bg_wav)
+            telemetry.ambience_leveler_applied = bool(stems_stats.get("ambience_leveler_applied", False))
+            if "music_rms_db" in stems_stats:
+                telemetry.music_rms_db = float(stems_stats["music_rms_db"])
+            if "crowd_rms_db" in stems_stats:
+                telemetry.crowd_rms_db = float(stems_stats["crowd_rms_db"])
+            prep_s = float(stems_stats.get("combined_prepare_s") or stems_stats.get("client_wall_s") or 0.0)
+            telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + prep_s, 2)
+            _telemetry(telemetry)
+            metrics["timings"]["prepare_s"] = round(prep_s, 2)
+            metrics["costs_usd"]["prepare_gpu"] = float(stems_stats.get("usd") or 0.0)
+            metrics["prepare_stats"] = {
+                "stems": stems_stats,
+                "shots": len(tracks.get("shots") or []),
+                "total_frames": int(tracks.get("total_frames") or 0),
+                "cuts": len(tracks.get("cut_indices") or tracks.get("cuts") or []),
+            }
+            if will_run_stems:
+                _stage(
+                    StageName.STEMS,
+                    StageStatus.COMPLETED,
+                    100.0,
+                    f"Prepared BG stem + {len(tracks.get('shots') or [])} tracked shots in {prep_s:.1f}s",
+                )
+            return stems_stats, tracks
+
+        # If stopping strictly after STEMS, await Prepare now and pause.
+        if will_run_stems and stop_after == StageName.STEMS:
+            _consume_prepare()
             return PipelineArtifacts(
-                source_mp4=source_video, vocals_stem_wav=vocals_wav, bg_stem_wav=bg_wav,
-                paused_for_review=True, telemetry=telemetry,
+                source_mp4=source_video,
+                bg_stem_wav=bg_wav if bg_wav.exists() else None,
+                paused_for_review=True,
+                telemetry=telemetry,
+                metrics=metrics,
             )
 
-    # Stage 2: Unified Native Video+Audio Director (Vertex AI Gemini 4 Hydrogen, 0 MB GPU VRAM)
-    directed_segments: list[SpeechSegment] = list(initial_segments or [])
-    speaker_casting: dict[str, str] = dict(initial_casting or {})
-    locked_voice_ids: dict[str, str] = {
-        k: v for k, v in (initial_locked_voice_ids or {}).items() if k and v
-    }
-    if _should_run(StageName.DIRECTOR, start_from, stop_after):
-        if _cancelled():
-            raise PipelineCancelledError("Job cancelled before Stage 2")
-        _stage(StageName.DIRECTOR, StageStatus.RUNNING, 15.0, f"Directing {options.source_lang} -> {options.target_lang} ({settings.vertex_hydrogen_model})")
-        try:
-            director_res = run_hydrogen_director(
+        # Stage 2: Direct (`gemini-4-hydrogen`)
+        if will_run_director:
+            if _cancelled():
+                raise PipelineCancelledError("Job cancelled before Stage 2 Director")
+            _stage(
+                StageName.DIRECTOR,
+                StageStatus.RUNNING,
+                15.0,
+                f"Gemini 4 Hydrogen directing ({options.source_lang} -> {options.target_lang}, {options.accent})...",
+            )
+            td0 = time.monotonic()
+
+            def _on_registry_ready(cast_map: dict[str, str], _layout: dict[str, float]) -> None:
+                nonlocal precreate_fut, precreate_pool
+                if stop_after == StageName.DIRECTOR or not will_run_voice:
+                    return
+                if initial_locked_voice_ids:
+                    return
+                if cast_map and precreate_fut is None:
+                    precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    precreate_fut = precreate_pool.submit(
+                        precreate_vertex_voices,
+                        cast_map,
+                        target_lang=options.target_lang,
+                        accent=options.accent,
+                        accent_style_prompt=options.accent_style_prompt,
+                        settings=settings,
+                        log_cb=_log,
+                    )
+
+            parallel_chunks = 1 if duration_s <= 60.0 else min(5, max(2, int(math.ceil(duration_s / chunk_target_s))))
+            dir_res = run_hydrogen_director(
                 source_video,
                 job_dir,
                 source_lang=options.source_lang,
@@ -557,207 +866,380 @@ def run_dubbing_pipeline(
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,
                 multi_speaker=options.multi_speaker,
+                parallel_chunks=parallel_chunks,
+                chunk_thinking_level=settings.vertex_thinking_level,
                 segments_override=options.segments_override,
+                on_registry_ready=_on_registry_ready,
                 settings=settings,
                 log_cb=_log,
             )
-            directed_segments = director_res.segments
-            if director_res.speaker_casting:
-                speaker_casting = director_res.speaker_casting
-            _segs(directed_segments)
-            _cast(speaker_casting)
-            telemetry.vertex_director_cost_usd = round(director_res.estimated_cost_usd, 5)
-            _tel(telemetry)
+            dir_wall_s = round(time.monotonic() - td0, 2)
+            segments = list(dir_res.segments)
+            if dir_res.speaker_casting:
+                speaker_casting = dict(dir_res.speaker_casting)
+            if dir_res.speaker_visuals:
+                speaker_visuals = dict(dir_res.speaker_visuals)
+                visuals_json.write_text(json.dumps(speaker_visuals, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            _segments(segments)
+            _casting(speaker_casting)
+            telemetry.vertex_director_cost_usd = round(
+                telemetry.vertex_director_cost_usd + dir_res.estimated_cost_usd, 5
+            )
+            _telemetry(telemetry)
+            metrics["timings"]["director_s"] = dir_wall_s
+            metrics["costs_usd"]["director"] = dir_res.estimated_cost_usd
+            metrics["director_chunks"] = parallel_chunks
+
             voice_previews: list[VoicePreviewRecord] = []
-            if stop_after == StageName.DIRECTOR and directed_segments:
+            if stop_after == StageName.DIRECTOR:
+                _consume_prepare()
+                _stage(StageName.DIRECTOR, StageStatus.RUNNING, 85.0, "Generating playable voice audition previews...")
+                voice_previews, preview_files, prev_usd = generate_speaker_voice_previews(
+                    segments,
+                    job_dir,
+                    target_lang=options.target_lang,
+                    accent=options.accent,
+                    accent_style_prompt=options.accent_style_prompt,
+                    speaker_casting=speaker_casting,
+                    multi_speaker=options.multi_speaker,
+                    settings=settings,
+                    log_cb=_log,
+                )
+                for pname, ppath in preview_files:
+                    _artifact(pname, ppath)
+                _previews(voice_previews)
+                telemetry.vertex_tts_cost_usd = round(telemetry.vertex_tts_cost_usd + prev_usd, 5)
+                _telemetry(telemetry)
                 _stage(
                     StageName.DIRECTOR,
-                    StageStatus.RUNNING,
-                    85.0,
-                    "Generating playable per-speaker voice auditions...",
+                    StageStatus.COMPLETED,
+                    100.0,
+                    f"Directed {len(segments)} clauses + {len(voice_previews)} voice preview(s)",
                 )
-                try:
-                    voice_previews, preview_files, prev_usd = generate_speaker_voice_previews(
-                        directed_segments,
-                        job_dir,
-                        target_lang=options.target_lang,
-                        accent=options.accent,
-                        accent_style_prompt=options.accent_style_prompt,
-                        speaker_casting=speaker_casting,
-                        multi_speaker=options.multi_speaker,
-                        settings=settings,
-                        log_cb=_log,
-                    )
-                    for pname, ppath in preview_files:
-                        _artifact(pname, ppath)
-                    for vp in voice_previews:
-                        if vp.voice_id:
-                            locked_voice_ids[vp.speaker_id] = vp.voice_id
-                    _previews(voice_previews)
-                    telemetry.vertex_tts_cost_usd = round(telemetry.vertex_tts_cost_usd + prev_usd, 5)
-                    _tel(telemetry)
-                except Exception as prev_exc:
-                    _log(f"Warning: auto voice audition preview skipped ({prev_exc}); regenerate from UI.")
+                return PipelineArtifacts(
+                    source_mp4=source_video,
+                    bg_stem_wav=bg_wav if bg_wav.exists() else None,
+                    segments=segments,
+                    speaker_casting=speaker_casting,
+                    speaker_visuals=speaker_visuals,
+                    voice_previews=voice_previews,
+                    paused_for_review=True,
+                    telemetry=telemetry,
+                    metrics=metrics,
+                )
+
             _stage(
                 StageName.DIRECTOR,
                 StageStatus.COMPLETED,
                 100.0,
-                f"Directed {len(directed_segments)} clauses ({len(speaker_casting)} casting profile(s))",
+                f"Directed {len(segments)} clauses ({len(speaker_casting)} speaker(s)) in {dir_wall_s:.1f}s",
             )
-        except Exception as exc:
-            _stage(StageName.DIRECTOR, StageStatus.FAILED, 0.0, str(exc))
-            raise
-        if stop_after == StageName.DIRECTOR:
-            return PipelineArtifacts(
-                source_mp4=source_video,
-                vocals_stem_wav=vocals_wav if vocals_wav.exists() else None,
-                bg_stem_wav=bg_wav if bg_wav.exists() else None,
-                segments=directed_segments,
+        elif options.segments_override:
+            segments = apply_segments_override(options.segments_override)
+            _segments(segments)
+
+        # Consume Prepare now (almost always already done behind Stage 2)
+        if need_prepare and not prepare_consumed:
+            _consume_prepare()
+
+        # =====================================================================
+        # PHASE 2: Voice (TTS + Feedback + Mix) || Route (Direct Vision Anchor)
+        # =====================================================================
+        vision_assignments: dict[tuple[int, str], int | None] | None = None
+        route_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        route_fut: concurrent.futures.Future[tuple[dict[tuple[int, str], int | None], float, float, int]] | None = None
+
+        def _run_direct_vision_routing(segs_for_routing: list[SpeechSegment]) -> tuple[dict[tuple[int, str], int | None], float, float, int]:
+            assert raw_tracks is not None
+            tr0 = time.monotonic()
+            n_frames = int(raw_tracks.get("total_frames") or 0)
+            turns = build_speaker_render_turns(segs_for_routing, total_frames=n_frames, fps=25.0)
+            turns = [{**t, "audio_key": f"speaker_{str(t['speaker_id']).lower()}_dry.wav"} for t in turns]
+            cands, _ = build_shot_routing_candidates(raw_tracks, turns, fps=25.0)
+            anchors = select_anchor_shots(cands, max_panels=24)
+            if not anchors:
+                return {}, 0.0, round(time.monotonic() - tr0, 2), 0
+            sheet_jpg = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=settings.ffmpeg_bin)
+            contact_sheet_path.write_bytes(sheet_jpg)
+            _artifact("contact_sheet.jpg", contact_sheet_path)
+            assign_map, v_usd, _usage = assign_shots_with_hydrogen(
+                sheet_jpg,
+                anchors,
+                speaker_visuals=speaker_visuals,
                 speaker_casting=speaker_casting,
-                voice_previews=voice_previews,
-                paused_for_review=True,
-                telemetry=telemetry,
+                settings=settings,
+                log_cb=_log,
             )
+            return assign_map, v_usd, round(time.monotonic() - tr0, 2), len(anchors)
 
-    # Stage 3: Native Voice Design & Studio Mastering (Vertex AI Gemini 3.8 Flash-Lite TTS)
-    speaker_dry_tracks: dict[str, Path] = {}
-    for slot_key in ("left", "right"):
-        p = job_dir / f"speaker_{slot_key}_dry.wav"
-        if p.exists():
-            speaker_dry_tracks[slot_key] = p
+        if will_run_lipsync and will_run_voice and raw_tracks is not None and segments:
+            _log("Launching Direct Vision Shot Routing in parallel with Stage 3 Voice...")
+            route_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            route_fut = route_pool.submit(_run_direct_vision_routing, segments)
 
-    sub_artifacts: SubtitleArtifacts | None = None
-    if _should_run(StageName.VOICE, start_from, stop_after):
-        if _cancelled():
-            raise PipelineCancelledError("Job cancelled before Stage 3")
-        if not directed_segments:
-            raise RuntimeError("Stage 3 requires directed segments from Stage 2 (or edited plan).")
-        _stage(StageName.VOICE, StageStatus.RUNNING, 10.0, f"Synthesizing native voices ({settings.vertex_tts_model}) + surgical BG mix")
-        try:
+        # Stage 3: Voice Synthesis
+        speaker_dry_tracks: dict[str, Path] = _discover_speaker_dry_tracks(job_dir)
+        sub_artifacts: SubtitleArtifacts | None = None
+        if will_run_voice:
+            if _cancelled():
+                raise PipelineCancelledError("Job cancelled before Stage 3 Voice")
+            _stage(
+                StageName.VOICE,
+                StageStatus.RUNNING,
+                15.0,
+                f"Synthesizing {len(segments)} clauses ({settings.vertex_tts_model})...",
+            )
+            tv0 = time.monotonic()
+
+            merged_locked_voices: dict[str, str] = dict(initial_locked_voice_ids or {})
+            if precreate_fut is not None:
+                try:
+                    pre_ids, pre_usd = precreate_fut.result()
+                    precreated_voice_ids.update(pre_ids)
+                    precreate_cost_usd += pre_usd
+                    for k, v in pre_ids.items():
+                        merged_locked_voices.setdefault(k, v)
+                finally:
+                    if precreate_pool is not None:
+                        precreate_pool.shutdown(wait=False)
+
+            voices_handed_to_stage3 = True
             voice_res = run_voice_synthesis(
-                directed_segments,
+                segments,
                 bg_wav if bg_wav.exists() else None,
                 job_dir,
                 target_lang=options.target_lang,
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,
                 speaker_casting=speaker_casting,
-                locked_voice_ids=locked_voice_ids or None,
-                cleanup_locked_voices=(stop_after != StageName.VOICE),
+                locked_voice_ids=merged_locked_voices or None,
+                cleanup_locked_voices=True,
+                enable_duration_feedback=enable_duration_feedback,
                 multi_speaker=options.multi_speaker,
                 mix_room_tone=options.mix_room_tone,
                 target_lufs=options.target_lufs,
-                total_duration_s=total_duration_s,
+                total_duration_s=duration_s,
                 settings=settings,
                 log_cb=_log,
             )
-            speaker_dry_tracks = dict(voice_res.speaker_dry_tracks)
-            directed_segments = _attach_placed_timestamps(
-                directed_segments,
+            voice_wall_s = round(time.monotonic() - tv0, 2)
+            speaker_dry_tracks = dict(voice_res.speaker_dry_tracks_by_id or voice_res.speaker_dry_tracks)
+            for spk_wav in speaker_dry_tracks.values():
+                if spk_wav.exists():
+                    _artifact(spk_wav.name, spk_wav)
+            _artifact("dubbed_audio.wav", voice_res.dubbed_audio_wav)
+            _artifact("dubbed_vocals_dry.wav", voice_res.dubbed_vocals_dry_wav)
+
+            segments = _attach_placed_timestamps(
+                segments,
                 voice_res.aligned_clips,
                 segment_placements=voice_res.segment_placements,
                 updated_segment_texts=voice_res.updated_segment_texts,
             )
-            _segs(directed_segments)
-            _artifact("dubbed_audio.wav", voice_res.dubbed_audio_wav)
-            _artifact("dubbed_vocals_dry.wav", voice_res.dubbed_vocals_dry_wav)
-            for p in speaker_dry_tracks.values():
-                if p.exists():
-                    _artifact(p.name, p)
+            _segments(segments)
 
-            if options.enable_subtitles:
+            if options.enable_subtitles and segments:
                 sub_artifacts = generate_subtitle_files(
-                    directed_segments,
+                    segments,
                     job_dir,
-                    aligned_clips=voice_res.aligned_clips,
-                    segment_placements=voice_res.segment_placements,
-                    include_speaker_labels=options.multi_speaker,
+                    aligned_clips=voice_res.aligned_clips or None,
+                    include_speaker_labels=options.multi_speaker or len(speaker_dry_tracks) > 1,
                 )
-                for p in (sub_artifacts.target_srt, sub_artifacts.target_vtt, sub_artifacts.source_srt, sub_artifacts.source_vtt):
+                for p in (
+                    sub_artifacts.target_srt,
+                    sub_artifacts.target_vtt,
+                    sub_artifacts.source_srt,
+                    sub_artifacts.source_vtt,
+                ):
                     if p and p.exists():
                         _artifact(p.name, p)
-                _log("Generated 4 zero-cost subtitle files (.srt/.vtt) from Stage 2 & Stage 3 timestamps.")
 
-            telemetry.vertex_tts_cost_usd = round(voice_res.estimated_cost_usd, 5)
-            _tel(telemetry)
-            _stage(StageName.VOICE, StageStatus.COMPLETED, 100.0, f"Mastered {len(voice_res.aligned_clips)} clauses ({options.target_lufs:.0f} LUFS)")
-        except Exception as exc:
-            _stage(StageName.VOICE, StageStatus.FAILED, 0.0, str(exc))
-            raise
-        if stop_after == StageName.VOICE:
-            return PipelineArtifacts(
-                source_mp4=source_video,
-                vocals_stem_wav=vocals_wav if vocals_wav.exists() else None,
-                bg_stem_wav=bg_wav if bg_wav.exists() else None,
-                dubbed_audio_wav=dubbed_wav,
-                dubbed_vocals_dry_wav=dubbed_vocals_dry_wav,
-                speaker_dry_tracks=speaker_dry_tracks,
-                segments=directed_segments,
-                speaker_casting=speaker_casting,
-                subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
-                subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
-                subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,
-                subtitles_source_vtt=sub_artifacts.source_vtt if sub_artifacts else None,
-                paused_for_review=True,
-                telemetry=telemetry,
+            telemetry.vertex_tts_cost_usd = round(
+                telemetry.vertex_tts_cost_usd + voice_res.estimated_cost_usd + precreate_cost_usd, 5
+            )
+            _telemetry(telemetry)
+            metrics["timings"]["voice_s"] = voice_wall_s
+            metrics["costs_usd"]["voice"] = round(voice_res.estimated_cost_usd + precreate_cost_usd, 5)
+            metrics["voice_feedback"] = voice_res.feedback_stats
+
+            _stage(
+                StageName.VOICE,
+                StageStatus.COMPLETED,
+                100.0,
+                f"Synthesized & mastered {len(segments)} clauses in {voice_wall_s:.1f}s",
+            )
+            if stop_after == StageName.VOICE:
+                return PipelineArtifacts(
+                    source_mp4=source_video,
+                    bg_stem_wav=bg_wav if bg_wav.exists() else None,
+                    dubbed_audio_wav=dubbed_wav if dubbed_wav.exists() else None,
+                    dubbed_vocals_dry_wav=dubbed_vocals_dry_wav if dubbed_vocals_dry_wav.exists() else None,
+                    speaker_dry_tracks=speaker_dry_tracks,
+                    segments=segments,
+                    speaker_casting=speaker_casting,
+                    speaker_visuals=speaker_visuals,
+                    subtitles_target_srt=sub_artifacts.target_srt if sub_artifacts else None,
+                    subtitles_target_vtt=sub_artifacts.target_vtt if sub_artifacts else None,
+                    subtitles_source_srt=sub_artifacts.source_srt if sub_artifacts else None,
+                    subtitles_source_vtt=sub_artifacts.source_vtt if sub_artifacts else None,
+                    paused_for_review=True,
+                    telemetry=telemetry,
+                    metrics=metrics,
+                )
+
+        # =====================================================================
+        # PHASE 3: Resolve Final Vision Render Jobs + 1x H100 Render + Remux
+        # =====================================================================
+        if will_run_lipsync:
+            if _cancelled():
+                raise PipelineCancelledError("Job cancelled before Stage 4 Lip-Sync")
+            _stage(
+                StageName.LIPSYNC,
+                StageStatus.RUNNING,
+                15.0,
+                f"Direct Vision Routing + TBDub V1.1 on {gpu.backend_name}...",
             )
 
-    # Stage 4: Visual Dubbing & Remux (Zero-PyTorch C++20/CUDA `dubsync_tbdub`)
-    if _should_run(StageName.LIPSYNC, start_from, stop_after):
-        if _cancelled():
-            raise PipelineCancelledError("Job cancelled before Stage 4")
-        if not dubbed_wav.exists():
-            raise RuntimeError("Stage 4 requires dubbed_audio.wav from Stage 3.")
-        pass_label = "active-span [LEFT]+[RIGHT]" if options.multi_speaker else "active-span [AUTO]"
-        _stage(StageName.LIPSYNC, StageStatus.RUNNING, 10.0, f"Alibaba TBDub V1.1 C++20/CUDA ({pass_label})")
-        t_s4 = time.monotonic()
-        srt_path = job_dir / "subtitles_target.srt"
-        try:
-            lipsync_res = run_lipsync(
-                source_video,
+            # Collect overlapped Vision routing (or run synchronously if resumed straight at LIPSYNC)
+            if route_fut is not None:
+                try:
+                    vision_assignments, v_usd, v_wall_s, n_anchors = route_fut.result()
+                finally:
+                    if route_pool is not None:
+                        route_pool.shutdown(wait=False)
+            elif raw_tracks is not None and segments:
+                vision_assignments, v_usd, v_wall_s, n_anchors = _run_direct_vision_routing(segments)
+            else:
+                vision_assignments, v_usd, v_wall_s, n_anchors = {}, 0.0, 0.0, 0
+
+            telemetry.vertex_director_cost_usd = round(telemetry.vertex_director_cost_usd + v_usd, 5)
+            metrics["timings"]["vision_route_s"] = v_wall_s
+            metrics["costs_usd"]["vision_route"] = v_usd
+            metrics["vision_anchor_shots"] = n_anchors
+
+            assert raw_tracks is not None
+            n_frames = int(raw_tracks.get("total_frames") or 0)
+            final_turns = _attach_audio_keys(
+                build_speaker_render_turns(segments, total_frames=n_frames, fps=25.0),
+                speaker_dry_tracks,
+            )
+            final_cands, _ = build_shot_routing_candidates(raw_tracks, final_turns, fps=25.0)
+            render_jobs, route_stats = resolve_render_jobs_from_vision(
+                final_cands,
+                vision_assignments or {},
+                total_frames=n_frames,
+                cut_indices=raw_tracks.get("cut_indices") or raw_tracks.get("cuts") or [],
+            )
+            metrics["routing"] = route_stats
+            _log(
+                f"Direct Vision Routing resolved {len(render_jobs)} span(s) "
+                f"(vision_render={route_stats['vision_rendered_shots']}, vision_skip={route_stats['vision_skipped_shots']}, "
+                f"sface_prop={route_stats['sface_propagated_shots']}, ${v_usd:.4f})."
+            )
+
+            # Encode only the needed dry tracks to compact lossless FLAC for H100 upload
+            needed_keys = {str(rj["audio_key"]) for rj in render_jobs}
+            audio_flac_map: dict[str, bytes] = {}
+            for akey in sorted(needed_keys):
+                wav_path = job_dir / akey
+                if not wav_path.exists():
+                    wav_path = dubbed_vocals_dry_wav if dubbed_vocals_dry_wav.exists() else dubbed_wav
+                audio_flac_map[akey] = _encode_wav_to_flac_bytes(wav_path, ffmpeg_bin=settings.ffmpeg_bin)
+
+            tr_gpu0 = time.monotonic()
+            silent_mp4 = job_dir / "lipsync_silent.mp4"
+            if render_jobs:
+                silent_mp4_bytes, render_stats = gpu.render(
+                    render_jobs,
+                    audio_flac_map,
+                    stage_job_id=run_id,
+                    video_bytes=video_bytes,
+                )
+                silent_mp4.write_bytes(silent_mp4_bytes)
+                video_for_remux = silent_mp4
+            else:
+                render_stats = {
+                    "spans_rendered": 0,
+                    "num_clips": 0,
+                    "wall_total_s": 0.0,
+                    "actual_run_usd": 0.0,
+                    "frames": n_frames,
+                }
+                video_for_remux = source_video
+            render_wall_s = round(time.monotonic() - tr_gpu0, 2)
+
+            # Final lossless AAC + soft/burned subtitle remux
+            t_remux0 = time.monotonic()
+            srt_path = job_dir / "subtitles_target.srt"
+            remux_high_quality_audio(
+                video_for_remux,
                 dubbed_wav,
-                job_dir,
-                segments=directed_segments,
-                settings=settings,
-                lipsync_audio_wav=dubbed_vocals_dry_wav if dubbed_vocals_dry_wav.exists() else dubbed_wav,
-                multi_speaker=options.multi_speaker,
-                speaker_dry_tracks=speaker_dry_tracks,
+                final_mp4,
                 subtitle_srt=srt_path if (options.enable_subtitles and srt_path.exists()) else None,
                 burn_subtitles=options.burn_subtitles,
                 subtitle_lang=options.target_lang,
-                log_cb=_log,
-                progress_cb=lambda pct, msg: _stage(StageName.LIPSYNC, StageStatus.RUNNING, pct, msg),
+                ffmpeg_bin=settings.ffmpeg_bin,
             )
-            gpu_dt = time.monotonic() - t_s4
-            telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + gpu_dt, 2)
-            telemetry.l4_estimated_cost_usd = round(telemetry.l4_gpu_s * (0.85 / 3600.0), 4)
-            telemetry.spans_rendered = lipsync_res.spans_rendered
-            _artifact("final_dubbed.mp4", lipsync_res.final_video_mp4)
-            _tel(telemetry)
+            silent_mp4.unlink(missing_ok=True)
+            remux_s = round(time.monotonic() - t_remux0, 2)
+
+            telemetry.spans_rendered = int(render_stats.get("spans_rendered", len(render_jobs)))
+            telemetry.l4_gpu_s = round(
+                telemetry.l4_gpu_s + float(render_stats.get("wall_total_s") or render_wall_s), 2
+            )
+            _telemetry(telemetry)
+            _artifact("final_dubbed.mp4", final_mp4)
+
+            metrics["timings"]["render_s"] = render_wall_s
+            metrics["timings"]["remux_s"] = remux_s
+            metrics["costs_usd"]["render_gpu"] = float(render_stats.get("actual_run_usd") or 0.0)
+            metrics["render_stats"] = render_stats
+
             _stage(
                 StageName.LIPSYNC,
                 StageStatus.COMPLETED,
                 100.0,
-                f"TBDub V1.1 complete ({lipsync_res.spans_rendered} span(s), {lipsync_res.peak_vram_gib:.1f} GiB) + AAC remux",
+                f"Rendered {telemetry.spans_rendered} span(s) in {render_wall_s:.1f}s + AAC remux",
             )
-        except Exception as exc:
-            _stage(StageName.LIPSYNC, StageStatus.FAILED, 0.0, str(exc))
-            raise
+
+    finally:
+        # Never leak pre-created Vertex voices if the pipeline aborted before Stage 3 cleanup
+        if precreate_fut is not None and not voices_handed_to_stage3:
+            try:
+                pre_ids, _ = precreate_fut.result(timeout=5.0)
+                precreated_voice_ids.update(pre_ids)
+            except Exception:
+                pass
+            if precreated_voice_ids:
+                delete_vertex_voices(list(precreated_voice_ids.values()), settings=settings, log_cb=_log)
+        if precreate_pool is not None:
+            precreate_pool.shutdown(wait=False)
+        if prepare_staged_remote:
+            gpu.cleanup(run_id)
+
+    total_wall_s = round(time.monotonic() - t_pipe0, 2)
+    total_usd = round(sum(float(v) for v in metrics["costs_usd"].values()), 5)
+    metrics["timings"]["total_wall_s"] = total_wall_s
+    metrics["costs_usd"]["total"] = total_usd
+    metrics["rt_multiple"] = round(duration_s / max(0.01, total_wall_s), 2)
+    metrics["usd_per_min"] = round(total_usd / max(0.01, duration_s / 60.0), 4)
 
     return PipelineArtifacts(
         source_mp4=source_video,
-        vocals_stem_wav=vocals_wav if vocals_wav.exists() else None,
         bg_stem_wav=bg_wav if bg_wav.exists() else None,
         dubbed_audio_wav=dubbed_wav if dubbed_wav.exists() else None,
         dubbed_vocals_dry_wav=dubbed_vocals_dry_wav if dubbed_vocals_dry_wav.exists() else None,
         speaker_dry_tracks=speaker_dry_tracks,
         final_dubbed_mp4=final_mp4 if final_mp4.exists() else None,
-        segments=directed_segments,
+        segments=segments,
         speaker_casting=speaker_casting,
+        speaker_visuals=speaker_visuals,
         subtitles_target_srt=(job_dir / "subtitles_target.srt") if (job_dir / "subtitles_target.srt").exists() else None,
         subtitles_target_vtt=(job_dir / "subtitles_target.vtt") if (job_dir / "subtitles_target.vtt").exists() else None,
         subtitles_source_srt=(job_dir / "subtitles_source.srt") if (job_dir / "subtitles_source.srt").exists() else None,
         subtitles_source_vtt=(job_dir / "subtitles_source.vtt") if (job_dir / "subtitles_source.vtt").exists() else None,
         paused_for_review=False,
         telemetry=telemetry,
+        metrics=metrics,
     )

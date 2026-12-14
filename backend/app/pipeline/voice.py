@@ -1140,20 +1140,10 @@ def run_voice_synthesis(
                 ffmpeg_bin=settings.ffmpeg_bin,
             )
 
-        if is_multi:
-            # Use canonical 'left'/'right' keys only when unique across speakers; for 3+ speakers
-            # (where multiple speakers may share a slot), key by safe speaker_id so files never collide.
-            slot_counts: dict[str, int] = {}
-            for prof in profiles.values():
-                slot_counts[prof.speaker_slot] = slot_counts.get(prof.speaker_slot, 0) + 1
-
-            def _isolate_one(item: tuple[str, object]) -> tuple[str, str, Path]:
-                spk_id, profile = item
-                if profile.speaker_slot in ("left", "right") and slot_counts.get(profile.speaker_slot, 0) == 1:
-                    slot_key = profile.speaker_slot
-                else:
-                    slot_key = _safe_speaker_key(spk_id).lower()
-                spk_dry_wav = job_dir / f"speaker_{slot_key}_dry.wav"
+        if len(profiles) > 1:
+            def _isolate_one(spk_id: str) -> tuple[str, Path]:
+                key = _safe_speaker_key(spk_id).lower()
+                spk_dry_wav = job_dir / f"speaker_{key}_dry.wav"
                 isolate_speaker_audio_track(
                     spk_id,
                     aligned_clips,
@@ -1165,15 +1155,15 @@ def run_voice_synthesis(
                 )
                 if log_cb:
                     log_cb(f"Exported isolated per-speaker dry vocal track: {spk_dry_wav.name}")
-                return spk_id, slot_key, spk_dry_wav
+                return spk_id, spk_dry_wav
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(profiles) + 1) as mpool:
                 master_fut = mpool.submit(_run_master_mix)
-                iso_futs = [mpool.submit(_isolate_one, item) for item in profiles.items()]
+                iso_futs = [mpool.submit(_isolate_one, spk_id) for spk_id in profiles]
                 master_fut.result()
                 for fut in iso_futs:
-                    spk_id, slot_key, spk_dry_wav = fut.result()
-                    speaker_dry_tracks[slot_key] = spk_dry_wav
+                    spk_id, spk_dry_wav = fut.result()
+                    speaker_dry_tracks[spk_id] = spk_dry_wav
                     speaker_dry_tracks_by_id[spk_id] = spk_dry_wav
         else:
             _run_master_mix()

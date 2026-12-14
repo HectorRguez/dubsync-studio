@@ -1,0 +1,240 @@
+"""Unified GPU worker client for DubSync Studio (Modal 1x H100 `DubSyncWorker` or Colab HTTP)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import httpx
+
+from app.config import Settings
+
+
+class GPUWorkerClient(Protocol):
+    """Minimal 3-method interface for GPU Stems + Tracking + TBDub rendering."""
+
+    backend_name: str
+    default_mode: str
+
+    def prepare(
+        self,
+        video_bytes: bytes,
+        *,
+        stage_job_id: str,
+        det_max_width: int = 640,
+        frame_stride: int = 3,
+        score_thresh: float = 0.45,
+        already_25fps: bool = False,
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]: ...
+
+    def render(
+        self,
+        render_jobs: list[dict[str, Any]],
+        audio_bytes_map: dict[str, bytes],
+        *,
+        stage_job_id: str,
+        video_bytes: bytes = b"",
+        mode: str | None = None,
+    ) -> tuple[bytes, dict[str, Any]]: ...
+
+    def cleanup(self, stage_job_id: str) -> bool: ...
+
+
+@dataclass
+class ModalH100Client:
+    """Client talking to the single unified Modal H100 `DubSyncWorker` class."""
+
+    app_name: str = "dubsync-modal-engine"
+    class_name: str = "DubSyncWorker"
+    default_mode: str = "fast_fp8_sage_compile"
+    backend_name: str = "modal_h100"
+    _worker: Any = None
+
+    def _get_worker(self) -> Any:
+        if self._worker is None:
+            import modal
+
+            self._worker = modal.Cls.from_name(self.app_name, self.class_name)()
+        return self._worker
+
+    def warmup(self, mode: str | None = None) -> dict[str, Any]:
+        return dict(self._get_worker().warmup.remote(mode=mode or self.default_mode))
+
+    def prepare(
+        self,
+        video_bytes: bytes,
+        *,
+        stage_job_id: str,
+        det_max_width: int = 640,
+        frame_stride: int = 3,
+        score_thresh: float = 0.45,
+        already_25fps: bool = False,
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        bg_flac, stems_stats, raw_tracks = self._get_worker().prepare_media_and_stems.remote(
+            video_bytes,
+            det_max_width=det_max_width,
+            frame_stride=frame_stride,
+            score_thresh=score_thresh,
+            already_25fps=already_25fps,
+            stage_job_id=stage_job_id,
+            stage_to_volume=False,
+        )
+        return bytes(bg_flac), dict(stems_stats), dict(raw_tracks)
+
+    def render(
+        self,
+        render_jobs: list[dict[str, Any]],
+        audio_bytes_map: dict[str, bytes],
+        *,
+        stage_job_id: str,
+        video_bytes: bytes = b"",
+        mode: str | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        worker = self._get_worker()
+        use_mode = mode or self.default_mode
+        try:
+            mp4_bytes, stats = worker.run_lipsync_slice.remote(
+                b"",
+                render_jobs,
+                audio_bytes_map,
+                mode=use_mode,
+                already_25fps=True,
+                chunk_index=0,
+                stage_job_id=stage_job_id,
+                frame_range=None,
+                audio_offset_frames=0,
+            )
+            return bytes(mp4_bytes), dict(stats)
+        except Exception as exc:
+            # If the container scaled down between prepare() and render() (e.g. after a UI pause),
+            # transparently resend source video_bytes once so render always succeeds without Modal Volume writes.
+            if video_bytes and ("FileNotFoundError" in repr(exc) or "Staged 25fps video missing" in str(exc)):
+                mp4_bytes, stats = worker.run_lipsync_slice.remote(
+                    video_bytes,
+                    render_jobs,
+                    audio_bytes_map,
+                    mode=use_mode,
+                    already_25fps=False,
+                    chunk_index=0,
+                    stage_job_id=None,
+                    frame_range=None,
+                    audio_offset_frames=0,
+                )
+                return bytes(mp4_bytes), dict(stats)
+            raise
+
+    def cleanup(self, stage_job_id: str) -> bool:
+        try:
+            return bool(self._get_worker().cleanup_job.remote(stage_job_id))
+        except Exception:
+            return False
+
+
+class ColabHTTPClient:
+    """Client talking to `deploy/colab_dev_worker.py` over HTTP/HTTPS (zero Modal spend)."""
+
+    backend_name: str = "colab_http"
+
+    def __init__(self, base_url: str, *, timeout_s: float = 900.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.default_mode = "fast_bf16_compile"
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(f"{self.base_url}/health")
+                resp.raise_for_status()
+                info = resp.json()
+                self.default_mode = str(info.get("recommended_mode") or self.default_mode)
+        except Exception:
+            pass
+
+    def prepare(
+        self,
+        video_bytes: bytes,
+        *,
+        stage_job_id: str,
+        det_max_width: int = 640,
+        frame_stride: int = 3,
+        score_thresh: float = 0.45,
+        already_25fps: bool = False,
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        with httpx.Client(timeout=self.timeout_s) as client:
+            r_stems = client.post(
+                f"{self.base_url}/stems",
+                params={"return_flac_bg_only": "true"},
+                content=video_bytes,
+            )
+            r_stems.raise_for_status()
+            bg_flac = r_stems.content
+            stems_stats = json.loads(r_stems.headers.get("X-Stems-Stats", "{}"))
+
+            r_track = client.post(
+                f"{self.base_url}/track",
+                params={
+                    "det_max_width": det_max_width,
+                    "frame_stride": frame_stride,
+                    "score_thresh": score_thresh,
+                    "already_25fps": str(already_25fps).lower(),
+                    "stage_job_id": stage_job_id,
+                },
+                content=video_bytes,
+            )
+            r_track.raise_for_status()
+            raw_tracks = r_track.json()
+
+        for shot in raw_tracks.get("shots", []):
+            if "keyframe_jpg_b64" in shot:
+                shot["keyframe_jpg"] = base64.b64decode(shot.pop("keyframe_jpg_b64"))
+        return bg_flac, stems_stats, raw_tracks
+
+    def render(
+        self,
+        render_jobs: list[dict[str, Any]],
+        audio_bytes_map: dict[str, bytes],
+        *,
+        stage_job_id: str,
+        video_bytes: bytes = b"",
+        mode: str | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        use_mode = mode or self.default_mode
+        audio_b64 = {k: base64.b64encode(v).decode("ascii") for k, v in audio_bytes_map.items()}
+        payload = {
+            "video_slice_b64": "",
+            "local_render_jobs": render_jobs,
+            "audio_slice_b64_map": audio_b64,
+            "mode": use_mode,
+            "already_25fps": True,
+            "chunk_index": 0,
+            "stage_job_id": stage_job_id,
+            "frame_range": None,
+            "audio_offset_frames": 0,
+        }
+        with httpx.Client(timeout=self.timeout_s) as client:
+            resp = client.post(f"{self.base_url}/lipsync_slice", json=payload)
+            if resp.status_code >= 500 and video_bytes:
+                payload["video_slice_b64"] = base64.b64encode(video_bytes).decode("ascii")
+                payload["already_25fps"] = False
+                payload["stage_job_id"] = None
+                resp = client.post(f"{self.base_url}/lipsync_slice", json=payload)
+            resp.raise_for_status()
+            stats = json.loads(resp.headers.get("X-Slice-Stats", "{}"))
+            return resp.content, stats
+
+    def cleanup(self, stage_job_id: str) -> bool:
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                r = client.post(f"{self.base_url}/cleanup/{stage_job_id}")
+                return r.status_code == 200
+        except Exception:
+            return False
+
+
+def create_gpu_client(settings: Settings) -> GPUWorkerClient:
+    """Instantiate the configured GPU client (Colab HTTP if set, else Modal H100 `DubSyncWorker`)."""
+    colab_url = (getattr(settings, "colab_worker_url", "") or "").strip()
+    if colab_url:
+        return ColabHTTPClient(colab_url)
+    app_name = getattr(settings, "modal_app_name", "dubsync-modal-engine") or "dubsync-modal-engine"
+    return ModalH100Client(app_name=app_name)

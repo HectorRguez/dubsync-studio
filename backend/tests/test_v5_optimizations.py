@@ -21,16 +21,16 @@ from app.pipeline.audio_utils import (
     run_ffmpeg,
 )
 from app.pipeline.director import (
-    apply_shot_routing_overrides,
+    assign_shots_with_hydrogen,
     build_chunked_director_prompt,
     merge_chunked_director_segments,
     plan_audio_chunk_boundaries,
     run_hydrogen_director_chunked,
 )
 from app.pipeline.shot_router import (
-    partition_render_jobs_into_chunks,
-    route_nspeaker_from_raw_tracks,
-    select_contact_sheet_proposals,
+    build_shot_routing_candidates,
+    resolve_render_jobs_from_vision,
+    select_anchor_shots,
 )
 from app.schemas import SpeechSegment
 
@@ -200,7 +200,6 @@ def test_run_hydrogen_director_chunked_locks_registry_and_aggregates_usage(
         multi_speaker=True,
         num_chunks=4,
         chunk_thinking_level="LOW",
-        parallel_global=False,
         on_registry_ready=lambda c, l: registry_callbacks.append((c, l)),
         settings=settings,
     )
@@ -223,35 +222,35 @@ def test_run_hydrogen_director_chunked_locks_registry_and_aggregates_usage(
     assert res.estimated_cost_usd > 0.0
 
 
-def test_route_nspeaker_from_raw_tracks_skips_sface_cutaway_and_routes_3_hosts() -> None:
-    # Orthogonal unit 128-D embeddings for 3 speakers
+def test_direct_vision_router_handles_cutaways_3hosts_and_sface_1nn_propagation() -> None:
+    """Verify Direct Vision Routing skips cutaways, maps 3 hosts, and propagates Vision-verified SFace 1-NN."""
     emb_a = [1.0] + [0.0] * 127
     emb_b = [0.0, 1.0] + [0.0] * 126
     emb_c = [0.0, 0.0, 1.0] + [0.0] * 125
 
     raw_tracks = {
-        "total_frames": 400,
+        "total_frames": 500,
         "width": 1280,
         "height": 720,
         "fps": 25.0,
-        "cut_indices": [0, 100, 200, 300],
+        "cut_indices": [0, 100, 200, 300, 400],
         "shots": [
-            # Shot 0 [0, 100): 1-face close-up of SPEAKER_00 speaking (anchors proto SPEAKER_00)
+            # Shot 0: SPEAKER_00 speaking on T0 (Vision anchor)
             {
                 "shot_id": 0, "s0": 0, "s1": 100, "keyframe_idx": 50,
                 "tracks": [{"track_id": 0, "cx_norm": 0.5, "area": 40000.0, "embedding": emb_a, "bboxes": [[10, 10, 110, 110]] * 100, "keyframe_box": [10, 10, 110, 110]}],
             },
-            # Shot 1 [100, 200): 1-face close-up of SPEAKER_01 speaking (anchors proto SPEAKER_01)
+            # Shot 1: SPEAKER_01 speaking on T0 (Vision anchor)
             {
                 "shot_id": 1, "s0": 100, "s1": 200, "keyframe_idx": 150,
                 "tracks": [{"track_id": 0, "cx_norm": 0.5, "area": 40000.0, "embedding": emb_b, "bboxes": [[20, 20, 120, 120]] * 100, "keyframe_box": [20, 20, 120, 120]}],
             },
-            # Shot 2 [200, 300): SILENT REACTION CUTAWAY showing SPEAKER_00 while SPEAKER_01 talks!
+            # Shot 2: Cutaway of SPEAKER_00 while SPEAKER_01 speaks -> Vision explicitly returns None (skip)
             {
                 "shot_id": 2, "s0": 200, "s1": 300, "keyframe_idx": 250,
                 "tracks": [{"track_id": 0, "cx_norm": 0.5, "area": 40000.0, "embedding": emb_a, "bboxes": [[30, 30, 130, 130]] * 100, "keyframe_box": [30, 30, 130, 130]}],
             },
-            # Shot 3 [300, 400): 3-host wide shot with simultaneous banter!
+            # Shot 3: 3-host wide shot with simultaneous banter (Vision anchor)
             {
                 "shot_id": 3, "s0": 300, "s1": 400, "keyframe_idx": 350,
                 "tracks": [
@@ -260,77 +259,48 @@ def test_route_nspeaker_from_raw_tracks_skips_sface_cutaway_and_routes_3_hosts()
                     {"track_id": 2, "cx_norm": 0.85, "area": 20000.0, "embedding": emb_b, "bboxes": [[400, 10, 480, 90]] * 100, "keyframe_box": [400, 10, 480, 90]},
                 ],
             },
+            # Shot 4: Non-anchor shot (>24-shot overflow simulation) -> propagated via Vision-verified SFace 1-NN!
+            {
+                "shot_id": 4, "s0": 400, "s1": 500, "keyframe_idx": 450,
+                "tracks": [
+                    {"track_id": 0, "cx_norm": 0.80, "area": 25000.0, "embedding": emb_a, "bboxes": [[400, 10, 480, 90]] * 100, "keyframe_box": [400, 10, 480, 90]},
+                    {"track_id": 1, "cx_norm": 0.20, "area": 25000.0, "embedding": emb_b, "bboxes": [[10, 10, 90, 90]] * 100, "keyframe_box": [10, 10, 90, 90]},
+                ],
+            },
         ],
         "stats": {"tracker": "test"},
     }
-    speaker_jobs = [
-        {"speaker_id": "SPEAKER_00", "seat_x": 0.16, "audio_key": "s0.wav", "turns": [[0, 95, 0.5], [305, 360, 0.16]]},
-        {"speaker_id": "SPEAKER_01", "seat_x": 0.85, "audio_key": "s1.wav", "turns": [[105, 195, 0.5], [210, 290, 0.5], [320, 390, 0.85]]},
-        {"speaker_id": "SPEAKER_02", "seat_x": 0.50, "audio_key": "s2.wav", "turns": [[340, 395, 0.50]]},
+    speaker_turns = [
+        {"speaker_id": "SPEAKER_00", "audio_key": "s0.wav", "turns": [[0, 95], [305, 360], [410, 480]]},
+        {"speaker_id": "SPEAKER_01", "audio_key": "s1.wav", "turns": [[105, 195], [210, 290], [320, 390], [420, 490]]},
+        {"speaker_id": "SPEAKER_02", "audio_key": "s2.wav", "turns": [[340, 395]]},
     ]
 
-    rjs, skipped, props, tracks_by_id, stats = route_nspeaker_from_raw_tracks(raw_tracks, speaker_jobs, fps=25.0)
-    # Shot 2 cutaway MUST be auto-skipped by SFace!
-    assert len(skipped) == 1
-    assert skipped[0]["shot_id"] == 2
-    assert skipped[0]["speaker_id"] == "SPEAKER_01"
-    assert stats["sface_cutaways_skipped"] == 1
-    assert stats["simultaneous_multiface_shots"] == 1
-    assert stats["max_faces_in_shot"] == 3
+    cands, prep_stats = build_shot_routing_candidates(raw_tracks, speaker_turns, fps=25.0)
+    assert len(cands) == 5
+    assert prep_stats["active_shots"] == 5
+    anchors = select_anchor_shots(cands, max_panels=4)
+    assert len(anchors) == 4
 
-    # Verify 3-host shot routed each speaker to exact track_id (0, 2, 1)
-    shot3_jobs = {j["speaker_id"]: j["track_id"] for j in rjs if j["shot_id"] == 3}
-    assert shot3_jobs == {"SPEAKER_00": 0, "SPEAKER_01": 2, "SPEAKER_02": 1}
-
-    # Verify Hydrogen Gate rescue compatibility with tracks_by_id
-    rescued_jobs, ov_sum = apply_shot_routing_overrides(
-        rjs, skipped, tracks_by_id,
-        [{"shot_id": 2, "speaker_id": "SPEAKER_01", "action": "render", "track_id": 0, "reason": "rescue test"}],
-    )
-    assert ov_sum["rescued_by_gate"] == 1
-    assert any(j["shot_id"] == 2 for j in rescued_jobs)
-    assert len(select_contact_sheet_proposals(props, max_panels=24)) == 4
-
-
-def test_partition_render_jobs_into_chunks_shot_aligned_and_mega_shot() -> None:
-    # Case 1: Multi-shot podcast (5 shots, 2000 frames) -> clean shot-aligned split into 4 chunks
-    cuts = [0, 400, 900, 1400, 1700]
-    jobs = [
-        {"shot_id": i, "speaker_id": "SPEAKER_00", "audio_key": "s0.wav", "f0": a + 10, "f1": b - 10,
-         "bboxes": [[0, 0, 100, 100]] * (b - a - 20), "fade_start": False, "fade_end": False}
-        for i, (a, b) in enumerate([(0, 400), (400, 900), (900, 1400), (1400, 1700), (1700, 2000)])
-    ]
-    slices = partition_render_jobs_into_chunks(jobs, 2000, cut_indices=cuts, num_chunks=4)
-    assert len(slices) == 4
-    assert slices[0]["f0"] == 0
-    assert slices[-1]["f1"] == 2000
-    for a, b in zip(slices, slices[1:]):
-        assert a["f1"] == b["f0"]
-        assert a["f1"] in cuts  # snapped cleanly to shot cuts!
-    # Every chunk job has valid local coordinates and matching bboxes length
-    tot_active = 0
-    for sl in slices:
-        slen = sl["f1"] - sl["f0"]
-        for rj in sl["render_jobs"]:
-            assert 0 <= rj["f0"] < rj["f1"] <= slen
-            assert len(rj["bboxes"]) == rj["f1"] - rj["f0"]
-            tot_active += rj["f1"] - rj["f0"]
-    assert tot_active == sum(j["f1"] - j["f0"] for j in jobs)
-
-    # Case 2: Continuous single-shot talking head (0 cuts, 3500 frames) -> splits cleanly on quiet_frames
-    mega_job = [
-        {"shot_id": 0, "speaker_id": "SPEAKER_00", "audio_key": "s0.wav", "f0": 0, "f1": 3500,
-         "bboxes": [[i, 0, i + 100, 100] for i in range(3500)], "fade_start": False, "fade_end": False}
-    ]
-    quiet = [710, 1420, 2110, 2815]
-    mega_slices = partition_render_jobs_into_chunks(
-        mega_job, 3500, cut_indices=[0], quiet_frames=quiet, num_chunks=5
-    )
-    assert len(mega_slices) == 5
-    assert [s["f1"] for s in mega_slices[:-1]] == quiet
-    assert sum(s["active_frames"] for s in mega_slices) == 3500
-    # Verify exact bbox slicing continuity across split boundary
-    assert mega_slices[1]["render_jobs"][0]["bboxes"][0] == [710, 0, 810, 100]
+    # Direct Vision covers shots 0..3; shot 4 omitted to exercise Vision-verified SFace 1-NN propagation!
+    vision_assignments = {
+        (0, "SPEAKER_00"): 0,
+        (1, "SPEAKER_01"): 0,
+        (2, "SPEAKER_01"): None,  # cutaway explicitly skipped!
+        (3, "SPEAKER_00"): 0,
+        (3, "SPEAKER_02"): 1,
+        (3, "SPEAKER_01"): 2,
+    }
+    rjs, stats = resolve_render_jobs_from_vision(cands, vision_assignments, total_frames=500, cut_indices=raw_tracks["cut_indices"])
+    assert stats["vision_skipped_shots"] == 1
+    assert stats["vision_rendered_shots"] == 5
+    assert stats["sface_propagated_shots"] == 2
+    assert not any(j["shot_id"] == 2 for j in rjs)
+    shot3 = {j["speaker_id"]: j["track_id"] for j in rjs if j["shot_id"] == 3}
+    assert shot3 == {"SPEAKER_00": 0, "SPEAKER_02": 1, "SPEAKER_01": 2}
+    # Shot 4 has flipped x positions (emb_a on right T0, emb_b on left T1) -> SFace 1-NN maps by identity, NOT seat_x!
+    shot4 = {j["speaker_id"]: j["track_id"] for j in rjs if j["shot_id"] == 4}
+    assert shot4 == {"SPEAKER_00": 0, "SPEAKER_01": 1}
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -369,120 +339,30 @@ def test_fast_pcm_mix_and_dry_isolation_without_loudnorm(tmp_path: Path) -> None
     assert probe_media_duration(iso_wav) == pytest.approx(3.0, abs=0.1)
 
 
-def test_reconcile_chunk_speaker_ids_by_layout_exact_and_ambiguous() -> None:
-    from app.pipeline.director import reconcile_chunk_speaker_ids_by_layout
+def test_modal_h100_client_render_retries_with_video_bytes_on_cold_restart() -> None:
+    """If the H100 container scaled down between prepare() and render(), ModalH100Client resends video_bytes once."""
+    from app.pipeline.gpu_client import ModalH100Client
 
-    g_layout = {"SPEAKER_00": 0.85, "SPEAKER_01": 0.16, "SPEAKER_02": 0.48}
-    chunk_layouts = {
-        0: {"SPEAKER_00": 0.16, "SPEAKER_01": 0.50, "SPEAKER_02": 0.85},  # permuted wide shot -> unambiguous!
-        1: {"SPEAKER_00": 0.84},  # single speaker at right -> unambiguous!
-        2: {"SPEAKER_00": 0.50, "SPEAKER_01": 0.50},  # two close-ups at center -> ambiguous!
-    }
-    chunk_speakers = {
-        0: ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"],
-        1: ["SPEAKER_00"],
-        2: ["SPEAKER_00", "SPEAKER_01"],
-    }
-    resolved, ambiguous = reconcile_chunk_speaker_ids_by_layout(g_layout, chunk_layouts, chunk_speakers)
-    assert resolved[0] == {"SPEAKER_00": "SPEAKER_01", "SPEAKER_01": "SPEAKER_02", "SPEAKER_02": "SPEAKER_00"}
-    assert resolved[1] == {"SPEAKER_00": "SPEAKER_00"}
-    assert ambiguous == [2]
+    render_calls: list[dict] = []
 
+    class FakeRemote:
+        def remote(self, video_slice_bytes, render_jobs, audio_map, **kw):
+            render_calls.append({"len_vid": len(video_slice_bytes), "already_25fps": kw.get("already_25fps")})
+            if not video_slice_bytes:
+                raise FileNotFoundError("Staged 25fps video missing for job 'j1'")
+            return b"mp4-ok", {"spans_rendered": len(render_jobs), "wall_total_s": 1.5, "actual_run_usd": 0.002}
 
-def test_run_hydrogen_director_chunked_parallel_global_reconciles_permuted_ids(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    src = tmp_path / "podcast.mp4"
-    src.write_bytes(b"fake-mp4")
+    class FakeWorker:
+        run_lipsync_slice = FakeRemote()
 
-    monkeypatch.setattr("app.pipeline.director.probe_media_duration", lambda *a, **k: 120.0)
-    monkeypatch.setattr("app.pipeline.director.detect_audio_silence_valleys", lambda *a, **k: [(30.0, 30.6, 0.6), (60.0, 60.5, 0.5), (90.0, 90.6, 0.6)])
-    monkeypatch.setattr("app.pipeline.director.resolve_gcp_access_token", lambda *a, **k: "tok")
-
-    def fake_global_proxy(source, out, **k):
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(b"g")
-        return out
-
-    def fake_chunk_proxy(source, out, **k):
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(b"c")
-        return out
-
-    monkeypatch.setattr("app.pipeline.director.transcode_global_speaker_proxy", fake_global_proxy)
-    monkeypatch.setattr("app.pipeline.director.transcode_director_chunk_proxy", fake_chunk_proxy)
-
-    def fake_http(url, *, method="POST", payload=None, access_token="", timeout_s=180.0):
-        parts = payload["contents"][0]["parts"]
-        text_part = next(p["text"] for p in parts if "text" in p)
-        if "CANONICAL GLOBAL SPEAKER REGISTRY" in text_part and "CHUNKS TO MAP" not in text_part:
-            body = {
-                "speaker_layout": {"SPEAKER_00": 0.85, "SPEAKER_01": 0.16},
-                "speaker_slots": {"SPEAKER_00": "right", "SPEAKER_01": "left"},
-                "speaker_visuals": {"SPEAKER_00": "Man in blue shirt right", "SPEAKER_01": "Woman in blazer left"},
-                "speaker_casting": {"SPEAKER_00": "Bright tenor", "SPEAKER_01": "Warm alto"},
-            }
-            return {"candidates": [{"content": {"parts": [{"text": json.dumps(body)}]}}], "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "thoughtsTokenCount": 50}}
-        # Permuted chunk IDs (local SPEAKER_00 is actually global SPEAKER_01 at x=0.16!)
-        chunk_body = {
-            "speaker_casting": {},
-            "speaker_layout": {"SPEAKER_00": 0.16, "SPEAKER_01": 0.85},
-            "segments": [
-                {"index": 0, "speaker_id": "SPEAKER_00", "speaker_slot": "left", "speaker_x": 0.16, "start": 1.0, "end": 4.0, "source_text": "Hi", "translated_text": "Hola"},
-                {"index": 1, "speaker_id": "SPEAKER_01", "speaker_slot": "right", "speaker_x": 0.85, "start": 5.0, "end": 8.0, "source_text": "Hey", "translated_text": "Buenas"},
-            ],
-        }
-        return {"candidates": [{"content": {"parts": [{"text": json.dumps(chunk_body)}]}}], "usageMetadata": {"promptTokenCount": 800, "candidatesTokenCount": 150, "thoughtsTokenCount": 100}}
-
-    monkeypatch.setattr("app.pipeline.director.vertex_http_json", fake_http)
-    settings = Settings(GOOGLE_CLOUD_PROJECT="test-proj", DUBSYNC_MOCK_PIPELINE=False)
-    res = run_hydrogen_director_chunked(
-        src,
-        tmp_path / "job_par",
-        source_lang="en",
-        target_lang="es",
-        accent="Spain (Castilian)",
-        multi_speaker=True,
-        num_chunks=4,
-        parallel_global=True,
-        settings=settings,
-    )
-    assert len(res.segments) == 8
-    # First segment in each chunk (at x=0.16) MUST have been reconciled to global SPEAKER_01!
-    assert res.segments[0].speaker_id == "SPEAKER_01"
-    assert res.segments[0].speaker_slot == "left"
-    assert res.segments[1].speaker_id == "SPEAKER_00"
-    assert res.segments[1].speaker_slot == "right"
-    plan = json.loads(res.plan_json_path.read_text())
-    assert plan["reconcile_method"] == "layout_fast"
-
-
-def test_partition_render_jobs_with_heterogeneous_gpu_weights() -> None:
-    jobs = [
-        {
-            "shot_id": 0,
-            "speaker_id": "SPEAKER_00",
-            "audio_key": "s0.wav",
-            "f0": 0,
-            "f1": 3500,
-            "bboxes": [[0, 0, 100, 100]] * 3500,
-            "fade_start": False,
-            "fade_end": False,
-        }
+    client = ModalH100Client(_worker=FakeWorker())
+    mp4, stats = client.render([{"f0": 0, "f1": 10}], {"s0.wav": b"flac"}, stage_job_id="j1", video_bytes=b"src-mp4")
+    assert mp4 == b"mp4-ok"
+    assert stats["spans_rendered"] == 1
+    assert render_calls == [
+        {"len_vid": 0, "already_25fps": True},
+        {"len_vid": 7, "already_25fps": False},
     ]
-    # 3x B200 (1.43x speed) + 4x H100 (1.0x speed)
-    slices = partition_render_jobs_into_chunks(
-        jobs,
-        total_frames=3500,
-        quiet_frames=list(range(150, 3400, 100)),
-        num_chunks=7,
-        chunk_weights=[1.43, 1.43, 1.43, 1.0, 1.0, 1.0, 1.0],
-    )
-    assert len(slices) == 7
-    assert slices[0]["f0"] == 0 and slices[-1]["f1"] == 3500
-    b200_avg = sum(s["f1"] - s["f0"] for s in slices[:3]) / 3.0
-    h100_avg = sum(s["f1"] - s["f0"] for s in slices[3:]) / 4.0
-    assert b200_avg > h100_avg * 1.25
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -557,7 +437,6 @@ def test_hydrogen_global_orchestrator_anchors_and_adaptive_fps(tmp_path: Path, m
         accent="Spain (Castilian)",
         multi_speaker=True,
         num_chunks=2,
-        parallel_global=False,
         use_speaker_anchors=True,
         settings=settings,
     )
@@ -571,7 +450,6 @@ def test_hydrogen_global_orchestrator_anchors_and_adaptive_fps(tmp_path: Path, m
         assert req["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_HIGH"
         assert req["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
     plan = json.loads(res.plan_json_path.read_text())
-    assert plan["reconcile_method"] == "locked_anchored"
     assert plan["effective_chunk_fps"] == 1.0
     assert plan["effective_chunk_width"] == 640
     assert plan["thinking_level"] == "MEDIUM"
@@ -639,7 +517,6 @@ def test_hydrogen_orchestrator_selective_high_detail_spans(tmp_path: Path, monke
         accent="Spain (Castilian)",
         multi_speaker=True,
         num_chunks=2,
-        parallel_global=False,
         use_speaker_anchors=True,
         settings=settings,
     )
@@ -774,21 +651,21 @@ def test_audio_mix_balances_speakers_and_prevents_bg_dimming(tmp_path: Path) -> 
 
 
 def test_unified_single_h100_dubsync_worker_architecture(tmp_path: Path) -> None:
-    """Verify deploy/modal_worker.py exposes one unified H100 DubSyncWorker with no legacy pool sprawl."""
+    """Verify deploy/modal_worker.py exposes one unified H100 DubSyncWorker with zero legacy fallbacks."""
     mw = _load_modal_worker_for_test(tmp_path)
     assert hasattr(mw, "DubSyncWorker")
     assert hasattr(mw.DubSyncWorker, "prepare_media_and_stems")
     assert hasattr(mw.DubSyncWorker, "run_lipsync_slice")
     assert hasattr(mw, "ensure_weights")
-    # Legacy multi-GPU / Stems pool classes and dynamic AGC leveler are cleanly removed
     for removed in ("WarmStemsH100", "WarmStemsL40S", "WarmTBDubB200", "WarmTBDubRTXPro6000", "WarmTBDubH100"):
         assert not hasattr(mw, removed), f"Legacy class {removed} should be removed"
     src_text = (Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py").read_text(encoding="utf-8")
-    assert "_level_live_ambience" not in src_text
+    for dead_token in ("_level_live_ambience", "bf16_eager", "h264_nvenc", "GPU_RATE_PER_S"):
+        assert dead_token not in src_text, f"Legacy fallback token {dead_token} should be removed"
 
 
-def test_speaker_visuals_parsing_and_visual_gate_injection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stage 2 speaker_visuals must parse cleanly and inject as GROUND TRUTH into the Hydrogen Visual Gate."""
+def test_speaker_visuals_parsing_and_direct_vision_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage 2 speaker_visuals must parse cleanly and inject as GROUND TRUTH into Direct Vision Routing."""
     from app.config import Settings
     from app.pipeline import director as dmod
 
@@ -828,11 +705,10 @@ def test_speaker_visuals_parsing_and_visual_gate_injection(monkeypatch: pytest.M
                             {
                                 "text": json.dumps(
                                     {
-                                        "overrides": [
+                                        "assignments": [
                                             {
                                                 "shot_id": 3,
                                                 "speaker_id": "SPEAKER_00",
-                                                "action": "render",
                                                 "track_id": 1,
                                                 "reason": "T1 is the red-jacket man with red eye implant",
                                             }
@@ -851,48 +727,27 @@ def test_speaker_visuals_parsing_and_visual_gate_injection(monkeypatch: pytest.M
     monkeypatch.setattr(dmod, "vertex_http_json", _fake_http)
 
     settings = Settings(google_cloud_project="test-proj", vertex_location="global", mock_pipeline=False)
-    proposals = [
+    candidates = [
         {
             "shot_id": 3,
             "time_range": "9.2s-14.7s",
             "num_faces": 3,
-            "tracks": [{"track_id": 0, "x": 0.38}, {"track_id": 1, "x": 0.45}],
-            "proposals": [{"speaker_id": "SPEAKER_00", "track_id": 0, "action": "render", "sface_margin": 0.4}],
+            "tracks": [{"track_id": 0}, {"track_id": 1}, {"track_id": 2}],
+            "active_speakers": [{"speaker_id": "SPEAKER_00"}],
         }
     ]
-    overrides, usd, _ = dmod.validate_shot_routing_with_hydrogen(
+    assignments, usd, _ = assign_shots_with_hydrogen(
         b"\xff\xd8\xff\xd9",
-        proposals,
-        speaker_casting={"SPEAKER_00": "Gruff middle-aged male"},
+        candidates,
         speaker_visuals=visuals,
+        speaker_casting={"SPEAKER_00": "Gruff middle-aged male"},
         settings=settings,
     )
-    assert len(overrides) == 1
-    assert overrides[0]["shot_id"] == 3 and overrides[0]["track_id"] == 1
+    assert assignments == {(3, "SPEAKER_00"): 1}
     assert usd > 0.0
     prompt_text = captured_payloads[0]["contents"][0]["parts"][1]["text"]
     assert "SPEAKER VISUAL IDENTITIES" in prompt_text
     assert "mechanical red eye implant" in prompt_text
-
-
-def test_needs_visual_gate_triggers_on_crowded_3face_shots() -> None:
-    """Crowded 3+ face scenes should trigger the visual gate even when SFace had no skips."""
-    import importlib.util
-
-    run_path = Path(__file__).resolve().parents[2] / "deploy" / "run_dubsync.py"
-    spec = importlib.util.spec_from_file_location("run_dubsync_test_mod", run_path)
-    assert spec and spec.loader
-    # Check via AST/source or lightweight helper import without requiring modal installed in backend venv
-    ns: dict = {}
-    src = run_path.read_text(encoding="utf-8")
-    start = src.index("def _needs_visual_gate")
-    end = src.index("\ndef run_clip_unified")
-    exec(src[start:end], ns)
-    _needs_visual_gate = ns["_needs_visual_gate"]
-
-    assert _needs_visual_gate([{"num_faces": 2, "proposals": [{"sface_margin": 0.45}]}], []) is False
-    assert _needs_visual_gate([{"num_faces": 3, "proposals": [{"sface_margin": 0.45}]}], []) is True
-    assert _needs_visual_gate([{"num_faces": 1, "proposals": [{"sface_margin": 0.12}]}], []) is True
 
 
 def test_associate_shot_face_tracks_crossing_actor_no_hijack(tmp_path: Path) -> None:

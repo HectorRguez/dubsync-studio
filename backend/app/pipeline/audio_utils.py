@@ -541,55 +541,46 @@ def fit_segment_to_window(
     return output_wav, ratio
 
 
-def extract_clean_reference_clip(
-    vocals_wav: Path,
-    segments: Sequence[SpeechSegment],
-    output_wav: Path,
-    *,
-    target_duration_s: float = 6.0,
-    window: tuple[float, float] | None = None,
-    ffmpeg_bin: str = "ffmpeg",
-    ffprobe_bin: str = "ffprobe",
-) -> Path:
-    """Extract a clean speaker vocal reference clip (5-8s) for ChatterboxVC timbre bridging."""
-    output_wav.parent.mkdir(parents=True, exist_ok=True)
-    total_dur = probe_media_duration(vocals_wav, ffprobe_bin=ffprobe_bin)
-
-    if window is not None and window[1] > window[0]:
-        start_s = max(0.0, float(window[0]))
-        dur_s = min(max(0.5, float(window[1] - window[0])), 8.0)
-    elif segments:
-        # Pick the longest segment near target_duration_s, or start of first speech segment
-        best = max(segments, key=lambda s: min(s.duration, target_duration_s))
-        start_s = max(0.0, best.start)
-        dur_s = min(max(best.duration, min(target_duration_s, total_dur - start_s)), 8.0)
-    else:
-        start_s = 0.0
-        dur_s = min(target_duration_s, total_dur)
-
-    dur_s = max(1.0, min(dur_s, max(1.0, total_dur - start_s)))
-    run_ffmpeg(
-        [
-            "-ss",
-            f"{start_s:.3f}",
-            "-t",
-            f"{dur_s:.3f}",
-            "-i",
-            str(vocals_wav),
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            str(output_wav),
-        ],
-        ffmpeg_bin=ffmpeg_bin,
-    )
-    return output_wav
-
-
 _EBUR128_I_RE = re.compile(r"\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS")
+
+
+def _read_pcm16_stereo(
+    wav_path: Path,
+    *,
+    sample_rate: int = 44100,
+    ffmpeg_bin: str = "ffmpeg",
+) -> bytes:
+    """Read any audio clip as 44.1 kHz stereo PCM16 bytes (zero-copy for native WAV, 1-shot FFmpeg decode otherwise)."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getsampwidth() == 2 and wf.getframerate() == sample_rate and wf.getnchannels() in (1, 2):
+                raw = wf.readframes(wf.getnframes())
+                if wf.getnchannels() == 1 and audioop is not None:
+                    return audioop.tostereo(raw, 2, 1.0, 1.0)
+                if wf.getnchannels() == 2:
+                    return raw
+    except Exception:
+        pass
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(wav_path),
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "2",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return res.stdout
 
 
 def _fast_mix_pcm_timeline(
@@ -598,47 +589,28 @@ def _fast_mix_pcm_timeline(
     total_duration_s: float,
     output_wav: Path,
     sample_rate: int = 44100,
-) -> bool:
-    """Place 44.1 kHz PCM16 WAV clips onto a stereo timeline in C-speed via audioop.add (~0.09s for 140s).
-
-    Returns True on success, or False to signal fallback to FFmpeg amix for non-44.1kHz/non-PCM inputs.
-    """
-    if audioop is None:
-        return False
+    ffmpeg_bin: str = "ffmpeg",
+) -> Path:
+    """Single C-speed PCM16 stereo timeline mixer with clamped per-speaker loudness balancing (~0.09s for 140s)."""
     total_frames = max(1, int(round(total_duration_s * sample_rate)))
     frame_bytes = 4  # stereo PCM16
     buf = bytearray(total_frames * frame_bytes)
 
-    # Pre-read clip PCM and gently match per-speaker loudness when >=2 speakers are present
-    # (prevents natively quieter Vertex TTS voices from sitting 3-4 dB dimmer than co-hosts).
     loaded_clips: list[tuple[AlignedClip, bytes]] = []
     rms_by_spk: dict[str, list[float]] = {}
     for clip in clips:
-        try:
-            with wave.open(str(clip.audio_path), "rb") as wf:
-                if wf.getsampwidth() != 2 or wf.getframerate() != sample_rate:
-                    return False
-                ch = wf.getnchannels()
-                if ch not in (1, 2):
-                    return False
-                raw = wf.readframes(wf.getnframes())
-        except Exception:
-            return False
-
-        if ch == 1:
-            raw = audioop.tostereo(raw, 2, 1.0, 1.0)
+        raw = _read_pcm16_stereo(clip.audio_path, sample_rate=sample_rate, ffmpeg_bin=ffmpeg_bin)
+        if not raw:
+            continue
         loaded_clips.append((clip, raw))
-        if clip.speaker_id and len(raw) >= frame_bytes * 400:
+        if clip.speaker_id and audioop is not None and len(raw) >= frame_bytes * 400:
             c_rms = float(audioop.rms(raw, 2))
             if c_rms > 120.0:
                 rms_by_spk.setdefault(clip.speaker_id, []).append(c_rms)
 
     spk_gain: dict[str, float] = {}
     if len(rms_by_spk) >= 2:
-        spk_medians: dict[str, float] = {}
-        for sid, vals in rms_by_spk.items():
-            svals = sorted(vals)
-            spk_medians[sid] = svals[len(svals) // 2]
+        spk_medians = {sid: sorted(vals)[len(vals) // 2] for sid, vals in rms_by_spk.items()}
         all_meds = sorted(spk_medians.values())
         target_rms = all_meds[len(all_meds) // 2]
         for sid, smed in spk_medians.items():
@@ -648,7 +620,7 @@ def _fast_mix_pcm_timeline(
 
     for clip, raw in loaded_clips:
         g_spk = spk_gain.get(clip.speaker_id, 1.0)
-        if abs(g_spk - 1.0) > 0.03:
+        if abs(g_spk - 1.0) > 0.03 and audioop is not None:
             raw = audioop.mul(raw, 2, g_spk)
 
         clip_frames = len(raw) // frame_bytes
@@ -688,7 +660,15 @@ def _fast_mix_pcm_timeline(
 
         off = start_frame * frame_bytes
         end_off = off + len(seg_bytes)
-        buf[off:end_off] = audioop.add(bytes(buf[off:end_off]), seg_bytes, 2)
+        if audioop is not None:
+            buf[off:end_off] = audioop.add(bytes(buf[off:end_off]), seg_bytes, 2)
+        else:
+            existing = array.array("h"); existing.frombytes(bytes(buf[off:end_off]))
+            incoming = array.array("h"); incoming.frombytes(seg_bytes)
+            for k in range(len(incoming)):
+                v = existing[k] + incoming[k]
+                existing[k] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            buf[off:end_off] = existing.tobytes()
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(output_wav), "wb") as wf:
@@ -696,7 +676,7 @@ def _fast_mix_pcm_timeline(
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(buf)
-    return True
+    return output_wav
 
 
 def _measure_integrated_lufs(wav_path: Path, ffmpeg_bin: str = "ffmpeg") -> float | None:
@@ -774,183 +754,77 @@ def assemble_timeline_and_mix(
         )
     else:
         raw_mix_wav = output_wav.with_name(f"{output_wav.stem}_raw_timeline.wav")
-        used_fast_pcm = _fast_mix_pcm_timeline(
-            clips, total_duration_s=duration, output_wav=raw_mix_wav, sample_rate=44100
+        _fast_mix_pcm_timeline(
+            clips,
+            total_duration_s=duration,
+            output_wav=raw_mix_wav,
+            sample_rate=44100,
+            ffmpeg_bin=ffmpeg_bin,
         )
 
-        if used_fast_pcm:
-            try:
-                if not normalize_loudness:
-                    if not has_bg:
-                        raw_mix_wav.replace(vocals_track_wav)
-                        if dry_vocals_out is not None and vocals_track_wav.resolve() != output_wav.resolve():
-                            shutil.copy2(vocals_track_wav, output_wav)
-                        elif dry_vocals_out is None:
-                            vocals_track_wav.replace(output_wav)
-                        return output_wav
+        try:
+            if not normalize_loudness:
+                if not has_bg:
                     raw_mix_wav.replace(vocals_track_wav)
-                else:
-                    measured_lufs = _measure_integrated_lufs(raw_mix_wav, ffmpeg_bin=ffmpeg_bin)
-                    gain_db = 0.0
-                    if measured_lufs is not None and measured_lufs > -65.0:
-                        gain_db = max(-18.0, min(18.0, float(target_lufs) - measured_lufs))
-                    # CRITICAL: `level=disabled` disables FFmpeg alimiter's default auto-makeup gain
-                    # (`1/limit = +1.5 dB`), preserving true -1.5 dBFS vocal headroom AND stopping
-                    # background/crowd transients from triggering bus-wide speaker volume ducking!
-                    norm_af = f"volume={gain_db:+.2f}dB,alimiter=limit=0.841:level=disabled"
-                    bg_af = f"volume={bg_gain_db:.1f}dB,alimiter=limit=0.50:level=disabled"
-                    if has_bg and dry_vocals_out is not None:
-                        # Single-pass FFmpeg graph writes BOTH normalized dry vocals and BG master mix!
-                        filter_complex = (
-                            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                            f"{norm_af},asplit=2[dry][vox];"
-                            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                            f"{bg_af}[bg];"
-                            f"[vox][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[mix]"
-                        )
-                        run_ffmpeg(
-                            [
-                                "-i",
-                                str(raw_mix_wav),
-                                "-i",
-                                str(bg_stem_wav),
-                                "-filter_complex",
-                                filter_complex,
-                                "-map",
-                                "[dry]",
-                                "-t",
-                                f"{duration:.3f}",
-                                "-ar",
-                                "44100",
-                                "-ac",
-                                "2",
-                                "-c:a",
-                                "pcm_s16le",
-                                str(vocals_track_wav),
-                                "-map",
-                                "[mix]",
-                                "-t",
-                                f"{duration:.3f}",
-                                "-ar",
-                                "44100",
-                                "-ac",
-                                "2",
-                                "-c:a",
-                                "pcm_s16le",
-                                str(output_wav),
-                            ],
-                            ffmpeg_bin=ffmpeg_bin,
-                        )
-                        return output_wav
-                    if has_bg and dry_vocals_out is None:
-                        filter_complex = (
-                            f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                            f"{norm_af}[vox];"
-                            f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                            f"{bg_af}[bg];"
-                            f"[vox][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[mix]"
-                        )
-                        run_ffmpeg(
-                            [
-                                "-i",
-                                str(raw_mix_wav),
-                                "-i",
-                                str(bg_stem_wav),
-                                "-filter_complex",
-                                filter_complex,
-                                "-map",
-                                "[mix]",
-                                "-t",
-                                f"{duration:.3f}",
-                                "-ar",
-                                "44100",
-                                "-ac",
-                                "2",
-                                "-c:a",
-                                "pcm_s16le",
-                                str(output_wav),
-                            ],
-                            ffmpeg_bin=ffmpeg_bin,
-                        )
-                        return output_wav
-                    # No BG stem: normalize dry vocals in one fast pass
+                    if dry_vocals_out is not None and vocals_track_wav.resolve() != output_wav.resolve():
+                        shutil.copy2(vocals_track_wav, output_wav)
+                    elif dry_vocals_out is None:
+                        vocals_track_wav.replace(output_wav)
+                    return output_wav
+                raw_mix_wav.replace(vocals_track_wav)
+            else:
+                measured_lufs = _measure_integrated_lufs(raw_mix_wav, ffmpeg_bin=ffmpeg_bin)
+                gain_db = 0.0
+                if measured_lufs is not None and measured_lufs > -65.0:
+                    gain_db = max(-18.0, min(18.0, float(target_lufs) - measured_lufs))
+                # `level=disabled` disables FFmpeg alimiter auto-makeup gain (`1/limit = +1.5 dB`),
+                # preserving true -1.5 dBFS headroom and stopping BG transients from dimming speakers.
+                norm_af = f"volume={gain_db:+.2f}dB,alimiter=limit=0.841:level=disabled"
+                bg_af = f"volume={bg_gain_db:.1f}dB,alimiter=limit=0.50:level=disabled"
+                if has_bg and dry_vocals_out is not None:
+                    filter_complex = (
+                        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"{norm_af},asplit=2[dry][vox];"
+                        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"{bg_af}[bg];"
+                        f"[vox][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[mix]"
+                    )
                     run_ffmpeg(
                         [
-                            "-i",
-                            str(raw_mix_wav),
-                            "-af",
-                            norm_af,
-                            "-t",
-                            f"{duration:.3f}",
-                            "-ar",
-                            "44100",
-                            "-ac",
-                            "2",
-                            "-c:a",
-                            "pcm_s16le",
-                            str(vocals_track_wav),
+                            "-i", str(raw_mix_wav), "-i", str(bg_stem_wav),
+                            "-filter_complex", filter_complex,
+                            "-map", "[dry]", "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(vocals_track_wav),
+                            "-map", "[mix]", "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(output_wav),
                         ],
                         ffmpeg_bin=ffmpeg_bin,
                     )
-            finally:
-                raw_mix_wav.unlink(missing_ok=True)
-        else:
-            raw_mix_wav.unlink(missing_ok=True)
-            # Fallback for non-44.1kHz or non-PCM16 inputs
-            inputs: list[str] = [
-                "-f",
-                "lavfi",
-                "-t",
-                f"{duration:.3f}",
-                "-i",
-                "anullsrc=r=44100:cl=stereo",
-            ]
-            filter_parts: list[str] = []
-            mix_labels = ["[0:a]"]
-
-            for idx, clip in enumerate(clips, start=1):
-                inputs.extend(["-i", str(clip.audio_path)])
-                delay_ms = max(0, int(round(clip.start_s * 1000)))
-                label = f"[s{idx}]"
-                slot_dur = clip.end_s - clip.start_s
-                clip_dur = fast_wav_duration(clip.audio_path)
-                trim_clause = ""
-                if slot_dur >= 0.05 and clip_dur is not None and clip_dur > slot_dur + 0.025:
-                    fade_d = min(0.03, slot_dur * 0.25)
-                    fade_st = max(0.0, slot_dur - fade_d)
-                    trim_clause = f"atrim=0:{slot_dur:.3f},afade=t=out:st={fade_st:.3f}:d={fade_d:.3f},"
-                filter_parts.append(
-                    f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                    f"{trim_clause}adelay={delay_ms}|{delay_ms}{label}"
+                    return output_wav
+                if has_bg and dry_vocals_out is None:
+                    filter_complex = (
+                        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"{norm_af}[vox];"
+                        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"{bg_af}[bg];"
+                        f"[vox][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[mix]"
+                    )
+                    run_ffmpeg(
+                        [
+                            "-i", str(raw_mix_wav), "-i", str(bg_stem_wav),
+                            "-filter_complex", filter_complex,
+                            "-map", "[mix]", "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(output_wav),
+                        ],
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    return output_wav
+                run_ffmpeg(
+                    [
+                        "-i", str(raw_mix_wav), "-af", norm_af,
+                        "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(vocals_track_wav),
+                    ],
+                    ffmpeg_bin=ffmpeg_bin,
                 )
-                mix_labels.append(label)
-
-            mix_inputs = "".join(mix_labels)
-            ln_clause = f",loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11" if normalize_loudness else ""
-            filter_parts.append(
-                f"{mix_inputs}amix=inputs={len(mix_labels)}:duration=first:normalize=0{ln_clause}[vout]"
-            )
-            filter_complex = ";".join(filter_parts)
-
-            run_ffmpeg(
-                [
-                    *inputs,
-                    "-filter_complex",
-                    filter_complex,
-                    "-map",
-                    "[vout]",
-                    "-t",
-                    f"{duration:.3f}",
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(vocals_track_wav),
-                ],
-                ffmpeg_bin=ffmpeg_bin,
-            )
+        finally:
+            raw_mix_wav.unlink(missing_ok=True)
 
     if has_bg:
         # Mix normalized dubbed vocals with independently limited Music+SFX / ambience stem

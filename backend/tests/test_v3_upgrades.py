@@ -13,7 +13,7 @@ import pytest
 from app.config import Settings
 from app.pipeline.director import (
     ALLOWED_VOCAL_TAGS,
-    apply_shot_routing_overrides,
+    assign_shots_with_hydrogen,
     build_hydrogen_director_prompt,
     build_timing_rules,
     estimate_speech_units,
@@ -22,8 +22,8 @@ from app.pipeline.director import (
     rewrite_mismatched_batches_with_hydrogen,
     sanitize_vocal_tags,
     strip_vocal_tags,
-    validate_shot_routing_with_hydrogen,
 )
+from app.pipeline.shot_router import resolve_render_jobs_from_vision
 from app.pipeline.multispeaker import build_speaker_render_turns
 from app.pipeline.runner import _attach_placed_timestamps
 from app.pipeline.subtitles import build_subtitle_cues
@@ -435,13 +435,12 @@ def test_nspeaker_layout_offcamera_overlaps_and_3speaker_subtitles() -> None:
     assert [s.index for s in b_spk1.segments] == [0, 2]
     assert "aire nos levantó hacia arriba." in b_spk1.text
 
-    # Generalized N-speaker render turns carry seat_x & preserve explicit None off-camera turns
+    # Simplified universal render turns emit clean [f0, f1] spans per speaker (no seat_x heuristics)
     turns = build_speaker_render_turns(segs, layout, total_frames=400, fps=25.0, multi_speaker=True)
     by_spk = {t["speaker_id"]: t for t in turns}
     assert set(by_spk.keys()) == {"SPEAKER_00", "SPEAKER_01", "SPEAKER_02"}
-    assert by_spk["SPEAKER_00"]["turns"][0][2] is None
-    assert by_spk["SPEAKER_01"]["seat_x"] == 0.85
-    assert by_spk["SPEAKER_02"]["seat_x"] == 0.50
+    assert len(by_spk["SPEAKER_00"]["turns"][0]) == 2
+    assert "seat_x" not in by_spk["SPEAKER_01"]
 
     # 3+ speakers use unambiguous [SPEAKER_XX] subtitle labels instead of duplicate [LEFT]
     cues = build_subtitle_cues(segs, use_translated=True, include_speaker_labels=True)
@@ -467,10 +466,9 @@ def test_union_raw_and_placed_spans_prevent_early_finish_mouth_leaks() -> None:
     )
     turns = build_speaker_render_turns([seg], {"SPEAKER_00": 0.2}, total_frames=600, fps=25.0, multi_speaker=True)
     assert len(turns) == 1
-    f0, f1, tx = turns[0]["turns"][0]
+    f0, f1 = turns[0]["turns"][0]
     assert f0 <= int(10.0 * 25)
     assert f1 >= int(19.2 * 25)
-    assert tx == 0.2
 
 
 def test_closed_loop_duration_feedback_pass2_monotonic_keep_best(
@@ -572,7 +570,7 @@ def test_closed_loop_duration_feedback_pass2_monotonic_keep_best(
     assert "mucho más completo" in cues[0].text.replace("\n", " ")
 
 
-def test_hydrogen_contact_sheet_gate_and_override_application(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_direct_vision_assignment_and_render_job_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_director_http(url: str, *, method: str = "POST", payload=None, access_token: str = "", timeout_s: float = 60.0):
         return {
             "candidates": [
@@ -582,20 +580,18 @@ def test_hydrogen_contact_sheet_gate_and_override_application(monkeypatch: pytes
                             {
                                 "text": json.dumps(
                                     {
-                                        "overrides": [
+                                        "assignments": [
                                             {
                                                 "shot_id": 14,
                                                 "speaker_id": "SPEAKER_01",
-                                                "action": "skip",
                                                 "track_id": None,
                                                 "reason": "Close-up shows female guest smiling silently",
                                             },
                                             {
                                                 "shot_id": 20,
                                                 "speaker_id": "SPEAKER_00",
-                                                "action": "render",
                                                 "track_id": 1,
-                                                "reason": "Camera angle flipped left/right",
+                                                "reason": "Camera angle shows speaker on T1",
                                             },
                                         ]
                                     }
@@ -612,37 +608,42 @@ def test_hydrogen_contact_sheet_gate_and_override_application(monkeypatch: pytes
     monkeypatch.setattr("app.pipeline.director.vertex_http_json", fake_director_http)
     settings = Settings(GOOGLE_CLOUD_PROJECT="test-proj", MOCK_PIPELINE=False)
 
-    proposals = [
-        {"shot_id": 14, "time_range": "131.1s-134.0s", "num_faces": 1, "tracks": [], "proposals": []},
-        {"shot_id": 20, "time_range": "135.0s-138.0s", "num_faces": 2, "tracks": [], "proposals": []},
+    candidates = [
+        {
+            "shot_id": 14,
+            "s0": 100,
+            "s1": 110,
+            "time_range": "4.0s-4.4s",
+            "num_faces": 1,
+            "tracks": [{"track_id": 0, "bboxes": [[0, 0, 10, 10]] * 10, "embedding": [1.0, 0.0]}],
+            "active_speakers": [{"speaker_id": "SPEAKER_01", "audio_key": "s1.wav", "spans": [(100, 110)], "total_f": 10}],
+        },
+        {
+            "shot_id": 20,
+            "s0": 200,
+            "s1": 210,
+            "time_range": "8.0s-8.4s",
+            "num_faces": 2,
+            "tracks": [
+                {"track_id": 0, "bboxes": [[1, 1, 11, 11]] * 10, "embedding": [1.0, 0.0]},
+                {"track_id": 1, "bboxes": [[99, 99, 199, 199]] * 10, "embedding": [0.0, 1.0]},
+            ],
+            "active_speakers": [{"speaker_id": "SPEAKER_00", "audio_key": "s0.wav", "spans": [(200, 210)], "total_f": 10}],
+        },
     ]
-    overrides, usd, _ = validate_shot_routing_with_hydrogen(
+    assignments, usd, _ = assign_shots_with_hydrogen(
         b"\xff\xd8\xff\xe0fakejpg",
-        proposals,
-        {"SPEAKER_00": "Female professor", "SPEAKER_01": "Male host"},
+        candidates,
+        speaker_visuals={"SPEAKER_00": "Female professor", "SPEAKER_01": "Male host"},
+        speaker_casting={"SPEAKER_00": "Warm alto", "SPEAKER_01": "Deep baritone"},
         settings=settings,
     )
-    assert len(overrides) == 2
+    assert assignments == {(14, "SPEAKER_01"): None, (20, "SPEAKER_00"): 1}
     assert usd > 0.0
 
-    prepared_jobs = [
-        {"shot_id": 14, "track_id": 0, "speaker_id": "SPEAKER_01", "f0": 100, "f1": 104, "bboxes": [[0, 0, 10, 10]] * 4},
-        {"shot_id": 20, "track_id": 0, "speaker_id": "SPEAKER_00", "f0": 200, "f1": 204, "bboxes": [[1, 1, 11, 11]] * 4},
-    ]
-    tracks_by_id = {
-        14: {"s0": 100, "s1": 104, "tracks": [{"track_id": 0, "bboxes": [[0, 0, 10, 10]] * 4}]},
-        20: {
-            "s0": 200,
-            "s1": 204,
-            "tracks": [
-                {"track_id": 0, "bboxes": [[1, 1, 11, 11]] * 4},
-                {"track_id": 1, "bboxes": [[99, 99, 199, 199]] * 4},
-            ],
-        },
-    }
-    final_jobs, summary = apply_shot_routing_overrides(prepared_jobs, [], tracks_by_id, overrides)
-    assert summary["skipped_by_gate"] == 1
-    assert summary["reassigned_by_gate"] == 1
+    final_jobs, stats = resolve_render_jobs_from_vision(candidates, assignments, total_frames=300, cut_indices=[0, 100, 200])
+    assert stats["vision_skipped_shots"] == 1
+    assert stats["vision_rendered_shots"] == 1
     assert len(final_jobs) == 1
     assert final_jobs[0]["shot_id"] == 20
     assert final_jobs[0]["track_id"] == 1

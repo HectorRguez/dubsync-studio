@@ -920,18 +920,10 @@ def build_chunked_director_prompt(
                 sx_note = f"seat_x={float(sx):.2f}, " if sx is not None else ""
                 lines.append(f"  * `{spk}` ({sx_note}speaker_slot=`{sl}`): {vis}")
             lines.append(
-                "- Use ONLY the exact `SPEAKER_XX` IDs and `speaker_slot` values listed above. "
+                "- Use ONLY the exact `SPEAKER_XX` IDs listed above. "
                 "If a speaker from the registry does not speak during this chunk, simply omit them from `segments`. "
-                "You may leave top-level `speaker_casting` and `speaker_layout` empty `{}` because they are already locked globally."
+                "You may leave top-level `speaker_casting` and `speaker_visuals` empty `{}` because they are already locked globally."
             )
-    elif multi_speaker:
-        lines.append(
-            "- Independent parallel multi-speaker chunk: leave top-level `speaker_casting` empty `{}` "
-            "(handled globally), and emit top-level `speaker_visuals` mapping each local `SPEAKER_XX` "
-            "who speaks in this clip to a brief unmistakable visual + clothing + seat description "
-            "(e.g. `{\"SPEAKER_00\": \"Male 30s, beard, blue shirt, seated right x=0.85\"}`) so IDs "
-            "reconcile cleanly across chunks."
-        )
     elif not multi_speaker and chunk_index > 0:
         lines.append(
             "- Single-speaker chunk: keep `speaker_id` = `SPEAKER_00`, `speaker_slot` = `auto`. "
@@ -972,63 +964,6 @@ def _hedged_call(fn: Callable[[], object], *, hedge_after_s: float) -> object:
         raise last_exc
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-
-
-def reconcile_chunk_speaker_ids_by_layout(
-    global_layout: dict[str, float],
-    chunk_layouts: dict[int, dict[str, float]],
-    chunk_speakers: dict[int, list[str]],
-    *,
-    max_dist: float = 0.10,
-    min_margin: float = 0.12,
-) -> tuple[dict[int, dict[str, str]], list[int]]:
-    """Fast deterministic 0.001s speaker-ID reconciliation when chunk wide-shot `layout_x` is unambiguous.
-
-    Returns `(resolved_maps, ambiguous_chunk_indices)`. Any chunk whose local speakers do not each
-    have an unmistakable 1-to-1 match within `max_dist` (and separated from the 2nd-closest global
-    speaker by `>= min_margin`, e.g. single-person close-ups at `x=0.50`) is returned in
-    `ambiguous_chunk_indices` for text-only visual-fingerprint reconciliation.
-    """
-    if not global_layout:
-        return {}, sorted(chunk_speakers.keys())
-
-    g_items = sorted((spk, float(gx)) for spk, gx in global_layout.items())
-    resolved: dict[int, dict[str, str]] = {}
-    ambiguous: list[int] = []
-
-    for idx in sorted(chunk_speakers.keys()):
-        spks = chunk_speakers[idx]
-        if not spks:
-            resolved[idx] = {}
-            continue
-        c_lay = chunk_layouts.get(idx) or {}
-        if len(g_items) == 1:
-            resolved[idx] = {s: g_items[0][0] for s in spks}
-            continue
-
-        cmap: dict[str, str] = {}
-        used_global: set[str] = set()
-        ok = True
-        for s in spks:
-            cx = c_lay.get(s)
-            if cx is None:
-                ok = False
-                break
-            dists = sorted((abs(float(cx) - gx), g_spk) for g_spk, gx in g_items)
-            best_d, best_g = dists[0]
-            second_d = dists[1][0] if len(dists) > 1 else 1.0
-            if best_d > max_dist or (second_d - best_d) < min_margin or best_g in used_global:
-                ok = False
-                break
-            cmap[s] = best_g
-            used_global.add(best_g)
-
-        if ok:
-            resolved[idx] = cmap
-        else:
-            ambiguous.append(idx)
-
-    return resolved, ambiguous
 
 
 def merge_chunked_director_segments(
@@ -1117,7 +1052,6 @@ def run_hydrogen_director_chunked(
     num_chunks: int = 6,
     max_concurrency: int = 6,
     chunk_thinking_level: str | None = None,
-    parallel_global: bool = False,
     use_speaker_anchors: bool = True,
     chunk_fps: float | None = None,
     high_fps_value: float = 1.0,
@@ -1129,21 +1063,14 @@ def run_hydrogen_director_chunked(
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> DirectorResult:
-    """Hydrogen-Orchestrated Parallel Chunked Stage 2 Direction on `gemini-4-hydrogen`.
+    """Unified Hydrogen-Orchestrated Chunked Stage 2 Direction on `gemini-4-hydrogen` (zero reconciliation).
 
-    Default architecture (`parallel_global=False`, `use_speaker_anchors=True`):
-      1. Step 2A (Global Orchestrator, ~12-15s): watches the full video at 0.5fps 384p + 32k audio
-         to produce canonical `speaker_casting`, `speaker_layout`, `speaker_visuals`,
-         `speaker_anchor_spans` (1 clean solo 2-3.5s clip per speaker), and `needs_high_fps`.
-      2. Immediately fires `on_registry_ready(speaker_casting, speaker_layout)` so Stage 3 Vertex
-         `CreateVoice` (~18s) runs completely hidden behind Step 2B (`0.0s` critical path!).
-      3. Cuts each speaker's 2-3.5s audio-visual reference clip once (~0.3s) and attaches them as
-         labeled multi-part `inlineData` references (`videoMetadata.fps=1.0`) ahead of EVERY parallel
-         chunk so Chunk 0 hears and sees every speaker's exact voice + face before `t=0.0s`.
-      4. Adaptively upgrades 3+ speaker / wide-shot banter clips to `high_fps_value` (default 2.5fps)
-         via Vertex `videoMetadata.fps` + `640p` + `96k` AAC + `MEDIA_RESOLUTION_MEDIUM`, while keeping
-         1-2 speaker close-up clips lean at 1fps `480p` + `MEDIA_RESOLUTION_LOW`.
-      5. Zero cross-chunk reconciliation needed (`reconcile_s=0.0s`) and hedged straggler rescue.
+    Single clean DAG:
+      1. Global Pass (~12-15s): watches the full video at 0.5fps 384p to emit canonical
+         `speaker_casting`, `speaker_visuals`, `speaker_anchor_spans`, and `high_detail_spans`.
+      2. Fires `on_registry_ready` so Stage 3 Vertex `CreateVoice` overlaps behind chunk direction.
+      3. Attaches 1fps solo close-up anchor clips ahead of every parallel chunk so all chunks share
+         exact locked speaker IDs with zero post-hoc reconciliation.
     """
     if segments_override:
         return run_hydrogen_director(
@@ -1403,14 +1330,11 @@ def run_hydrogen_director_chunked(
             b_str = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in chunk_bounds)
             log_cb(
                 f"Parallel Stage 2 ({len(chunk_bounds)} silence-aligned chunks: [{b_str}], "
-                f"thinking={eff_chunk_thinking}, res={eff_media_res or 'DEFAULT'}, "
-                f"dag={'parallel_global' if parallel_global else 'seq_global'})..."
+                f"thinking={eff_chunk_thinking}, res={eff_media_res or 'DEFAULT'})..."
             )
 
-        # Step 2A (Hydrogen Global Orchestrator — Option B): when parallel_global=False, finish Global
-        # Registry FIRST so Hydrogen picks clean solo audio-visual anchors (`speaker_anchor_spans`) and
-        # adaptively upgrades 3+ speaker / wide-shot banter clips to 640p + MEDIA_RESOLUTION_HIGH (280
-        # tok/frame, 4x sharper faces!) + MEDIUM thinking while keeping 1-2 speaker close-ups lean!
+        # Step 2A (Hydrogen Global Orchestrator): finish Global Registry FIRST so Hydrogen picks clean
+        # solo audio-visual anchors (`speaker_anchor_spans`) and upgrades only multi-speaker banter chunks!
         eff_chunk_fps = float(chunk_fps) if chunk_fps is not None else 1.0
         is_high_detail_mode = eff_chunk_fps > 1.0
         eff_chunk_w = 640 if is_high_detail_mode else 480
@@ -1424,7 +1348,7 @@ def run_hydrogen_director_chunked(
         anchors_attached: dict[str, list[float]] = {}
         anchor_prep_s = 0.0
 
-        if not parallel_global and reg_fut is not None:
+        if reg_fut is not None:
             speaker_registry, gi, go, gt, global_pass_s = reg_fut.result()
             reg_consumed = True
             total_in_tok += gi
@@ -1553,7 +1477,7 @@ def run_hydrogen_director_chunked(
 
         # Launch all K chunks in parallel with hedged speculative straggler rescue!
         t_chunks0 = time.monotonic()
-        use_locked_prompt = (not parallel_global) and multi_speaker and bool(speaker_registry)
+        use_locked_prompt = multi_speaker and bool(speaker_registry)
 
         def _direct_one_chunk(idx: int, attempt_tag: str = "primary") -> dict:
             tc0 = time.monotonic()
@@ -1626,15 +1550,6 @@ def run_hydrogen_director_chunked(
                 fut_to_meta[fut] = (idx, "primary")
 
             while len(completed_chunks) < len(chunk_bounds):
-                # Poll Global Registry completion immediately so Stage 3 CreateVoice starts ASAP!
-                if reg_fut is not None and not reg_consumed and reg_fut.done():
-                    speaker_registry, gi, go, gt, global_pass_s = reg_fut.result()
-                    reg_consumed = True
-                    total_in_tok += gi
-                    total_out_tok += go
-                    total_think_tok += gt
-                    _fire_registry_ready(speaker_registry, global_pass_s)
-
                 pending_futs = [f for f in fut_to_meta if not f.done()]
                 done_futs = [f for f in fut_to_meta if f.done()]
                 if not done_futs and pending_futs:
@@ -1690,94 +1605,17 @@ def run_hydrogen_director_chunked(
             cpool.shutdown(wait=False, cancel_futures=True)
 
         chunks_wall_s = round(time.monotonic() - t_chunks0, 2)
-
-        if reg_fut is not None and not reg_consumed:
-            speaker_registry, gi, go, gt, global_pass_s = reg_fut.result()
-            reg_consumed = True
-            total_in_tok += gi
-            total_out_tok += go
-            total_think_tok += gt
-            _fire_registry_ready(speaker_registry, global_pass_s)
     finally:
         if global_pool is not None:
             global_pool.shutdown(wait=False, cancel_futures=True)
 
-    # Step 2C: Reconcile chunk-local speaker IDs onto canonical Global Speaker Registry when parallel_global=True
-    reconcile_s = 0.0
-    reconcile_method = "locked_prompt"
     ordered_chunks = [completed_chunks[i] for i in range(len(chunk_bounds))]
-
-    if parallel_global and multi_speaker and speaker_registry.get("speaker_layout"):
-        t_rec0 = time.monotonic()
-        g_layout = dict(speaker_registry.get("speaker_layout") or {})
-        g_visuals = dict(speaker_registry.get("speaker_visuals") or {})
-        chunk_layouts = {r["idx"]: dict(r["layout"]) for r in ordered_chunks}
-        chunk_speakers = {
-            r["idx"]: sorted({s.speaker_id for s in r["segs"]})
-            for r in ordered_chunks
-        }
-        resolved_maps, ambiguous_idxs = reconcile_chunk_speaker_ids_by_layout(
-            g_layout, chunk_layouts, chunk_speakers
-        )
-        if not ambiguous_idxs:
-            reconcile_method = "layout_fast"
-        else:
-            reconcile_method = "hydrogen_text"
-            amb_payload: dict[str, dict] = {}
-            for idx in ambiguous_idxs:
-                r = completed_chunks[idx]
-                spks = chunk_speakers[idx]
-                amb_payload[str(idx)] = {
-                    spk: {
-                        "layout_x": r["layout"].get(spk),
-                        "seg_xs": [s.speaker_x for s in r["segs"] if s.speaker_id == spk and s.speaker_x is not None][:5],
-                        "visual": r["visuals"].get(spk, ""),
-                        "sample": next((s.text[:70] for s in r["segs"] if s.speaker_id == spk), ""),
-                    }
-                    for spk in spks
-                }
-            rec_prompt = (
-                "Map each chunk local speaker_id to its exact matching canonical global speaker_id "
-                "using visual appearance, clothing, seat position, and sample dialogue.\n"
-                f"CANONICAL GLOBAL REGISTRY:\n"
-                f"{json.dumps({'layout': g_layout, 'visuals': g_visuals}, ensure_ascii=False)}\n\n"
-                f"CHUNKS TO MAP:\n{json.dumps(amb_payload, ensure_ascii=False)}\n\n"
-                'Keep internal thinking under 25 words and output compact minified JSON ONLY: {"chunk_maps":{"0":{"SPEAKER_00":"SPEAKER_01"}}}'
-            )
-            r_txt, ri, ro, rt = _hedged_call(
-                lambda: _call_hydrogen(None, rec_prompt, "LOW", timeout_s=28.0, use_media_res=False),
-                hedge_after_s=3.5,
-            )  # type: ignore[misc]
-            total_in_tok += ri
-            total_out_tok += ro
-            total_think_tok += rt
-            r_parsed = _extract_json_payload(r_txt)
-            c_maps = r_parsed.get("chunk_maps", {}) if isinstance(r_parsed, dict) else {}
-            valid_global = set(g_layout.keys()) | set(speaker_registry.get("speaker_casting", {}).keys())
-            for idx in ambiguous_idxs:
-                raw_m = c_maps.get(str(idx)) or {}
-                clean_m: dict[str, str] = {}
-                if isinstance(raw_m, dict):
-                    for l_spk, g_spk in raw_m.items():
-                        gs = str(g_spk or "").strip()
-                        if gs in valid_global:
-                            clean_m[str(l_spk).strip()] = gs
-                resolved_maps[idx] = clean_m
-
-        # Apply reconciled speaker IDs cleanly across all chunks
-        for r in ordered_chunks:
-            cmap = resolved_maps.get(r["idx"]) or {}
-            if cmap:
-                r["segs"] = [
-                    seg.model_copy(update={"speaker_id": cmap.get(seg.speaker_id, seg.speaker_id)})
-                    for seg in r["segs"]
-                ]
-        reconcile_s = round(time.monotonic() - t_rec0, 2)
 
     chunk_rows: list[tuple[float, float, list[SpeechSegment]]] = []
     chunk_walls: list[float] = []
     fallback_casting: dict[str, str] = {}
     fallback_layout: dict[str, float] = {}
+    fallback_visuals: dict[str, str] = {}
     for r in ordered_chunks:
         chunk_rows.append((r["c0"], r["c1"], r["segs"]))
         chunk_walls.append(r["wall_s"])
@@ -1785,6 +1623,8 @@ def run_hydrogen_director_chunked(
             fallback_casting.setdefault(k, v)
         for k, v in r["layout"].items():
             fallback_layout.setdefault(k, v)
+        for k, v in (r.get("visuals") or {}).items():
+            fallback_visuals.setdefault(k, v)
 
     speaker_casting = dict(speaker_registry.get("speaker_casting") or {})
     for k, v in fallback_casting.items():
@@ -1792,6 +1632,9 @@ def run_hydrogen_director_chunked(
     speaker_layout = dict(speaker_registry.get("speaker_layout") or {})
     for k, v in fallback_layout.items():
         speaker_layout.setdefault(k, v)
+    speaker_visuals = dict(speaker_registry.get("speaker_visuals") or {})
+    for k, v in fallback_visuals.items():
+        speaker_visuals.setdefault(k, v)
     speaker_slots = dict(speaker_registry.get("speaker_slots") or {})
 
     segments = merge_chunked_director_segments(
@@ -1817,15 +1660,12 @@ def run_hydrogen_director_chunked(
         "needs_high_fps": bool(speaker_registry.get("needs_high_fps", False)),
         "high_detail_spans": list(speaker_registry.get("high_detail_spans") or []),
         "high_detail_chunks": [ci for ci, flag in sorted(chunk_high_detail.items()) if flag],
-        "parallel_global": parallel_global,
         "parallel_chunks": len(chunk_bounds),
         "chunk_bounds": [[a, b] for a, b in chunk_bounds],
         "global_pass_s": global_pass_s,
         "chunks_wall_s": chunks_wall_s,
         "chunk_walls_s": chunk_walls,
         "hedges_used": hedges_used,
-        "reconcile_method": "locked_anchored" if (not parallel_global and anchors_attached) else reconcile_method,
-        "reconcile_s": reconcile_s,
         "wall_s": wall_s,
         "usage": {
             "prompt_tokens": total_in_tok,
@@ -1835,7 +1675,7 @@ def run_hydrogen_director_chunked(
         "estimated_cost_usd": est_usd,
         "speaker_casting": speaker_casting,
         "speaker_layout": speaker_layout,
-        "speaker_visuals": speaker_registry.get("speaker_visuals", {}),
+        "speaker_visuals": speaker_visuals,
         "segments": [s.model_dump() for s in segments],
     }
     plan_path.write_text(json.dumps(plan_doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1844,7 +1684,7 @@ def run_hydrogen_director_chunked(
         log_cb(
             f"Parallel Gemini 4 Hydrogen ({len(chunk_bounds)} chunks, {eff_chunk_thinking}) directed "
             f"{len(segments)} clauses ({len(speaker_casting)} speaker(s)) in {wall_s:.1f}s "
-            f"[global={global_pass_s:.1f}s, chunks={chunks_wall_s:.1f}s, rec={reconcile_s:.1f}s({reconcile_method}), "
+            f"[global={global_pass_s:.1f}s, chunks={chunks_wall_s:.1f}s, "
             f"hedges={hedges_used}, in={total_in_tok}, out={total_out_tok}, think={total_think_tok}, ~${est_usd:.4f}]."
         )
 
@@ -1852,7 +1692,7 @@ def run_hydrogen_director_chunked(
         segments=segments,
         speaker_casting=speaker_casting,
         speaker_layout=speaker_layout,
-        speaker_visuals=dict(speaker_registry.get("speaker_visuals") or {}),
+        speaker_visuals=speaker_visuals,
         model_id=model_id,
         usage=plan_doc["usage"],
         estimated_cost_usd=est_usd,
@@ -1872,6 +1712,7 @@ def run_hydrogen_director(
     parallel_chunks: int = 1,
     chunk_thinking_level: str | None = None,
     segments_override: Sequence[SegmentOverride] | None = None,
+    on_registry_ready: Callable[[dict[str, str], dict[str, float]], None] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> DirectorResult:
@@ -1887,6 +1728,7 @@ def run_hydrogen_director(
             multi_speaker=multi_speaker,
             num_chunks=parallel_chunks,
             chunk_thinking_level=chunk_thinking_level,
+            on_registry_ready=on_registry_ready,
             settings=settings,
             log_cb=log_cb,
         )
@@ -2237,83 +2079,72 @@ def rewrite_mismatched_batches_with_hydrogen(
     return rewrites, est_usd, usage
 
 
-def validate_shot_routing_with_hydrogen(
+def assign_shots_with_hydrogen(
     contact_sheet_jpg: bytes,
-    shot_proposals: Sequence[dict],
-    speaker_casting: dict[str, str] | None = None,
+    anchor_candidates: Sequence[dict],
     *,
     speaker_visuals: dict[str, str] | None = None,
+    speaker_casting: dict[str, str] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
-) -> tuple[list[dict], float, dict[str, int]]:
-    """Pre-Stage-4 Visual Contact-Sheet Validation Gate using Gemini 4 Hydrogen (`LOW`, ~$0.005).
+) -> tuple[dict[tuple[int, str], int | None], float, dict[str, int]]:
+    """Direct Vision-Anchored Shot Routing using Gemini 4 Hydrogen (`LOW`, ~$0.015, overlaps Stage 3).
 
-    Inspects an annotated shot contact sheet (`S0`, `S1`, ... with YuNet face boxes `T0`, `T1`, ...
-    and proposed `SPEAKER_ID -> T#` / `skip_sface` labels) BEFORE H100 lip-sync starts.
-    Returns `(overrides, estimated_cost_usd, usage)` where each override is:
-      `{"shot_id": int, "speaker_id": str, "action": "skip" | "render", "track_id": int | None, "reason": str}`
+    Inspects the unbiased annotated contact sheet (`S0`, `S1`, ... with colored face boxes
+    `T0`, `T1`, ... and active speaking `SPEAKER_ID`s) and directly assigns every `(shot_id, speaker_id)`
+    to its exact visible face track `int` or `None` (skip for cutaways, bystanders, B-roll, backs of heads).
     """
-    if not contact_sheet_jpg or not shot_proposals or settings.mock_pipeline:
-        return [], 0.0, {}
+    if not contact_sheet_jpg or not anchor_candidates or settings.mock_pipeline:
+        # In mock mode, assign T0 cleanly for each active speaker in each candidate shot
+        default_map: dict[tuple[int, str], int | None] = {}
+        for c in anchor_candidates:
+            sid = int(c["shot_id"])
+            for idx_s, sp in enumerate(c.get("active_speakers") or []):
+                tid = idx_s if idx_s < int(c.get("num_faces", 0)) else None
+                default_map[(sid, str(sp["speaker_id"]))] = tid
+        return default_map, 0.0, {}
+
     project_id = settings.google_cloud_project.strip()
     if not project_id:
-        return [], 0.0, {}
+        return {}, 0.0, {}
 
     t0 = time.monotonic()
     img_b64 = base64.b64encode(contact_sheet_jpg).decode("ascii")
-    casting_clean = {k: str(v)[:180] for k, v in (speaker_casting or {}).items()}
     visuals_clean = {k: str(v)[:200] for k, v in (speaker_visuals or {}).items()}
-    compact_props = []
-    for sp in shot_proposals:
-        compact_props.append(
-            {
-                "shot_id": int(sp["shot_id"]),
-                "time_range": sp.get("time_range", ""),
-                "num_faces": int(sp.get("num_faces", 0)),
-                "tracks": sp.get("tracks", []),
-                "proposals": sp.get("proposals", []),
-            }
-        )
+    casting_clean = {k: str(v)[:160] for k, v in (speaker_casting or {}).items()}
 
-    visual_section = (
-        "SPEAKER VISUAL IDENTITIES (GROUND TRUTH — match every colored face box T# against these visual descriptions FIRST!):\n"
-        f"{json.dumps(visuals_clean, ensure_ascii=False, indent=2)}\n\n"
-        if visuals_clean
-        else ""
-    )
+    compact_shots = [
+        {
+            "shot_id": int(c["shot_id"]),
+            "time_range": c.get("time_range", ""),
+            "num_faces": int(c.get("num_faces", 0)),
+            "speaking": [str(sp["speaker_id"]) for sp in (c.get("active_speakers") or [])],
+            "available_tracks": [int(tr["track_id"]) for tr in (c.get("tracks") or [])],
+        }
+        for c in anchor_candidates
+    ]
 
     prompt = (
-        "You are a visual quality-control gate auditing face-to-speaker lip-sync assignments BEFORE "
-        "expensive GPU rendering.\n"
-        "Look carefully at the attached annotated shot contact sheet. Each panel is labeled `S<shot_id>` "
-        "with colored face boxes `T0`, `T1`, `T2`, ... and a header summarizing our automatic YuNet+SFace "
-        "proposed speaker routing.\n\n"
-        f"{visual_section}"
-        "SPEAKER VOICE PROFILES (gender, age, role):\n"
+        "You are the visual face-to-speaker router for a dubbing pipeline.\n"
+        "Look at the attached contact sheet. Each panel `S<shot_id>` shows colored face boxes "
+        "`T0`, `T1`, `T2`, ... and lists which speaker(s) are talking during that shot.\n\n"
+        "SPEAKER VISUAL IDENTITIES (GROUND TRUTH — match every colored box T# against these first!):\n"
+        f"{json.dumps(visuals_clean, ensure_ascii=False, indent=2)}\n\n"
+        "SPEAKER VOICE PROFILES (gender/age backup context):\n"
         f"{json.dumps(casting_clean, ensure_ascii=False, indent=2)}\n\n"
-        "AUTOMATIC ROUTING PROPOSALS TO AUDIT:\n"
-        f"{json.dumps(compact_props, ensure_ascii=False, indent=2)}\n\n"
-        "AUDIT RULES (trust SPEAKER VISUAL IDENTITIES over automatic SFace/spatial proposals!):\n"
-        "1. SILENT REACTION CUTAWAY / WRONG PERSON ON CLOSE-UP: If a 1-face panel (`num_faces == 1`) "
-        "proposes `action: \"render\"` for `SPEAKER_X`, check whether the face shown actually matches "
-        "`SPEAKER_X`'s visual identity (not a DIFFERENT person, off-camera voiceover B-roll, or a listener "
-        "smiling silently while `SPEAKER_X` speaks off-camera). If it is the wrong person, emit an override "
-        "with `action: \"skip\", track_id: null`.\n"
-        "2. OVER-CONSERVATIVE SFACE SKIP RESCUE: If a panel was marked `action: \"skip_sface\"` but you "
-        "visually confirm the face box `T0` IS genuinely the speaking `speaker_id` (e.g. extreme side "
-        "angle or lighting change fooled SFace), emit `action: \"render\", track_id: 0`.\n"
-        "3. MULTI-FACE TRACK SWAP / SYSTEMIC BYSTANDER CONFUSION: In any multi-face panel (`num_faces >= 2`), "
-        "check WHICH colored box (`T0`, `T1`, `T2`, ...) actually sits on the face matching `SPEAKER_X`'s "
-        "visual identity (clothing, hair, props, foreground speaking pose). Note that automatic routing can "
-        "systematically lock onto the WRONG person (e.g. a silent bystander standing next to or behind the "
-        "speaker across multiple panels!). Whenever `SPEAKER_X` is assigned to the wrong face box, emit "
-        "`action: \"render\", track_id: <correct_track_int>` for EVERY wrong panel — or `action: \"skip\", "
-        "track_id: null` if `SPEAKER_X` is not visible/facing the camera in that panel.\n"
-        "4. FALSE-POSITIVE FACE BOX: If a proposed box `T#` sits on the back of a head, silhouette, blurry "
-        "shoulder, poster, background TV screen, or non-speaking bystander, emit `action: \"skip\", track_id: null`.\n"
-        "5. If all proposals already point to the exact right visible face for every speaker, return `{\"overrides\": []}`.\n\n"
-        "Keep internal thinking concise (under 100 words) and output compact minified JSON ONLY:\n"
-        '{"overrides": [{"shot_id": 14, "speaker_id": "SPEAKER_01", "action": "skip", "track_id": null, "reason": "..."}]}'
+        "SHOTS TO ASSIGN:\n"
+        f"{json.dumps(compact_shots, ensure_ascii=False, indent=2)}\n\n"
+        "ASSIGNMENT RULES (emit ONE entry for every `(shot_id, speaker_id)` listed in `speaking`):\n"
+        "1. If the speaking person's visible face is inside box `T#` (matching their VISUAL IDENTITY: "
+        "clothing, hair, gender, props like glasses/eye implant), set `\"track_id\": <int>`.\n"
+        "2. Set `\"track_id\": null` (SKIP lip-sync) whenever:\n"
+        "   - The speaker is off-camera / voiceover over B-roll or a DIFFERENT person (silent listener, "
+        "reaction cutaway, wrong host, console operator).\n"
+        "   - The box `T#` sits on the back of a head, silhouette, blurred shoulder, poster, or screen.\n"
+        "3. Never assign two different speakers to the same `track_id` in the same shot.\n\n"
+        "Keep internal thinking brief (under 100 words) and output compact minified JSON ONLY:\n"
+        '{"assignments": [{"shot_id": 1, "speaker_id": "SPEAKER_00", "track_id": 0}, '
+        '{"shot_id": 2, "speaker_id": "SPEAKER_00", "track_id": null}]}'
     )
 
     token = resolve_gcp_access_token(settings.vertex_access_token)
@@ -2339,7 +2170,7 @@ def validate_shot_routing_with_hydrogen(
         },
     }
     resp = _hedged_call(
-        lambda: vertex_http_json(url, method="POST", payload=req_body, access_token=token, timeout_s=30.0),
+        lambda: vertex_http_json(url, method="POST", payload=req_body, access_token=token, timeout_s=35.0),
         hedge_after_s=7.5,
     )  # type: ignore[assignment]
     parts = resp.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -2347,12 +2178,16 @@ def validate_shot_routing_with_hydrogen(
     if not content:
         content = next((str(p.get("text", "")) for p in parts if p.get("text")), "")
     if not content:
-        return [], 0.0, {}
+        return {}, 0.0, {}
 
     parsed = _extract_json_payload(content)
-    raw_list = parsed.get("overrides", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-    valid_shot_ids = {int(sp["shot_id"]) for sp in shot_proposals}
-    overrides: list[dict] = []
+    raw_list = parsed.get("assignments", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+
+    valid_tracks_by_shot = {
+        int(c["shot_id"]): {int(tr["track_id"]) for tr in (c.get("tracks") or [])}
+        for c in anchor_candidates
+    }
+    assignments: dict[tuple[int, str], int | None] = {}
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
@@ -2360,28 +2195,21 @@ def validate_shot_routing_with_hydrogen(
             sid = int(entry["shot_id"])
         except (KeyError, TypeError, ValueError):
             continue
-        if sid not in valid_shot_ids:
+        if sid not in valid_tracks_by_shot:
             continue
         spk_id = str(entry.get("speaker_id") or "").strip()
-        action = str(entry.get("action") or "").strip().lower()
-        if not spk_id or action not in ("skip", "render"):
+        if not spk_id:
             continue
         raw_tid = entry.get("track_id")
-        tid: int | None = None
-        if action == "render":
+        if raw_tid is None:
+            assignments[(sid, spk_id)] = None
+        else:
             try:
                 tid = int(raw_tid)
             except (TypeError, ValueError):
+                assignments[(sid, spk_id)] = None
                 continue
-        overrides.append(
-            {
-                "shot_id": sid,
-                "speaker_id": spk_id,
-                "action": action,
-                "track_id": tid,
-                "reason": str(entry.get("reason") or "").strip()[:200],
-            }
-        )
+            assignments[(sid, spk_id)] = tid if tid in valid_tracks_by_shot[sid] else None
 
     raw_usage = resp.get("usageMetadata") or {}
     in_tok = int(raw_usage.get("promptTokenCount", 0) or 0)
@@ -2390,91 +2218,11 @@ def validate_shot_routing_with_hydrogen(
     est_usd = round((in_tok * 1.50 + (out_tok + think_tok) * 7.50) / 1_000_000.0, 5)
     usage = {"prompt_tokens": in_tok, "output_tokens": out_tok, "thinking_tokens": think_tok}
     if log_cb:
+        n_ren = sum(1 for v in assignments.values() if v is not None)
+        n_skip = sum(1 for v in assignments.values() if v is None)
         log_cb(
-            f"Hydrogen visual contact-sheet gate audited {len(shot_proposals)} shot(s) in "
-            f"{time.monotonic() - t0:.1f}s -> {len(overrides)} override(s) "
+            f"Hydrogen Direct Vision Router assigned {len(anchor_candidates)} shot(s) in "
+            f"{time.monotonic() - t0:.1f}s -> render={n_ren}, skip={n_skip} "
             f"[in={in_tok}, out={out_tok}, think={think_tok}, ~${est_usd:.4f}]."
         )
-    return overrides, est_usd, usage
-
-
-def apply_shot_routing_overrides(
-    prepared_render_jobs: Sequence[dict],
-    skipped_sface_jobs: Sequence[dict],
-    shot_tracks_by_id: dict[int, dict],
-    overrides: Sequence[dict],
-) -> tuple[list[dict], dict[str, int]]:
-    """Apply Hydrogen Contact-Sheet Gate overrides (`skip` / `render` track reassignment / SFace rescue).
-
-    Pure Python helper: returns `(final_render_jobs, override_summary)`.
-    """
-    if not overrides:
-        return list(prepared_render_jobs), {"skipped_by_gate": 0, "reassigned_by_gate": 0, "rescued_by_gate": 0}
-
-    ov_map: dict[tuple[int, str], dict] = {}
-    for ov in overrides:
-        ov_map[(int(ov["shot_id"]), str(ov["speaker_id"]))] = ov
-
-    final_jobs: list[dict] = []
-    skipped_by_gate = 0
-    reassigned_by_gate = 0
-    rescued_by_gate = 0
-    seen_pairs: set[tuple[int, str]] = set()
-
-    for rj in prepared_render_jobs:
-        sid = int(rj.get("shot_id", -1))
-        spk = str(rj.get("speaker_id", ""))
-        key = (sid, spk)
-        seen_pairs.add(key)
-        ov = ov_map.get(key)
-        if ov is None:
-            final_jobs.append(rj)
-            continue
-        if ov["action"] == "skip":
-            skipped_by_gate += 1
-            continue
-        # action == "render": swap bboxes to requested track_id if valid
-        tid = ov.get("track_id")
-        shot_info = shot_tracks_by_id.get(sid) or shot_tracks_by_id.get(str(sid))  # type: ignore[arg-type]
-        if tid is not None and shot_info and 0 <= int(tid) < len(shot_info.get("tracks", [])):
-            s0 = int(shot_info["s0"])
-            tr_boxes = shot_info["tracks"][int(tid)]["bboxes"]
-            ru = max(0, int(rj["f0"]) - s0)
-            rv = min(len(tr_boxes), int(rj["f1"]) - s0)
-            if rv > ru and (rv - ru) == (int(rj["f1"]) - int(rj["f0"])):
-                if int(tid) != int(rj.get("track_id", -1)):
-                    reassigned_by_gate += 1
-                updated = dict(rj)
-                updated["track_id"] = int(tid)
-                updated["bboxes"] = tr_boxes[ru:rv]
-                final_jobs.append(updated)
-                continue
-        final_jobs.append(rj)
-
-    # Handle SFace-skipped jobs rescued by Hydrogen (`action == "render"`)
-    for sj in skipped_sface_jobs:
-        sid = int(sj.get("shot_id", -1))
-        spk = str(sj.get("speaker_id", ""))
-        ov = ov_map.get((sid, spk))
-        if ov is None or ov["action"] != "render":
-            continue
-        tid = ov.get("track_id")
-        shot_info = shot_tracks_by_id.get(sid) or shot_tracks_by_id.get(str(sid))  # type: ignore[arg-type]
-        if tid is not None and shot_info and 0 <= int(tid) < len(shot_info.get("tracks", [])):
-            s0 = int(shot_info["s0"])
-            tr_boxes = shot_info["tracks"][int(tid)]["bboxes"]
-            ru = max(0, int(sj["f0"]) - s0)
-            rv = min(len(tr_boxes), int(sj["f1"]) - s0)
-            if rv > ru and (rv - ru) == (int(sj["f1"]) - int(sj["f0"])):
-                rescued = dict(sj)
-                rescued["track_id"] = int(tid)
-                rescued["bboxes"] = tr_boxes[ru:rv]
-                final_jobs.append(rescued)
-                rescued_by_gate += 1
-
-    final_jobs.sort(key=lambda r: (int(r["f0"]), int(r["f1"]), str(r.get("speaker_id", ""))))
-    return final_jobs, {
-        "skipped_by_gate": skipped_by_gate,
-        "reassigned_by_gate": reassigned_by_gate,
-        "rescued_by_gate": rescued_by_gate,
-    }
+    return assignments, est_usd, usage
