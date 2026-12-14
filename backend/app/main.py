@@ -133,10 +133,10 @@ COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Voice: Native TTS + OpenVoice v2 Timbre Adaptation (1x H100)",
-        model="gemini-3.8-flash-lite-tts (Vertex AI) + OpenVoice v2 ToneColorConverter (MIT)",
+        name="Voice: Native TTS + ChatterboxVC 24kHz Timbre Cloning (1x H100)",
+        model="gemini-3.8-flash-lite-tts (Vertex AI) + Resemble AI ChatterboxVC S3Gen (MIT)",
         license="Google Cloud Vertex AI / MIT",
-        description="Native target-language TTS with 1-pass duration feedback, OpenVoice v2 timbre cloning from studio-clean Stage 1 vocals, per-speaker dry tracks & -16 LUFS mix.",
+        description="Native target-language TTS with 1-pass duration feedback, 24 kHz ChatterboxVC S3Gen voice cloning from denoised Stage 1 vocals, per-speaker dry tracks & -16 LUFS mix.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,

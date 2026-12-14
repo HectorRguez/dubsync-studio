@@ -609,9 +609,15 @@ def run_voice_synthesis(
                 break
             except RuntimeError as exc:
                 last_cv_err = exc
-                if "voice generation did not complete" in str(exc).lower() and cv_try < 2:
+                err_low = str(exc).lower()
+                is_transient_cv = (
+                    "voice generation did not complete" in err_low
+                    or "vertex ai error (500)" in err_low
+                    or "internal error" in err_low
+                )
+                if is_transient_cv and cv_try < 2:
                     if log_cb:
-                        log_cb(f"[{spk_id}] Vertex CreateVoice retry {cv_try + 1}/2 after transient voice rejection...")
+                        log_cb(f"[{spk_id}] Vertex CreateVoice retry {cv_try + 1}/2 after transient voice error...")
                     time.sleep(0.5)
                     continue
                 raise

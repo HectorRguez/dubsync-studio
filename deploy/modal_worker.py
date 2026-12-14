@@ -109,6 +109,18 @@ gpu_image = (
         "pip install --no-build-isolation --no-deps . || pip install --no-deps sageattention==1.0.6'",
         "python -c 'import sageattention; print(\"SageAttention OK:\", getattr(sageattention, \"__version__\", \"2.x\"), hasattr(sageattention, \"sageattn\"))'",
     )
+    .run_commands(
+        "pip install --no-cache-dir omegaconf && "
+        "pip install --no-cache-dir --no-deps conformer==0.3.2 s3tokenizer==0.3.0 chatterbox-tts==0.1.7 && "
+        "python -c 'import importlib.util, sys, types, torch, numpy; "
+        "assert torch.__version__.startswith(\"2.7.1\") and numpy.__version__ == \"1.26.4\"; "
+        "m = types.ModuleType(\"diffusers.models.lora\"); m.LoRACompatibleLinear = torch.nn.Linear; "
+        "sys.modules[\"diffusers.models.lora\"] = m; "
+        "sp = importlib.util.find_spec(\"chatterbox\"); "
+        "pkg = types.ModuleType(\"chatterbox\"); pkg.__path__ = list(sp.submodule_search_locations); "
+        "sys.modules[\"chatterbox\"] = pkg; "
+        "from chatterbox.models.s3gen import S3Gen; print(\"ChatterboxVC S3Gen OK\")'",
+    )
 )
 
 # Modal official per-second rates (USD/s) for single unified H100 container
@@ -172,48 +184,23 @@ def _ensure_vision_asd_weights(tbdub_dir: Path) -> tuple[Path, Path, Path]:
     return retina_path, asd_path, den_path
 
 
-def _ensure_openvoice_v2_weights(models_root: Path) -> tuple[Path, Path, Path]:
-    """Ensure MIT OpenVoice v2 repo + converter weights (~131 MB) exist on `/models`."""
+def _ensure_chatterbox_vc_weights(models_root: Path) -> Path:
+    """Ensure MIT Resemble AI ChatterboxVC (`s3gen.safetensors`, ~1.06 GB) exists on `/models`."""
     import shutil as _sh
     from huggingface_hub import hf_hub_download
 
-    repo_dir = models_root / "openvoice_repo"
-    ov_dir = models_root / "openvoice_v2"
-    ov_dir.mkdir(parents=True, exist_ok=True)
-    cfg_p = ov_dir / "config.json"
-    ckpt_p = ov_dir / "checkpoint.pth"
-    downloaded = False
-
-    if not (repo_dir / "openvoice" / "models.py").exists():
-        tmp_repo = models_root / f".openvoice_repo_tmp_{os.getpid()}"
-        if tmp_repo.exists():
-            _sh.rmtree(tmp_repo, ignore_errors=True)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "https://github.com/myshell-ai/OpenVoice.git", str(tmp_repo)],
-            check=True,
-        )
-        if repo_dir.exists():
-            _sh.rmtree(repo_dir, ignore_errors=True)
-        tmp_repo.rename(repo_dir)
-        downloaded = True
-
-    if not cfg_p.exists() or cfg_p.stat().st_size < 100:
-        dl_cfg = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/config.json", local_dir=str(ov_dir)))
-        if dl_cfg.resolve() != cfg_p.resolve():
-            _sh.copy2(dl_cfg, cfg_p)
-        downloaded = True
-    if not ckpt_p.exists() or ckpt_p.stat().st_size < 50_000_000:
-        dl_ckpt = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/checkpoint.pth", local_dir=str(ov_dir)))
-        if dl_ckpt.resolve() != ckpt_p.resolve():
-            _sh.copy2(dl_ckpt, ckpt_p)
-        downloaded = True
-
-    if downloaded:
+    cb_dir = models_root / "chatterbox_vc"
+    cb_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_p = cb_dir / "s3gen.safetensors"
+    if not ckpt_p.exists() or ckpt_p.stat().st_size < 500_000_000:
+        dl = Path(hf_hub_download("ResembleAI/chatterbox", "s3gen.safetensors", local_dir=str(cb_dir)))
+        if dl.resolve() != ckpt_p.resolve():
+            _sh.copy2(dl, ckpt_p)
         try:
             models_vol.commit()
         except Exception:
             pass
-    return repo_dir, cfg_p, ckpt_p
+    return ckpt_p
 
 
 @app.function(
@@ -255,14 +242,14 @@ def ensure_weights() -> dict:
             hf_hub_download(repo_id=repo, filename=fn, local_dir=str(dst))
 
     retina_p, asd_p, den_p = _ensure_vision_asd_weights(tbdub_dir)
-    _, _, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
+    cb_ckpt = _ensure_chatterbox_vc_weights(Path(MODELS_MOUNT))
     models_vol.commit()
     return {
         "elapsed_s": round(time.monotonic() - t0, 2),
         "retinaface_bytes": retina_p.stat().st_size,
         "light_asd_bytes": asd_p.stat().st_size,
         "resemble_denoiser_bytes": den_p.stat().st_size,
-        "openvoice_v2_bytes": ov_ckpt.stat().st_size,
+        "chatterbox_vc_bytes": cb_ckpt.stat().st_size,
     }
 
 
@@ -3252,65 +3239,43 @@ def cleanup_staged_job_cpu(stage_job_id: str, local_stage_dir: Path | None = Non
 # ==============================================================================
 # STAGE 3.5 VOICE TIMBRE ADAPTATION: OpenVoice v2 ToneColorConverter (MIT, 131 MB)
 # ==============================================================================
-class _OpenVoiceV2Converter:
-    """MIT-licensed OpenVoice v2 ToneColorConverter hosted directly inside DubSyncWorker (~131 MB VRAM).
+class _ChatterboxVCConverter:
+    """MIT-licensed Resemble AI ChatterboxVC (`S3Gen` 24 kHz Flow-Matching + HiFi-GAN, ~1.2 GB VRAM).
 
-    Preserves 100% of Gemini Native TTS accent, pronunciation, intonation, and millisecond timing while
-    adapting vocal timbre to match each speaker's studio-clean denoised Stage 1 voice reference.
+    Preserves 100% of Gemini Native TTS accent, rapid alveolar trills (`/r/`, `/rr/`), intonation, and
+    millisecond timing while adapting vocal timbre to each speaker's studio-clean denoised Stage 1 reference.
     """
 
-    def __init__(self, repo_dir: Path, cfg_path: Path, ckpt_path: Path, *, device: str = "cuda:0") -> None:
-        import json as _json
+    def __init__(self, ckpt_path: Path, *, device: str = "cuda:0") -> None:
+        import importlib.util as _iu
+        import types as _types
         import torch
+        from safetensors.torch import load_file
 
-        if str(repo_dir) not in sys.path:
-            sys.path.insert(0, str(repo_dir))
-        from openvoice.models import SynthesizerTrn
+        # Compatibility shim: diffusers>=0.32 removed deprecated `diffusers.models.lora.LoRACompatibleLinear`
+        if "diffusers.models.lora" not in sys.modules:
+            _lora_mod = _types.ModuleType("diffusers.models.lora")
+            _lora_mod.LoRACompatibleLinear = torch.nn.Linear  # type: ignore[attr-defined]
+            sys.modules["diffusers.models.lora"] = _lora_mod
+
+        # Load `chatterbox.models.s3gen` directly without triggering TTS-only eager imports in `chatterbox/__init__.py`
+        if "chatterbox" not in sys.modules:
+            _sp = _iu.find_spec("chatterbox")
+            if _sp is not None and _sp.submodule_search_locations:
+                _pkg = _types.ModuleType("chatterbox")
+                _pkg.__path__ = list(_sp.submodule_search_locations)  # type: ignore[attr-defined]
+                sys.modules["chatterbox"] = _pkg
+
+        from chatterbox.models.s3gen import S3GEN_SR, S3Gen
+        from chatterbox.models.s3tokenizer import S3_SR
 
         self.device = device if torch.cuda.is_available() else "cpu"
-        raw_cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
-        data_cfg = raw_cfg["data"]
-        model_cfg = raw_cfg["model"]
-        self.sr = int(data_cfg["sampling_rate"])  # 22050
-        self.filter_length = int(data_cfg["filter_length"])  # 1024
-        self.hop_length = int(data_cfg["hop_length"])  # 256
-        self.win_length = int(data_cfg["win_length"])  # 1024
-        n_speakers = int(data_cfg.get("n_speakers", 0))
-        symbols = raw_cfg.get("symbols") or []
-
-        self.model = SynthesizerTrn(
-            len(symbols),
-            self.filter_length // 2 + 1,
-            n_speakers=n_speakers,
-            **model_cfg,
-        ).to(self.device)
-        self.model.eval()
-        ckpt = torch.load(str(ckpt_path), map_location=self.device, weights_only=False)
-        self.model.load_state_dict(ckpt["model"], strict=False)
-        self._hann_win = torch.hann_window(self.win_length, device=self.device, dtype=torch.float32)
-        print(f"[OpenVoiceV2] Loaded MIT ToneColorConverter on {self.device} (sr={self.sr})", flush=True)
-
-    def _spectrogram(self, y: "torch.Tensor") -> "torch.Tensor":
-        import torch
-        import torch.nn.functional as F
-
-        pad = (self.filter_length - self.hop_length) // 2
-        if y.shape[-1] <= pad:
-            y = F.pad(y, (0, pad - y.shape[-1] + 2))
-        y_p = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
-        spec_c = torch.stft(
-            y_p,
-            self.filter_length,
-            hop_length=self.hop_length,
-            win_length=self.win_length,
-            window=self._hann_win,
-            center=False,
-            pad_mode="reflect",
-            normalized=False,
-            onesided=True,
-            return_complex=True,
-        )
-        return torch.sqrt(spec_c.real.pow(2) + spec_c.imag.pow(2) + 1e-6)
+        self.sr = int(S3GEN_SR)  # 24000
+        self.tok_sr = int(S3_SR)  # 16000
+        self.s3gen = S3Gen()
+        self.s3gen.load_state_dict(load_file(str(ckpt_path)), strict=False)
+        self.s3gen.to(self.device).eval()
+        print(f"[ChatterboxVC] Loaded MIT S3Gen 24kHz on {self.device}", flush=True)
 
     def _resample_1d(self, wav_np: "np.ndarray", orig_sr: int, target_sr: int) -> "torch.Tensor":
         import torch
@@ -3321,14 +3286,47 @@ class _OpenVoiceV2Converter:
             return t
         return torchaudio.functional.resample(t, orig_sr, target_sr, resampling_method="sinc_interp_kaiser")
 
-    def _extract_se(self, wav_22k: "torch.Tensor") -> "torch.Tensor":
+    def _convert_single_16k(self, wav_16k: "torch.Tensor", ref_dict: dict) -> "np.ndarray":
+        import numpy as np
         import torch
 
-        peak = float(wav_22k.abs().max().item())
-        normed = (wav_22k / max(peak, 1e-5) * 0.90).unsqueeze(0)
-        spec = self._spectrogram(normed)
-        with torch.inference_mode():
-            return self.model.ref_enc(spec.transpose(1, 2)).unsqueeze(-1).detach()
+        max_chunk = int(26.0 * self.tok_sr)
+        ov_16 = int(1.0 * self.tok_sr)
+        n_in = int(wav_16k.shape[0])
+
+        def _run_chunk(chunk_16: torch.Tensor) -> np.ndarray:
+            s3_tokens, _ = self.s3gen.tokenizer(chunk_16.float().unsqueeze(0))
+            wav_24, _ = self.s3gen.inference(speech_tokens=s3_tokens, ref_dict=ref_dict)
+            return wav_24.squeeze(0).detach().float().cpu().numpy()
+
+        if n_in <= int(28.0 * self.tok_sr):
+            return _run_chunk(wav_16k)
+
+        # Overlap-add for long >28s clauses (Whisper S3Tokenizer 30s positional cap)
+        step_16 = max_chunk - ov_16
+        ov_24 = int(round(ov_16 * self.sr / float(self.tok_sr)))
+        pieces: list[np.ndarray] = []
+        pos = 0
+        while pos < n_in:
+            end = min(n_in, pos + max_chunk)
+            c_out = _run_chunk(wav_16k[pos:end])
+            if not pieces:
+                pieces.append(c_out)
+            else:
+                prev = pieces[-1]
+                fade = min(ov_24, len(prev) // 2, len(c_out) // 2)
+                if fade >= 8:
+                    w = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                    pieces[-1] = prev[:-fade]
+                    blended = prev[-fade:] * (1.0 - w) + c_out[:fade] * w
+                    pieces.append(blended)
+                    pieces.append(c_out[fade:])
+                else:
+                    pieces.append(c_out)
+            if end >= n_in:
+                break
+            pos += step_16
+        return np.concatenate(pieces, axis=0)
 
     def convert_speaker_clips(
         self,
@@ -3338,7 +3336,7 @@ class _OpenVoiceV2Converter:
         *,
         tau: float = 0.3,
         min_ref_s: float = 1.0,
-        max_ref_s: float = 20.0,
+        max_ref_s: float = 9.8,
     ) -> tuple[dict[str, bytes], dict]:
         """Adapt timbre of all Gemini TTS clips per speaker using clean denoised Stage 1 vocals."""
         import io as _io
@@ -3346,6 +3344,7 @@ class _OpenVoiceV2Converter:
         import soundfile as sf
         import torch
 
+        del tau
         t0 = time.monotonic()
         ref_arr, ref_sr = sf.read(str(clean_vocals_wav), dtype="float32", always_2d=True)
         ref_mono = ref_arr.mean(axis=1)
@@ -3360,7 +3359,7 @@ class _OpenVoiceV2Converter:
             if not clip_entries:
                 continue
 
-            # 1. Slice speaker's clean non-overlapping denoised reference speech (up to max_ref_s)
+            # 1. Slice speaker's clean non-overlapping denoised reference speech (<= 9.8s for S3Gen)
             win_list = speaker_ref_windows.get(spk_id) or []
             ref_parts: list[np.ndarray] = []
             acc_s = 0.0
@@ -3383,58 +3382,37 @@ class _OpenVoiceV2Converter:
                 continue
 
             ref_concat = np.concatenate(ref_parts, axis=0)
-            ref_rms_db = float(20.0 * math.log10(float(np.sqrt(np.mean(ref_concat**2))) + 1e-12))
+            ref_rms = float(np.sqrt(np.mean(ref_concat**2)) + 1e-12)
+            ref_rms_db = float(20.0 * math.log10(ref_rms))
             if ref_rms_db < -58.0:
                 speakers_skipped[spk_id] = f"ref_too_quiet_{ref_rms_db:.1f}dB"
                 continue
 
-            tgt_22k = self._resample_1d(ref_concat, ref_sr, self.sr)
-            tgt_se = self._extract_se(tgt_22k)
+            # Gentle RMS normalization to studio -21 dB with soft peak ceiling (no overdrive/clipping)
+            ref_norm = ref_concat * (0.09 / ref_rms)
+            ref_pk = float(np.abs(ref_norm).max())
+            if ref_pk > 0.85:
+                ref_norm = ref_norm * (0.85 / ref_pk)
 
-            # 2. Decode all Gemini TTS clips for this speaker & compute shared src_se over active speech
-            decoded_clips: list[tuple[str, np.ndarray, int, float]] = []
-            src_22k_parts: list[torch.Tensor] = []
-            src_acc_s = 0.0
-            for clip_key, raw_b in clip_entries:
-                arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
-                mono = arr.mean(axis=1)
-                orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
-                decoded_clips.append((clip_key, mono, int(c_sr), orig_rms))
-                if src_acc_s < max_ref_s and len(mono) >= int(0.15 * c_sr):
-                    t22 = self._resample_1d(mono, int(c_sr), self.sr)
-                    keep_n = min(t22.shape[0], int(round((max_ref_s - src_acc_s) * self.sr)))
-                    if keep_n > 0:
-                        src_22k_parts.append(t22[:keep_n])
-                        src_acc_s += keep_n / float(self.sr)
-
-            if not src_22k_parts or src_acc_s < 0.3:
-                speakers_skipped[spk_id] = "src_tts_too_short"
-                continue
-
-            src_se = self._extract_se(torch.cat(src_22k_parts, dim=0))
-
-            # 3. Convert each active TTS clip preserving exact length, natural loudness, and clean fades
+            ref_24k = self._resample_1d(ref_norm, ref_sr, self.sr)
             with torch.inference_mode():
-                for clip_key, mono, c_sr, orig_rms in decoded_clips:
+                ref_dict = self.s3gen.embed_ref(ref_24k, self.sr, device=self.device)
+
+            # 2. Convert each active Gemini TTS clip preserving exact timing, crisp consonants & clean dynamics
+            with torch.inference_mode():
+                for clip_key, raw_b in clip_entries:
+                    arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
+                    mono = arr.mean(axis=1)
                     if len(mono) < int(0.08 * c_sr):
                         continue
-                    t22 = self._resample_1d(mono, c_sr, self.sr)
-                    peak = float(t22.abs().max().item())
-                    if peak < 1e-5:
+                    peak_in = float(np.abs(mono).max())
+                    if peak_in < 1e-5:
                         continue
-                    t22_norm = (t22 / peak * 0.90).unsqueeze(0)
-                    spec = self._spectrogram(t22_norm)
-                    spec_len = torch.LongTensor([spec.size(-1)]).to(self.device)
-                    out_22k = self.model.voice_conversion(
-                        spec,
-                        spec_len,
-                        sid_src=src_se,
-                        sid_tgt=tgt_se,
-                        tau=float(tau),
-                    )[0][0, 0]
+                    orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
 
-                    out_44k_t = self._resample_1d(out_22k.float().cpu().numpy(), self.sr, 44100)
-                    out_44k = out_44k_t.float().cpu().numpy()
+                    wav_16k = self._resample_1d(mono, int(c_sr), self.tok_sr)
+                    out_24k = self._convert_single_16k(wav_16k, ref_dict)
+                    out_44k = self._resample_1d(out_24k, self.sr, 44100).float().cpu().numpy()
 
                     # Match exact target sample count at 44.1 kHz (zero timing drift!)
                     target_len_44k = int(round(len(mono) * 44100.0 / float(c_sr)))
@@ -3443,10 +3421,14 @@ class _OpenVoiceV2Converter:
                     elif len(out_44k) < target_len_44k:
                         out_44k = np.pad(out_44k, (0, target_len_44k - len(out_44k)), mode="constant")
 
-                    # Match original Gemini clip RMS (bounded [0.5x, 2.0x]) so energy_offset_db stays exact
+                    # Match original Gemini clip RMS cleanly with soft peak ceiling at 0.88 (zero hard clipping!)
                     out_rms = float(np.sqrt(np.mean(out_44k**2)) + 1e-12)
                     gain = max(0.5, min(2.0, orig_rms / out_rms))
-                    out_44k = np.clip(out_44k * gain, -0.98, 0.98).astype(np.float32)
+                    out_44k = out_44k * gain
+                    out_pk = float(np.abs(out_44k).max())
+                    if out_pk > 0.88:
+                        out_44k = out_44k * (0.88 / out_pk)
+                    out_44k = out_44k.astype(np.float32)
 
                     # Gentle 8 ms edge fade prevents boundary clicks
                     fade_n = min(352, len(out_44k) // 6)
@@ -3464,8 +3446,8 @@ class _OpenVoiceV2Converter:
 
         wall_s = round(time.monotonic() - t0, 2)
         stats = {
+            "engine": "chatterbox_vc_s3gen_24k",
             "convert_s": wall_s,
-            "tau": float(tau),
             "speakers_cloned": speakers_cloned,
             "speakers_skipped": speakers_skipped,
             "clips_converted": clips_converted,
@@ -3521,15 +3503,15 @@ class DubSyncWorker:
         self._retinaface = _RetinaFaceGPU(retina_p, max_width=640)
         self._light_asd = _LightASDScorer(asd_p, device="cuda:0")
 
-        ov_repo, ov_cfg, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
-        self._voice_converter = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
+        cb_ckpt = _ensure_chatterbox_vc_weights(Path(MODELS_MOUNT))
+        self._voice_converter = _ChatterboxVCConverter(cb_ckpt, device="cuda:0")
 
         self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline()
         self._active_mode: str | None = None
         self._fast_model_fn = None
         print(
             f"[DubSyncWorker/H100] Loaded 3-Pass Stems/Denoise + RetinaFace-R34 ({self._retinaface.provider}) "
-            f"+ Light-ASD + OpenVoice v2 + TBDub V1.1 in {time.monotonic() - t0:.2f}s (80 GB VRAM, single unified class)",
+            f"+ Light-ASD + ChatterboxVC S3Gen (24kHz) + TBDub V1.1 in {time.monotonic() - t0:.2f}s (80 GB VRAM, single unified class)",
             flush=True,
         )
 

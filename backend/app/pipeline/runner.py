@@ -1076,7 +1076,7 @@ def run_dubbing_pipeline(
                     return clips, {"enabled": True, "clips_converted": 0}
 
                 _log(
-                    f"Adapting vocal timbre via OpenVoice v2 (MIT, tau={options.voice_cloning_tau:.2f}) "
+                    f"Adapting vocal timbre via ChatterboxVC S3Gen (24kHz MIT) "
                     f"across {len(clips_by_speaker)} speaker(s)..."
                 )
                 converted_map, vc_stats = gpu.convert_voices(
@@ -1098,7 +1098,7 @@ def run_dubbing_pipeline(
                         updated_clips.append(clip)
                 vc_stats["enabled"] = True
                 _log(
-                    f"OpenVoice v2 adapted {vc_stats.get('clips_converted', 0)}/{len(clips)} clip(s) "
+                    f"ChatterboxVC S3Gen adapted {vc_stats.get('clips_converted', 0)}/{len(clips)} clip(s) "
                     f"in {vc_stats.get('wall_s', vc_stats.get('convert_s', 0.0))}s "
                     f"(cloned={vc_stats.get('speakers_cloned', [])}, skipped={vc_stats.get('speakers_skipped', {})}, "
                     f"${float(vc_stats.get('usd') or 0.0):.4f})."

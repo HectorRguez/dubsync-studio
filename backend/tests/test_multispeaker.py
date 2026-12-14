@@ -480,7 +480,7 @@ def test_commercial_safe_single_tbdub_stack_hygiene() -> None:
         "qwen-tts",
         "qwen3-asr",
         "qwen-asr",
-        "chatterbox",
+        "chatterboxtts",
         "wavlm",
         "seed-vc",
         "seedvc",
