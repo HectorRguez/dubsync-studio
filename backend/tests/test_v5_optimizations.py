@@ -875,6 +875,71 @@ def test_pick_best_separated_keyframe_avoids_overlapping_crossing_frame(tmp_path
     assert picked == 2, f"Expected max-separation frame 2 (dist=380 vs 290), got {picked}"
 
 
+def test_split_and_stitch_never_falsely_splits_smooth_camera_pan_profile_turn(tmp_path: Path) -> None:
+    """Reproduces NASA Mars Report Shot 0: host pans smoothly x=580->350 & turns 90deg profile while guest enters far right."""
+    mw = _load_modal_worker_for_test(tmp_path)
+
+    def _mk_face(cx: float, w: float = 95.0) -> tuple:
+        return (cx, 160.0, cx - w / 2, 100.0, cx + w / 2, 220.0, 0.9, [0.0] * 14)
+
+    e_frontal = [1.0, 0.0, 0.0, 0.0]
+    e_profile_noisy = [0.20, 0.98, 0.0, 0.0]  # Low cosine sim (0.20 < 0.35) purely from 90deg head turn!
+    e_guest = [0.0, 0.0, 1.0, 0.0]
+
+    # Host slides smoothly across 120 frames (stride=3, zero gap, zero scale jump, 500px away from guest!)
+    host_obs = {}
+    host_embs = []
+    for f in range(0, 120, 3):
+        cx = 580.0 - (f / 120.0) * 230.0
+        host_obs[f] = _mk_face(cx, 95.0)
+        if f % 12 == 0:
+            host_embs.append((f, e_frontal if f < 72 else e_profile_noisy))
+
+    # Guest enters far right at x=1020 starting at f=60 (500+ px away, never crosses host!)
+    guest_obs = {f: _mk_face(1020.0, 92.0) for f in range(60, 120, 3)}
+    guest_embs = [(f, e_guest) for f in range(60, 120, 12)]
+
+    stitched, n_splits, n_merges = mw._split_and_stitch_tracks_by_sface(
+        [
+            {"obs": host_obs, "emb_samples": host_embs, "cx": 465.0},
+            {"obs": guest_obs, "emb_samples": guest_embs, "cx": 1020.0},
+        ],
+        min_obs=4,
+        frame_stride=3,
+    )
+    assert n_splits == 0, f"Must NOT split smoothly tracked isolated speaker turning profile! splits={n_splits}"
+    assert len(stitched) == 2
+    assert min(stitched[0]["obs"].keys()) == 0 and max(stitched[0]["obs"].keys()) == 117
+
+
+def test_resolve_render_jobs_clips_to_track_obs_range() -> None:
+    """Mid-shot walk-in track must clip render spans to observed presence window (never render empty wall!)."""
+    candidates = [
+        {
+            "shot_id": 0,
+            "s0": 0,
+            "s1": 200,
+            "num_faces": 1,
+            "tracks": [
+                {
+                    "track_id": 0,
+                    "bboxes": [[100, 100, 200, 200]] * 200,
+                    "obs_range": [100, 195],  # Person only entered frame at f=100!
+                }
+            ],
+            "active_speakers": [
+                {"speaker_id": "SPEAKER_00", "audio_key": "s0.wav", "spans": [(10, 180)], "total_f": 170}
+            ],
+        }
+    ]
+    rjs, _ = resolve_render_jobs_from_vision(candidates, {(0, "SPEAKER_00"): 0}, total_frames=200, cut_indices=[0])
+    assert len(rjs) == 1
+    assert rjs[0]["f0"] == 94  # obs_range[0]=100 minus 6-frame edge buffer
+    assert rjs[0]["f1"] == 180
+    assert len(rjs[0]["bboxes"]) == 86
+
+
+
 
 
 

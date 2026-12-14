@@ -358,22 +358,32 @@ def resolve_render_jobs_from_vision(
             if chosen_tid is None:
                 continue
             used_tracks_in_shot.add(chosen_tid)
-            tr_boxes = tracks[chosen_tid]["bboxes"]
+            tr_obj = tracks[chosen_tid]
+            tr_boxes = tr_obj["bboxes"]
+            obs_rng = tr_obj.get("obs_range")
+            obs_lo = max(0, int(obs_rng[0]) - 6) if (isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2) else 0
+            obs_hi = (
+                min(len(tr_boxes), int(obs_rng[1]) + 7)
+                if (isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2)
+                else len(tr_boxes)
+            )
             for u_abs, v_abs in sp["spans"]:
-                ru, rv = u_abs - s0, v_abs - s0
-                if ru < 0 or rv > len(tr_boxes) or rv <= ru:
+                ru = max(obs_lo, u_abs - s0)
+                rv = min(obs_hi, v_abs - s0)
+                if ru < 0 or rv > len(tr_boxes) or rv - ru < 4:
                     continue
+                cu_abs, cv_abs = s0 + ru, s0 + rv
                 render_jobs.append(
                     {
                         "shot_id": sid,
                         "track_id": chosen_tid,
                         "speaker_id": spk,
                         "audio_key": sp["audio_key"],
-                        "f0": int(u_abs),
-                        "f1": int(v_abs),
+                        "f0": int(cu_abs),
+                        "f1": int(cv_abs),
                         "bboxes": tr_boxes[ru:rv],
-                        "fade_start": (u_abs > 0) and (u_abs not in cut_set),
-                        "fade_end": (v_abs < n_frames) and (v_abs not in cut_set),
+                        "fade_start": (cu_abs > 0) and (cu_abs not in cut_set),
+                        "fade_end": (cv_abs < n_frames) and (cv_abs not in cut_set),
                     }
                 )
 

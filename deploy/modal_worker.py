@@ -764,14 +764,13 @@ def _split_and_stitch_tracks_by_sface(
     min_obs: int = 2,
     split_thresh: float = 0.35,
     merge_thresh: float = 0.38,
+    frame_stride: int = 3,
 ) -> tuple[list[dict], int, int]:
     """Split identity-hijacked tracks inside a multi-face shot and stitch matching SFace tracklets.
 
-    Each entry in `track_items` must contain:
-      - `obs`: dict[int, tuple] mapping `rel_i -> face_tuple`
-      - `emb_samples`: list[tuple[int, list[float]]] sorted chronologically `(rel_i, l2_norm_emb)`
-    Returns `(stitched_tracks, num_splits, num_merges)` where each track has `obs`, `emb_samples`,
-    `embedding` (L2-normalized mean vector or None), and `cx` (mean x center).
+    Guarded by a spatial/temporal discontinuity check so a smoothly tracked isolated speaker turning
+    into 90-degree side profile (where SFace drops naturally) is NEVER falsely split, while real
+    occlusion/crossing hijacks still split and stitch cleanly.
     """
 
     def _dot(a: list[float], b: list[float]) -> float:
@@ -790,28 +789,54 @@ def _split_and_stitch_tracks_by_sface(
             return None
         return [x / mag for x in acc]
 
-    def _find_exact_jump(obs: dict[int, tuple], r_lo: int, r_hi: int) -> int:
-        """Find the exact observation `rel_i` in `(r_lo, r_hi]` with the largest position/size discontinuity."""
+    def _find_exact_jump(obs: dict[int, tuple], r_lo: int, r_hi: int) -> tuple[int, bool]:
+        """Find largest discontinuity in `(r_lo, r_hi]` and whether a true jump/gap/scale-shift occurred."""
         keys = [k for k in sorted(obs.keys()) if r_lo <= k <= r_hi]
         if len(keys) < 2:
-            return r_hi
+            return r_hi, True
         best_k = keys[-1]
         best_score = -1.0
+        has_disc = False
+        max_step = max(6, int(frame_stride) * 2)
         for idx in range(1, len(keys)):
             k0, k1 = keys[idx - 1], keys[idx]
             f0, f1 = obs[k0], obs[k1]
             w0 = max(8.0, float(f0[4]) - float(f0[2]))
             w1 = max(8.0, float(f1[4]) - float(f1[2]))
-            jump = math.hypot(float(f1[0]) - float(f0[0]), float(f1[1]) - float(f0[1])) + 2.5 * abs(w1 - w0)
+            dist = math.hypot(float(f1[0]) - float(f0[0]), float(f1[1]) - float(f0[1]))
+            scale_ratio = max(w0, w1) / min(w0, w1)
+            if (k1 - k0) > max_step or scale_ratio >= 1.25 or dist >= 0.45 * max(w0, w1):
+                has_disc = True
+            jump = dist + 2.5 * abs(w1 - w0) + (max(0, (k1 - k0) - max_step) * 8.0)
             if jump > best_score:
                 best_score = jump
                 best_k = k1
-        return best_k
+        return best_k, has_disc
+
+    def _had_nearby_track(self_idx: int, obs: dict[int, tuple], r_lo: int, r_hi: int) -> bool:
+        """Check whether another track passed near this track during `[r_lo - 6, r_hi + 6]` (crossing guard)."""
+        keys = [k for k in obs if r_lo - 6 <= k <= r_hi + 6]
+        if not keys:
+            return False
+        for o_idx, other in enumerate(track_items):
+            if o_idx == self_idx:
+                continue
+            o_obs = other.get("obs") or {}
+            for k in keys:
+                f_self = obs[k]
+                w_self = max(16.0, float(f_self[4]) - float(f_self[2]))
+                for dk in (0, -frame_stride, frame_stride):
+                    f_oth = o_obs.get(k + dk)
+                    if f_oth is not None:
+                        w_oth = max(16.0, float(f_oth[4]) - float(f_oth[2]))
+                        if math.hypot(float(f_self[0]) - float(f_oth[0]), float(f_self[1]) - float(f_oth[1])) <= 1.8 * max(w_self, w_oth):
+                            return True
+        return False
 
     # Pass 1: Split any track whose chronological SFace identity jumps to a different person
     tracklets: list[dict] = []
     num_splits = 0
-    for item in track_items:
+    for item_idx, item in enumerate(track_items):
         obs: dict[int, tuple] = dict(item["obs"])
         embs: list[tuple[int, list[float]]] = sorted(item.get("emb_samples") or [], key=lambda kv: kv[0])
         if len(embs) < 2:
@@ -834,12 +859,13 @@ def _split_and_stitch_tracks_by_sface(
                     if sim_next >= split_thresh + 0.05:
                         confirmed = False
                 if confirmed:
-                    cut_rel = _find_exact_jump(obs, prev_rel, rel_i)
-                    split_points.append(cut_rel)
-                    seg_vecs = [vec]
-                    prev_rel = rel_i
-                    i += 1
-                    continue
+                    cut_rel, has_disc = _find_exact_jump(obs, prev_rel, rel_i)
+                    if has_disc or _had_nearby_track(item_idx, obs, prev_rel, rel_i):
+                        split_points.append(cut_rel)
+                        seg_vecs = [vec]
+                        prev_rel = rel_i
+                        i += 1
+                        continue
             seg_vecs.append(vec)
             prev_rel = rel_i
             i += 1
@@ -1037,16 +1063,17 @@ def _extract_raw_tracks_fast(
     )
     shot_bounds = [(cuts[i], cuts[i + 1] if i + 1 < len(cuts) else n_frames) for i in range(len(cuts))]
 
-    def _frontal_quality(face_tuple: tuple) -> float:
-        score = float(face_tuple[6])
+    def _yaw_symmetry(face_tuple: tuple) -> float:
         row = face_tuple[7]
         if len(row) >= 14:
             re_x, le_x, n_x = float(row[4]), float(row[6]), float(row[8])
             eye_mid = 0.5 * (re_x + le_x)
             eye_dist = max(4.0, abs(le_x - re_x))
-            yaw_sym = max(0.0, 1.0 - min(1.0, abs(n_x - eye_mid) / (0.65 * eye_dist)))
-            return score * (0.60 + 0.40 * yaw_sym)
-        return score
+            return max(0.0, 1.0 - min(1.0, abs(n_x - eye_mid) / (0.65 * eye_dist)))
+        return 1.0
+
+    def _frontal_quality(face_tuple: tuple) -> float:
+        return float(face_tuple[6]) * (0.60 + 0.40 * _yaw_symmetry(face_tuple))
 
     # Build per-shot tracks & collect the tiny set of keyframes needed for SFace + contact sheet!
     t_trk0 = time.monotonic()
@@ -1090,12 +1117,15 @@ def _extract_raw_tracks_fast(
                 chosen_map[best_rel] = ranked[0][1][7]
                 needed_frames.add(best_abs)
 
-            # In multi-face shots, also sample SFace uniformly over time (~every 0.24s) so
-            # `_split_and_stitch_tracks_by_sface` catches & heals walking-actor occlusion hijacks!
+            # In multi-face shots, also sample SFace uniformly over time (~every 0.24s) on frontal/3-4
+            # views (`yaw_sym >= 0.30`) so `_split_and_stitch_tracks_by_sface` catches crossing hijacks
+            # without feeding distorted 90-degree side-profile crops into SFace!
             if is_multi and sface_path is not None:
                 obs_keys = sorted(tr["obs"].keys())
                 last_added = -10**9
                 for idx_k, rk in enumerate(obs_keys):
+                    if _yaw_symmetry(tr["obs"][rk]) < 0.30:
+                        continue
                     if idx_k == 0 or idx_k == len(obs_keys) - 1 or (rk - last_added) >= temporal_step:
                         if rk not in chosen_map:
                             chosen_map[rk] = tr["obs"][rk][7]
@@ -1202,6 +1232,7 @@ def _extract_raw_tracks_fast(
             final_shot_tracks, n_sp, n_mg = _split_and_stitch_tracks_by_sface(
                 enriched_tracks,
                 min_obs=int(sh.get("min_obs", 2)),
+                frame_stride=frame_stride,
             )
             sface_splits_total += n_sp
             sface_merges_total += n_mg
@@ -1243,6 +1274,8 @@ def _extract_raw_tracks_fast(
 
         for tid, tr in enumerate(final_shot_tracks):
             xyxy = built_xyxy[tid]
+            obs_keys = sorted(tr["obs"].keys())
+            obs_range = [int(obs_keys[0]), int(obs_keys[-1])] if obs_keys else [0, slen - 1]
             emb_list = [round(float(v), 5) for v in tr["embedding"]] if tr.get("embedding") else None
             kf_box = [round(float(v), 1) for v in xyxy[rel_kf].tolist()]
             out_tracks.append(
@@ -1253,6 +1286,7 @@ def _extract_raw_tracks_fast(
                     "embedding": emb_list,
                     "bboxes": built_bboxes[tid],
                     "keyframe_box": kf_box,
+                    "obs_range": obs_range,
                 }
             )
 
