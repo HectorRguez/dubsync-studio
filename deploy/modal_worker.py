@@ -770,8 +770,8 @@ def _split_and_stitch_tracks_by_sface(
     track_items: list[dict],
     *,
     min_obs: int = 2,
-    split_thresh: float = 0.25,
-    merge_thresh: float = 0.33,
+    split_thresh: float = 0.35,
+    merge_thresh: float = 0.38,
 ) -> tuple[list[dict], int, int]:
     """Split identity-hijacked tracks inside a multi-face shot and stitch matching SFace tracklets.
 
