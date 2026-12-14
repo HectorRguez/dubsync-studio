@@ -1008,6 +1008,19 @@ def test_split_and_stitch_tracks_by_sface_heals_occlusion_hijack(tmp_path: Path)
     assert all(abs(fc[0] - 590.0) < 1.0 for fc in grey_tr["obs"].values())
 
 
+def test_pick_best_separated_keyframe_avoids_overlapping_crossing_frame(tmp_path: Path) -> None:
+    """Multi-face contact sheet keyframe must avoid frames where two faces overlap/stack during a walk-past."""
+    mw = _load_modal_worker_for_test(tmp_path)
+    # 3 frames: rel=0 well separated, rel=1 stacked right on top of each other (midpoint!), rel=2 well separated
+    t0 = [[300, 100, 400, 220], [580, 100, 680, 220], [340, 100, 440, 220]]
+    t1 = [[590, 100, 690, 220], [585, 100, 685, 220], [720, 100, 820, 220]]
+    obs = [{0: None, 1: None, 2: None}, {0: None, 1: None, 2: None}]
+    picked = mw._pick_best_separated_keyframe([t0, t1], obs, [0, 1, 2], default_rel=1)
+    assert picked != 1, "Must NOT pick stacked midpoint frame where boxes overlap!"
+    assert picked == 2, f"Expected max-separation frame 2 (dist=380 vs 290), got {picked}"
+
+
+
 
 
 

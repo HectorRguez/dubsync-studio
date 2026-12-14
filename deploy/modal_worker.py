@@ -906,6 +906,52 @@ def _split_and_stitch_tracks_by_sface(
     return out, num_splits, num_merges
 
 
+def _pick_best_separated_keyframe(
+    xyxy_by_track: list,
+    obs_by_track: list[dict],
+    candidate_rels: list[int],
+    default_rel: int,
+) -> int:
+    """Pick the contact-sheet keyframe in a multi-face shot where all faces are visibly separated (no stacked boxes)."""
+    if len(xyxy_by_track) < 2 or not candidate_rels:
+        return default_rel
+
+    def _box_iou(a, b) -> float:
+        ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
+        ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        ua = max(1.0, (float(a[2]) - float(a[0])) * (float(a[3]) - float(a[1])))
+        ub = max(1.0, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
+        return inter / max(1.0, ua + ub - inter)
+
+    best_rel = default_rel
+    best_score: tuple[int, float, float] = (-1, -1.0, -1.0)
+    for rel in candidate_rels:
+        # Count how many tracks have a real nearby YuNet observation (within +/-4 frames)
+        obs_cnt = sum(1 for obs in obs_by_track if any(abs(k - rel) <= 4 for k in obs))
+        max_iou = 0.0
+        min_cdist = 1e9
+        for i in range(len(xyxy_by_track)):
+            bi = xyxy_by_track[i][rel]
+            cxi, cyi = 0.5 * (float(bi[0]) + float(bi[2])), 0.5 * (float(bi[1]) + float(bi[3]))
+            for j in range(i + 1, len(xyxy_by_track)):
+                bj = xyxy_by_track[j][rel]
+                cxj, cyj = 0.5 * (float(bj[0]) + float(bj[2])), 0.5 * (float(bj[1]) + float(bj[3]))
+                iou = _box_iou(bi, bj)
+                if iou > max_iou:
+                    max_iou = iou
+                d = math.hypot(cxi - cxj, cyi - cyj)
+                if d < min_cdist:
+                    min_cdist = d
+        score = (obs_cnt, round(1.0 - max_iou, 3), round(min_cdist, 1))
+        if score > best_score:
+            best_score = score
+            best_rel = rel
+    return best_rel
+
+
 def _extract_raw_tracks_fast(
     video_25fps_path: str,
     yunet_path: Path,
@@ -1180,13 +1226,31 @@ def _extract_raw_tracks_fast(
                 final_shot_tracks.append({"obs": et["obs"], "embedding": emb_mean, "cx": et["cx"]})
 
         xs = np.arange(slen, dtype=np.float32)
-        for tid, tr in enumerate(final_shot_tracks):
+        built_xyxy: list[np.ndarray] = []
+        built_bboxes: list[list[list[int]]] = []
+        for tr in final_shot_tracks:
             obs_idx = np.array(sorted(tr["obs"].keys()), dtype=np.int32)
             xyxy_obs = np.array([tr["obs"][i][2:6] for i in obs_idx], dtype=np.float32)
             xyxy = np.empty((slen, 4), dtype=np.float32)
             for c in range(4):
                 xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
-            bboxes = _smooth_track_bboxes(xyxy, full_w, full_h, 0)
+            built_xyxy.append(xyxy)
+            built_bboxes.append(_smooth_track_bboxes(xyxy, full_w, full_h, 0))
+
+        # In multi-face shots, pick an already-cached keyframe where face boxes are cleanly separated
+        # (never stacked on top of each other during a crossing/occlusion frame)!
+        if len(final_shot_tracks) >= 2:
+            cached_rels = sorted(f - s0 for f in kf_bgr_cache if s0 <= f < s1)
+            rel_kf = _pick_best_separated_keyframe(
+                built_xyxy,
+                [tr["obs"] for tr in final_shot_tracks],
+                cached_rels,
+                rel_kf,
+            )
+            kf_idx = s0 + rel_kf
+
+        for tid, tr in enumerate(final_shot_tracks):
+            xyxy = built_xyxy[tid]
             emb_list = [round(float(v), 5) for v in tr["embedding"]] if tr.get("embedding") else None
             kf_box = [round(float(v), 1) for v in xyxy[rel_kf].tolist()]
             out_tracks.append(
@@ -1195,7 +1259,7 @@ def _extract_raw_tracks_fast(
                     "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
                     "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
                     "embedding": emb_list,
-                    "bboxes": bboxes,
+                    "bboxes": built_bboxes[tid],
                     "keyframe_box": kf_box,
                 }
             )

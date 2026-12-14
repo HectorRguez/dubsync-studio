@@ -396,7 +396,7 @@ def route_nspeaker_from_raw_tracks(
                     sf = max(0.0, _dot(tr["embedding"], proto)) if (proto and tr.get("embedding")) else 0.0
                     sc_row.append(sc)
                     sf_row.append(sf)
-                    cc_row.append(sc - 0.22 * sf)
+                    cc_row.append(sc - 0.55 * sf)
                 spatial_cost.append(sc_row)
                 sface_sim.append(sf_row)
                 comb_cost.append(cc_row)
