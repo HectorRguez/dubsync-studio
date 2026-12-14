@@ -951,6 +951,64 @@ def test_associate_shot_face_tracks_crossing_actor_no_hijack(tmp_path: Path) -> 
     assert max(abs(x - 590.0) for x in bystander_xs) < 10.0, f"Bystander drifted/hijacked! xs={bystander_xs}"
 
 
+def test_split_and_stitch_tracks_by_sface_heals_occlusion_hijack(tmp_path: Path) -> None:
+    """When a walking actor turns 90deg profile and reappears directly over a bystander, SFace must split & stitch!"""
+    mw = _load_modal_worker_for_test(tmp_path)
+
+    def _mk_face(cx: float, w: float = 100.0) -> tuple:
+        return (cx, 180.0, cx - w / 2, 120.0, cx + w / 2, 240.0, 0.9, [0.0] * 14)
+
+    e_red = [1.0, 0.0, 0.0, 0.0]
+    e_grey = [0.0, 1.0, 0.0, 0.0]
+    e_woman = [0.0, 0.0, 1.0, 0.0]
+
+    # Exact Tears of Steel S3 hijack pattern:
+    # - T0 observed red-suit man only in frames 0..42 (left, x=300), then lost him during head turn!
+    # - T1 observed grey-haired man in frames 0..60 (center, x=590, w=88), then HIJACKED red-suit man
+    #   at frame 66..135 (x=590 -> 800, w=125) when red-suit man turned frontal over x=590!
+    # - T2 observed woman continuously in frames 0..135 (right, x=940).
+    t0_obs = {f: _mk_face(300.0, 110.0) for f in range(0, 45, 3)}
+    t0_embs = [(f, e_red) for f in range(0, 45, 6)]
+
+    t1_obs = {}
+    t1_embs = []
+    for f in range(0, 63, 3):
+        t1_obs[f] = _mk_face(590.0, 88.0)
+        if f % 6 == 0:
+            t1_embs.append((f, e_grey))
+    for f in range(66, 138, 3):
+        t1_obs[f] = _mk_face(590.0 + (f - 66) * 3.0, 126.0)
+        if f % 6 == 0:
+            t1_embs.append((f, e_red))
+
+    t2_obs = {f: _mk_face(940.0, 78.0) for f in range(0, 138, 3)}
+    t2_embs = [(f, e_woman) for f in range(0, 138, 12)]
+
+    stitched, n_splits, n_merges = mw._split_and_stitch_tracks_by_sface(
+        [
+            {"obs": t0_obs, "emb_samples": t0_embs, "cx": 300.0},
+            {"obs": t1_obs, "emb_samples": t1_embs, "cx": 650.0},
+            {"obs": t2_obs, "emb_samples": t2_embs, "cx": 940.0},
+        ],
+        min_obs=4,
+    )
+    assert n_splits == 1
+    assert n_merges == 1
+    assert len(stitched) == 3
+
+    red_tr = max(stitched, key=lambda t: t["embedding"][0])
+    grey_tr = max(stitched, key=lambda t: t["embedding"][1])
+    # Red-suit track now spans unbroken from frame 0 (x=300) ALL THE WAY to frame 135 (x=797)!
+    assert min(red_tr["obs"].keys()) == 0
+    assert max(red_tr["obs"].keys()) == 135
+    assert abs(red_tr["obs"][0][0] - 300.0) < 1.0
+    assert red_tr["obs"][135][0] > 780.0
+    # Grey-haired bystander track ONLY contains grey-haired frames (0..60) — zero hijack into red-suit!
+    assert max(grey_tr["obs"].keys()) <= 63
+    assert all(abs(fc[0] - 590.0) < 1.0 for fc in grey_tr["obs"].values())
+
+
+
 
 
 

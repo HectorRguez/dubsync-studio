@@ -766,6 +766,146 @@ def _associate_shot_face_tracks(
     return valid_tracks
 
 
+def _split_and_stitch_tracks_by_sface(
+    track_items: list[dict],
+    *,
+    min_obs: int = 2,
+    split_thresh: float = 0.25,
+    merge_thresh: float = 0.33,
+) -> tuple[list[dict], int, int]:
+    """Split identity-hijacked tracks inside a multi-face shot and stitch matching SFace tracklets.
+
+    Each entry in `track_items` must contain:
+      - `obs`: dict[int, tuple] mapping `rel_i -> face_tuple`
+      - `emb_samples`: list[tuple[int, list[float]]] sorted chronologically `(rel_i, l2_norm_emb)`
+    Returns `(stitched_tracks, num_splits, num_merges)` where each track has `obs`, `emb_samples`,
+    `embedding` (L2-normalized mean vector or None), and `cx` (mean x center).
+    """
+
+    def _dot(a: list[float], b: list[float]) -> float:
+        return sum(x * y for x, y in zip(a, b))
+
+    def _norm_mean(vecs: list[list[float]]) -> list[float] | None:
+        if not vecs:
+            return None
+        dim = len(vecs[0])
+        acc = [0.0] * dim
+        for v in vecs:
+            for k in range(dim):
+                acc[k] += v[k]
+        mag = math.sqrt(sum(x * x for x in acc))
+        if mag <= 1e-6:
+            return None
+        return [x / mag for x in acc]
+
+    def _find_exact_jump(obs: dict[int, tuple], r_lo: int, r_hi: int) -> int:
+        """Find the exact observation `rel_i` in `(r_lo, r_hi]` with the largest position/size discontinuity."""
+        keys = [k for k in sorted(obs.keys()) if r_lo <= k <= r_hi]
+        if len(keys) < 2:
+            return r_hi
+        best_k = keys[-1]
+        best_score = -1.0
+        for idx in range(1, len(keys)):
+            k0, k1 = keys[idx - 1], keys[idx]
+            f0, f1 = obs[k0], obs[k1]
+            w0 = max(8.0, float(f0[4]) - float(f0[2]))
+            w1 = max(8.0, float(f1[4]) - float(f1[2]))
+            jump = math.hypot(float(f1[0]) - float(f0[0]), float(f1[1]) - float(f0[1])) + 2.5 * abs(w1 - w0)
+            if jump > best_score:
+                best_score = jump
+                best_k = k1
+        return best_k
+
+    # Pass 1: Split any track whose chronological SFace identity jumps to a different person
+    tracklets: list[dict] = []
+    num_splits = 0
+    for item in track_items:
+        obs: dict[int, tuple] = dict(item["obs"])
+        embs: list[tuple[int, list[float]]] = sorted(item.get("emb_samples") or [], key=lambda kv: kv[0])
+        if len(embs) < 2:
+            tracklets.append({"obs": obs, "emb_samples": embs})
+            continue
+
+        split_points: list[int] = []
+        seg_vecs: list[list[float]] = [embs[0][1]]
+        prev_rel = embs[0][0]
+        i = 1
+        while i < len(embs):
+            rel_i, vec = embs[i]
+            proto = _norm_mean(seg_vecs) or seg_vecs[-1]
+            sim = _dot(vec, proto)
+            if sim < split_thresh:
+                # Confirm with next sample when available so a single motion-blurred frame does not split
+                confirmed = True
+                if i + 1 < len(embs):
+                    sim_next = _dot(embs[i + 1][1], proto)
+                    if sim_next >= split_thresh + 0.05:
+                        confirmed = False
+                if confirmed:
+                    cut_rel = _find_exact_jump(obs, prev_rel, rel_i)
+                    split_points.append(cut_rel)
+                    seg_vecs = [vec]
+                    prev_rel = rel_i
+                    i += 1
+                    continue
+            seg_vecs.append(vec)
+            prev_rel = rel_i
+            i += 1
+
+        if not split_points:
+            tracklets.append({"obs": obs, "emb_samples": embs})
+            continue
+
+        num_splits += len(split_points)
+        bounds = [-10**9] + sorted(set(split_points)) + [10**9]
+        for b0, b1 in zip(bounds[:-1], bounds[1:]):
+            sub_obs = {k: v for k, v in obs.items() if b0 <= k < b1}
+            sub_embs = [(k, v) for k, v in embs if b0 <= k < b1]
+            if sub_obs:
+                tracklets.append({"obs": sub_obs, "emb_samples": sub_embs})
+
+    # Pass 2: Greedily stitch time-disjoint tracklets in the same shot with matching SFace identity
+    num_merges = 0
+    while len(tracklets) >= 2:
+        protos = [_norm_mean([v for _, v in tl["emb_samples"]]) for tl in tracklets]
+        spans = [(min(tl["obs"].keys()), max(tl["obs"].keys())) for tl in tracklets]
+        best_pair: tuple[int, int] | None = None
+        best_sim = merge_thresh
+        for i in range(len(tracklets)):
+            if protos[i] is None:
+                continue
+            for j in range(i + 1, len(tracklets)):
+                if protos[j] is None:
+                    continue
+                # Must be strictly time-disjoint (no overlapping frames where both people appear together)
+                if not (spans[i][1] < spans[j][0] or spans[j][1] < spans[i][0]):
+                    continue
+                sim = _dot(protos[i], protos[j])
+                if sim >= best_sim:
+                    best_sim = sim
+                    best_pair = (i, j)
+        if best_pair is None:
+            break
+        ia, ib = best_pair
+        merged_obs = dict(tracklets[ia]["obs"])
+        merged_obs.update(tracklets[ib]["obs"])
+        merged_embs = sorted(tracklets[ia]["emb_samples"] + tracklets[ib]["emb_samples"], key=lambda kv: kv[0])
+        tracklets[ia] = {"obs": merged_obs, "emb_samples": merged_embs}
+        del tracklets[ib]
+        num_merges += 1
+
+    # Pass 3: Filter valid tracklets, compute mean cx & canonical L2-normalized embedding, sort left-to-right
+    out: list[dict] = []
+    for tl in tracklets:
+        if len(tl["obs"]) < min_obs:
+            continue
+        cx = sum(float(fc[0]) for fc in tl["obs"].values()) / float(len(tl["obs"]))
+        emb = _norm_mean([v for _, v in tl["emb_samples"]])
+        out.append({"obs": tl["obs"], "emb_samples": tl["emb_samples"], "embedding": emb, "cx": cx})
+    out.sort(key=lambda tr: tr["cx"])
+    return out, num_splits, num_merges
+
+
 def _extract_raw_tracks_fast(
     video_25fps_path: str,
     yunet_path: Path,
@@ -895,36 +1035,41 @@ def _extract_raw_tracks_fast(
             multiface_shots += 1
 
         built: list[dict] = []
-        xs = np.arange(slen, dtype=np.float32)
+        is_multi = len(valid_tracks) >= 2
+        temporal_step = max(6, slen // 28) if is_multi else 6
         for tid, tr in enumerate(valid_tracks):
-            obs_idx = np.array(sorted(tr["obs"].keys()), dtype=np.int32)
-            xyxy_obs = np.array([tr["obs"][i][2:6] for i in obs_idx], dtype=np.float32)
-            xyxy = np.empty((slen, 4), dtype=np.float32)
-            for c in range(4):
-                xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
-
             ranked = sorted(tr["obs"].items(), key=lambda kv: _frontal_quality(kv[1]), reverse=True)
             best_rel = ranked[0][0]
             best_abs = s0 + best_rel
-            chosen_sface: list[tuple[int, list[float]]] = []
+            chosen_map: dict[int, list[float]] = {}
             for rel_i, f_tup in ranked:
-                if all(abs(rel_i - c_rel) >= 6 for c_rel, _ in chosen_sface):
-                    chosen_sface.append((rel_i, f_tup[7]))
+                if all(abs(rel_i - c_rel) >= 6 for c_rel in chosen_map):
+                    chosen_map[rel_i] = f_tup[7]
                     needed_frames.add(s0 + rel_i)
-                    if len(chosen_sface) >= 3:
+                    if len(chosen_map) >= 3:
                         break
-            if not chosen_sface:
-                chosen_sface = [(best_rel, ranked[0][1][7])]
+            if not chosen_map:
+                chosen_map[best_rel] = ranked[0][1][7]
                 needed_frames.add(best_abs)
 
-            bboxes = _smooth_track_bboxes(xyxy, full_w, full_h, 0)
+            # In multi-face shots, also sample SFace uniformly over time (~every 0.24s) so
+            # `_split_and_stitch_tracks_by_sface` catches & heals walking-actor occlusion hijacks!
+            if is_multi and sface_path is not None:
+                obs_keys = sorted(tr["obs"].keys())
+                last_added = -10**9
+                for idx_k, rk in enumerate(obs_keys):
+                    if idx_k == 0 or idx_k == len(obs_keys) - 1 or (rk - last_added) >= temporal_step:
+                        if rk not in chosen_map:
+                            chosen_map[rk] = tr["obs"][rk][7]
+                            needed_frames.add(s0 + rk)
+                        last_added = rk
+
+            chosen_sface = sorted(chosen_map.items(), key=lambda kv: kv[0])
             built.append(
                 {
                     "track_id": tid,
-                    "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
-                    "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
-                    "bboxes": bboxes,
-                    "raw_xyxy": xyxy,
+                    "cx": float(tr["cx"]),
+                    "obs": tr["obs"],
                     "best_frame_abs": best_abs,
                     "sface_samples": chosen_sface,
                 }
@@ -941,6 +1086,7 @@ def _extract_raw_tracks_fast(
                 "shot_id": shot_id,
                 "s0": s0,
                 "s1": s1,
+                "min_obs": max(2, int(0.15 * sampled_frames)),
                 "keyframe_idx": kf_idx,
                 "tracks": built,
             }
@@ -984,6 +1130,8 @@ def _extract_raw_tracks_fast(
     sy_t = img_h / float(max(1, full_h))
 
     shots_out: list[dict] = []
+    sface_splits_total = 0
+    sface_merges_total = 0
     for sh in raw_shots:
         s0, s1 = sh["s0"], sh["s1"]
         slen = max(1, s1 - s0)
@@ -991,8 +1139,10 @@ def _extract_raw_tracks_fast(
         rel_kf = max(0, min(slen - 1, kf_idx - s0))
         out_tracks: list[dict] = []
 
+        # Extract per-observation SFace embeddings for every track in this shot
+        enriched_tracks: list[dict] = []
         for tr in sh["tracks"]:
-            embs: list[np.ndarray] = []
+            emb_samples: list[tuple[int, list[float]]] = []
             if sface is not None:
                 for rel_i, row_list in tr["sface_samples"]:
                     fr_bgr = kf_bgr_cache.get(s0 + rel_i)
@@ -1004,25 +1154,48 @@ def _extract_raw_tracks_fast(
                         feat = sface.feature(aligned).reshape(-1).astype(np.float32)
                         norm = float(np.linalg.norm(feat))
                         if norm > 1e-6:
-                            embs.append(feat / norm)
+                            emb_samples.append((int(rel_i), (feat / norm).tolist()))
                     except Exception:
                         continue
-            emb_list = None
-            if embs:
-                mean_emb = np.mean(np.stack(embs, axis=0), axis=0).astype(np.float32)
-                norm = float(np.linalg.norm(mean_emb))
-                if norm > 1e-6:
-                    mean_emb /= norm
-                emb_list = [round(float(v), 5) for v in mean_emb.tolist()]
+            enriched_tracks.append({"obs": tr["obs"], "emb_samples": emb_samples, "cx": tr["cx"]})
 
-            kf_box = [round(float(v), 1) for v in tr["raw_xyxy"][rel_kf].tolist()]
+        # In multi-face shots, split any identity-hijacked tracks & stitch matching SFace tracklets!
+        if len(enriched_tracks) >= 2 and sface is not None:
+            final_shot_tracks, n_sp, n_mg = _split_and_stitch_tracks_by_sface(
+                enriched_tracks,
+                min_obs=int(sh.get("min_obs", 2)),
+            )
+            sface_splits_total += n_sp
+            sface_merges_total += n_mg
+        else:
+            final_shot_tracks = []
+            for et in enriched_tracks:
+                emb_vecs = [v for _, v in et["emb_samples"]]
+                emb_mean = None
+                if emb_vecs:
+                    m_arr = np.mean(np.array(emb_vecs, dtype=np.float32), axis=0)
+                    mn = float(np.linalg.norm(m_arr))
+                    if mn > 1e-6:
+                        emb_mean = (m_arr / mn).tolist()
+                final_shot_tracks.append({"obs": et["obs"], "embedding": emb_mean, "cx": et["cx"]})
+
+        xs = np.arange(slen, dtype=np.float32)
+        for tid, tr in enumerate(final_shot_tracks):
+            obs_idx = np.array(sorted(tr["obs"].keys()), dtype=np.int32)
+            xyxy_obs = np.array([tr["obs"][i][2:6] for i in obs_idx], dtype=np.float32)
+            xyxy = np.empty((slen, 4), dtype=np.float32)
+            for c in range(4):
+                xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
+            bboxes = _smooth_track_bboxes(xyxy, full_w, full_h, 0)
+            emb_list = [round(float(v), 5) for v in tr["embedding"]] if tr.get("embedding") else None
+            kf_box = [round(float(v), 1) for v in xyxy[rel_kf].tolist()]
             out_tracks.append(
                 {
-                    "track_id": tr["track_id"],
-                    "cx_norm": tr["cx_norm"],
-                    "area": tr["area"],
+                    "track_id": tid,
+                    "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
+                    "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
                     "embedding": emb_list,
-                    "bboxes": tr["bboxes"],
+                    "bboxes": bboxes,
                     "keyframe_box": kf_box,
                 }
             )
@@ -1077,6 +1250,8 @@ def _extract_raw_tracks_fast(
             "sampled_face_frames": frames_with_faces,
             "scene_cuts": len(cuts) - 1,
             "multiface_shots": multiface_shots,
+            "sface_track_splits": sface_splits_total,
+            "sface_track_merges": sface_merges_total,
             "keyframes_decoded": len(kf_bgr_cache),
             "scan_s": round(t_scan, 2),
             "sface_kf_s": round(t_sface, 2),
