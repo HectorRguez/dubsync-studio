@@ -46,8 +46,8 @@ from app.pipeline.multispeaker import (
     build_speaker_profiles,
     build_speaker_reference_windows,
     build_speaker_render_turns,
+    extract_clean_vocal_windows,
     isolate_speaker_audio_track,
-    snap_segments_to_source_vad,
 )
 from app.pipeline.shot_router import (
     build_contact_sheet_ffmpeg,
@@ -811,7 +811,7 @@ def run_dubbing_pipeline(
                     10.0,
                     f"Prepare on {gpu.backend_name}: 3-pass stems/denoise + 25fps RetinaFace/OC-SORT/Light-ASD...",
                 )
-            _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id}) in parallel with Stage 2...")
+            _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id})...")
             prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             prep_fut = prep_pool.submit(_run_prepare_task)
 
@@ -867,6 +867,24 @@ def run_dubbing_pipeline(
         if will_run_director:
             if _cancelled():
                 raise PipelineCancelledError("Job cancelled before Stage 2 Director")
+            # Await Stage 1 Prepare first (~12s warm) so Hydrogen receives the exact clean-vocal
+            # acoustic speech timeline as grounded input (2x faster + frame-exact native timestamps,
+            # zero post-hoc boundary snapping!).
+            if need_prepare and not prepare_consumed and not options.segments_override:
+                _consume_prepare()
+            acoustic_windows: list[tuple[float, float]] = []
+            if not options.segments_override and bg_wav.exists():
+                acoustic_windows = extract_clean_vocal_windows(
+                    source_video,
+                    bg_wav,
+                    ffmpeg_bin=settings.ffmpeg_bin,
+                    fps=25.0,
+                )
+                if acoustic_windows:
+                    _log(
+                        f"Extracted {len(acoustic_windows)} clean-vocal acoustic speech window(s) "
+                        "as grounded timeline input for Gemini 4 Hydrogen."
+                    )
             _stage(
                 StageName.DIRECTOR,
                 StageStatus.RUNNING,
@@ -906,6 +924,7 @@ def run_dubbing_pipeline(
                 chunk_thinking_level=settings.vertex_thinking_level,
                 segments_override=options.segments_override,
                 on_registry_ready=_on_registry_ready,
+                acoustic_speech_windows=acoustic_windows or None,
                 settings=settings,
                 log_cb=_log,
             )
@@ -975,27 +994,9 @@ def run_dubbing_pipeline(
             segments = apply_segments_override(options.segments_override)
             _segments(segments)
 
-        # Consume Prepare now (almost always already done behind Stage 2)
+        # Consume Prepare if Stage 2 was skipped or overridden
         if need_prepare and not prepare_consumed:
             _consume_prepare()
-
-        # Snap LLM-estimated Director boundaries onto exact Stage 1 clean-vocal energy onsets/tails
-        if (
-            segments
-            and not options.segments_override
-            and bg_wav.exists()
-            and will_run_voice
-        ):
-            segments, vad_snapped = snap_segments_to_source_vad(
-                segments,
-                source_video,
-                bg_wav,
-                ffmpeg_bin=settings.ffmpeg_bin,
-                fps=25.0,
-            )
-            if vad_snapped > 0:
-                _log(f"Source-VAD snapped {vad_snapped}/{len(segments)} clause boundary(s) onto exact clean-vocal onsets/tails.")
-                _segments(segments)
 
         # =====================================================================
         # PHASE 2: Voice (TTS + Feedback + Mix) || Route (ASD-First + Vision Tiebreak)

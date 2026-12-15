@@ -457,6 +457,37 @@ def build_timing_rules(target_lang: str, tgt_name: str) -> str:
     )
 
 
+def _format_acoustic_speech_ruler(
+    windows: Sequence[tuple[float, float]] | None,
+    *,
+    offset_s: float = 0.0,
+    max_dur_s: float | None = None,
+) -> str:
+    """Format Stage 1 clean-vocal speech windows as a grounded input timeline ruler for Hydrogen."""
+    if not windows:
+        return ""
+    local_wins: list[tuple[float, float]] = []
+    for a, b in windows:
+        la = max(0.0, float(a) - float(offset_s))
+        lb = float(b) - float(offset_s)
+        if max_dur_s is not None:
+            lb = min(float(max_dur_s), lb)
+        if lb - la >= 0.20:
+            local_wins.append((round(la, 2), round(lb, 2)))
+    if not local_wins:
+        return ""
+    lines = "\n".join(f"  - {a:.2f}s – {b:.2f}s ({b - a:.2f}s)" for a, b in local_wins)
+    return (
+        "EXACT ACOUSTIC SPEECH TIMELINE (measured from the isolated clean vocal track; "
+        "gaps between these windows are pure vocal silence even if music or SFX play):\n"
+        f"{lines}\n"
+        "Use this acoustic timeline as your exact timestamp ruler for `start`, `end`, and `syllable_budget`: "
+        "align every utterance's onset and offset strictly to these vocal windows (never place speech inside a "
+        "silent gap, never emit a standalone tag-only clause like `<chuckle>` with no words; you may split long "
+        "windows internally at pauses or speaker turns and keep genuine overlaps).\n\n"
+    )
+
+
 def build_hydrogen_director_prompt(
     *,
     source_lang: str,
@@ -464,8 +495,10 @@ def build_hydrogen_director_prompt(
     accent: str,
     accent_style_prompt: str = "",
     multi_speaker: bool = False,
+    acoustic_speech_windows: Sequence[tuple[float, float]] | None = None,
 ) -> str:
     """Build the native video+audio direction prompt for Gemini 4 Hydrogen."""
+    ruler_prefix = _format_acoustic_speech_ruler(acoustic_speech_windows)
     src_name = _LANG_NAMES.get(source_lang.lower(), source_lang)
     tgt_name = _LANG_NAMES.get(target_lang.lower(), target_lang)
     cleaned_style = accent_style_prompt.strip()
@@ -529,7 +562,7 @@ def build_hydrogen_director_prompt(
         + "Do not describe how fast they speak: baseline cadence is handled by the timing rules.\n"
     )
 
-    return (
+    return ruler_prefix + (
         "Watch this video carefully (both visual lip movement and audio voices).\n"
         f"Transcribe every spoken turn in exact chronological order from {src_name}, give exact "
         "decimal `start` and `end` timestamps in seconds, cast each speaker's voice once in "
@@ -873,6 +906,7 @@ def build_chunked_director_prompt(
     speaker_registry: dict | None = None,
     has_audio_visual_anchors: bool = False,
     high_fps_mode: bool = False,
+    acoustic_speech_windows: Sequence[tuple[float, float]] | None = None,
 ) -> str:
     """Build a chunk-scoped Hydrogen Director prompt locked to the Global Speaker Registry."""
     base = build_hydrogen_director_prompt(
@@ -881,6 +915,12 @@ def build_chunked_director_prompt(
         accent=accent,
         accent_style_prompt=accent_style_prompt,
         multi_speaker=multi_speaker,
+    )
+    chunk_dur_s = max(0.25, float(chunk_end_s) - float(chunk_start_s))
+    chunk_ruler = _format_acoustic_speech_ruler(
+        acoustic_speech_windows,
+        offset_s=float(chunk_start_s),
+        max_dur_s=chunk_dur_s,
     )
     # Keep syllable_budget accuracy while avoiding verbose syllable-by-syllable CoT scratchwork
     # (cuts hidden thinking tokens ~60% per chunk; Stage 3 closed-loop feedback refines outliers).
@@ -938,7 +978,7 @@ def build_chunked_director_prompt(
         lines.append(
             "- Output compact minified single-line JSON (no indentation or extra whitespace) and keep internal thinking under 80 words total."
         )
-    header = "\n".join(lines) + "\n\n"
+    header = "\n".join(lines) + "\n\n" + chunk_ruler
     return header + base
 
 
@@ -1060,6 +1100,7 @@ def run_hydrogen_director_chunked(
     max_hedges: int = 3,
     segments_override: Sequence[SegmentOverride] | None = None,
     on_registry_ready: Callable[[dict[str, str], dict[str, float]], None] | None = None,
+    acoustic_speech_windows: Sequence[tuple[float, float]] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> DirectorResult:
@@ -1107,6 +1148,7 @@ def run_hydrogen_director_chunked(
             accent=accent,
             accent_style_prompt=accent_style_prompt,
             multi_speaker=multi_speaker,
+            acoustic_speech_windows=acoustic_speech_windows,
             settings=settings,
             log_cb=log_cb,
         )
@@ -1501,6 +1543,7 @@ def run_hydrogen_director_chunked(
                 speaker_registry=speaker_registry if use_locked_prompt else None,
                 has_audio_visual_anchors=bool(anchors_attached),
                 high_fps_mode=c_hd,
+                acoustic_speech_windows=acoustic_speech_windows,
             )
             content, ci, co, ct = _call_hydrogen(
                 b64_val,
@@ -1713,6 +1756,7 @@ def run_hydrogen_director(
     chunk_thinking_level: str | None = None,
     segments_override: Sequence[SegmentOverride] | None = None,
     on_registry_ready: Callable[[dict[str, str], dict[str, float]], None] | None = None,
+    acoustic_speech_windows: Sequence[tuple[float, float]] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> DirectorResult:
@@ -1729,6 +1773,7 @@ def run_hydrogen_director(
             num_chunks=parallel_chunks,
             chunk_thinking_level=chunk_thinking_level,
             on_registry_ready=on_registry_ready,
+            acoustic_speech_windows=acoustic_speech_windows,
             settings=settings,
             log_cb=log_cb,
         )
@@ -1783,6 +1828,7 @@ def run_hydrogen_director(
         accent=accent,
         accent_style_prompt=accent_style_prompt,
         multi_speaker=multi_speaker,
+        acoustic_speech_windows=acoustic_speech_windows,
     )
 
     model_id = settings.vertex_hydrogen_model
