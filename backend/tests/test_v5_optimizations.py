@@ -1040,6 +1040,53 @@ def test_extract_vocal_windows_and_director_acoustic_ruler_prompt() -> None:
     assert "0.72s – 2.60s" not in chunk_prompt
 
 
+def test_tbdub_teacher_12step_config_and_wiring(tmp_path: Path) -> None:
+    """Verify Stage 4 defaults to TBDub V1.1 Teacher 12-step (audio_cfg=5.0, ref_cfg=2.5) + Active-RMS HuBERT."""
+    mw = _load_modal_worker_for_test(tmp_path)
+    assert mw.TBDUB_TEACHER_CKPT == "tbdub_teacher.safetensors"
+    assert mw.TBDUB_TEACHER_NUM_STEPS == 12
+    assert abs(mw.TBDUB_TEACHER_REF_CFG_SCALE - 2.5) < 1e-6
+    assert abs(mw.TBDUB_TEACHER_AUDIO_CFG_SCALE - 5.0) < 1e-6
+    assert abs(mw.TBDUB_TEACHER_SIGMA_SHIFT - 5.0) < 1e-6
+    assert hasattr(mw, "_normalize_audio_active_rms")
+    assert hasattr(mw, "_extract_hubert_active_rms")
+
+    src = (Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py").read_text(encoding="utf-8")
+    assert "TBDUB_TEACHER_CKPT" in src
+    assert "_extract_hubert_active_rms(pipeline, span_wav)" in src
+    assert "get_ref_guidance_scale_schedule" in src
+    assert "preroll_rgb=pre_rgb" in src
+
+
+def test_active_rms_hubert_normalization_and_tight_crop(tmp_path: Path) -> None:
+    """Active-RMS normalization must stay invariant to trailing silence padding, and 1.26x crop must contain face."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy")
+    mw = _load_modal_worker_for_test(tmp_path)
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    speech = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    # Compare continuous 1s speech vs 1s speech surrounded by 2s silence + 3.08s trailing zero pad
+    sil_padded = np.concatenate([np.zeros(sr, dtype=np.float32), speech, np.zeros(sr, dtype=np.float32)])
+    trail_pad = np.concatenate([sil_padded, np.zeros(int(3.08 * sr), dtype=np.float32)])
+
+    n_cont = mw._normalize_audio_active_rms(speech, speech, sample_rate=sr)
+    n_sil = mw._normalize_audio_active_rms(sil_padded, trail_pad, sample_rate=sr)
+    rms_cont = float(np.sqrt(np.mean(n_cont ** 2)))
+    rms_sil_speech = float(np.sqrt(np.mean(n_sil[sr : 2 * sr] ** 2)))
+    assert abs(rms_cont - rms_sil_speech) < 0.08
+
+    # Tighter 1.26x mouth-centered framing: box must contain raw face + chin margin and stay tighter than 1.45x
+    raw_xyxy = np.tile(np.array([[400.0, 200.0, 560.0, 400.0]], dtype=np.float32), (25, 1))
+    boxes = mw._smooth_track_bboxes(raw_xyxy, 1280, 720, 0)
+    x1, y1, x2, y2 = boxes[12]
+    side = x2 - x1
+    assert 240 <= side <= 280  # ~1.26 * 200 = 252px (tighter than prior ~300px 1.50x)
+    assert x1 < 400 and x2 > 560 and y1 < 200 and y2 > 400
+
+
+
 
 
 

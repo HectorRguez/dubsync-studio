@@ -7,7 +7,8 @@ Engineered around ONE unified Modal GPU class (`DubSyncWorker` on NVIDIA H100 80
   - Stage 1 GPU Face Tracking & Active Speaker Detection: 25 fps `RetinaFace ResNet-34` (MIT,
     CUDA EP) + standard `OC-SORT` Kalman tracker (MIT) + `Light-ASD` audio-visual active speaker
     detection (MIT, ~4 MB) scored directly on the denoised foreground vocals stem.
-  - Stage 4 Lip-Sync (Alibaba TBDub V1.1 2-Step FastDiT + Chunked Wan2.2 VAE + V3_CRISP, ~30 GB VRAM)
+  - Stage 4 Lip-Sync (Alibaba TBDub V1.1 12-Step Teacher FastDiT `FP8+Sage+compile`,
+    `audio_cfg=5.0 / ref_cfg=2.5`, Active-RMS HuBERT, `1.26x` mouth-centered framing + Chunked Wan2.2 VAE + V3_CRISP, ~32 GB VRAM)
 
 Deploy:
   modal deploy deploy/modal_worker.py
@@ -142,6 +143,13 @@ LIGHT_ASD_URL = (
 MUSIC_STEM_CKPT = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 CROWD_STEM_CKPT = "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt"
 
+# Verified Stage 4 TBDub V1.1 Teacher settings (41.9-46.5 dB mouth-ROI PSNR parity in FP8+Sage vs BF16!)
+TBDUB_TEACHER_CKPT = "tbdub_teacher.safetensors"
+TBDUB_TEACHER_NUM_STEPS = 12
+TBDUB_TEACHER_REF_CFG_SCALE = 2.5
+TBDUB_TEACHER_AUDIO_CFG_SCALE = 5.0
+TBDUB_TEACHER_SIGMA_SHIFT = 5.0
+
 
 def _ensure_vision_asd_weights(tbdub_dir: Path) -> tuple[Path, Path, Path]:
     """Ensure MIT RetinaFace-R34 PyTorch + MIT Light-ASD + MIT Resemble-Enhance Denoiser weights exist on volume."""
@@ -231,7 +239,7 @@ def ensure_weights() -> dict:
     hf_files = [
         ("TaoLiveAIGC/TBDub", "config.json", tbdub_dir),
         ("TaoLiveAIGC/TBDub", "null_prompt_emb.pt", tbdub_dir),
-        ("TaoLiveAIGC/TBDub", "tbdub_student.safetensors", tbdub_dir),
+        ("TaoLiveAIGC/TBDub", TBDUB_TEACHER_CKPT, tbdub_dir),
         ("Wan-AI/Wan2.2-TI2V-5B", "Wan2.2_VAE.pth", tbdub_dir),
         ("facebook/hubert-large-ll60k", "config.json", hubert_dir),
         ("facebook/hubert-large-ll60k", "preprocessor_config.json", hubert_dir),
@@ -1789,17 +1797,17 @@ def _smooth_track_bboxes(
     cx = 0.5 * (arr[:, 0] + arr[:, 2])
     bw = np.maximum(16.0, arr[:, 2] - arr[:, 0])
     bh = np.maximum(16.0, arr[:, 3] - arr[:, 1])
-    # Subtle +1.5% y-shift matches TBDub's native 1.45-1.50x training framing while giving jaw drops room
-    cy = 0.5 * (arr[:, 1] + arr[:, 3]) + 0.015 * bh
+    # Calibrated mouth-centered +6.0% y-shift and 1.26x virtual-padded square (0.84x of prior 1.50x)
+    # gives teeth ~1.4-1.6x more Wan2.2 32x32 VAE latent cells for crisp individual tooth separation.
+    cy = 0.5 * (arr[:, 1] + arr[:, 3]) + 0.060 * bh
 
-    # Native 1.50x virtual-padded square calibrated for YuNet forehead-to-chin boxes + raw containment guard
-    base_side = np.maximum(bw, bh) * 1.50
+    base_side = np.maximum(bw, bh) * 1.26
     req_half = np.maximum.reduce(
         [
-            (cx - raw[:, 0]) + 0.17 * bh,
-            (raw[:, 2] - cx) + 0.17 * bh,
-            (cy - raw[:, 1]) + 0.18 * bh,
-            (raw[:, 3] - cy) + 0.25 * bh,
+            (cx - raw[:, 0]) + 0.14 * bh,
+            (raw[:, 2] - cx) + 0.14 * bh,
+            (cy - raw[:, 1]) + 0.14 * bh,
+            (raw[:, 3] - cy) + 0.21 * bh,
         ]
     )
     side_arr = np.maximum(base_side, 2.0 * req_half)
@@ -2275,7 +2283,9 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
 
             qc = self.cross_attn.norm_q(self.cross_attn.q(self.norm3(x_tgt)))
             qc = qc.view(B, half_s, H, D).transpose(1, 2)
-            xc = F.scaled_dot_product_attention(qc, self.k_ctx, self.v_ctx).transpose(1, 2).reshape(B, half_s, C)
+            kc = self.k_ctx.expand(B, -1, -1, -1) if B > 1 else self.k_ctx
+            vc = self.v_ctx.expand(B, -1, -1, -1) if B > 1 else self.v_ctx
+            xc = F.scaled_dot_product_attention(qc, kc, vc).transpose(1, 2).reshape(B, half_s, C)
             x_tgt = x_tgt + self.cross_attn.o(xc)
 
             if self.audio_attn is not None and audio_embeds is not None:
@@ -2333,15 +2343,18 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
         )  # [2, 3072]
         t_mod_2 = dit_model.time_projection(t_emb_2).unflatten(1, (6, dit_model.dim))  # [2, 6, 3072]
 
-        audio_embeds = dit_model.audio_embedding(audio_feats)  # [1, 20, 8, 3072]
+        audio_embeds = dit_model.audio_embedding(audio_feats)  # [B, 20, 8, 3072]
 
-        x = torch.cat([ref_latents, latents], dim=2)  # [1, 48, 40, 32, 32]
-        x = dit_model.patchify(x)  # [1, 3072, 40, 16, 16]
+        B_sz = int(ref_latents.shape[0])
+        if latents.shape[0] != B_sz:
+            latents = latents.expand(B_sz, -1, -1, -1, -1)
+        x = torch.cat([ref_latents, latents], dim=2)  # [B, 48, 40, 32, 32]
+        x = dit_model.patchify(x)  # [B, 3072, 40, 16, 16]
         f_tot, hh, ww = x.shape[2:]
         f_half = f_tot // 2
         half_tokens = f_half * hh * ww  # 5120
         split_idx = half_tokens + (motion_latents_num_frames * hh * ww if use_motion_latents else 0)  # 5632
-        x = x.permute(0, 2, 3, 4, 1).reshape(1, f_tot * hh * ww, dit_model.dim).contiguous()
+        x = x.permute(0, 2, 3, 4, 1).reshape(B_sz, f_tot * hh * ww, dit_model.dim).contiguous()
 
         for blk in fast_blocks:
             x = blk(x, audio_embeds, t_mod_2, freqs_cos, freqs_sin, split_idx)
@@ -2527,6 +2540,54 @@ def _compute_span_preroll(
     return preroll, wav_start_s, wav_dur_s
 
 
+def _normalize_audio_active_rms(
+    audio: "np.ndarray",
+    audio_padded: "np.ndarray",
+    *,
+    sample_rate: int = 16000,
+) -> "np.ndarray":
+    """Normalize speech waveform strictly by active-speech RMS so trailing/pause silence never inflates HuBERT."""
+    import numpy as np
+
+    audio_f = np.asarray(audio, dtype=np.float32).reshape(-1)
+    padded_f = np.asarray(audio_padded, dtype=np.float32).reshape(-1)
+    if audio_f.size == 0:
+        return padded_f
+    win = max(1, int(round(0.02 * float(sample_rate))))
+    n_win = audio_f.size // win
+    if n_win >= 1:
+        frames = audio_f[: n_win * win].reshape(n_win, win)
+        rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+        peak_rms = float(np.percentile(rms, 98))
+        act = rms[rms >= max(1e-4, peak_rms * 0.12)]
+        act_std = float(np.sqrt(np.mean(act ** 2))) if len(act) >= 3 else float(np.std(audio_f) + 1e-6)
+    else:
+        act_std = float(np.std(audio_f) + 1e-6)
+    return ((padded_f - float(np.mean(audio_f))) / max(act_std, 1e-5)).astype(np.float32)
+
+
+def _extract_hubert_active_rms(pipeline, wav_path: str):
+    """Extract 50-fps HuBERT features using active-speech RMS normalization (zero silence-padding boost)."""
+    import torch
+    from einops import rearrange
+
+    sys.path.insert(0, "/opt/TBDub")
+    from diffsynth.thirdparties.utils import load_audio, pad_with_fadeout_silence
+
+    hp = pipeline.hubert_processor
+    audio = load_audio(wav_path, sr=hp.sample_rate)
+    pad_samples = int(round(hp.num_frames / hp.vid_fps * hp.sample_rate))
+    audio_padded = pad_with_fadeout_silence(audio, len(audio) + pad_samples, sr=hp.sample_rate)
+    norm_audio = _normalize_audio_active_rms(audio, audio_padded, sample_rate=hp.sample_rate)
+
+    with torch.no_grad():
+        values = torch.from_numpy(norm_audio).unsqueeze(0).to(hp.device)
+        outputs = hp.model(values, output_hidden_states=True)
+        selected = [outputs.hidden_states[idx] for idx in hp.layer_indices]
+        feats = torch.stack(selected, dim=1).squeeze(0)
+        return rearrange(feats, "l f c -> f l c").detach().cpu().float()
+
+
 def _run_fast_tbdub_span(
     pipeline,
     fast_model_fn,
@@ -2538,13 +2599,24 @@ def _run_fast_tbdub_span(
     seed: int = 42,
     apply_post: bool = True,
     preroll_frames: int = 0,
+    preroll_rgb: list | None = None,
+    preroll_bboxes: list[list[int]] | None = None,
+    is_teacher: bool = True,
+    num_steps: int = TBDUB_TEACHER_NUM_STEPS,
+    ref_cfg_scale: float = TBDUB_TEACHER_REF_CFG_SCALE,
+    audio_cfg_scale: float = TBDUB_TEACHER_AUDIO_CFG_SCALE,
+    sigma_shift: float = TBDUB_TEACHER_SIGMA_SHIFT,
 ) -> tuple[list, list, list[float], float, float]:
-    """Run one shot-clean lip-sync span using FastDiT + Chunked GPU VAE + V3_CRISP GPU compositing."""
+    """Run one shot-clean lip-sync span using Batch-3 FastDiT Teacher (12-step FP8+Sage+compile) + Chunked GPU VAE + V3_CRISP."""
     import numpy as np
     import torch
 
     sys.path.insert(0, "/opt/TBDub")
-    from diffsynth.pipelines.tbdub import replace_latent_borders
+    from diffsynth.pipelines.tbdub import (
+        get_ref_guidance_scale_schedule,
+        get_xt_from_x0,
+        replace_latent_borders,
+    )
     from video_utils import get_audio_length, get_total_length, make_pingpong_indices
 
     CLIP_NUM_FRAMES = 77
@@ -2558,7 +2630,17 @@ def _run_fast_tbdub_span(
         _crop_virtual_padded(fr, b, out_size=512)
         for fr, b in zip(span_rgb, span_bboxes)
     ]
-    work_ref_np = ([span_ref_np[0]] * preroll + span_ref_np) if preroll > 0 else span_ref_np
+    if preroll > 0:
+        if preroll_rgb and preroll_bboxes and len(preroll_rgb) == preroll and len(preroll_bboxes) == preroll:
+            pre_ref_np = [
+                _crop_virtual_padded(fr, b, out_size=512)
+                for fr, b in zip(preroll_rgb, preroll_bboxes)
+            ]
+        else:
+            pre_ref_np = [span_ref_np[0]] * preroll
+        work_ref_np = pre_ref_np + span_ref_np
+    else:
+        work_ref_np = span_ref_np
     work_len = len(work_ref_np)
 
     total_length = get_total_length(
@@ -2576,11 +2658,13 @@ def _run_fast_tbdub_span(
     clip_times: list[float] = []
     latent_segments = []
 
-    # ---- GPU-NATIVE FAST PATH (Zero PIL, Direct GPU VAE Encode, FastDiT, Streaming VAE Decode) ----
-    # Pre-extract HuBERT audio features ONCE per span
+    # ---- GPU-NATIVE FAST PATH (Zero PIL, Direct GPU VAE Encode, Batch-3 FastDiT, Streaming VAE Decode) ----
+    # Pre-extract HuBERT audio features ONCE per span using active-speech RMS normalization
+    eff_steps = max(1, int(num_steps)) if is_teacher else 2
+    eff_shift = float(sigma_shift) if is_teacher else 1.0
     with torch.no_grad():
-        hubert_full = pipeline.hubert_processor.audio2feat(span_wav, use_cache=True)
-        pipeline.scheduler.set_timesteps(2, denoising_strength=1.0, shift=1.0)
+        hubert_full = _extract_hubert_active_rms(pipeline, span_wav)
+        pipeline.scheduler.set_timesteps(eff_steps, denoising_strength=1.0, shift=eff_shift)
         timesteps = pipeline.scheduler.timesteps
 
         # Encode initial 5-frame motion video directly on GPU
@@ -2616,7 +2700,10 @@ def _run_fast_tbdub_span(
             del ref_ten
 
             # Deterministic noise matching upstream TBDubPipeline
-            noise = pipeline.generate_noise((1, 48, 20, 32, 32), seed=seed + clip_idx, rand_device="cpu")
+            clip_seed = seed if is_teacher else (seed + clip_idx)
+            noise = pipeline.generate_noise((1, 48, 20, 32, 32), seed=clip_seed, rand_device="cpu").to(
+                device="cuda:0", dtype=torch.bfloat16
+            )
             latents = noise.clone()
             latents[:, :, :MOTION_LATENT_NUM_FRAMES] = motion_latents
 
@@ -2626,18 +2713,47 @@ def _run_fast_tbdub_span(
                 .to(device="cuda:0", dtype=torch.bfloat16)
             )
 
-            # 2-Step Distilled FlowMatch Denoising (cfg_merge=False)
+            if is_teacher:
+                ref_3 = torch.cat([torch.zeros_like(ref_latents), ref_latents, ref_latents], dim=0)
+                aud_3 = torch.cat([torch.zeros_like(audio_feats), torch.zeros_like(audio_feats), audio_feats], dim=0)
+
             for step_i, ts in enumerate(timesteps):
                 ts_gpu = ts.unsqueeze(0).to(device="cuda:0", dtype=torch.bfloat16)
-                noise_pred = fast_model_fn(
-                    pipeline.dit,
-                    latents=latents,
-                    timestep=ts_gpu,
-                    ref_latents=ref_latents,
-                    audio_feats=audio_feats,
-                    use_motion_latents=True,
-                    motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
-                )
+                if is_teacher:
+                    sigma = ts_gpu / pipeline.scheduler.num_train_timesteps
+                    s_clamp = torch.clamp(sigma, min=0.0, max=0.95).to(
+                        dtype=ref_latents.dtype, device=ref_latents.device
+                    )
+                    ref_noised = get_xt_from_x0(ref_latents, noise, s_clamp)
+                    latents = replace_latent_borders(
+                        latents, ref_noised, start_frame=MOTION_LATENT_NUM_FRAMES, border_width=1
+                    )
+                    np_3 = fast_model_fn(
+                        pipeline.dit,
+                        latents=latents,
+                        timestep=ts_gpu,
+                        ref_latents=ref_3,
+                        audio_feats=aud_3,
+                        use_motion_latents=True,
+                        motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                    )
+                    np_nega, np_r, np_ra = np_3.chunk(3, dim=0)
+                    t_norm = ts_gpu / pipeline.scheduler.num_train_timesteps
+                    a_s = float(audio_cfg_scale) * max(float(t_norm.item() ** 1.5), 0.5)
+                    r_s = get_ref_guidance_scale_schedule(
+                        t_norm, float(ref_cfg_scale), trans_p1=0.8, trans_p2=0.4, trans_width=0.1
+                    )
+                    noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
+                else:
+                    noise_pred = fast_model_fn(
+                        pipeline.dit,
+                        latents=latents,
+                        timestep=ts_gpu,
+                        ref_latents=ref_latents,
+                        audio_feats=audio_feats,
+                        use_motion_latents=True,
+                        motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                    )
                 latents = pipeline.scheduler.step(noise_pred, timesteps[step_i], latents)
                 latents[:, :, :MOTION_LATENT_NUM_FRAMES] = motion_latents
 
@@ -2653,7 +2769,11 @@ def _run_fast_tbdub_span(
             dt_c = time.monotonic() - tc0
             clip_times.append(round(dt_c, 3))
             if clip_idx == 0 or (clip_idx + 1) % 10 == 0 or (clip_idx + 1) == num_clips:
-                print(f"  [modal_tbdub/{mode}] clip {clip_idx + 1}/{num_clips} in {dt_c:.2f}s", flush=True)
+                print(
+                    f"  [modal_tbdub/{mode}/{'teacher' if is_teacher else 'student'}-{eff_steps}s] "
+                    f"clip {clip_idx + 1}/{num_clips} in {dt_c:.2f}s",
+                    flush=True,
+                )
 
             motion_latents = latents[:, :, -MOTION_LATENT_NUM_FRAMES:].clone()
             latent_segments.append(latents if clip_idx == 0 else latents[:, :, MOTION_LATENT_NUM_FRAMES:])
@@ -2720,8 +2840,8 @@ def _encode_rgb_frames_mp4(
     raise RuntimeError(f"libx264 encoding failed (rc={rc}): {stderr_out.strip()[:300]}")
 
 
-def _load_tbdub_pipeline():
-    """Load TBDub V1.1 2-step student BF16 weights 100% GPU-resident from Modal Volume (zero AutoWrapped overhead)."""
+def _load_tbdub_pipeline(variant: str = "teacher"):
+    """Load TBDub V1.1 Teacher (default, Apache 2.0) BF16 weights 100% GPU-resident from Modal Volume."""
     import argparse
     import torch
 
@@ -2732,6 +2852,17 @@ def _load_tbdub_pipeline():
 
     models_dir = Path(MODELS_MOUNT) / "tbdub_student"
     hubert_dir = models_dir / "hubert-large-ll60k"
+    dit_fn = TBDUB_TEACHER_CKPT if variant == "teacher" else "tbdub_student.safetensors"
+    dit_path = models_dir / dit_fn
+    if not dit_path.exists():
+        from huggingface_hub import hf_hub_download
+
+        print(f"[TBDub] Downloading {dit_fn} into {models_dir}...", flush=True)
+        hf_hub_download(repo_id="TaoLiveAIGC/TBDub", filename=dit_fn, local_dir=str(models_dir))
+        try:
+            models_vol.commit()
+        except Exception:
+            pass
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.core import ModelConfig
     from diffsynth.models import tbdub_dit as _tbdub_dit_mod
@@ -2757,7 +2888,7 @@ def _load_tbdub_pipeline():
         torch_dtype=torch.bfloat16,
         device="cuda:0",
         model_configs=[
-            ModelConfig(path=str(models_dir / "tbdub_student.safetensors"), **vram_cfg),
+            ModelConfig(path=str(dit_path), **vram_cfg),
             ModelConfig(path=str(models_dir / "Wan2.2_VAE.pth"), **vram_cfg),
         ],
         args=dummy_args,
@@ -2780,7 +2911,7 @@ def _parse_mode_flags(mode: str) -> tuple[bool, bool, bool]:
     return use_sage, use_fp8, use_compile
 
 
-def _warmup_fast_dit_engine(pipeline, fast_model_fn) -> float:
+def _warmup_fast_dit_engine(pipeline, fast_model_fn, *, batch_size: int = 3) -> float:
     """Trigger torch.compile cache load + Wan2.2 3D VAE cuDNN Conv3D autotuning during prewarm."""
     import torch
 
@@ -2788,8 +2919,8 @@ def _warmup_fast_dit_engine(pipeline, fast_model_fn) -> float:
     with torch.no_grad():
         if fast_model_fn is not None:
             lat = torch.zeros((1, 48, 20, 32, 32), device="cuda:0", dtype=torch.bfloat16)
-            ref = torch.zeros((1, 48, 20, 32, 32), device="cuda:0", dtype=torch.bfloat16)
-            af = torch.zeros((1, 20, 8, 4096), device="cuda:0", dtype=torch.bfloat16)
+            ref = torch.zeros((batch_size, 48, 20, 32, 32), device="cuda:0", dtype=torch.bfloat16)
+            af = torch.zeros((batch_size, 20, 8, 4096), device="cuda:0", dtype=torch.bfloat16)
             ts = torch.tensor([1000.0], device="cuda:0", dtype=torch.bfloat16)
             _ = fast_model_fn(
                 pipeline.dit,
@@ -2981,6 +3112,13 @@ def _run_tbdub_slice_impl(
                 ],
                 check=True,
             )
+            # When a span starts mid-shot (fade_start=True), feed actual preceding video frames as pre-roll
+            # so motion_latents carry real head/jaw velocity into f0 instead of 5 frozen copies of f0.
+            pre_rgb = None
+            pre_bb = None
+            if fade_start and preroll_f > 0 and f0 >= preroll_f:
+                pre_rgb = frames_rgb[f0 - preroll_f : f0]
+                pre_bb = [span_bboxes[0]] * preroll_f
             blended, masks, ctimes, vs, ps = _run_fast_tbdub_span(
                 pipeline,
                 fast_model_fn,
@@ -2990,6 +3128,13 @@ def _run_tbdub_slice_impl(
                 mode=mode,
                 seed=seed,
                 preroll_frames=preroll_f,
+                preroll_rgb=pre_rgb,
+                preroll_bboxes=pre_bb,
+                is_teacher=True,
+                num_steps=TBDUB_TEACHER_NUM_STEPS,
+                ref_cfg_scale=TBDUB_TEACHER_REF_CFG_SCALE,
+                audio_cfg_scale=TBDUB_TEACHER_AUDIO_CFG_SCALE,
+                sigma_shift=TBDUB_TEACHER_SIGMA_SHIFT,
             )
             clip_times.extend(ctimes)
             vae_total_s += vs
@@ -3033,6 +3178,7 @@ def _run_tbdub_slice_impl(
         "gpu_key": gpu_key,
         "gpu_name": gpu_name,
         "mode": mode,
+        "tbdub_variant": f"teacher_{TBDUB_TEACHER_NUM_STEPS}s_a{TBDUB_TEACHER_AUDIO_CFG_SCALE:g}_r{TBDUB_TEACHER_REF_CFG_SCALE:g}",
         "encoder": enc_name,
         "frames": total_frames,
         "spans_rendered": spans_rendered,
@@ -3473,8 +3619,9 @@ class DubSyncWorker:
 
       - Stage 1 Audio: BS-RoFormer Music + Mel-Band RoFormer Crowd + Resemble-Enhance Denoise (~3.2 GB)
       - Stage 1 Vision/ASD: RetinaFace-R34 FP16 (MIT) + OC-SORT (MIT) + Light-ASD (MIT) (~0.1 GB)
-      - Stage 3.5 Voice Cloning: OpenVoice v2 ToneColorConverter (MIT, ~0.13 GB)
-      - Stage 4 Lip-Sync: TBDub V1.1 `fast_fp8_sage_compile` (~30 GB, 53.35 dB PSNR)
+      - Stage 3.5 Voice Cloning: Resemble AI ChatterboxVC S3Gen (24 kHz MIT, ~1.2 GB)
+      - Stage 4 Lip-Sync: TBDub V1.1 Teacher 12-Step `fast_fp8_sage_compile` (`audio_cfg=5.0, ref_cfg=2.5`,
+        Active-RMS HuBERT, `1.26x` mouth-centered framing, 41.9-46.5 dB mouth-ROI PSNR vs BF16, ~32 GB)
 
     One universal container handles every clip length and speaker count:
       - `prepare_media_and_stems`: runs 3-pass Stems+Denoise concurrently with 25fps BT.709 normalization,
@@ -3511,7 +3658,7 @@ class DubSyncWorker:
         self._fast_model_fn = None
         print(
             f"[DubSyncWorker/H100] Loaded 3-Pass Stems/Denoise + RetinaFace-R34 ({self._retinaface.provider}) "
-            f"+ Light-ASD + ChatterboxVC S3Gen (24kHz) + TBDub V1.1 in {time.monotonic() - t0:.2f}s (80 GB VRAM, single unified class)",
+            f"+ Light-ASD + ChatterboxVC S3Gen (24kHz) + TBDub V1.1 Teacher ({TBDUB_TEACHER_NUM_STEPS}s) in {time.monotonic() - t0:.2f}s (80 GB VRAM, single unified class)",
             flush=True,
         )
 

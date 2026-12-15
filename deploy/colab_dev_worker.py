@@ -197,7 +197,7 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
             "recommended_mode": recommended_mode,
             "active_engine": state["active_engine"],
             "models_dir": str(models_dir),
-            "weights_present": (models_dir / "tbdub" / "Wan2.2_VAE.pth").exists(),
+            "weights_present": (models_dir / "tbdub_student" / "tbdub_teacher.safetensors").exists(),
         }
 
     @app.post("/ensure_weights")
