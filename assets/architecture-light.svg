@@ -1,126 +1,60 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 330" width="980" height="330" role="img" aria-label="DubSync Studio v3 end-to-end 4-stage architecture with BS-RoFormer, Mel-Band RoFormer Crowd, Gemini 4 Hydrogen, Gemini 3.8 Flash-Lite TTS, and Alibaba TBDub V1.1.">
-  <title>DubSync Studio v3 Architecture: 2-Pass Surgical Audio Separation, Vertex AI Gemini 4 Hydrogen Director, Vertex AI Gemini 3.8 Flash-Lite TTS, Alibaba TBDub V1.1 2-Step Student, and FFmpeg Master Mux</title>
-  <defs>
-    <marker id="arr-light" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
-      <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#59636e" />
-    </marker>
-    <marker id="arr-g-light" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
-      <path d="M1,1.5 L9,5 L1,8.5 Z" fill="#1a7f37" />
-    </marker>
-  </defs>
-  <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace; }
-  </style>
-
-  <!-- Vertex AI Cloud Container (0 MB GPU VRAM) -->
-  <rect x="352" y="10" width="482" height="140" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.35" />
-  <text x="366" y="29" font-size="10.8" font-weight="800" fill="#1d4ed8" letter-spacing="0.6">GOOGLE CLOUD VERTEX AI · 0 MB LOCAL GPU VRAM</text>
-
-  <!-- Local GCP L4 GPU Container -->
-  <rect x="132" y="10" width="206" height="264" rx="10" fill="#edfbf2" stroke="#2da44e" stroke-width="1.35" />
-  <text x="144" y="29" font-size="10.4" font-weight="800" fill="#1a7f37" letter-spacing="0.5">GCP L4 · STEMS VENV</text>
-
-  <rect x="352" y="160" width="482" height="114" rx="10" fill="#edfbf2" stroke="#2da44e" stroke-width="1.35" />
-  <text x="366" y="179" font-size="10.8" font-weight="800" fill="#1a7f37" letter-spacing="0.6">GCP L4 (24 GB VRAM) · TBDUB VENV (15.01 GiB PEAK · APACHE 2.0)</text>
-
-  <!-- CPU Column Labels -->
-  <text x="4" y="48" font-size="10.6" font-weight="800" fill="#59636e" letter-spacing="0.6">CPU · INGEST</text>
-  <text x="854" y="48" font-size="10.6" font-weight="800" fill="#59636e" letter-spacing="0.6">CPU · MASTER</text>
-
-  <!-- Left CPU Input Card -->
-  <rect x="0" y="58" width="114" height="202" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <text x="57" y="82" text-anchor="middle" font-size="12" font-weight="700" fill="#1f2328">Inputs</text>
-  <text x="57" y="102" text-anchor="middle" font-size="10" fill="#59636e">Source Video</text>
-  <text x="57" y="116" text-anchor="middle" font-size="9.4" fill="#59636e">720p / 1080p / 4K</text>
-  <line x1="16" y1="128" x2="98" y2="128" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="57" y="146" text-anchor="middle" font-size="10" fill="#59636e">Target Language</text>
-  <text x="57" y="160" text-anchor="middle" font-size="9.4" fill="#59636e">&amp; Regional Accent</text>
-  <line x1="16" y1="172" x2="98" y2="172" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="57" y="190" text-anchor="middle" font-size="9.5" font-weight="600" fill="#1a7f37">Music + SFX + Crowd</text>
-  <text x="57" y="205" text-anchor="middle" font-size="9.5" font-weight="600" fill="#1a7f37">Multi-Speaker</text>
-  <text x="57" y="220" text-anchor="middle" font-size="9.5" font-weight="600" fill="#1a7f37">Free SRT / VTT</text>
-  <text x="57" y="246" text-anchor="middle" font-size="8.8" class="mono" fill="#59636e">FastAPI · CLI</text>
-
-  <!-- Stage 1: 2-Pass Surgical Audio Separation -->
-  <rect x="144" y="42" width="182" height="122" rx="6" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <text x="155" y="61" font-size="11.2" font-weight="700" fill="#1f2328">1. 2-Pass Audio Sep</text>
-  <text x="155" y="79" font-size="9.4" fill="#59636e">Pass 1: BS-RoFormer ep_317</text>
-  <text x="155" y="94" font-size="9.4" fill="#1a7f37">18.23 dB Music+SFX SI-SNR</text>
-  <text x="155" y="111" font-size="9.4" fill="#59636e">Pass 2: RoFormer Crowd</text>
-  <text x="155" y="126" font-size="9.4" fill="#1a7f37">0 bleed · +1.8 dB stability</text>
-  <text x="155" y="148" font-size="8.5" class="mono" fill="#59636e">MIT · audio-separator</text>
-
-  <!-- Preserved BG Bus -->
-  <rect x="144" y="178" width="182" height="82" rx="6" fill="#e4f7ea" stroke="#2da44e" stroke-width="1.1" stroke-dasharray="4,2" />
-  <text x="235" y="198" text-anchor="middle" font-size="9.9" font-weight="700" fill="#1a7f37">Surgical BG Audio Bus</text>
-  <text x="235" y="214" text-anchor="middle" font-size="9.0" fill="#59636e">Music + SFX + Live Crowd</text>
-  <text x="235" y="229" text-anchor="middle" font-size="8.8" fill="#59636e">Conditional 2.0s leveler</text>
-  <text x="235" y="246" text-anchor="middle" font-size="8.4" class="mono" fill="#1a7f37">44.1 kHz Stereo → Mix</text>
-
-  <!-- Stage 2: Gemini 4 Hydrogen Director -->
-  <rect x="366" y="42" width="218" height="96" rx="6" fill="#f6f8fa" stroke="#3b82f6" stroke-width="1.2" />
-  <text x="378" y="61" font-size="11.2" font-weight="700" fill="#1f2328">2. Gemini 4 Hydrogen</text>
-  <text x="378" y="79" font-size="9.4" fill="#59636e">Native 480p video + audio in 1 call</text>
-  <text x="378" y="94" font-size="9.4" fill="#1d4ed8">ASR + [LEFT]/[RIGHT] diarization</text>
-  <text x="378" y="109" font-size="9.4" fill="#59636e">&gt;=0.30s pause splits + casting + MT</text>
-  <text x="378" y="128" font-size="8.5" class="mono" fill="#59636e">Vertex AI · gemini-4-hydrogen</text>
-
-  <!-- Stage 3: Gemini 3.8 Flash-Lite TTS -->
-  <rect x="602" y="42" width="218" height="96" rx="6" fill="#2563eb" />
-  <text x="614" y="61" font-size="11.2" font-weight="800" fill="#ffffff">3. Gemini 3.8 Flash-Lite TTS</text>
-  <text x="614" y="79" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.95">Locked Voice Design (auto-deleted)</text>
-  <text x="614" y="94" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.95">Bidirectional atempo [0.88x–1.18x]</text>
-  <text x="614" y="109" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.95">Isolated dry tracks + -16 LUFS mix</text>
-  <text x="614" y="128" font-size="8.5" class="mono" fill="#ffffff" opacity="0.90">Vertex AI · Zero-cost SRT/VTT</text>
-
-  <!-- Stage 4: Alibaba TBDub V1.1 (HERO AMBER) -->
-  <rect x="366" y="188" width="454" height="74" rx="6" fill="#bf8700" />
-  <text x="378" y="207" font-size="11.5" font-weight="800" fill="#ffffff">4. Alibaba TBDub V1.1 (2-Step Student · Wan2.2-5B + 48-ch VAE + HuBERT)</text>
-  <text x="378" y="224" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.94">MediaPipe FaceLandmarker + MIT OpenCV YuNet · Active-span multi-speaker compositing</text>
-  <text x="378" y="239" font-size="9.4" font-weight="600" fill="#ffffff" opacity="0.94">Parallel LAB color match + 6-frame cosine crossfade · Preserves blinks, glasses &amp; 80° profiles</text>
-  <text x="378" y="255" font-size="8.4" class="mono" font-weight="600" fill="#ffffff" opacity="0.90">Apache 2.0 / MIT · 15.27 GB ungated weights · 15.01 GiB VRAM on GCP L4 (--cpu-offload)</text>
-
-  <!-- Right CPU Output Card (FFmpeg) -->
-  <rect x="850" y="58" width="130" height="202" rx="7" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.2" />
-  <text x="915" y="82" text-anchor="middle" font-size="11.8" font-weight="700" fill="#1f2328">FFmpeg Mux</text>
-  <text x="915" y="104" text-anchor="middle" font-size="9.6" fill="#59636e">Dub Vox (-16 LUFS)</text>
-  <text x="915" y="118" text-anchor="middle" font-size="9.6" fill="#1a7f37">+ Surgical BG Stem</text>
-  <line x1="864" y1="130" x2="966" y2="130" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="915" y="148" text-anchor="middle" font-size="9.6" fill="#59636e">H.264 CRF 17 Video</text>
-  <text x="915" y="162" text-anchor="middle" font-size="9.6" fill="#59636e">44.1 kHz Stereo AAC</text>
-  <text x="915" y="176" text-anchor="middle" font-size="9.6" fill="#59636e">+ mov_text / Burned</text>
-  <line x1="864" y1="188" x2="966" y2="188" stroke="#8c959f" stroke-width="0.8" opacity="0.55" />
-  <text x="915" y="210" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1a7f37">→ Dubbed MP4</text>
-  <text x="915" y="226" text-anchor="middle" font-size="9.2" fill="#59636e">+ .srt · .vtt · stems</text>
-  <text x="915" y="246" text-anchor="middle" font-size="8.6" class="mono" fill="#59636e">FFmpeg CLI</text>
-
-  <!-- ARROWS -->
-  <!-- Inputs -> Stage 1 -->
-  <path d="M114,102 L140,102" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <!-- Inputs -> Stage 2 (480p proxy) -->
-  <path d="M114,76 L124,76 L124,4 L475,4 L475,38" fill="none" stroke="#59636e" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#arr-light)" />
-  <!-- Stage 1 -> BG Bus -->
-  <path d="M235,164 L235,174" fill="none" stroke="#1a7f37" stroke-width="1.5" marker-end="url(#arr-g-light)" />
-  <!-- Stage 2 -> Stage 3 -->
-  <path d="M584,90 L598,90" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <!-- Stage 3 (Dry Vocals) -> Stage 4 (TBDub) -->
-  <path d="M711,138 L711,184" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-light)" />
-  <!-- Stage 3 (Master Audio) -> FFmpeg Mux -->
-  <path d="M820,90 L846,90" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#arr-light)" />
-  <!-- Stage 4 (TBDub Video) -> FFmpeg Mux -->
-  <path d="M820,225 L846,225" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr-light)" />
-  <!-- BG Bus -> Stage 3 Master Mix -->
-  <path d="M326,219 L344,219 L344,154 L670,154 L670,142" fill="none" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="4,2" stroke-linejoin="round" marker-end="url(#arr-g-light)" />
-
-  <!-- Bottom License Summary Bar -->
-  <g transform="translate(0, 290)">
-    <rect x="0" y="0" width="980" height="32" rx="6" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
-    <text x="16" y="20" font-size="9.6" font-weight="700" fill="#1f2328">Stage 1 (MIT):</text>
-    <text x="92" y="20" font-size="9.2" fill="#59636e">BS-RoFormer + Crowd RoFormer</text>
-    <text x="275" y="20" font-size="9.6" font-weight="700" fill="#1f2328">Stages 2–3 (Vertex AI):</text>
-    <text x="394" y="20" font-size="9.2" fill="#59636e">Gemini 4 Hydrogen + 3.8 Flash-Lite TTS</text>
-    <text x="618" y="20" font-size="9.6" font-weight="700" fill="#1f2328">Stage 4 (Apache 2.0 / MIT):</text>
-    <text x="760" y="20" font-size="9.2" fill="#59636e">Alibaba TBDub V1.1 + MediaPipe + YuNet</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 346" width="896" height="346" role="img" aria-label="DubSync Studio universal 5-step Setup B pipeline: Prepare on 1x H100 DubSyncWorker (3-pass RoFormer plus Resemble-Enhance denoiser and 25 fps GPU RetinaFace-R34, OC-SORT, and Light-ASD cached on local NVMe) runs concurrently with Direct on Vertex AI (gemini-4-hydrogen with clean-vocal timeline ruler, delivery_style, and vocal tags) and FishDrama3Worker warmup; then Voice (1-per-speaker Gemini TTS anchor adapted by OpenVoice v2 MIT into Fish Audio Drama 3 44.1 kHz target-to-target cloning with closed-loop feedback and -16 LUFS mastering) runs concurrently with ASD-First Routing plus Hydrogen Vision tiebreak; finally Render runs TBDub V1.1 Teacher 12-step FP8+Sage with Active-RMS HuBERT, 1.26x mouth-centered framing, 5-frame real-frame pre-roll, and V3_CRISP on DubSyncWorker reading local NVMe directly and remuxes a frame-exact BT.709 MP4 with 192k AAC and mov_text subtitles.">
+  <title>DubSync Studio universal 5-step Setup B pipeline: Prepare on 1x H100 DubSyncWorker (3-pass RoFormer plus Resemble-Enhance denoiser and 25 fps GPU RetinaFace-R34, OC-SORT, and Light-ASD cached on local NVMe) runs concurrently with Direct on Vertex AI (gemini-4-hydrogen with clean-vocal timeline ruler, delivery_style, and vocal tags) and FishDrama3Worker warmup; then Voice (1-per-speaker Gemini TTS anchor adapted by OpenVoice v2 MIT into Fish Audio Drama 3 44.1 kHz target-to-target cloning with closed-loop feedback and -16 LUFS mastering) runs concurrently with ASD-First Routing plus Hydrogen Vision tiebreak; finally Render runs TBDub V1.1 Teacher 12-step FP8+Sage with Active-RMS HuBERT, 1.26x mouth-centered framing, 5-frame real-frame pre-roll, and V3_CRISP on DubSyncWorker reading local NVMe directly and remuxes a frame-exact BT.709 MP4 with 192k AAC and mov_text subtitles.</title>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1.5 L9,5 L1,8.5 Z" fill="#59636e" /></marker></defs>
+  <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+  <rect x="130" y="10" width="590" height="172" rx="10" fill="#edf3fb" stroke="#9bb9dc" stroke-width="1.2" />
+  <text x="142" y="29" font-size="11.2" font-weight="800" fill="#1d5696" letter-spacing="0.6">VERTEX AI + CPU ORCHESTRATOR + FISHDRAMA3WORKER (H100)</text>
+  <rect x="130" y="204" width="590" height="130" rx="10" fill="#ebf1ef" stroke="#9ab7ae" stroke-width="1.2" />
+  <text x="142" y="223" font-size="11.2" font-weight="800" fill="#1f5f4a" letter-spacing="0.6">1× H100 DUBSYNCWORKER</text>
+  <text x="456" y="223" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1f5f4a" opacity="0.88">NVME CACHE · OPENVOICE V2 · TBDUB TEACHER</text>
+  <text x="2" y="116" font-size="11.5" font-weight="800" fill="#59636e" letter-spacing="0.7">INPUT</text>
+  <text x="754" y="116" font-size="11.5" font-weight="800" fill="#59636e" letter-spacing="0.7">OUTPUT</text>
+  <rect x="0" y="126" width="108" height="86" rx="6" fill="#eff2f5" stroke="#c5cdd6" stroke-width="1.3" />
+  <text x="54" y="153" text-anchor="middle" font-size="13" font-weight="700" fill="#1f2328">Source MP4</text>
+  <text x="54" y="171" text-anchor="middle" font-size="11.5" fill="#1f2328" opacity="0.88">any length</text>
+  <text x="54" y="187" text-anchor="middle" font-size="11.5" fill="#1f2328" opacity="0.88">1..N speakers</text>
+  <rect x="142" y="42" width="194" height="128" rx="6" fill="#2764a8" />
+  <text x="239" y="69" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">2. Direct</text>
+  <text x="239" y="88" text-anchor="middle" font-size="11.5" font-weight="600" fill="#ffffff" opacity="0.95">gemini-4-hydrogen</text>
+  <text x="239" y="106" text-anchor="middle" font-size="10.8" fill="#ffffff" opacity="0.92">clean-vocal timeline ruler</text>
+  <text x="239" y="122" text-anchor="middle" font-size="10.8" fill="#ffffff" opacity="0.92">casting · visuals · voice_refs</text>
+  <text x="239" y="138" text-anchor="middle" font-size="10.6" fill="#ffffff" opacity="0.92">delivery_style · vocal tags</text>
+  <text x="239" y="155" text-anchor="middle" font-size="10" fill="#ffffff" opacity="0.85">1 call ≤60s · chunks &gt;60s</text>
+  <rect x="374" y="42" width="332" height="58" rx="6" fill="#2764a8" />
+  <text x="540" y="61" text-anchor="middle" font-size="12.2" font-weight="700" fill="#ffffff">3. Setup B Voice: OpenVoice v2 → Fish Drama 3</text>
+  <text x="540" y="77" text-anchor="middle" font-size="10.4" fill="#ffffff" opacity="0.93">1 Gemini anchor/spk → OV2 MIT → Drama 3 (44.1 kHz, tags)</text>
+  <text x="540" y="92" text-anchor="middle" font-size="10" fill="#ffffff" opacity="0.88">1-pass timing rewrite · PCM16 -16 LUFS · N dry WAVs · SRT</text>
+  <rect x="374" y="118" width="332" height="52" rx="6" fill="#eff2f5" stroke="#9bb9dc" stroke-width="1.5" />
+  <text x="540" y="139" text-anchor="middle" font-size="12.4" font-weight="700" fill="#1f2328">4. ASD-First Route + Vision Tiebreak (0 s)</text>
+  <text x="540" y="157" text-anchor="middle" font-size="10.4" fill="#1d5696" font-weight="600">Light-ASD scores tracks · Hydrogen Vision only if ambiguous</text>
+  <rect x="142" y="234" width="194" height="88" rx="6" fill="#1f5f4a" />
+  <text x="239" y="255" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">1. Prepare</text>
+  <text x="239" y="272" text-anchor="middle" font-size="10.8" font-weight="500" fill="#ffffff" opacity="0.94">3-pass RoFormer + Resemble</text>
+  <text x="239" y="288" text-anchor="middle" font-size="10.8" font-weight="500" fill="#ffffff" opacity="0.94">RetinaFace-R34 + OC-SORT</text>
+  <text x="239" y="303" text-anchor="middle" font-size="10.8" font-weight="500" fill="#ffffff" opacity="0.94">25 fps Light-ASD + NVMe 25fps</text>
+  <rect x="518" y="234" width="188" height="88" rx="6" fill="#c28c2c" />
+  <text x="612" y="255" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1f2328">5. Render</text>
+  <text x="612" y="272" text-anchor="middle" font-size="10.8" font-weight="500" fill="#1f2328" opacity="0.94">TBDub V1.1 Teacher (12-step)</text>
+  <text x="612" y="288" text-anchor="middle" font-size="10.8" font-weight="500" fill="#1f2328" opacity="0.94">FP8 + Sage · Active-RMS HuBERT</text>
+  <text x="612" y="303" text-anchor="middle" font-size="10.2" font-weight="600" fill="#1f2328" opacity="0.9">1.26× mouth · 5f pre-roll · V3_CRISP</text>
+  <path d="M339,278 L514,278" fill="none" stroke="#1f5f4a" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#a)" />
+  <text x="426" y="269" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f5f4a">NVMe 25fps MP4</text>
+  <text x="426" y="293" text-anchor="middle" font-size="10" fill="#59636e">+ denoised vocals</text>
+  <rect x="754" y="126" width="142" height="86" rx="6" fill="#eff2f5" stroke="#c5cdd6" stroke-width="1.3" />
+  <text x="825" y="151" text-anchor="middle" font-size="13" font-weight="700" fill="#1f2328">Dubbed MP4</text>
+  <text x="825" y="169" text-anchor="middle" font-size="11.2" fill="#1f2328" opacity="0.88">BT.709 · 192k AAC</text>
+  <text x="825" y="185" text-anchor="middle" font-size="11.2" fill="#1f2328" opacity="0.88">mov_text + 4× SRT</text>
+  <text x="825" y="201" text-anchor="middle" font-size="10.5" fill="#1f5f4a" font-weight="600">frame-exact remux</text>
+  <text x="239" y="197" text-anchor="middle" font-size="10.3" font-weight="700" fill="#59636e">1 ∥ 2 + Drama 3 warmup</text>
+  <text x="540" y="112" text-anchor="middle" font-size="9.8" font-weight="700" fill="#1d5696">3 ∥ 4 concurrent</text>
+  <path d="M110,154 L120,154 L120,106 L138,106" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M110,186 L120,186 L120,278 L138,278" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M336,68 L370,68" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M336,138 L370,138" fill="none" stroke="#59636e" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M336,254 L354,254 L354,84 L370,84" fill="none" stroke="#59636e" stroke-width="1.3" stroke-dasharray="4,3" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M354,152 L370,152" fill="none" stroke="#59636e" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#a)" />
+  <path d="M460,170 L460,193 L564,193 L564,230" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M706,84 L714,84 L714,193 L660,193 L660,230" fill="none" stroke="#59636e" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M706,64 L736,64 L736,154 L750,154" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a)" />
+  <path d="M706,278 L736,278 L736,186 L750,186" fill="none" stroke="#59636e" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#a)" />
 </svg>

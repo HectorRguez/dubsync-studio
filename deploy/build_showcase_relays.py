@@ -19,7 +19,7 @@ FONT_BOLD = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
 
 DEFAULT_DEMOS_ROOT = Path(
     "/home/hector/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32"
-    "/antigravity-acp/brain/91feaf75-de94-45ac-a7c7-404cd9fd500a/scratch/demos_chatterbox_vc"
+    "/antigravity-acp/brain/78462af6-1421-4e4f-a09b-9d4d23758191/scratch/demos_setup_b"
 )
 DEFAULT_OUT_DIR = DEFAULT_DEMOS_ROOT / "relays"
 
@@ -29,20 +29,18 @@ LANG_LABELS = {
     "en": "DUBBED · ENGLISH",
     "es": "DUBBED · SPANISH",
     "fr": "DUBBED · FRENCH",
-    "zh": "DUBBED · MANDARIN",
 }
 
-# Clause-aligned switch points (updated & verified against target SRT boundaries — zero mid-word cuts)
+# Clause-aligned switch points (EN -> ES -> FR, plus bidirectional ES -> EN -> FR)
 RELAY_SPECS = [
     {
         "clip_id": "01_tears_of_steel",
         "title": "Tears of Steel (CC-BY 3.0 Blender Foundation)",
         "duration_s": 28.00,
         "segments": [
-            ("en_original", 0.00, 4.70),
-            ("es", 4.70, 8.80),
-            ("fr", 8.80, 16.95),
-            ("zh", 16.95, 28.00),
+            ("en_original", 0.00, 6.50),
+            ("es", 6.50, 17.00),
+            ("fr", 17.00, 28.00),
         ],
     },
     {
@@ -51,20 +49,18 @@ RELAY_SPECS = [
         "duration_s": 34.40,
         "segments": [
             ("en_original", 0.00, 8.65),
-            ("es", 8.65, 14.52),
-            ("fr", 14.52, 25.88),
-            ("zh", 25.88, 34.40),
+            ("es", 8.65, 21.50),
+            ("fr", 21.50, 34.40),
         ],
     },
     {
         "clip_id": "04_nasa_iss_chat",
-        "title": "NASA ISS Live Chat — Spanish to EN/FR/ZH (Public Domain)",
+        "title": "NASA ISS Live Chat — Spanish to EN/FR (Public Domain)",
         "duration_s": 36.00,
         "segments": [
-            ("es_original", 0.00, 7.12),
-            ("en", 7.12, 18.20),
-            ("fr", 18.20, 30.98),
-            ("zh", 30.98, 36.00),
+            ("es_original", 0.00, 6.90),
+            ("en", 6.90, 21.50),
+            ("fr", 21.50, 36.00),
         ],
     },
 ]

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 286" width="896" height="286" role="img" aria-label="Shot routing before and after. Before: greedy centroid tracking, spatial seat_x heuristics, midpoint keyframes, and reactive gate override patches caused crossing hijacks and cutaway misfires. After: 25 fps GPU RetinaFace-R34 plus OC-SORT tracking, Light-ASD audiovisual scoring on Pass-3 Resemble-Enhance denoised vocals, ASD-first routing with Hydrogen Vision contact-sheet tiebreak only for ambiguous shots, and union(raw, placed) render spans clipped to obs_range.">
+  <title>Shot routing before and after. Before: greedy centroid tracking, spatial seat_x heuristics, midpoint keyframes, and reactive gate override patches caused crossing hijacks and cutaway misfires. After: 25 fps GPU RetinaFace-R34 plus OC-SORT tracking, Light-ASD audiovisual scoring on Pass-3 Resemble-Enhance denoised vocals, ASD-first routing with Hydrogen Vision contact-sheet tiebreak only for ambiguous shots, and union(raw, placed) render spans clipped to obs_range.</title>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1.5 L9,5 L1,8.5 Z" fill="#9198a1" /></marker></defs>
+  <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+  <text x="0" y="16" font-size="14" font-weight="800" fill="#e6edf3">Before — heuristic routing + reactive override patches</text>
+  <rect x="0" y="32.0" width="168" height="64" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="84.0" y="58.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e6edf3">Greedy centroid track</text>
+  <text x="84.0" y="77.0" text-anchor="middle" font-size="11" fill="#8b949e">swaps IDs when actors cross</text>
+  <rect x="188" y="32.0" width="174" height="64" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="275.0" y="58.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e6edf3">Spatial seat_x heuristic</text>
+  <text x="275.0" y="77.0" text-anchor="middle" font-size="11" fill="#8b949e">breaks on camera flips / motion</text>
+  <rect x="382" y="32.0" width="162" height="64" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="463.0" y="58.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e6edf3">Midpoint keyframe</text>
+  <text x="463.0" y="77.0" text-anchor="middle" font-size="11" fill="#8b949e">catches occluded overlap</text>
+  <rect x="564" y="32.0" width="152" height="64" rx="6" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="640.0" y="58.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e6edf3">Optional gate patch</text>
+  <text x="640.0" y="77.0" text-anchor="middle" font-size="11" fill="#8b949e">biased by wrong guesses</text>
+  <rect x="736" y="32.0" width="160" height="64" rx="6" fill="#ff7b72" fill-opacity="0.10" stroke="#ff7b72" stroke-width="1.3" stroke-dasharray="4,3" />
+  <text x="816" y="58.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ff7b72">Mis-routed lip-sync</text>
+  <text x="816" y="77.0" text-anchor="middle" font-size="10.8" fill="#ff7b72">cutaways · posters · crossings</text>
+  <path d="M170,64.0 L185,64.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M364,64.0 L379,64.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M546,64.0 L561,64.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M718,64.0 L733,64.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <line x1="0" y1="122" x2="896" y2="122" stroke="#21262d" stroke-width="1" />
+  <text x="0" y="148" font-size="14" font-weight="800" fill="#e6edf3">After — 25 fps GPU RetinaFace + OC-SORT + Light-ASD + Hydrogen Vision tiebreak (0 s critical path)</text>
+  <rect x="0" y="166.0" width="198" height="68" rx="6" fill="#35a877" />
+  <text x="99.0" y="193.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0d1117">RetinaFace-R34 + OC-SORT</text>
+  <text x="99.0" y="213.0" text-anchor="middle" font-size="11.2" font-weight="500" fill="#0d1117" opacity="0.92">25 fps GPU tracks · MIT</text>
+  <rect x="218" y="166.0" width="196" height="68" rx="6" fill="#35a877" />
+  <text x="316.0" y="193.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0d1117">Light-ASD (25 fps GPU)</text>
+  <text x="316.0" y="213.0" text-anchor="middle" font-size="11.2" font-weight="500" fill="#0d1117" opacity="0.92">scored on Resemble vocals</text>
+  <rect x="434" y="166.0" width="214" height="68" rx="6" fill="#4c8bf5" />
+  <text x="541.0" y="193.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0d1117">ASD-First + Vision tiebreak</text>
+  <text x="541.0" y="213.0" text-anchor="middle" font-size="11.2" font-weight="500" fill="#0d1117" opacity="0.92">contact sheet only if ambiguous</text>
+  <rect x="668" y="166.0" width="228" height="68" rx="6" fill="#c4922a" />
+  <text x="782.0" y="193.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0d1117">union(raw, placed) spans</text>
+  <text x="782.0" y="213.0" text-anchor="middle" font-size="11.2" font-weight="500" fill="#0d1117" opacity="0.92">clipped strictly to obs_range</text>
+  <path d="M200,200.0 L215,200.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M416,200.0 L431,200.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <path d="M650,200.0 L665,200.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <text x="0" y="266" font-size="11.5" font-weight="600" fill="#3fb984">ASD-first routing:</text><text x="108" y="266" font-size="11.5" fill="#8b949e">resolves clear speaking shots at $0 Vision cost; invokes unbiased Hydrogen Vision contact sheet only on multi-face ambiguity</text>
+</svg>
