@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HF_SPACE_DIR = REPO_ROOT / "hf_space"
 DEFAULT_DEMOS_ROOT = Path(
     "/home/hector/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32"
-    "/antigravity-acp/brain/78462af6-1421-4e4f-a09b-9d4d23758191/scratch/demos_setup_b"
+    "/antigravity-acp/brain/78462af6-1421-4e4f-a09b-9d4d23758191/scratch/demos_setup_b_v2"
 )
 
 BUNDLE_SPECS = [

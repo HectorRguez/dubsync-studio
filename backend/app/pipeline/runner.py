@@ -807,6 +807,7 @@ def run_dubbing_pipeline(
         prep_pool: concurrent.futures.ThreadPoolExecutor | None = None
         prep_fut: concurrent.futures.Future[tuple[dict[str, Any], dict[str, Any]]] | None = None
         prepare_consumed = False
+        source_vocal_rms_10hz_db: list[float] | None = None
 
         if need_prepare:
             if _cancelled():
@@ -833,7 +834,7 @@ def run_dubbing_pipeline(
             gpu.spawn_drama3_warmup()
 
         def _consume_prepare() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-            nonlocal raw_tracks, prepare_consumed
+            nonlocal raw_tracks, prepare_consumed, source_vocal_rms_10hz_db
             if prep_fut is None or prepare_consumed:
                 return None, raw_tracks
             try:
@@ -843,6 +844,9 @@ def run_dubbing_pipeline(
                 if prep_pool is not None:
                     prep_pool.shutdown(wait=False)
             raw_tracks = tracks
+            raw_env = stems_stats.get("vocals_rms_10hz_db")
+            if isinstance(raw_env, list) and raw_env:
+                source_vocal_rms_10hz_db = [float(v) for v in raw_env]
             _artifact("bg_stem.wav", bg_wav)
             telemetry.ambience_leveler_applied = bool(stems_stats.get("ambience_leveler_applied", False))
             if "music_rms_db" in stems_stats:
@@ -1297,6 +1301,7 @@ def run_dubbing_pipeline(
                 voice_converter=use_voice_converter,
                 hybrid_anchor_builder=_build_setup_b_anchors_openvoice if can_setup_b else None,
                 hybrid_batch_synthesizer=_synthesize_setup_b_fish_drama3 if can_setup_b else None,
+                source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
                 settings=settings,
                 log_cb=_log,
             )

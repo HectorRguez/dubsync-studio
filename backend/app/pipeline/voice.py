@@ -302,8 +302,11 @@ def _join_batch_texts(segs: Sequence[SpeechSegment]) -> str:
             gap = seg.start - prev_seg.end
             prev_txt = pieces[-1]
             prev_plain = _TAG_STRIP_RE.sub("", prev_txt).rstrip()
-            # If there was a brief breath (>= 0.22s) without punctuation, add a light comma so TTS breathes cleanly
-            if gap >= 0.22 and prev_plain and prev_plain[-1] not in ",.;:!?—-":
+            # Real mid-sentence speaker pause (>= 0.55s) -> preserve as `<short pause>` inside one unbroken TTS take
+            if gap >= 0.55 and not _ends_sentence(prev_txt):
+                pieces[-1] = f"{prev_txt} <short pause>"
+            # Brief breath (>= 0.22s) without punctuation -> add a light comma so TTS breathes cleanly
+            elif gap >= 0.22 and prev_plain and prev_plain[-1] not in ",.;:!?—-":
                 pieces[-1] = f"{prev_txt},"
         pieces.append(txt)
     return " ".join(pieces).strip()
@@ -358,8 +361,8 @@ def coalesce_tts_batches(
 
             should_merge = False
             if energy_jump < max_energy_jump_db and not _has_intervening_full_turn(spk_id, prev.end, nxt.start):
-                if not sent_complete and gap < 0.70 and merged_dur <= max_mid_sentence_batch_s:
-                    # Never slice mid-sentence unless there's a long dramatic pause or extreme length
+                if not sent_complete and gap <= 1.25 and merged_dur <= max_mid_sentence_batch_s:
+                    # Never slice mid-sentence across moderate speaker pauses (<= 1.25s); bridge with <short pause>
                     should_merge = True
                 elif gap < min_pause_s and merged_dur <= max_batch_s:
                     # Micro-gap (< 0.35s) within one continuous thought -> keep in one vocal take
@@ -570,6 +573,7 @@ def run_voice_synthesis(
         [dict[str, tuple[bytes, str]], list[TTSBatch], str],
         tuple[dict[int, Path], dict[str, object]],
     ] | None = None,
+    source_vocal_rms_10hz_db: Sequence[float] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
@@ -1185,6 +1189,8 @@ def run_voice_synthesis(
                     hard_end = min(hard_end, max(start_s + 0.15, batch.end + 0.15))
             return round(min(duration_s, hard_end), 3)
 
+        use_env_match = bool(source_vocal_rms_10hz_db)
+
         # First pass: parallelize FFmpeg pause squeeze + atempo across 16 CPU threads (reusing trimmed WAVs)
         def _fit_one(pos: int) -> tuple[int, Path, float, float]:
             batch = tts_batches[pos]
@@ -1201,7 +1207,7 @@ def run_voice_synthesis(
                 min_atempo=settings.audio_atempo_min,
                 max_atempo=settings.audio_atempo_max,
                 max_duration_s=slot_cap,
-                energy_offset_db=batch.energy_offset_db,
+                energy_offset_db=0.0 if use_env_match else batch.energy_offset_db,
                 already_trimmed=is_trimmed,
                 ffmpeg_bin=settings.ffmpeg_bin,
                 ffprobe_bin=settings.ffprobe_bin,
@@ -1240,7 +1246,7 @@ def run_voice_synthesis(
                     min_atempo=settings.audio_atempo_min,
                     max_atempo=settings.audio_atempo_max,
                     max_duration_s=rem_cap,
-                    energy_offset_db=batch.energy_offset_db,
+                    energy_offset_db=0.0 if use_env_match else batch.energy_offset_db,
                     already_trimmed=(batch.index in trimmed_segment_wavs),
                     ffmpeg_bin=settings.ffmpeg_bin,
                     ffprobe_bin=settings.ffprobe_bin,
@@ -1353,6 +1359,7 @@ def run_voice_synthesis(
                 mix_room_tone=mix_room_tone,
                 target_lufs=target_lufs,
                 bg_gain_db=settings.audio_bg_gain_db,
+                source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
                 ffmpeg_bin=settings.ffmpeg_bin,
             )
 

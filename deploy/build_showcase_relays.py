@@ -19,7 +19,7 @@ FONT_BOLD = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
 
 DEFAULT_DEMOS_ROOT = Path(
     "/home/hector/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32"
-    "/antigravity-acp/brain/78462af6-1421-4e4f-a09b-9d4d23758191/scratch/demos_setup_b"
+    "/antigravity-acp/brain/78462af6-1421-4e4f-a09b-9d4d23758191/scratch/demos_setup_b_v2"
 )
 DEFAULT_OUT_DIR = DEFAULT_DEMOS_ROOT / "relays"
 
@@ -39,8 +39,8 @@ RELAY_SPECS = [
         "duration_s": 28.00,
         "segments": [
             ("en_original", 0.00, 6.50),
-            ("es", 6.50, 17.00),
-            ("fr", 17.00, 28.00),
+            ("es", 6.50, 17.25),
+            ("fr", 17.25, 28.00),
         ],
     },
     {

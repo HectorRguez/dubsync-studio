@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 268" width="896" height="268" role="img" aria-label="All-in cost per minute of lip-synced dubbed video: ElevenLabs v2 plus Sync Labs v2 $5.20/min (off scale); HeyGen Video Translate Precision API $1.50/min; DubSync Studio Setup B warm short clips $0.395/min ($0.372 to $0.412/min); DubSync Studio Setup B warm 2-minute US government briefings $0.337/min ($0.330 to $0.340/min, 4.5x lower than HeyGen Precision).">
-  <title>All-in cost per minute of lip-synced dubbed video: ElevenLabs v2 plus Sync Labs v2 $5.20/min (off scale); HeyGen Video Translate Precision API $1.50/min; DubSync Studio Setup B warm short clips $0.395/min ($0.372 to $0.412/min); DubSync Studio Setup B warm 2-minute US government briefings $0.337/min ($0.330 to $0.340/min, 4.5x lower than HeyGen Precision).</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 268" width="896" height="268" role="img" aria-label="All-in cost per minute of lip-synced dubbed video: ElevenLabs v2 plus Sync Labs v2 $5.20/min (off scale); HeyGen Video Translate Precision API $1.50/min; DubSync Studio Setup B warm 30s clips $0.394/min ($0.372 to $0.412/min); DubSync Studio Setup B v2 warm 2-minute US government briefings $0.362/min ($0.322 to $0.398/min, 4.1x lower than HeyGen Precision).">
+  <title>All-in cost per minute of lip-synced dubbed video: ElevenLabs v2 plus Sync Labs v2 $5.20/min (off scale); HeyGen Video Translate Precision API $1.50/min; DubSync Studio Setup B warm 30s clips $0.394/min ($0.372 to $0.412/min); DubSync Studio Setup B v2 warm 2-minute US government briefings $0.362/min ($0.322 to $0.398/min, 4.1x lower than HeyGen Precision).</title>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
   <line x1="236.0" y1="6" x2="236.0" y2="206" stroke="#21262d" stroke-width="1" />
   <text x="236.0" y="224" font-size="10.5" fill="#8b949e" text-anchor="middle">$0</text>
@@ -21,18 +21,18 @@
   <text x="760.5" y="84.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$1.50 / min</text>
   <text x="0" y="128.0" font-size="12.5" font-weight="700" fill="#e6edf3">DubSync Setup B · Warm 30 s</text>
   <text x="0" y="143.0" font-size="10.5" fill="#8b949e">OV2 → Drama 3 + Teacher 12-step</text>
-  <rect x="236.0" y="116.0" width="13.4" height="28" rx="3" fill="#2ea06d" />
-  <rect x="250.9" y="116.0" width="34.1" height="28" rx="3" fill="#4c8bf5" />
-  <rect x="286.5" y="116.0" width="7.6" height="28" rx="3" fill="#79c0ff" />
-  <rect x="295.6" y="116.0" width="85.1" height="28" rx="3" fill="#c4922a" />
-  <text x="390.0" y="134.5" font-size="12" font-weight="800" fill="#3fb984">$0.395 / min</text><text x="476.0" y="134.5" font-size="11" font-weight="500" fill="#8b949e">($0.372–$0.412 · 3.8× lower than $1.50)</text>
-  <text x="0" y="176.0" font-size="12.5" font-weight="700" fill="#e6edf3">DubSync Setup B · 2 min Briefings</text>
-  <text x="0" y="191.0" font-size="10.5" fill="#8b949e">4–5 speakers · warm H100 + Vertex</text>
-  <rect x="236.0" y="164.0" width="9.0" height="28" rx="3" fill="#2ea06d" />
-  <rect x="246.5" y="164.0" width="30.4" height="28" rx="3" fill="#4c8bf5" />
-  <rect x="278.4" y="164.0" width="9.8" height="28" rx="3" fill="#79c0ff" />
-  <rect x="289.7" y="164.0" width="70.3" height="28" rx="3" fill="#c4922a" />
-  <text x="370.0" y="182.5" font-size="12" font-weight="800" fill="#3fb984">$0.337 / min</text><text x="456.0" y="182.5" font-size="11" font-weight="500" fill="#8b949e">($0.330–$0.340 · 4.5× lower than $1.50)</text>
+  <rect x="236.0" y="116.0" width="9.6" height="28" rx="3" fill="#2ea06d" />
+  <rect x="247.1" y="116.0" width="27.6" height="28" rx="3" fill="#4c8bf5" />
+  <rect x="276.2" y="116.0" width="10.1" height="28" rx="3" fill="#79c0ff" />
+  <rect x="287.8" y="116.0" width="92.3" height="28" rx="3" fill="#c4922a" />
+  <text x="390.0" y="134.5" font-size="12" font-weight="800" fill="#3fb984">$0.394 / min</text><text x="476.0" y="134.5" font-size="11" font-weight="500" fill="#8b949e">($0.372–$0.412 · 3.8× lower than $1.50)</text>
+  <text x="0" y="176.0" font-size="12.5" font-weight="700" fill="#e6edf3">DubSync Setup B v2 · 2 min Briefings</text>
+  <text x="0" y="191.0" font-size="10.5" fill="#8b949e">4–5 spk · 10 Hz env + warm H100</text>
+  <rect x="236.0" y="164.0" width="9.5" height="28" rx="3" fill="#2ea06d" />
+  <rect x="247.0" y="164.0" width="34.5" height="28" rx="3" fill="#4c8bf5" />
+  <rect x="283.0" y="164.0" width="8.1" height="28" rx="3" fill="#79c0ff" />
+  <rect x="292.6" y="164.0" width="76.3" height="28" rx="3" fill="#c4922a" />
+  <text x="378.0" y="182.5" font-size="12" font-weight="800" fill="#3fb984">$0.362 / min</text><text x="464.0" y="182.5" font-size="11" font-weight="500" fill="#8b949e">($0.322–$0.398 · 4.1× lower than $1.50)</text>
   <rect x="236" y="246" width="11" height="11" rx="2.5" fill="#2ea06d" />
   <text x="252" y="256" font-size="10.5" fill="#8b949e">Prepare (3-Pass + ASD)</text>
   <rect x="406" y="246" width="11" height="11" rx="2.5" fill="#4c8bf5" />

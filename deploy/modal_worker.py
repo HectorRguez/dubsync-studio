@@ -697,6 +697,19 @@ def _run_stems_impl(
         room_noise_db = _rms_db(room_noise_wav)
         clean_vox_db = _rms_db(dry_vox_wav)
 
+        # 10 Hz (100 ms) RMS envelope in dBFS over Pass-3 Resemble-Enhance clean vocals
+        # so Stage 3 preserves exact original speaker loudness dynamics & vocal-to-BG balance.
+        hop_10hz = max(1, int(round(sr * 0.1)))
+        n_bins_10hz = max(1, (len(dry_vox_wav) + hop_10hz - 1) // hop_10hz)
+        vocals_rms_10hz_db: list[float] = []
+        for bi in range(n_bins_10hz):
+            seg_b = dry_vox_wav[bi * hop_10hz : (bi + 1) * hop_10hz]
+            if len(seg_b) == 0:
+                vocals_rms_10hz_db.append(-80.0)
+            else:
+                b_rms = float(np.sqrt(np.mean(seg_b.astype(np.float64) ** 2)) + 1e-12)
+                vocals_rms_10hz_db.append(round(max(-80.0, float(20.0 * math.log10(b_rms))), 1))
+
         # Keep natural recorded level (no dynamic AGC pumping); fold real extracted room/mic ambience
         # straight into `combined_bg` so speech pauses preserve real background ambience cleanly!
         crowd_scale = 0.70 if music_db < -34.0 else 1.0
@@ -751,6 +764,7 @@ def _run_stems_impl(
             "crowd_rms_db": round(crowd_db, 2),
             "room_noise_rms_db": round(room_noise_db, 2),
             "clean_vocals_rms_db": round(clean_vox_db, 2),
+            "vocals_rms_10hz_db": vocals_rms_10hz_db,
             "usd": round(total_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
         },
     )

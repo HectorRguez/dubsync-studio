@@ -313,10 +313,15 @@ def _strip_runaway_silence_tail(
 def _compress_internal_pauses_wav(
     wav_path: Path,
     *,
-    max_pause_s: float = 0.14,
-    silence_db: float = -38.0,
+    max_pause_s: float = 0.16,
+    silence_db: float = -46.0,
+    crossfade_s: float = 0.015,
 ) -> bool:
-    """Squeeze unnaturally long internal pauses inside an overlong TTS clause down to `max_pause_s`."""
+    """Squeeze unnaturally long internal pauses inside an overlong TTS clause down to `max_pause_s`.
+
+    Uses a conservative `-46 dB` threshold (so soft trailing consonants are untouched) and a
+    smooth `15 ms` cosine crossfade across every splice to eliminate clicks or abrupt cutoffs.
+    """
     try:
         with wave.open(str(wav_path), "rb") as wf:
             ch = wf.getnchannels()
@@ -360,12 +365,18 @@ def _compress_internal_pauses_wav(
             is_loud.append(math.sqrt(acc / len(chunk)) >= thresh_rms)
 
     keep_pause_wins = max(2, int(round(max_pause_s / win_ms)))
-    out_bytes = bytearray()
+    cf_frames = max(1, int(round(crossfade_s * sr)))
+    all_samples = array.array("h")
+    all_samples.frombytes(raw)
+    total_samples = len(all_samples)
+    out_samples = array.array("h")
     changed = False
     wi = 0
     while wi < n_wins:
         if is_loud[wi]:
-            out_bytes.extend(raw[wi * bytes_per_win : (wi + 1) * bytes_per_win])
+            s0 = wi * win_frames * ch
+            s1 = min(total_samples, (wi + 1) * win_frames * ch)
+            out_samples.extend(all_samples[s0:s1])
             wi += 1
         else:
             j = wi
@@ -376,20 +387,44 @@ def _compress_internal_pauses_wav(
                 changed = True
                 half_a = keep_pause_wins // 2
                 half_b = keep_pause_wins - half_a
-                out_bytes.extend(raw[wi * bytes_per_win : (wi + half_a) * bytes_per_win])
-                out_bytes.extend(raw[(j - half_b) * bytes_per_win : j * bytes_per_win])
+                a0 = wi * win_frames * ch
+                a1 = min(total_samples, (wi + half_a) * win_frames * ch)
+                b0 = (j - half_b) * win_frames * ch
+                b1 = min(total_samples, j * win_frames * ch)
+                seg_a = all_samples[a0:a1]
+                seg_b = all_samples[b0:b1]
+                ov_frames = min(cf_frames, len(seg_a) // ch, len(seg_b) // ch)
+                if ov_frames >= 2:
+                    ov_samps = ov_frames * ch
+                    out_samples.extend(seg_a[:-ov_samps])
+                    tail_a = seg_a[-ov_samps:]
+                    head_b = seg_b[:ov_samps]
+                    denom = float(max(1, ov_frames - 1))
+                    for fi in range(ov_frames):
+                        w_b = 0.5 * (1.0 - math.cos(math.pi * fi / denom))
+                        w_a = 1.0 - w_b
+                        for c_i in range(ch):
+                            idx_s = fi * ch + c_i
+                            v = int(round(tail_a[idx_s] * w_a + head_b[idx_s] * w_b))
+                            out_samples.append(32767 if v > 32767 else (-32768 if v < -32768 else v))
+                    out_samples.extend(seg_b[ov_samps:])
+                else:
+                    out_samples.extend(seg_a)
+                    out_samples.extend(seg_b)
             else:
-                out_bytes.extend(raw[wi * bytes_per_win : j * bytes_per_win])
+                s0 = wi * win_frames * ch
+                s1 = min(total_samples, j * win_frames * ch)
+                out_samples.extend(all_samples[s0:s1])
             wi = j
 
-    if not changed or len(out_bytes) < int(sr * 0.08 * ch * 2):
+    if not changed or len(out_samples) < int(sr * 0.08 * ch):
         return False
 
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(ch)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        wf.writeframes(out_bytes)
+        wf.writeframes(out_samples.tobytes())
     return True
 
 
@@ -397,26 +432,20 @@ def trim_tts_silence(
     input_wav: Path,
     output_wav: Path,
     *,
-    threshold_db: float = -42.0,
+    threshold_db: float = -50.0,
     min_silence_s: float = 0.03,
+    lead_pad_s: float = 0.020,
+    tail_pad_s: float = 0.045,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Trim leading/trailing silence and strip runaway dead-silence voids from raw TTS output."""
+    """Trim leading/trailing silence while preserving natural consonant decay (`45 ms` tail pad) and smooth edges."""
+    del min_silence_s  # kept in signature for backwards compatibility
     output_wav.parent.mkdir(parents=True, exist_ok=True)
-    af = (
-        f"silenceremove=start_periods=1:start_duration={min_silence_s}:"
-        f"start_threshold={threshold_db}dB,"
-        f"areverse,"
-        f"silenceremove=start_periods=1:start_duration={min_silence_s}:"
-        f"start_threshold={threshold_db}dB,"
-        f"areverse"
-    )
+    # Normalize to 44.1 kHz mono PCM16 first (handles any input sample rate/channel layout cleanly)
     run_ffmpeg(
         [
             "-i",
             str(input_wav),
-            "-af",
-            af,
             "-ar",
             "44100",
             "-ac",
@@ -427,30 +456,73 @@ def trim_tts_silence(
         ],
         ffmpeg_bin=ffmpeg_bin,
     )
-    # Strip runaway dead-silence + EOS click tails (e.g. 159s silence + 0.1s click)
+    # Strip runaway dead-silence + EOS click tails (e.g. 159s silence + 0.1s click) before edge trim
     _strip_runaway_silence_tail(output_wav)
-    # Guard against aggressively quiet clips getting emptied out
-    dur = fast_wav_duration(output_wav)
-    if dur is None:
-        try:
-            dur = probe_media_duration(output_wav)
-        except RuntimeError:
-            dur = 0.0
-    if dur < 0.05:
-        run_ffmpeg(
-            [
-                "-i",
-                str(input_wav),
-                "-ar",
-                "44100",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(output_wav),
-            ],
-            ffmpeg_bin=ffmpeg_bin,
-        )
+
+    try:
+        with wave.open(str(output_wav), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames) if (sw == 2 and sr > 0 and n_frames > 0) else b""
+    except Exception:
+        raw = b""
+
+    if raw and sr > 0:
+        win_frames = max(1, int(round(sr * 0.010)))  # 10 ms windows
+        bytes_per_win = win_frames * ch * 2
+        n_wins = (len(raw) + bytes_per_win - 1) // bytes_per_win
+        thresh_rms = 10.0 ** (float(threshold_db) / 20.0)
+        first_loud: int | None = None
+        last_loud: int | None = None
+        if audioop is not None:
+            thresh_int = thresh_rms * 32768.0
+            for wi in range(n_wins):
+                chunk_b = raw[wi * bytes_per_win : (wi + 1) * bytes_per_win]
+                if chunk_b and audioop.rms(chunk_b, 2) >= thresh_int:
+                    if first_loud is None:
+                        first_loud = wi
+                    last_loud = wi
+        else:
+            samps = array.array("h")
+            samps.frombytes(raw)
+            step = win_frames * ch
+            for wi in range(n_wins):
+                chunk = samps[wi * step : (wi + 1) * step]
+                if not chunk:
+                    continue
+                acc = sum((v / 32768.0) ** 2 for v in chunk)
+                if math.sqrt(acc / len(chunk)) >= thresh_rms:
+                    if first_loud is None:
+                        first_loud = wi
+                    last_loud = wi
+
+        if first_loud is not None and last_loud is not None:
+            lead_frames = int(round(max(0.0, lead_pad_s) * sr))
+            tail_frames = int(round(max(0.0, tail_pad_s) * sr))
+            start_f = max(0, first_loud * win_frames - lead_frames)
+            end_f = min(n_frames, (last_loud + 1) * win_frames + tail_frames)
+            if end_f - start_f >= int(0.05 * sr):
+                samps = array.array("h")
+                samps.frombytes(raw[start_f * ch * 2 : end_f * ch * 2])
+                kept_frames = len(samps) // ch
+                fade_in_f = min(int(round(0.006 * sr)), kept_frames // 4)
+                fade_out_f = min(int(round(0.018 * sr)), kept_frames // 4)
+                for fi in range(fade_in_f):
+                    g = fi / float(max(1, fade_in_f))
+                    for c_i in range(ch):
+                        samps[fi * ch + c_i] = int(round(samps[fi * ch + c_i] * g))
+                for fi in range(fade_out_f):
+                    g = (fade_out_f - 1 - fi) / float(max(1, fade_out_f))
+                    idx_f = kept_frames - fade_out_f + fi
+                    for c_i in range(ch):
+                        samps[idx_f * ch + c_i] = int(round(samps[idx_f * ch + c_i] * g))
+                with wave.open(str(output_wav), "wb") as wf:
+                    wf.setnchannels(ch)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(samps.tobytes())
     return output_wav
 
 
@@ -487,7 +559,7 @@ def fit_segment_to_window(
 
     # If the clip would overflow its hard slot cap even at normal max_atempo, tighten long internal pauses first
     if max_duration_s is not None and max_duration_s > 0.08 and actual_duration_s > max_duration_s * max_atempo:
-        if _compress_internal_pauses_wav(trimmed_wav, max_pause_s=0.14, silence_db=-38.0):
+        if _compress_internal_pauses_wav(trimmed_wav, max_pause_s=0.16, silence_db=-46.0):
             new_dur = fast_wav_duration(trimmed_wav)
             if new_dur is not None and new_dur >= 0.05:
                 actual_duration_s = new_dur
@@ -506,7 +578,7 @@ def fit_segment_to_window(
         max_ratio=effective_max_atempo,
     )
     atempo_chain = build_atempo_filter_chain(ratio)
-    # Apply subtle 8ms edge fade to prevent clicks when stitching onto timeline
+    # Apply subtle 8ms fade-in and smooth 25ms fade-out on every fitted clip so word endings never clip abruptly
     filters = [atempo_chain, "afade=t=in:d=0.008"]
     if abs(energy_offset_db) >= 0.05:
         clamped_db = max(-3.0, min(3.0, float(energy_offset_db)))
@@ -518,6 +590,8 @@ def fit_segment_to_window(
         fade_st = max(0.0, max_duration_s - fade_d)
         filters.append(f"atrim=0:{max_duration_s:.3f}")
         filters.append(f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}")
+    else:
+        filters.append("areverse,afade=t=in:d=0.025,areverse")
 
     af = ",".join(filters)
 
@@ -583,18 +657,99 @@ def _read_pcm16_stereo(
     return res.stdout
 
 
+def _percentile_active_rms_db(
+    bins_db: Sequence[float],
+    *,
+    active_floor_db: float = -48.0,
+    pct: float = 0.75,
+) -> float | None:
+    """Return the `pct` percentile (default 75th) of active dBFS bins above `active_floor_db`."""
+    active = sorted(float(v) for v in bins_db if float(v) > active_floor_db)
+    if not active:
+        return None
+    idx = min(len(active) - 1, max(0, int(round((len(active) - 1) * pct))))
+    return active[idx]
+
+
+def _pcm16_stereo_10hz_rms_db(raw: bytes, *, sample_rate: int = 44100) -> list[float]:
+    """Compute a 10 Hz (100 ms) RMS envelope in dBFS over stereo PCM16 bytes."""
+    frame_bytes = 4  # stereo PCM16
+    hop_frames = max(1, int(round(sample_rate * 0.1)))
+    hop_bytes = hop_frames * frame_bytes
+    if not raw:
+        return []
+    bins: list[float] = []
+    if audioop is not None:
+        for off in range(0, len(raw), hop_bytes):
+            chunk = raw[off : off + hop_bytes]
+            if len(chunk) < frame_bytes:
+                continue
+            r = float(audioop.rms(chunk, 2)) / 32768.0
+            bins.append(max(-80.0, 20.0 * math.log10(r + 1e-12)))
+    else:
+        samps = array.array("h")
+        samps.frombytes(raw)
+        hop_samps = hop_frames * 2
+        for off in range(0, len(samps), hop_samps):
+            chunk = samps[off : off + hop_samps]
+            if not chunk:
+                continue
+            r = math.sqrt(sum((v / 32768.0) ** 2 for v in chunk) / len(chunk))
+            bins.append(max(-80.0, 20.0 * math.log10(r + 1e-12)))
+    return bins
+
+
+def _apply_gain_peak_safe_pcm16(
+    raw: bytes,
+    gain_db: float,
+    *,
+    peak_ceiling: float = 0.891,  # -1.0 dBFS
+) -> bytes:
+    """Apply `gain_db` to stereo PCM16 bytes with smooth soft-knee peak protection below `-1.0 dBFS`."""
+    if abs(gain_db) < 0.05 or not raw:
+        return raw
+    gain = 10.0 ** (gain_db / 20.0)
+    ceiling_int = peak_ceiling * 32767.0
+    if audioop is not None:
+        peak_int = float(audioop.max(raw, 2))
+        if peak_int * gain <= ceiling_int:
+            return audioop.mul(raw, 2, gain)
+    samps = array.array("h")
+    samps.frombytes(raw)
+    knee = peak_ceiling * 0.94  # ~-1.5 dBFS soft-knee start
+    headroom = max(1e-4, peak_ceiling - knee)
+    out = array.array("h", [0]) * len(samps)
+    for i, s in enumerate(samps):
+        x = (s / 32768.0) * gain
+        ax = abs(x)
+        if ax > knee:
+            ax = knee + headroom * math.tanh((ax - knee) / headroom)
+            x = ax if x >= 0.0 else -ax
+        v = int(round(x * 32767.0))
+        out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    return out.tobytes()
+
+
 def _fast_mix_pcm_timeline(
     clips: Sequence[AlignedClip],
     *,
     total_duration_s: float,
     output_wav: Path,
     sample_rate: int = 44100,
+    source_vocal_rms_10hz_db: Sequence[float] | None = None,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Single C-speed PCM16 stereo timeline mixer with clamped per-speaker loudness balancing (~0.09s for 140s)."""
+    """Single C-speed PCM16 stereo timeline mixer (~0.09s for 140s).
+
+    When `source_vocal_rms_10hz_db` (10 Hz RMS envelope of Stage 1 denoised original vocals) is
+    provided, each dubbed clip's 75th-percentile active RMS is matched to its original window's
+    75th-percentile active RMS (`[-12.0, +10.0] dB`, gently damped `0.85x` for quieter speakers,
+    peak-protected below `-1.0 dBFS`), faithfully preserving shouting vs. subtle/distant mics.
+    """
     total_frames = max(1, int(round(total_duration_s * sample_rate)))
     frame_bytes = 4  # stereo PCM16
     buf = bytearray(total_frames * frame_bytes)
+    use_env_match = bool(source_vocal_rms_10hz_db)
 
     loaded_clips: list[tuple[AlignedClip, bytes]] = []
     rms_by_spk: dict[str, list[float]] = {}
@@ -603,13 +758,13 @@ def _fast_mix_pcm_timeline(
         if not raw:
             continue
         loaded_clips.append((clip, raw))
-        if clip.speaker_id and audioop is not None and len(raw) >= frame_bytes * 400:
+        if not use_env_match and clip.speaker_id and audioop is not None and len(raw) >= frame_bytes * 400:
             c_rms = float(audioop.rms(raw, 2))
             if c_rms > 120.0:
                 rms_by_spk.setdefault(clip.speaker_id, []).append(c_rms)
 
     spk_gain: dict[str, float] = {}
-    if len(rms_by_spk) >= 2:
+    if not use_env_match and len(rms_by_spk) >= 2:
         spk_medians = {sid: sorted(vals)[len(vals) // 2] for sid, vals in rms_by_spk.items()}
         all_meds = sorted(spk_medians.values())
         target_rms = all_meds[len(all_meds) // 2]
@@ -618,10 +773,28 @@ def _fast_mix_pcm_timeline(
                 # Clamp to [-3.1 dB, +3.5 dB] so natural emphasis/whisper offsets stay intact
                 spk_gain[sid] = max(0.70, min(1.50, target_rms / smed))
 
+    env_bins = [float(v) for v in source_vocal_rms_10hz_db] if use_env_match and source_vocal_rms_10hz_db is not None else []
     for clip, raw in loaded_clips:
-        g_spk = spk_gain.get(clip.speaker_id, 1.0)
-        if abs(g_spk - 1.0) > 0.03 and audioop is not None:
-            raw = audioop.mul(raw, 2, g_spk)
+        if use_env_match and env_bins:
+            i0 = max(0, min(len(env_bins) - 1, int(math.floor(clip.start_s * 10.0))))
+            i1 = max(i0 + 1, min(len(env_bins), int(math.ceil(clip.end_s * 10.0))))
+            orig_db = _percentile_active_rms_db(env_bins[i0:i1], active_floor_db=-48.0, pct=0.75)
+            dub_db = _percentile_active_rms_db(
+                _pcm16_stereo_10hz_rms_db(raw, sample_rate=sample_rate),
+                active_floor_db=-48.0,
+                pct=0.75,
+            )
+            if orig_db is not None and dub_db is not None:
+                delta_db = orig_db - dub_db
+                if delta_db > 0.0:
+                    applied_db = min(10.0, delta_db)
+                else:
+                    applied_db = max(-12.0, 0.85 * delta_db)
+                raw = _apply_gain_peak_safe_pcm16(raw, applied_db, peak_ceiling=0.891)
+        else:
+            g_spk = spk_gain.get(clip.speaker_id, 1.0)
+            if abs(g_spk - 1.0) > 0.03 and audioop is not None:
+                raw = audioop.mul(raw, 2, g_spk)
 
         clip_frames = len(raw) // frame_bytes
         if clip_frames <= 0:
@@ -716,13 +889,16 @@ def assemble_timeline_and_mix(
     target_lufs: float = -16.0,
     bg_gain_db: float = -2.0,
     normalize_loudness: bool = True,
+    source_vocal_rms_10hz_db: Sequence[float] | None = None,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
     """Place aligned speech clips on the master timeline, normalize to -16 LUFS, and mix room tone.
 
-    Uses a C-speed PCM timeline mixer (`audioop.add`, ~0.09s for 140s) + fast EBU R128 integrated
-    LUFS linear gain + `-1.5 dBTP` limiter (~0.65s vs ~8.3s single-pass `loudnorm`), falling back
-    automatically to FFmpeg `amix` if inputs are non-44.1kHz PCM16.
+    When `source_vocal_rms_10hz_db` is supplied, dubbed vocals are envelope-matched to the
+    original Pass-3 clean vocals on the exact original dBFS scale, summed with `bg_stem_wav` at
+    `0.0 dB` (preserving original vocal-to-background ratio), and mastered with one gentle
+    combined EBU R128 pass (`[-12, +12] dB`, `alimiter=limit=0.95:level=disabled`) mirrored onto
+    `dry_vocals_out`. When `None`, preserves the legacy independent-vocal normalization path.
     """
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     if dry_vocals_out is not None:
@@ -735,6 +911,7 @@ def assemble_timeline_and_mix(
         else output_wav.with_name(f"{output_wav.stem}_vocals_norm.wav")
     )
     has_bg = bool(mix_room_tone and bg_stem_wav and bg_stem_wav.exists())
+    use_env_match = bool(source_vocal_rms_10hz_db)
 
     if not clips:
         # Generate silent stereo track if no speech clips exist
@@ -759,10 +936,77 @@ def assemble_timeline_and_mix(
             total_duration_s=duration,
             output_wav=raw_mix_wav,
             sample_rate=44100,
+            source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
             ffmpeg_bin=ffmpeg_bin,
         )
 
         try:
+            if use_env_match:
+                if has_bg:
+                    premaster_wav = output_wav.with_name(f"{output_wav.stem}_premaster.wav")
+                    try:
+                        # Mix envelope-matched vocals + bg_stem at 0.0 dB (exact original dBFS balance)
+                        run_ffmpeg(
+                            [
+                                "-i", str(raw_mix_wav), "-i", str(bg_stem_wav),
+                                "-filter_complex",
+                                "[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[vox];"
+                                "[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bg];"
+                                "[vox][bg]amix=inputs=2:duration=first:normalize=0[pre]",
+                                "-map", "[pre]", "-t", f"{duration:.3f}",
+                                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                                str(premaster_wav),
+                            ],
+                            ffmpeg_bin=ffmpeg_bin,
+                        )
+                        master_gain_db = 0.0
+                        if normalize_loudness:
+                            measured_lufs = _measure_integrated_lufs(premaster_wav, ffmpeg_bin=ffmpeg_bin)
+                            if measured_lufs is not None and measured_lufs > -65.0:
+                                master_gain_db = max(-12.0, min(12.0, float(target_lufs) - measured_lufs))
+                        master_af = f"volume={master_gain_db:+.2f}dB,alimiter=limit=0.95:level=disabled"
+                        if dry_vocals_out is not None:
+                            run_ffmpeg(
+                                [
+                                    "-i", str(premaster_wav), "-i", str(raw_mix_wav),
+                                    "-filter_complex",
+                                    f"[0:a]{master_af}[mix];[1:a]{master_af}[dry]",
+                                    "-map", "[mix]", "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(output_wav),
+                                    "-map", "[dry]", "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(vocals_track_wav),
+                                ],
+                                ffmpeg_bin=ffmpeg_bin,
+                            )
+                        else:
+                            run_ffmpeg(
+                                [
+                                    "-i", str(premaster_wav), "-af", master_af,
+                                    "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(output_wav),
+                                ],
+                                ffmpeg_bin=ffmpeg_bin,
+                            )
+                        return output_wav
+                    finally:
+                        premaster_wav.unlink(missing_ok=True)
+                else:
+                    master_gain_db = 0.0
+                    if normalize_loudness:
+                        measured_lufs = _measure_integrated_lufs(raw_mix_wav, ffmpeg_bin=ffmpeg_bin)
+                        if measured_lufs is not None and measured_lufs > -65.0:
+                            master_gain_db = max(-12.0, min(12.0, float(target_lufs) - measured_lufs))
+                    master_af = f"volume={master_gain_db:+.2f}dB,alimiter=limit=0.95:level=disabled"
+                    run_ffmpeg(
+                        [
+                            "-i", str(raw_mix_wav), "-af", master_af,
+                            "-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(vocals_track_wav),
+                        ],
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    if dry_vocals_out is not None and vocals_track_wav.resolve() != output_wav.resolve():
+                        shutil.copy2(vocals_track_wav, output_wav)
+                    elif dry_vocals_out is None:
+                        vocals_track_wav.replace(output_wav)
+                    return output_wav
+
             if not normalize_loudness:
                 if not has_bg:
                     raw_mix_wav.replace(vocals_track_wav)

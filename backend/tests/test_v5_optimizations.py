@@ -1296,6 +1296,139 @@ def test_hydrogen_to_fish_drama3_tag_and_delivery_style_mapping(tmp_path: Path) 
     assert leading_cue == "[Playful, conspiratorial excitement] [chuckle] Oye, <whisper>esto va a ser increíble</whisper>!"
 
 
+def test_original_vocal_envelope_matching_preserves_dynamic_spread_and_peak_limit(tmp_path: Path) -> None:
+    """Envelope matching must preserve loud vs. quiet dynamic spread, protect peaks, and keep None fallback intact."""
+    import array
+    import math
+    import wave
+
+    from app.pipeline.audio_utils import (
+        AlignedClip,
+        _apply_gain_peak_safe_pcm16,
+        _fast_mix_pcm_timeline,
+        assemble_timeline_and_mix,
+    )
+
+    sr = 44100
+
+    def _write_tone(path: Path, dur_s: float, amp: float, freq: float = 220.0) -> Path:
+        n = int(round(sr * dur_s))
+        samps = array.array("h")
+        for i in range(n):
+            v = int(round(amp * 32767.0 * math.sin(2.0 * math.pi * freq * i / sr)))
+            samps.append(v)
+            samps.append(v)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(samps.tobytes())
+        return path
+
+    def _window_rms_db(wav_path: Path, t0: float, t1: float) -> float:
+        with wave.open(str(wav_path), "rb") as wf:
+            wf.setpos(int(round(t0 * sr)))
+            raw = wf.readframes(int(round((t1 - t0) * sr)))
+        samps = array.array("h")
+        samps.frombytes(raw)
+        rms = math.sqrt(sum((v / 32768.0) ** 2 for v in samps) / max(1, len(samps)))
+        return 20.0 * math.log10(rms + 1e-12)
+
+    # Two identically-loud dubbed clips (~-16 dBFS) placed at [0.5-2.0s] and [3.0-4.5s]
+    c1 = _write_tone(tmp_path / "c1.wav", 1.5, amp=0.22)
+    c2 = _write_tone(tmp_path / "c2.wav", 1.5, amp=0.22)
+    clips = [
+        AlignedClip(index=0, start_s=0.5, end_s=2.0, audio_path=c1, applied_atempo=1.0, speaker_id="SPEAKER_00"),
+        AlignedClip(index=1, start_s=3.0, end_s=4.5, audio_path=c2, applied_atempo=1.0, speaker_id="SPEAKER_01"),
+    ]
+
+    # Source 10 Hz vocal envelope: loud shout (-10 dBFS) in [0.5-2.0s], quiet distant reporter (-26 dBFS) in [3.0-4.5s]
+    env_10hz = [-80.0] * 50
+    for i in range(5, 20):
+        env_10hz[i] = -10.0
+    for i in range(30, 45):
+        env_10hz[i] = -26.0
+
+    # 1. With envelope matching: loud vs quiet spread (~16 dB orig -> ~13-15 dB dubbed after 0.85x quiet damping)
+    out_env = tmp_path / "mix_env.wav"
+    _fast_mix_pcm_timeline(
+        clips,
+        total_duration_s=5.0,
+        output_wav=out_env,
+        sample_rate=sr,
+        source_vocal_rms_10hz_db=env_10hz,
+    )
+    loud_db = _window_rms_db(out_env, 0.7, 1.8)
+    quiet_db = _window_rms_db(out_env, 3.2, 4.3)
+    spread_db = loud_db - quiet_db
+    assert 10.0 <= spread_db <= 16.5, f"Expected 10-16.5 dB spread, got {spread_db:.2f} dB (loud={loud_db:.1f}, quiet={quiet_db:.1f})"
+
+    # 2. Peak protection: boosting a loud -3 dBFS clip by +10 dB must never exceed -1.0 dBFS (~29250 int16)
+    hot_wav = _write_tone(tmp_path / "hot.wav", 0.5, amp=0.70)
+    with wave.open(str(hot_wav), "rb") as wf:
+        hot_raw = wf.readframes(wf.getnframes())
+    boosted = _apply_gain_peak_safe_pcm16(hot_raw, +10.0, peak_ceiling=0.891)
+    boosted_samps = array.array("h")
+    boosted_samps.frombytes(boosted)
+    max_amp = max(abs(v) for v in boosted_samps) / 32767.0
+    assert max_amp <= 0.895, f"Peak protection failed: max_amp={max_amp:.4f} > 0.895 (-1.0 dBFS)"
+
+    # 3. Fallback (source_vocal_rms_10hz_db=None): two equal clips stay equal (spread ~0 dB)
+    out_legacy = tmp_path / "mix_legacy.wav"
+    assemble_timeline_and_mix(
+        clips,
+        total_duration_s=5.0,
+        output_wav=out_legacy,
+        mix_room_tone=False,
+        normalize_loudness=False,
+        source_vocal_rms_10hz_db=None,
+    )
+    leg_spread = abs(_window_rms_db(out_legacy, 0.7, 1.8) - _window_rms_db(out_legacy, 3.2, 4.3))
+    assert leg_spread < 0.5, f"Legacy fallback unexpectedly altered equal clips: spread={leg_spread:.2f} dB"
+
+
+def test_trim_tail_decay_and_mid_phrase_short_pause_coalescing(tmp_path: Path) -> None:
+    """trim_tts_silence must keep soft trailing decay and coalesce_tts_batches must bridge <=1.25s mid-phrase pauses."""
+    import array
+    import math
+    import wave
+
+    from app.pipeline.audio_utils import fast_wav_duration, trim_tts_silence
+    from app.pipeline.voice import coalesce_tts_batches
+
+    # 1. Trailing soft consonant decay (-46 dBFS for 60 ms) after main speech (-14 dBFS) must NOT be chopped
+    sr = 44100
+    samps = array.array("h")
+    samps.extend([0] * int(0.15 * sr))  # 150 ms leading silence
+    for i in range(int(0.40 * sr)):
+        samps.append(int(round(0.20 * 32767 * math.sin(2.0 * math.pi * 240 * i / sr))))
+    for i in range(int(0.06 * sr)):
+        samps.append(int(round(0.005 * 32767 * math.sin(2.0 * math.pi * 800 * i / sr))))  # -46 dBFS tail consonant
+    samps.extend([0] * int(0.20 * sr))  # 200 ms trailing silence
+    raw_wav = tmp_path / "soft_tail.wav"
+    with wave.open(str(raw_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samps.tobytes())
+
+    trimmed = tmp_path / "soft_tail_trim.wav"
+    trim_tts_silence(raw_wav, trimmed)
+    dur = fast_wav_duration(trimmed)
+    assert dur is not None and dur >= 0.48, f"Expected >=0.48s keeping soft tail + pad, got {dur}"
+
+    # 2. Incomplete mid-phrase pause (1.1s) stays in ONE batch bridged by `<short pause>`
+    segs = [
+        SpeechSegment(index=0, start=0.0, end=2.0, text="focused on the", translated_text="nos centramos en los", speaker_id="SPEAKER_04"),
+        SpeechSegment(index=1, start=3.1, end=4.5, text="next ten days.", translated_text="próximos diez días.", speaker_id="SPEAKER_04"),
+    ]
+    batches = coalesce_tts_batches(segs)
+    assert len(batches) == 1
+    assert "<short pause>" in batches[0].text
+    assert "nos centramos en los <short pause> próximos diez días." == batches[0].text
+
+
+
 
 
 

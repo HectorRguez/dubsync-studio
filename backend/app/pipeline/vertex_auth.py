@@ -23,7 +23,7 @@ except ImportError:
 _TOKEN_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE_VALUE: str = ""
 _TOKEN_CACHE_EXPIRES_AT: float = 0.0
-_TOKEN_CACHE_TTL_S: float = 2700.0  # 45 minutes (GCP OAuth2 tokens live 60 minutes)
+_TOKEN_CACHE_TTL_S: float = 900.0  # 15 minutes (safe margin when gcloud returns an already-aged token)
 
 _HTTP_CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENT = None
@@ -283,6 +283,21 @@ def vertex_http_json(
 
     client = _get_vertex_http_client(fresh=use_fresh)
     last_exc: Exception | None = None
+    refreshed_401 = False
+
+    def _try_refresh_401() -> bool:
+        nonlocal refreshed_401
+        if refreshed_401 or os.environ.get("VERTEX_ACCESS_TOKEN", "").strip():
+            return False
+        refreshed_401 = True
+        try:
+            new_tok = resolve_gcp_access_token(force_refresh=True)
+            if new_tok and new_tok != headers.get("Authorization", "").removeprefix("Bearer "):
+                headers["Authorization"] = f"Bearer {new_tok}"
+                return True
+        except Exception:
+            pass
+        return False
 
     if client is not None:
         for attempt in range(max_retries + 1):
@@ -297,6 +312,8 @@ def vertex_http_json(
                 if 200 <= resp.status_code < 300:
                     body = resp.text
                     return json.loads(body) if body.strip() else {}
+                if resp.status_code == 401 and attempt < max_retries and _try_refresh_401():
+                    continue
                 err_body = resp.text[:800]
                 low = err_body.lower()
                 if _is_retryable_status(resp.status_code, low) and attempt < max_retries:
@@ -328,6 +345,8 @@ def vertex_http_json(
                 body = resp.read().decode("utf-8")
                 return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt < max_retries and _try_refresh_401():
+                continue
             err_body = exc.read().decode("utf-8", errors="replace")[:800]
             low = err_body.lower()
             if _is_retryable_status(exc.code, low) and attempt < max_retries:
