@@ -1,22 +1,16 @@
-"""Unified Single-Pipeline Orchestrator for DubSync Studio (100% Open-Weight, Zero GCP).
+"""Unified Single-Pipeline Orchestrator for DubSync Studio.
 
-One universal 5-step DAG for every clip length, speaker count, single-GPU workstation/Colab,
-or scale-to-zero Modal H100 run:
-  1. Prepare (`DubSyncWorker` / single-GPU worker): 3-pass RoFormer + Resemble-Enhance stems,
-     10 Hz vocal loudness envelope, 25 fps RetinaFace-R34 + OC-SORT + Light-ASD, clean-vocal
-     Whisper-large-v3-turbo word ASR + audio-visual SpeechBrain ECAPA + F0 Cannot-Link diarization.
-  2. Direct (`Qwen/Qwen4-35B-A3B-FP8` Apache 2.0 + MIT `syllables.py`): 1 fps visual context +
-     grounded Whisper/ECAPA/prosody + deterministic MIT syllable-budget verify-and-repair,
-     `speaker_casting`, `speaker_visuals`, `delivery_style` & vocal/scoped tags.
-  3. Route (`shot_router.py` + `Light-ASD` + `Qwen4` Vision Tiebreak): runs right after Stage 2
-     in `single_gpu_mode=True` while Qwen4 is hot in VRAM (zero model reload!) or overlapped
-     with Stage 3 when `single_gpu_mode=False`.
-  4. Voice (`Fish Audio Drama 3` + `OpenVoice v2` MIT): zero-ref target-language base anchors
-     (YIN F0 verified) -> OpenVoice v2 timbre adaptation (with YIN F0 pitch guard) -> Fish Audio
-     Drama 3 44.1 kHz target->target synthesis + optional Qwen4 closed-loop duration feedback +
-     10 Hz original-vocal envelope matching + -16 LUFS mastering + per-speaker dry vocal tracks.
-  5. Render (`TBDub V1.1` Teacher FP8+SageAttention + Wan2.2_VAE + V3_CRISP): frame-exact lip-sync
-     with 5-frame cut pre-roll + lossless 192k AAC and mov_text subtitle remux.
+One universal 5-step DAG for every clip length, speaker count, web UI run, or CLI run:
+  1. Prepare (1x H100 `DubSyncWorker`): BS-RoFormer + Crowd-RoFormer stems + streaming YuNet/SFace
+     face tracking cached on local NVMe (runs concurrently with Stage 2 Direct).
+  2. Direct (`gemini-4-hydrogen`): native video+audio ASR, casting, `speaker_visuals`, pause-aligned
+     duration-matched translation (1 pass <= 60s; parallel silence-aligned chunks > 60s).
+  3. Voice (`gemini-3.8-flash-lite-tts`): coalesced TTS + 1-pass Hydrogen duration feedback +
+     C-speed PCM16 mastering + per-`speaker_id` dry tracks (runs concurrently with Step 4 Route).
+  4. Route (Direct Vision-Anchored Routing): unbiased max-separation contact sheet -> Hydrogen Vision
+     direct `(shot, speaker) -> track_id | None` (+ Vision-verified SFace 1-NN propagation if >24 shots).
+  5. Render (1x H100 `DubSyncWorker`): TBDub V1.1 `fast_fp8_sage_compile` + 5-frame cut pre-roll +
+     V3_CRISP compositing + lossless AAC/subtitle remux.
 """
 
 from __future__ import annotations
@@ -42,19 +36,17 @@ from app.pipeline.audio_utils import (
     remux_high_quality_audio,
     run_ffmpeg,
 )
-from app.pipeline.qwen4_director import (
-    DirectorResult,
+from app.pipeline.director import (
     apply_segments_override,
-    assign_shots_with_qwen4,
-    make_openai_vllm_chat_fn,
-    rewrite_out_of_band_batches_with_qwen4,
-    run_qwen4_director,
+    assign_shots_with_hydrogen,
+    run_hydrogen_director,
 )
 from app.pipeline.gpu_client import GPUWorkerClient, create_gpu_client
 from app.pipeline.multispeaker import (
     build_speaker_profiles,
     build_speaker_reference_windows,
     build_speaker_render_turns,
+    extract_clean_vocal_windows,
     isolate_speaker_audio_track,
 )
 from app.pipeline.shot_router import (
@@ -66,7 +58,9 @@ from app.pipeline.shot_router import (
 )
 from app.pipeline.subtitles import SubtitleArtifacts, generate_subtitle_files
 from app.pipeline.voice import (
+    delete_vertex_voices,
     generate_speaker_voice_previews,
+    precreate_vertex_voices,
     run_voice_synthesis,
 )
 from app.schemas import (
@@ -392,9 +386,9 @@ def _run_mock_pipeline(
             StageName.DIRECTOR,
             StageStatus.RUNNING,
             30.0,
-            f"[MOCK] Qwen4-35B-A3B Director ({options.source_lang} -> {options.target_lang})",
+            f"[MOCK] Gemini 4 Hydrogen ({options.source_lang} -> {options.target_lang})",
         )
-        log_cb(f"[MOCK] Stage 2: Directing video+audio via {settings.qwen4_model}...")
+        log_cb(f"[MOCK] Stage 2: Directing video+audio via {settings.vertex_hydrogen_model}...")
         time.sleep(0.05)
         if options.segments_override:
             segments = apply_segments_override(options.segments_override)
@@ -503,9 +497,9 @@ def _run_mock_pipeline(
             StageName.VOICE,
             StageStatus.RUNNING,
             35.0,
-            f"[MOCK] Fish Audio Drama 3 + OpenVoice v2 ({options.target_lufs:.0f} LUFS)",
+            f"[MOCK] Gemini 3.8 Flash-Lite TTS ({options.target_lufs:.0f} LUFS)",
         )
-        log_cb("[MOCK] Stage 3: Simulating Fish Audio Drama 3 + OpenVoice v2 + C-speed PCM16 mix...")
+        log_cb(f"[MOCK] Stage 3: Simulating Vertex {settings.vertex_tts_model} + C-speed PCM16 mix...")
         time.sleep(0.05)
         if not vocals_wav.exists():
             _write_minimal_wav(vocals_wav, duration_s=2.0)
@@ -723,11 +717,6 @@ def run_dubbing_pipeline(
 
     t_pipe0 = time.monotonic()
     gpu = gpu_client or create_gpu_client(settings)
-    if hasattr(gpu, "reset_timeline"):
-        try:
-            gpu.reset_timeline()
-        except Exception:
-            pass
     start_from = options.start_from_stage
     stop_after = options.stop_after_stage
     run_id = stage_job_id or f"ds_{uuid.uuid4().hex[:10]}"
@@ -787,40 +776,23 @@ def run_dubbing_pipeline(
         "costs_usd": {},
     }
 
+    precreated_voice_ids: dict[str, str] = {}
+    precreate_cost_usd = 0.0
+    precreate_fut: concurrent.futures.Future[tuple[dict[str, str], float]] | None = None
+    precreate_pool: concurrent.futures.ThreadPoolExecutor | None = None
     prepare_staged_remote = False
-    single_gpu = bool(getattr(settings, "single_gpu_mode", True)) or gpu.backend_name in (
-        "colab_http",
-        "single_gpu_http",
-    )
-
-    if settings.qwen4_base_url.strip():
-        qwen4_chat_fn = make_openai_vllm_chat_fn(
-            settings.qwen4_base_url.strip(),
-            model=settings.qwen4_model,
-            api_key=settings.qwen4_api_key,
-        )
-    elif hasattr(gpu, "qwen4_chat"):
-        qwen4_chat_fn = gpu.qwen4_chat
-    else:
-        qwen4_chat_fn = None
+    voices_handed_to_stage3 = False
 
     def _run_prepare_task() -> tuple[dict[str, Any], dict[str, Any]]:
         nonlocal prepare_staged_remote
         tp0 = time.monotonic()
-        prep_kwargs: dict[str, Any] = {
-            "stage_job_id": run_id,
-            "det_max_width": det_max_width,
-            "frame_stride": frame_stride,
-            "score_thresh": score_thresh,
-            "run_asr": True,
-            "source_lang": options.source_lang,
-        }
-        try:
-            bg_flac, stems_stats, tracks = gpu.prepare(video_bytes, **prep_kwargs)
-        except TypeError:
-            prep_kwargs.pop("run_asr", None)
-            prep_kwargs.pop("source_lang", None)
-            bg_flac, stems_stats, tracks = gpu.prepare(video_bytes, **prep_kwargs)
+        bg_flac, stems_stats, tracks = gpu.prepare(
+            video_bytes,
+            stage_job_id=run_id,
+            det_max_width=det_max_width,
+            frame_stride=frame_stride,
+            score_thresh=score_thresh,
+        )
         prepare_staged_remote = True
         _decode_bg_flac_to_wav(bg_flac, bg_wav, ffmpeg_bin=settings.ffmpeg_bin)
         raw_tracks_pkl.write_bytes(pickle.dumps(tracks))
@@ -829,14 +801,13 @@ def run_dubbing_pipeline(
 
     try:
         # =====================================================================
-        # PHASE 1: Prepare (Stems + RetinaFace/OC-SORT/Light-ASD + Whisper/ECAPA)
+        # PHASE 1: Prepare (1x H100 Stems + YuNet/SFace) || Direct (Hydrogen)
         # =====================================================================
         need_prepare = will_run_stems or (will_run_lipsync and raw_tracks is None)
         prep_pool: concurrent.futures.ThreadPoolExecutor | None = None
         prep_fut: concurrent.futures.Future[tuple[dict[str, Any], dict[str, Any]]] | None = None
         prepare_consumed = False
         source_vocal_rms_10hz_db: list[float] | None = None
-        asr_diarization: dict[str, Any] | None = None
 
         if need_prepare:
             if _cancelled():
@@ -846,25 +817,24 @@ def run_dubbing_pipeline(
                     StageName.STEMS,
                     StageStatus.RUNNING,
                     10.0,
-                    f"Prepare on {gpu.backend_name}: 3-pass stems/denoise + 25fps Vision/ASD + Whisper/ECAPA...",
+                    f"Prepare on {gpu.backend_name}: 3-pass stems/denoise + 25fps RetinaFace/OC-SORT/Light-ASD...",
                 )
-            _log(f"Launching GPU Prepare ({gpu.backend_name}, single_gpu={single_gpu}, job={run_id})...")
+            _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id})...")
             prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             prep_fut = prep_pool.submit(_run_prepare_task)
 
-        # In multi-GPU throughput mode only (`single_gpu_mode=False`), pre-warm Qwen4 in parallel
-        # with Stage 1 Prepare. Never pre-warm Fish Drama 3 at t=0 (avoids idle GPU burn during Stage 2).
+        # Overlap Fish Audio Drama 3 warm boot concurrently with Stage 1 Prepare + Stage 2 Director
         if (
-            not single_gpu
-            and not settings.qwen4_base_url.strip()
-            and hasattr(gpu, "spawn_qwen4_warmup")
-            and (will_run_director or will_run_voice or will_run_lipsync)
+            will_run_voice
+            and options.enable_voice_cloning
+            and options.voice_cloning_engine == "fish_drama3_hybrid"
+            and hasattr(gpu, "spawn_drama3_warmup")
         ):
-            _log("Pre-warming Qwen4-35B-A3B Director worker in parallel with Stage 1 Prepare...")
-            gpu.spawn_qwen4_warmup()
+            _log("Pre-warming Fish Audio Drama 3 H100 worker in parallel with Stage 1 & Stage 2...")
+            gpu.spawn_drama3_warmup()
 
         def _consume_prepare() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-            nonlocal raw_tracks, prepare_consumed, source_vocal_rms_10hz_db, asr_diarization
+            nonlocal raw_tracks, prepare_consumed, source_vocal_rms_10hz_db
             if prep_fut is None or prepare_consumed:
                 return None, raw_tracks
             try:
@@ -877,8 +847,6 @@ def run_dubbing_pipeline(
             raw_env = stems_stats.get("vocals_rms_10hz_db")
             if isinstance(raw_env, list) and raw_env:
                 source_vocal_rms_10hz_db = [float(v) for v in raw_env]
-            if isinstance(stems_stats.get("asr_diarization"), dict):
-                asr_diarization = dict(stems_stats["asr_diarization"])
             _artifact("bg_stem.wav", bg_wav)
             telemetry.ambience_leveler_applied = bool(stems_stats.get("ambience_leveler_applied", False))
             if "music_rms_db" in stems_stats:
@@ -916,52 +884,71 @@ def run_dubbing_pipeline(
                 metrics=metrics,
             )
 
-        # Stage 2: Open-Weight Qwen4-35B-A3B Director
+        # Stage 2: Direct (`gemini-4-hydrogen`)
         if will_run_director:
             if _cancelled():
                 raise PipelineCancelledError("Job cancelled before Stage 2 Director")
+            # Await Stage 1 Prepare first (~12s warm) so Hydrogen receives the exact clean-vocal
+            # acoustic speech timeline as grounded input (2x faster + frame-exact native timestamps,
+            # zero post-hoc boundary snapping!).
             if need_prepare and not prepare_consumed and not options.segments_override:
                 _consume_prepare()
-            td0 = time.monotonic()
-            parallel_chunks = 1 if duration_s <= 60.0 else min(5, max(2, int(math.ceil(duration_s / chunk_target_s))))
-            if options.segments_override:
-                dir_res = DirectorResult(
-                    segments=apply_segments_override(options.segments_override),
-                    speaker_casting=dict(speaker_casting),
-                    speaker_visuals=dict(speaker_visuals),
-                    speaker_voice_refs=dict(speaker_voice_refs),
-                    model_id="segments_override",
-                )
-            else:
-                if qwen4_chat_fn is None:
-                    raise RuntimeError(
-                        "Stage 2 Open-Weight Qwen4 Director requires either QWEN4_BASE_URL or a GPU worker "
-                        "supporting `qwen4_chat`."
-                    )
-                if not asr_diarization:
-                    raise RuntimeError(
-                        "Stage 1 Prepare did not return `asr_diarization` (Whisper-large-v3-turbo + ECAPA). "
-                        "Re-run Stage 1 Prepare with `run_asr=True`."
-                    )
-                _stage(
-                    StageName.DIRECTOR,
-                    StageStatus.RUNNING,
-                    20.0,
-                    f"Qwen4-35B-A3B directing ({options.source_lang} -> {options.target_lang}, {options.accent})...",
-                )
-                dir_res = run_qwen4_director(
+            acoustic_windows: list[tuple[float, float]] = []
+            if not options.segments_override and bg_wav.exists():
+                acoustic_windows = extract_clean_vocal_windows(
                     source_video,
-                    job_dir,
-                    asr_diarization=asr_diarization,
-                    chat_fn=qwen4_chat_fn,
-                    source_lang=options.source_lang,
-                    target_lang=options.target_lang,
-                    accent=options.accent,
-                    accent_style_prompt=options.accent_style_prompt,
-                    multi_speaker=options.multi_speaker,
-                    settings=settings,
-                    log_cb=_log,
+                    bg_wav,
+                    ffmpeg_bin=settings.ffmpeg_bin,
+                    fps=25.0,
                 )
+                if acoustic_windows:
+                    _log(
+                        f"Extracted {len(acoustic_windows)} clean-vocal acoustic speech window(s) "
+                        "as grounded timeline input for Gemini 4 Hydrogen."
+                    )
+            _stage(
+                StageName.DIRECTOR,
+                StageStatus.RUNNING,
+                15.0,
+                f"Gemini 4 Hydrogen directing ({options.source_lang} -> {options.target_lang}, {options.accent})...",
+            )
+            td0 = time.monotonic()
+
+            def _on_registry_ready(cast_map: dict[str, str], _layout: dict[str, float]) -> None:
+                nonlocal precreate_fut, precreate_pool
+                if stop_after == StageName.DIRECTOR or not will_run_voice:
+                    return
+                if initial_locked_voice_ids:
+                    return
+                if cast_map and precreate_fut is None:
+                    precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    precreate_fut = precreate_pool.submit(
+                        precreate_vertex_voices,
+                        cast_map,
+                        target_lang=options.target_lang,
+                        accent=options.accent,
+                        accent_style_prompt=options.accent_style_prompt,
+                        settings=settings,
+                        log_cb=_log,
+                    )
+
+            parallel_chunks = 1 if duration_s <= 60.0 else min(5, max(2, int(math.ceil(duration_s / chunk_target_s))))
+            dir_res = run_hydrogen_director(
+                source_video,
+                job_dir,
+                source_lang=options.source_lang,
+                target_lang=options.target_lang,
+                accent=options.accent,
+                accent_style_prompt=options.accent_style_prompt,
+                multi_speaker=options.multi_speaker,
+                parallel_chunks=parallel_chunks,
+                chunk_thinking_level=settings.vertex_thinking_level,
+                segments_override=options.segments_override,
+                on_registry_ready=_on_registry_ready,
+                acoustic_speech_windows=acoustic_windows or None,
+                settings=settings,
+                log_cb=_log,
+            )
             dir_wall_s = round(time.monotonic() - td0, 2)
             segments = list(dir_res.segments)
             if dir_res.speaker_casting:
@@ -990,21 +977,6 @@ def run_dubbing_pipeline(
             if stop_after == StageName.DIRECTOR:
                 _consume_prepare()
                 _stage(StageName.DIRECTOR, StageStatus.RUNNING, 85.0, "Generating playable voice audition previews...")
-
-                def _preview_stock_synth(anchor_specs: list[dict[str, Any]]) -> tuple[dict[str, Path], dict[str, Any]]:
-                    audio_map, st_stats = gpu.synthesize_drama3_stock_anchors(anchor_specs, max_workers=4)
-                    anc_dir = job_dir / "voice" / "previews"
-                    anc_dir.mkdir(parents=True, exist_ok=True)
-                    out_p: dict[str, Path] = {}
-                    for spk, raw_b in audio_map.items():
-                        dst = anc_dir / f"preview_{spk}.wav"
-                        if len(raw_b) >= 12 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WAVE":
-                            dst.write_bytes(raw_b)
-                        else:
-                            _decode_mono_flac_to_wav(raw_b, dst, ffmpeg_bin=settings.ffmpeg_bin)
-                        out_p[spk] = dst
-                    return out_p, st_stats
-
                 voice_previews, preview_files, prev_usd = generate_speaker_voice_previews(
                     segments,
                     job_dir,
@@ -1013,7 +985,6 @@ def run_dubbing_pipeline(
                     accent_style_prompt=options.accent_style_prompt,
                     speaker_casting=speaker_casting,
                     multi_speaker=options.multi_speaker,
-                    stock_anchor_synthesizer=_preview_stock_synth if hasattr(gpu, "synthesize_drama3_stock_anchors") else None,
                     settings=settings,
                     log_cb=_log,
                 )
@@ -1055,13 +1026,10 @@ def run_dubbing_pipeline(
             _consume_prepare()
 
         # =====================================================================
-        # PHASE 2: Route (ASD-First + Qwen4 Vision Tiebreak) & Voice (Drama 3 + OpenVoice v2)
-        # In single_gpu_mode=True, run Stage 4 Vision Tiebreak RIGHT NOW while Qwen4 is already
-        # hot in VRAM so a single GPU never thrashes back and forth between Qwen4 and Drama 3!
+        # PHASE 2: Voice (TTS + Feedback + Mix) || Route (ASD-First + Vision Tiebreak)
         # =====================================================================
         vision_assignments: dict[tuple[int, str], int | None] | None = None
         asd_route_stats: dict[str, Any] = {}
-        precomputed_route_result: tuple[dict[tuple[int, str], int | None], float, float, int, dict[str, Any]] | None = None
         route_pool: concurrent.futures.ThreadPoolExecutor | None = None
         route_fut: concurrent.futures.Future[
             tuple[dict[tuple[int, str], int | None], float, float, int, dict[str, Any]]
@@ -1088,30 +1056,23 @@ def run_dubbing_pipeline(
             sheet_jpg = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=settings.ffmpeg_bin)
             contact_sheet_path.write_bytes(sheet_jpg)
             _artifact("contact_sheet.jpg", contact_sheet_path)
-            if qwen4_chat_fn is None:
-                raise RuntimeError("Qwen4 Vision Tiebreak requires a configured `qwen4_chat_fn`.")
-            vis_map, v_usd, _usage = assign_shots_with_qwen4(
+            vis_map, v_usd, _usage = assign_shots_with_hydrogen(
                 sheet_jpg,
                 anchors,
-                chat_fn=qwen4_chat_fn,
                 speaker_visuals=speaker_visuals,
                 speaker_casting=speaker_casting,
-                reasoning_effort="low",
+                settings=settings,
                 log_cb=_log,
             )
             merged_assign = {**asd_assign, **vis_map}
             return merged_assign, v_usd, round(time.monotonic() - tr0, 2), len(anchors), asd_st
 
-        if will_run_lipsync and raw_tracks is not None and segments:
-            if single_gpu:
-                _log("Running ASD-First Shot Routing + Qwen4 Vision Tiebreak while Qwen4 is hot (single-GPU mode)...")
-                precomputed_route_result = _run_asd_and_vision_routing(segments)
-            elif will_run_voice:
-                _log("Launching ASD-First Shot Routing (Vision tiebreak only if ambiguous) in parallel with Stage 3 Voice...")
-                route_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                route_fut = route_pool.submit(_run_asd_and_vision_routing, segments)
+        if will_run_lipsync and will_run_voice and raw_tracks is not None and segments:
+            _log("Launching ASD-First Shot Routing (Vision tiebreak only if ambiguous) in parallel with Stage 3 Voice...")
+            route_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            route_fut = route_pool.submit(_run_asd_and_vision_routing, segments)
 
-        # Stage 3: Voice Synthesis (100% Open-Weight Fish Audio Drama 3 + OpenVoice v2)
+        # Stage 3: Voice Synthesis
         speaker_dry_tracks: dict[str, Path] = _discover_speaker_dry_tracks(job_dir)
         sub_artifacts: SubtitleArtifacts | None = None
         if will_run_voice:
@@ -1121,9 +1082,21 @@ def run_dubbing_pipeline(
                 StageName.VOICE,
                 StageStatus.RUNNING,
                 15.0,
-                f"Synthesizing {len(segments)} clauses (Fish Audio Drama 3 + OpenVoice v2)...",
+                f"Synthesizing {len(segments)} clauses ({settings.vertex_tts_model})...",
             )
             tv0 = time.monotonic()
+
+            merged_locked_voices: dict[str, str] = dict(initial_locked_voice_ids or {})
+            if precreate_fut is not None:
+                try:
+                    pre_ids, pre_usd = precreate_fut.result()
+                    precreated_voice_ids.update(pre_ids)
+                    precreate_cost_usd += pre_usd
+                    for k, v in pre_ids.items():
+                        merged_locked_voices.setdefault(k, v)
+                finally:
+                    if precreate_pool is not None:
+                        precreate_pool.shutdown(wait=False)
 
             def _resolve_speaker_ref_windows(
                 all_speakers: set[str],
@@ -1174,77 +1147,15 @@ def run_dubbing_pipeline(
                     fallback_video_bytes=video_bytes,
                     tau=float(options.voice_cloning_tau),
                 )
-                def _wav_yin_f0_hz(wav_p: Path) -> float:
-                    """Zero-dep pure-Python/wave coarse YIN F0 check to reject shout-induced gender flips."""
-                    try:
-                        import array as _arr
-                        import wave as _w
-
-                        with _w.open(str(wav_p), "rb") as wf:
-                            sr = wf.getframerate()
-                            ch = wf.getnchannels()
-                            raw = _arr.array("h")
-                            raw.frombytes(wf.readframes(wf.getnframes()))
-                        step = max(1, (sr // 8000) * ch)
-                        x = [float(raw[i]) for i in range(0, len(raw), step)]
-                        sr_d = sr / float(max(1, sr // 8000))
-                        win = int(0.040 * sr_d)
-                        hop = int(0.040 * sr_d)
-                        min_l = max(2, int(sr_d / 350.0))
-                        max_l = min(win // 2 - 2, int(sr_d / 65.0))
-                        f0s: list[float] = []
-                        for s_i in range(0, min(len(x) - win, int(sr_d * 5.0)), hop):
-                            fr = x[s_i : s_i + win]
-                            if sum(v * v for v in fr) / win < 2e4:
-                                continue
-                            mu = sum(fr) / win
-                            fr = [v - mu for v in fr]
-                            d_vals: list[float] = []
-                            run_sum = 0.0
-                            best_tau = 0
-                            for tau in range(1, max_l + 1):
-                                diff = sum((fr[k] - fr[k + tau]) ** 2 for k in range(win - max_l))
-                                run_sum += diff
-                                cmnd = diff * tau / max(run_sum, 1e-9)
-                                d_vals.append(cmnd)
-                            for idx_l in range(min_l - 1, len(d_vals)):
-                                if d_vals[idx_l] < 0.18:
-                                    k = idx_l
-                                    while k + 1 < len(d_vals) and d_vals[k + 1] <= d_vals[k]:
-                                        k += 1
-                                    best_tau = k + 1
-                                    break
-                            if best_tau > 0:
-                                f0s.append(sr_d / float(best_tau))
-                        if len(f0s) >= 3:
-                            f0s.sort()
-                            return round(f0s[len(f0s) // 2], 1)
-                    except Exception:
-                        pass
-                    return 0.0
-
                 anchors_out: dict[str, tuple[bytes, str]] = {}
                 anchors_dir = job_dir / "voice" / "anchors"
                 anchors_dir.mkdir(parents=True, exist_ok=True)
-                for spk, (anc_wav, anc_txt) in native_anchors.items():
+                for spk, (_anc_wav, anc_txt) in native_anchors.items():
                     conv_flac = converted_map.get(f"anchor_{spk}")
                     if conv_flac:
                         ov2_wav = anchors_dir / f"ov2_anchor_{spk}.wav"
                         _decode_mono_flac_to_wav(conv_flac, ov2_wav, ffmpeg_bin=settings.ffmpeg_bin)
-                        # Guard against strained-shout timbre references shifting a male anchor into female pitch
-                        f0_in = _wav_yin_f0_hz(anc_wav) if anc_wav.exists() else 0.0
-                        f0_out = _wav_yin_f0_hz(ov2_wav)
-                        if (
-                            (f0_in > 60.0 and f0_in <= 165.0 and f0_out >= 200.0 and (f0_out - f0_in) >= 55.0)
-                            or (f0_in >= 180.0 and f0_out > 60.0 and f0_out <= 145.0 and (f0_in - f0_out) >= 55.0)
-                        ):
-                            _log(
-                                f"  [ov2-guard] {spk}: OpenVoice shifted anchor pitch {f0_in:.0f}Hz -> {f0_out:.0f}Hz "
-                                "(strained ref); keeping clean gender-matched base anchor."
-                            )
-                            anchors_out[spk] = (anc_wav.read_bytes(), anc_txt)
-                        else:
-                            anchors_out[spk] = (ov2_wav.read_bytes(), anc_txt)
+                        anchors_out[spk] = (ov2_wav.read_bytes(), anc_txt)
                 vc_stats["enabled"] = True
                 _log(
                     f"OpenVoice v2 built {len(anchors_out)}/{len(native_anchors)} target-language anchor(s) "
@@ -1359,46 +1270,6 @@ def run_dubbing_pipeline(
                 )
                 return updated_clips, vc_stats
 
-            def _synthesize_stock_fish_anchors(
-                anchor_specs: list[dict[str, Any]],
-            ) -> tuple[dict[str, Path], dict[str, Any]]:
-                _log(
-                    f"Setup B Step 0/2: Synthesizing {len(anchor_specs)} stock native target-language base anchor(s) "
-                    "via Fish Audio Drama 3 (zero-ref, zero GCP TTS)..."
-                )
-                audio_map, st_stats = gpu.synthesize_drama3_stock_anchors(
-                    anchor_specs,
-                    max_workers=8,
-                )
-                anc_dir = job_dir / "voice" / "anchors"
-                anc_dir.mkdir(parents=True, exist_ok=True)
-                out_paths: dict[str, Path] = {}
-                for spk, raw_b in audio_map.items():
-                    dst = anc_dir / f"stock_anchor_{spk}.wav"
-                    if len(raw_b) >= 12 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WAVE":
-                        dst.write_bytes(raw_b)
-                    else:
-                        _decode_mono_flac_to_wav(raw_b, dst, ffmpeg_bin=settings.ffmpeg_bin)
-                    out_paths[spk] = dst
-                _log(
-                    f"Fish Audio Drama 3 generated {len(out_paths)} stock target-language base anchor(s) "
-                    f"in {st_stats.get('wall_s', 0.0)}s (${float(st_stats.get('usd') or 0.0):.4f})."
-                )
-                return out_paths, st_stats
-
-            def _rewrite_feedback_qwen4(
-                flagged_batches: list[dict[str, Any]],
-            ) -> tuple[dict[int, str], float]:
-                assert qwen4_chat_fn is not None
-                return rewrite_out_of_band_batches_with_qwen4(
-                    flagged_batches,
-                    chat_fn=qwen4_chat_fn,
-                    target_lang=options.target_lang,
-                    accent=options.accent,
-                    accent_style_prompt=options.accent_style_prompt,
-                    log_cb=_log,
-                )
-
             can_setup_b = (
                 options.enable_voice_cloning
                 and options.voice_cloning_engine == "fish_drama3_hybrid"
@@ -1411,6 +1282,7 @@ def run_dubbing_pipeline(
                 else None
             )
 
+            voices_handed_to_stage3 = True
             voice_res = run_voice_synthesis(
                 segments,
                 bg_wav if bg_wav.exists() else None,
@@ -1419,6 +1291,8 @@ def run_dubbing_pipeline(
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,
                 speaker_casting=speaker_casting,
+                locked_voice_ids=merged_locked_voices or None,
+                cleanup_locked_voices=True,
                 enable_duration_feedback=enable_duration_feedback,
                 multi_speaker=options.multi_speaker,
                 mix_room_tone=options.mix_room_tone,
@@ -1426,10 +1300,7 @@ def run_dubbing_pipeline(
                 total_duration_s=duration_s,
                 voice_converter=use_voice_converter,
                 hybrid_anchor_builder=_build_setup_b_anchors_openvoice if can_setup_b else None,
-                hybrid_batch_synthesizer=_synthesize_setup_b_fish_drama3,
-                stock_anchor_synthesizer=_synthesize_stock_fish_anchors,
-                feedback_rewriter=_rewrite_feedback_qwen4 if qwen4_chat_fn is not None else None,
-                speaker_f0_hz=dict((asr_diarization or {}).get("speaker_f0_hz") or {}) or None,
+                hybrid_batch_synthesizer=_synthesize_setup_b_fish_drama3 if can_setup_b else None,
                 source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
                 settings=settings,
                 log_cb=_log,
@@ -1469,14 +1340,14 @@ def run_dubbing_pipeline(
             vc_gpu_s = float(voice_res.voice_cloning_stats.get("wall_s") or voice_res.voice_cloning_stats.get("convert_s") or 0.0)
             vc_gpu_usd = float(voice_res.voice_cloning_stats.get("usd") or 0.0)
             telemetry.vertex_tts_cost_usd = round(
-                telemetry.vertex_tts_cost_usd + voice_res.estimated_cost_usd, 5
+                telemetry.vertex_tts_cost_usd + voice_res.estimated_cost_usd + precreate_cost_usd, 5
             )
             if vc_gpu_s > 0.0:
                 telemetry.l4_gpu_s = round(telemetry.l4_gpu_s + vc_gpu_s, 2)
             _telemetry(telemetry)
             metrics["timings"]["voice_s"] = voice_wall_s
             metrics["timings"]["voice_clone_s"] = round(vc_gpu_s, 2)
-            metrics["costs_usd"]["voice"] = round(voice_res.estimated_cost_usd, 5)
+            metrics["costs_usd"]["voice"] = round(voice_res.estimated_cost_usd + precreate_cost_usd, 5)
             metrics["costs_usd"]["voice_clone_gpu"] = round(vc_gpu_usd, 5)
             metrics["voice_feedback"] = voice_res.feedback_stats
             metrics["voice_cloning"] = voice_res.voice_cloning_stats
@@ -1519,10 +1390,8 @@ def run_dubbing_pipeline(
                 f"Direct Vision Routing + TBDub V1.1 on {gpu.backend_name}...",
             )
 
-            # Collect precomputed (single-GPU) or overlapped ASD+Vision routing
-            if precomputed_route_result is not None:
-                vision_assignments, v_usd, v_wall_s, n_anchors, asd_route_stats = precomputed_route_result
-            elif route_fut is not None:
+            # Collect overlapped ASD+Vision routing (or run synchronously if resumed straight at LIPSYNC)
+            if route_fut is not None:
                 try:
                     vision_assignments, v_usd, v_wall_s, n_anchors, asd_route_stats = route_fut.result()
                 finally:
@@ -1629,6 +1498,17 @@ def run_dubbing_pipeline(
             )
 
     finally:
+        # Never leak pre-created Vertex voices if the pipeline aborted before Stage 3 cleanup
+        if precreate_fut is not None and not voices_handed_to_stage3:
+            try:
+                pre_ids, _ = precreate_fut.result(timeout=5.0)
+                precreated_voice_ids.update(pre_ids)
+            except Exception:
+                pass
+            if precreated_voice_ids:
+                delete_vertex_voices(list(precreated_voice_ids.values()), settings=settings, log_cb=_log)
+        if precreate_pool is not None:
+            precreate_pool.shutdown(wait=False)
         if prepare_staged_remote:
             gpu.cleanup(run_id)
 
@@ -1638,11 +1518,6 @@ def run_dubbing_pipeline(
     metrics["costs_usd"]["total"] = total_usd
     metrics["rt_multiple"] = round(duration_s / max(0.01, total_wall_s), 2)
     metrics["usd_per_min"] = round(total_usd / max(0.01, duration_s / 60.0), 4)
-    if hasattr(gpu, "get_timeline"):
-        try:
-            metrics["gantt_events"] = gpu.get_timeline()
-        except Exception:
-            pass
 
     return PipelineArtifacts(
         source_mp4=source_video,

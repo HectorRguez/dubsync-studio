@@ -43,24 +43,22 @@ class Settings(BaseSettings):
     cloud_run_region: str = Field(default="europe-west1", alias="DUBSYNC_CLOUD_RUN_REGION")
     cloud_run_worker_job: str = Field(default="dubsync-worker-l4", alias="DUBSYNC_CLOUD_RUN_WORKER_JOB")
 
-    # Local Storage & Unified GPU Worker (Modal `dubsync-modal-engine` or Single-GPU HTTP Worker)
+    # Local Storage & Unified GPU Worker (Modal 1x H100 `DubSyncWorker` or Colab HTTP Dev URL)
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
     modal_app_name: str = Field(default="dubsync-modal-engine", alias="DUBSYNC_MODAL_APP_NAME")
     colab_worker_url: str = Field(default="", alias="DUBSYNC_COLAB_WORKER_URL")
-    gpu_worker_url: str = Field(default="", alias="DUBSYNC_GPU_WORKER_URL")
-    single_gpu_mode: bool = Field(default=True, alias="DUBSYNC_SINGLE_GPU_MODE")
 
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
 
-    # Stage 2 & 4: Open-Weight Qwen4-35B-A3B Director (Single-GPU worker, Modal Qwen4DirectorWorker, or external vLLM URL)
-    qwen4_base_url: str = Field(default="", alias="QWEN4_BASE_URL")
-    qwen4_model: str = Field(default="Qwen/Qwen4-35B-A3B-FP8", alias="QWEN4_MODEL")
-    qwen4_api_key: str = Field(default="EMPTY", alias="QWEN4_API_KEY")
-
-    # Optional Google Cloud project (only used when DUBSYNC_STORAGE_BACKEND=gcp for Cloud Run/Firestore)
+    # Stage 2 & 3: Google Cloud Vertex AI (Gemini 4 Hydrogen Director + Gemini 3.8 Flash-Lite TTS)
     google_cloud_project: str = Field(default="", alias="GOOGLE_CLOUD_PROJECT")
+    vertex_location: str = Field(default="global", alias="VERTEX_LOCATION")
+    vertex_access_token: str = Field(default="", alias="VERTEX_ACCESS_TOKEN")
+    vertex_hydrogen_model: str = Field(default="gemini-4-hydrogen", alias="VERTEX_HYDROGEN_MODEL")
+    vertex_thinking_level: str = Field(default="MEDIUM", alias="VERTEX_THINKING_LEVEL")
+    vertex_tts_model: str = Field(default="gemini-3.8-flash-lite-tts", alias="VERTEX_TTS_MODEL")
 
     # Zero-cost Subtitles
     enable_subtitles_default: bool = Field(default=True, alias="ENABLE_SUBTITLES_DEFAULT")

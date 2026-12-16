@@ -19,7 +19,7 @@ from app.pipeline.audio_utils import (
     remux_high_quality_audio,
     run_ffmpeg,
 )
-from app.pipeline.qwen4_director import _extract_json_payload
+from app.pipeline.director import parse_hydrogen_director_json
 from app.pipeline.subtitles import (
     build_subtitle_cues,
     format_srt_timestamp,
@@ -243,9 +243,8 @@ def test_options_defaults_thinking_strip_and_iso639_normalization() -> None:
     assert opts.burn_subtitles is False
 
     raw = '<thought>internal reasoning</thought>\n{"segments": [{"index": 0, "start": 0.1, "end": 1.0, "source_text": "Hi.", "translated_text": "Hola."}]}'
-    parsed, clean, _ = _extract_json_payload(raw)
-    assert clean is True
-    assert parsed["segments"][0]["translated_text"] == "Hola."
+    segs, _ = parse_hydrogen_director_json(raw, multi_speaker=False)
+    assert segs[0].translated_text == "Hola."
 
     assert normalize_iso639_2("es") == "spa"
     assert normalize_iso639_2("en") == "eng"

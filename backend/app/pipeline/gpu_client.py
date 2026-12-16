@@ -27,8 +27,6 @@ class GPUWorkerClient(Protocol):
         frame_stride: int = 3,
         score_thresh: float = 0.45,
         already_25fps: bool = False,
-        run_asr: bool = True,
-        source_lang: str | None = None,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]: ...
 
     def convert_voices(
@@ -46,29 +44,14 @@ class GPUWorkerClient(Protocol):
         refs: dict[str, dict[str, Any]],
         jobs: list[dict[str, Any]],
         *,
-        max_workers: int = 4,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
-
-    def synthesize_drama3_stock_anchors(
-        self,
-        anchors: list[dict[str, Any]],
-        *,
-        max_workers: int = 4,
+        max_workers: int = 16,
     ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
 
     def spawn_drama3_warmup(self) -> None: ...
 
-    def spawn_qwen4_warmup(self) -> None: ...
+    def reset_timeline(self) -> None: ...
 
-    def qwen4_chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        reasoning_effort: str = "low",
-        max_tokens: int = 16384,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> dict[str, Any]: ...
+    def get_timeline(self) -> list[dict[str, Any]]: ...
 
     def render(
         self,
@@ -85,17 +68,15 @@ class GPUWorkerClient(Protocol):
 
 @dataclass
 class ModalH100Client:
-    """Client talking to the Modal H100 `DubSyncWorker` + `FishDrama3Worker` + `Qwen4DirectorWorker` classes."""
+    """Client talking to the Modal H100 `DubSyncWorker` + `FishDrama3Worker` classes."""
 
     app_name: str = "dubsync-modal-engine"
     class_name: str = "DubSyncWorker"
     drama3_class_name: str = "FishDrama3Worker"
-    qwen4_class_name: str = "Qwen4DirectorWorker"
     default_mode: str = "fast_fp8_sage_compile"
     backend_name: str = "modal_h100"
     _worker: Any = None
     _drama3_worker: Any = None
-    _qwen4_worker: Any = None
 
     def _get_worker(self) -> Any:
         if self._worker is None:
@@ -111,13 +92,6 @@ class ModalH100Client:
             self._drama3_worker = modal.Cls.from_name(self.app_name, self.drama3_class_name)()
         return self._drama3_worker
 
-    def _get_qwen4_worker(self) -> Any:
-        if self._qwen4_worker is None:
-            import modal
-
-            self._qwen4_worker = modal.Cls.from_name(self.app_name, self.qwen4_class_name)()
-        return self._qwen4_worker
-
     def warmup(self, mode: str | None = None) -> dict[str, Any]:
         return dict(self._get_worker().warmup.remote(mode=mode or self.default_mode))
 
@@ -128,50 +102,12 @@ class ModalH100Client:
         except Exception:
             pass
 
-    def spawn_qwen4_warmup(self) -> None:
-        """Fire-and-forget warmup so Qwen4-35B-A3B boots in parallel with Stage 1 Prepare."""
-        try:
-            self._get_qwen4_worker().warmup.spawn()
-        except Exception:
-            pass
-
-    def qwen4_chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        reasoning_effort: str = "low",
-        max_tokens: int = 16384,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> dict[str, Any]:
-        return dict(
-            self._get_qwen4_worker().chat_completion.remote(
-                messages,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-            )
-        )
-
-    def synthesize_drama3_stock_anchors(
-        self,
-        anchors: list[dict[str, Any]],
-        *,
-        max_workers: int = 4,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        out_map, stats = self._get_drama3_worker().synthesize_stock_anchors.remote(
-            anchors,
-            max_workers=max_workers,
-        )
-        return {str(k): bytes(v) for k, v in out_map.items()}, dict(stats)
-
     def synthesize_drama3(
         self,
         refs: dict[str, dict[str, Any]],
         jobs: list[dict[str, Any]],
         *,
-        max_workers: int = 4,
+        max_workers: int = 16,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         out_map, stats = self._get_drama3_worker().synthesize_batch.remote(
             refs,
@@ -179,6 +115,12 @@ class ModalH100Client:
             max_workers=max_workers,
         )
         return {str(k): bytes(v) for k, v in out_map.items()}, dict(stats)
+
+    def reset_timeline(self) -> None:
+        return None
+
+    def get_timeline(self) -> list[dict[str, Any]]:
+        return []
 
     def prepare(
         self,
@@ -189,8 +131,6 @@ class ModalH100Client:
         frame_stride: int = 3,
         score_thresh: float = 0.45,
         already_25fps: bool = False,
-        run_asr: bool = True,
-        source_lang: str | None = None,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         bg_flac, stems_stats, raw_tracks = self._get_worker().prepare_media_and_stems.remote(
             video_bytes,
@@ -200,8 +140,6 @@ class ModalH100Client:
             already_25fps=already_25fps,
             stage_job_id=stage_job_id,
             stage_to_volume=False,
-            run_asr=run_asr,
-            source_lang=source_lang,
         )
         return bytes(bg_flac), dict(stems_stats), dict(raw_tracks)
 
@@ -286,9 +224,9 @@ class ModalH100Client:
 
 
 class ColabHTTPClient:
-    """Client talking to `deploy/colab_dev_worker.py` (Single-GPU HTTP Worker: local GPU, VM, or Colab Pro — $0 Modal)."""
+    """Client talking to `deploy/colab_dev_worker.py` over HTTP/HTTPS (zero Modal spend)."""
 
-    backend_name: str = "single_gpu_http"
+    backend_name: str = "colab_http"
 
     def __init__(self, base_url: str, *, timeout_s: float = 900.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -303,14 +241,6 @@ class ColabHTTPClient:
         except Exception:
             pass
 
-    def spawn_drama3_warmup(self) -> None:
-        """No-op on a single-GPU worker (stages swap VRAM cleanly on demand)."""
-        return None
-
-    def spawn_qwen4_warmup(self) -> None:
-        """No-op on a single-GPU worker (stages swap VRAM cleanly on demand)."""
-        return None
-
     def prepare(
         self,
         video_bytes: bytes,
@@ -320,117 +250,35 @@ class ColabHTTPClient:
         frame_stride: int = 3,
         score_thresh: float = 0.45,
         already_25fps: bool = False,
-        run_asr: bool = True,
-        source_lang: str | None = None,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         with httpx.Client(timeout=self.timeout_s) as client:
-            # Prefer unified `/prepare` (includes Whisper-large-v3-turbo + ECAPA + Light-ASD + 10Hz envelope)
-            params: dict[str, Any] = {
-                "det_max_width": det_max_width,
-                "frame_stride": frame_stride,
-                "score_thresh": score_thresh,
-                "already_25fps": str(already_25fps).lower(),
-                "stage_job_id": stage_job_id,
-                "run_asr": str(bool(run_asr)).lower(),
-            }
-            if source_lang:
-                params["source_lang"] = source_lang
-            r_prep = client.post(
-                f"{self.base_url}/prepare",
-                params=params,
+            r_stems = client.post(
+                f"{self.base_url}/stems",
+                params={"return_flac_bg_only": "true", "stage_job_id": stage_job_id},
                 content=video_bytes,
             )
-            if r_prep.status_code != 404:
-                r_prep.raise_for_status()
-                data = r_prep.json()
-                bg_flac = base64.b64decode(data["bg_flac_b64"])
-                stems_stats = dict(data.get("stems_stats") or {})
-                raw_tracks = dict(data.get("raw_tracks") or {})
-            else:
-                r_stems = client.post(
-                    f"{self.base_url}/stems",
-                    params={"return_flac_bg_only": "true", "stage_job_id": stage_job_id},
-                    content=video_bytes,
-                )
-                r_stems.raise_for_status()
-                bg_flac = r_stems.content
-                stems_stats = json.loads(r_stems.headers.get("X-Stems-Stats", "{}"))
+            r_stems.raise_for_status()
+            bg_flac = r_stems.content
+            stems_stats = json.loads(r_stems.headers.get("X-Stems-Stats", "{}"))
 
-                r_track = client.post(
-                    f"{self.base_url}/track",
-                    params={
-                        "det_max_width": det_max_width,
-                        "frame_stride": frame_stride,
-                        "score_thresh": score_thresh,
-                        "already_25fps": str(already_25fps).lower(),
-                        "stage_job_id": stage_job_id,
-                    },
-                    content=video_bytes,
-                )
-                r_track.raise_for_status()
-                raw_tracks = r_track.json()
+            r_track = client.post(
+                f"{self.base_url}/track",
+                params={
+                    "det_max_width": det_max_width,
+                    "frame_stride": frame_stride,
+                    "score_thresh": score_thresh,
+                    "already_25fps": str(already_25fps).lower(),
+                    "stage_job_id": stage_job_id,
+                },
+                content=video_bytes,
+            )
+            r_track.raise_for_status()
+            raw_tracks = r_track.json()
 
         for shot in raw_tracks.get("shots", []):
             if "keyframe_jpg_b64" in shot:
                 shot["keyframe_jpg"] = base64.b64decode(shot.pop("keyframe_jpg_b64"))
         return bg_flac, stems_stats, raw_tracks
-
-    def qwen4_chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        reasoning_effort: str = "low",
-        max_tokens: int = 16384,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "reasoning_effort": reasoning_effort,
-            "max_tokens": int(max_tokens),
-            "temperature": temperature,
-            "top_p": top_p,
-        }
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(f"{self.base_url}/qwen4/chat", json=payload)
-            resp.raise_for_status()
-            return dict(resp.json())
-
-    def synthesize_drama3_stock_anchors(
-        self,
-        anchors: list[dict[str, Any]],
-        *,
-        max_workers: int = 8,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        payload = {"anchors": anchors, "max_workers": int(max_workers)}
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(f"{self.base_url}/drama3/stock_anchors", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-        out_map = {str(k): base64.b64decode(v) for k, v in (data.get("audio_b64") or {}).items()}
-        return out_map, dict(data.get("stats") or {})
-
-    def synthesize_drama3(
-        self,
-        refs: dict[str, dict[str, Any]],
-        jobs: list[dict[str, Any]],
-        *,
-        max_workers: int = 16,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        refs_b64 = {
-            spk: {
-                "wav_b64": base64.b64encode(bytes(entry["wav_bytes"])).decode("ascii"),
-                "ref_text": str(entry.get("ref_text") or ""),
-            }
-            for spk, entry in refs.items()
-        }
-        payload = {"refs": refs_b64, "jobs": jobs, "max_workers": int(max_workers)}
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(f"{self.base_url}/drama3/synthesize", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-        out_map = {str(k): base64.b64decode(v) for k, v in (data.get("audio_b64") or {}).items()}
-        return out_map, dict(data.get("stats") or {})
 
     def convert_voices(
         self,
@@ -491,17 +339,37 @@ class ColabHTTPClient:
             stats = json.loads(resp.headers.get("X-Slice-Stats", "{}"))
             return resp.content, stats
 
-    def cleanup(self, stage_job_id: str) -> bool:
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                r = client.post(f"{self.base_url}/cleanup/{stage_job_id}")
-                return r.status_code == 200
-        except Exception:
-            return False
+    def synthesize_drama3(
+        self,
+        refs: dict[str, dict[str, Any]],
+        jobs: list[dict[str, Any]],
+        *,
+        max_workers: int = 16,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
+        payload_refs = {
+            spk: {
+                "wav_b64": base64.b64encode(entry["wav_bytes"]).decode("ascii"),
+                "ref_text": str(entry.get("ref_text") or ""),
+            }
+            for spk, entry in refs.items()
+            if entry.get("wav_bytes")
+        }
+        with httpx.Client(timeout=self.timeout_s) as client:
+            resp = client.post(
+                f"{self.base_url}/drama3/synthesize",
+                json={"refs": payload_refs, "jobs": jobs, "max_workers": max_workers},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        audio_map = {k: base64.b64decode(v) for k, v in (data.get("audio_b64") or {}).items()}
+        return audio_map, dict(data.get("stats") or {})
+
+    def spawn_drama3_warmup(self) -> None:
+        return None
 
     def reset_timeline(self) -> None:
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=10.0) as client:
                 client.post(f"{self.base_url}/timeline/reset")
         except Exception:
             pass
@@ -511,21 +379,24 @@ class ColabHTTPClient:
             with httpx.Client(timeout=15.0) as client:
                 r = client.get(f"{self.base_url}/timeline")
                 if r.status_code == 200:
-                    return list(r.json().get("events") or [])
+                    return list((r.json() or {}).get("events") or [])
         except Exception:
             pass
         return []
 
-
-SingleGPUHTTPClient = ColabHTTPClient
+    def cleanup(self, stage_job_id: str) -> bool:
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                r = client.post(f"{self.base_url}/cleanup/{stage_job_id}")
+                return r.status_code == 200
+        except Exception:
+            return False
 
 
 def create_gpu_client(settings: Settings) -> GPUWorkerClient:
-    """Instantiate the configured GPU client (Single-GPU/Colab HTTP if set, else Modal H100)."""
-    worker_url = (
-        getattr(settings, "gpu_worker_url", "") or getattr(settings, "colab_worker_url", "") or ""
-    ).strip()
-    if worker_url:
-        return SingleGPUHTTPClient(worker_url)
+    """Instantiate the configured GPU client (Colab HTTP if set, else Modal H100 `DubSyncWorker`)."""
+    colab_url = (getattr(settings, "colab_worker_url", "") or "").strip()
+    if colab_url:
+        return ColabHTTPClient(colab_url)
     app_name = getattr(settings, "modal_app_name", "dubsync-modal-engine") or "dubsync-modal-engine"
     return ModalH100Client(app_name=app_name)

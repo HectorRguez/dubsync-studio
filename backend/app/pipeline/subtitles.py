@@ -1,8 +1,8 @@
 """Zero-cost SRT and WebVTT subtitle generation from Stage 2 (Director) and Stage 3 (Voice) timestamps.
 
-Because Stage 2 (Whisper-large-v3-turbo + Qwen4-35B-A3B Director) already provides pause-aligned
-timestamps in the source language and Stage 3 (Fish Audio Drama 3 + OpenVoice v2) places every
-synthesized target-language clause onto the final timeline, all four subtitle files (`subtitles_target.srt`, `subtitles_target.vtt`,
+Because Stage 2 (Gemini 4 Hydrogen) already provides pause-aligned timestamps in the source language
+and Stage 3 (Gemini 3.8 Flash-Lite TTS) places every synthesized target-language clause onto the
+final timeline, all four subtitle files (`subtitles_target.srt`, `subtitles_target.vtt`,
 `subtitles_source.srt`, `subtitles_source.vtt`) are produced deterministically on CPU with zero
 extra GPU compute.
 """

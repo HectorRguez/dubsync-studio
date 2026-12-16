@@ -20,13 +20,206 @@ from app.pipeline.audio_utils import (
     probe_media_duration,
     run_ffmpeg,
 )
-from app.pipeline.qwen4_director import assign_shots_with_qwen4, sanitize_vocal_tags, strip_vocal_tags
+from app.pipeline.director import (
+    assign_shots_with_hydrogen,
+    build_chunked_director_prompt,
+    merge_chunked_director_segments,
+    plan_audio_chunk_boundaries,
+    run_hydrogen_director_chunked,
+)
 from app.pipeline.shot_router import (
     build_shot_routing_candidates,
     resolve_render_jobs_from_vision,
     select_anchor_shots,
 )
 from app.schemas import SpeechSegment
+
+
+def test_plan_audio_chunk_boundaries_snaps_to_silence_valleys() -> None:
+    valleys = [
+        (26.5, 27.3, 0.8),   # near 28.0 target -> mid 26.9
+        (56.8, 57.6, 0.8),   # near 56.0 target -> mid 57.2
+        (83.2, 84.0, 0.8),   # near 84.0 target -> mid 83.6
+        (111.0, 111.8, 0.8), # near 112.0 target -> mid 111.4
+    ]
+    bounds = plan_audio_chunk_boundaries(140.0, 5, silence_valleys=valleys)
+    assert len(bounds) == 5
+    assert bounds[0][0] == 0.0
+    assert bounds[-1][1] == 140.0
+    # Contiguous with zero gaps or overlaps
+    for (a0, a1), (b0, b1) in zip(bounds, bounds[1:]):
+        assert a1 == pytest.approx(b0)
+        assert a1 - a0 >= 12.0
+    # Snapped to silence midpoints
+    assert bounds[0][1] == pytest.approx(26.9, abs=0.05)
+    assert bounds[1][1] == pytest.approx(57.2, abs=0.05)
+    assert bounds[2][1] == pytest.approx(83.6, abs=0.05)
+    assert bounds[3][1] == pytest.approx(111.4, abs=0.05)
+
+    # Short video stays monolithic
+    assert plan_audio_chunk_boundaries(18.0, 4) == [(0.0, 18.0)]
+
+
+def test_merge_chunked_director_segments_preserves_overlaps_and_consistent_slots() -> None:
+    c0_segs = [
+        SpeechSegment(
+            index=0, start=0.2, end=3.5, text="First line", translated_text="Primera línea",
+            speaker_id="SPEAKER_00", speaker_slot="right", speaker_x=0.85,
+        ),
+        SpeechSegment(
+            index=1, start=2.8, end=3.6, text="Yeah!", translated_text="¡Sí!",
+            speaker_id="SPEAKER_01", speaker_slot="left", speaker_x=0.16,
+        ),
+    ]
+    c1_segs = [
+        SpeechSegment(
+            index=0, start=0.5, end=4.0, text="Second chunk", translated_text="Segundo bloque",
+            speaker_id="SPEAKER_00", speaker_slot="left",  # inconsistent slot gets normalized!
+            speaker_x=0.85,
+        ),
+        SpeechSegment(
+            index=1, start=4.2, end=7.0, text="Third voice", translated_text="Tercera voz",
+            speaker_id="SPEAKER_02", speaker_slot="left", speaker_x=0.50,
+        ),
+    ]
+    merged = merge_chunked_director_segments(
+        [(0.0, 30.0, c0_segs), (30.0, 60.0, c1_segs)],
+        speaker_layout={"SPEAKER_00": 0.85, "SPEAKER_01": 0.16, "SPEAKER_02": 0.50},
+        speaker_slots={"SPEAKER_00": "right", "SPEAKER_01": "left", "SPEAKER_02": "right"},
+        multi_speaker=True,
+    )
+    assert len(merged) == 4
+    assert [s.index for s in merged] == [0, 1, 2, 3]
+    # True simultaneous overlap in chunk 0 preserved
+    assert merged[1].start < merged[0].end
+    # Chunk 1 timestamps shifted cleanly by +30.0s
+    assert merged[2].start == pytest.approx(30.5)
+    assert merged[2].end == pytest.approx(34.0)
+    assert merged[3].start == pytest.approx(34.2)
+    assert merged[3].end == pytest.approx(37.0)
+    # Canonical speaker_slot enforced across all chunks
+    assert merged[0].speaker_slot == "right"
+    assert merged[2].speaker_slot == "right"
+    assert merged[1].speaker_slot == "left"
+    assert merged[3].speaker_slot == "right"
+
+
+def test_run_hydrogen_director_chunked_locks_registry_and_aggregates_usage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    src = tmp_path / "podcast.mp4"
+    src.write_bytes(b"fake-mp4")
+
+    monkeypatch.setattr("app.pipeline.director.probe_media_duration", lambda _p, **_kw: 120.0)
+    monkeypatch.setattr(
+        "app.pipeline.director.detect_audio_silence_valleys",
+        lambda _p, **_kw: [(29.5, 30.5, 1.0), (59.5, 60.5, 1.0), (89.5, 90.5, 1.0)],
+    )
+    monkeypatch.setattr("app.pipeline.director.resolve_gcp_access_token", lambda _t: "fake-token")
+
+    def fake_global_proxy(_src: Path, dst: Path, **_kw) -> Path:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"global-proxy")
+        return dst
+
+    def fake_chunk_proxy(_src: Path, dst: Path, **_kw) -> Path:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"chunk-proxy")
+        return dst
+
+    monkeypatch.setattr("app.pipeline.director.transcode_global_speaker_proxy", fake_global_proxy)
+    monkeypatch.setattr("app.pipeline.director.transcode_director_chunk_proxy", fake_chunk_proxy)
+
+    seen_prompts: list[str] = []
+
+    def fake_http(url: str, *, method: str = "POST", payload=None, **_kw):
+        text_part = payload["contents"][0]["parts"][-1]["text"]
+        seen_prompts.append(text_part)
+        if "CANONICAL GLOBAL SPEAKER REGISTRY" in text_part:
+            body = {
+                "speaker_layout": {"SPEAKER_00": 0.16, "SPEAKER_01": 0.85, "SPEAKER_02": 0.50},
+                "speaker_slots": {"SPEAKER_00": "left", "SPEAKER_01": "right", "SPEAKER_02": "right"},
+                "speaker_visuals": {
+                    "SPEAKER_00": "Bearded man on far left",
+                    "SPEAKER_01": "Man with glasses on far right",
+                    "SPEAKER_02": "Man in center",
+                },
+                "speaker_casting": {
+                    "SPEAKER_00": "Deep warm baritone",
+                    "SPEAKER_01": "Bright expressive mid-tenor",
+                    "SPEAKER_02": "Crisp playful tenor",
+                },
+            }
+            return {
+                "candidates": [{"content": {"parts": [{"text": json.dumps(body)}]}}],
+                "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 200, "thoughtsTokenCount": 150},
+            }
+        # Chunk call must contain the injected canonical registry
+        assert "LOCKED CANONICAL SPEAKER REGISTRY" in text_part
+        assert "Bearded man on far left" in text_part
+        chunk_body = {
+            "speaker_casting": {},
+            "segments": [
+                {
+                    "index": 0,
+                    "speaker_id": "SPEAKER_00",
+                    "speaker_slot": "left",
+                    "speaker_x": 0.16,
+                    "start": 1.0,
+                    "end": 4.0,
+                    "source_text": "Hello",
+                    "translated_text": "Hola",
+                },
+                {
+                    "index": 1,
+                    "speaker_id": "SPEAKER_02",
+                    "speaker_slot": "right",
+                    "speaker_x": 0.50,
+                    "start": 5.0,
+                    "end": 8.0,
+                    "source_text": "Agreed",
+                    "translated_text": "De acuerdo",
+                },
+            ],
+        }
+        return {
+            "candidates": [{"content": {"parts": [{"text": json.dumps(chunk_body)}]}}],
+            "usageMetadata": {"promptTokenCount": 2000, "candidatesTokenCount": 300, "thoughtsTokenCount": 250},
+        }
+
+    monkeypatch.setattr("app.pipeline.director.vertex_http_json", fake_http)
+
+    registry_callbacks: list[tuple[dict, dict]] = []
+    settings = Settings(GOOGLE_CLOUD_PROJECT="test-proj", DUBSYNC_MOCK_PIPELINE=False)
+    res = run_hydrogen_director_chunked(
+        src,
+        tmp_path / "job",
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        multi_speaker=True,
+        num_chunks=4,
+        chunk_thinking_level="LOW",
+        on_registry_ready=lambda c, l: registry_callbacks.append((c, l)),
+        settings=settings,
+    )
+    assert len(registry_callbacks) == 1
+    assert set(registry_callbacks[0][0].keys()) == {"SPEAKER_00", "SPEAKER_01", "SPEAKER_02"}
+    assert len(seen_prompts) == 5  # 1 global registry + 4 parallel chunks
+    assert len(res.segments) == 8
+    assert res.speaker_layout == {"SPEAKER_00": 0.16, "SPEAKER_01": 0.85, "SPEAKER_02": 0.50}
+    assert set(res.speaker_casting.keys()) == {"SPEAKER_00", "SPEAKER_01", "SPEAKER_02"}
+    # Chunk timestamps properly shifted across 0, 30, 60, 90s
+    starts = [s.start for s in res.segments]
+    assert starts[0] == pytest.approx(1.0)
+    assert starts[2] == pytest.approx(31.0)
+    assert starts[4] == pytest.approx(61.0)
+    assert starts[6] == pytest.approx(91.0)
+    # Aggregated token usage = global + 4 * chunk
+    assert res.usage["prompt_tokens"] == 1000 + 4 * 2000
+    assert res.usage["output_tokens"] == 200 + 4 * 300
+    assert res.usage["thinking_tokens"] == 150 + 4 * 250
+    assert res.estimated_cost_usd > 0.0
 
 
 def test_direct_vision_router_handles_cutaways_3hosts_and_sface_1nn_propagation() -> None:
@@ -173,6 +366,167 @@ def test_modal_h100_client_render_retries_with_video_bytes_on_cold_restart() -> 
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_hydrogen_global_orchestrator_anchors_and_adaptive_fps(tmp_path: Path, monkeypatch) -> None:
+    """Verify Global Orchestrator cuts solo audio-visual anchors & passes adaptive videoMetadata.fps=2.0."""
+    src = tmp_path / "three_host.mp4"
+    run_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=25:d=60",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=60:sample_rate=44100",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", str(src),
+    ])
+
+    monkeypatch.setattr("app.pipeline.director.resolve_gcp_access_token", lambda _t: "fake-token")
+    chunk_requests: list[dict] = []
+
+    def fake_http(url, method="POST", payload=None, access_token="", timeout_s=60.0):
+        parts = payload["contents"][0]["parts"]
+        prompt = parts[-1]["text"]
+        if "CANONICAL GLOBAL SPEAKER REGISTRY" in prompt:
+            body = {
+                "speaker_layout": {"SPEAKER_00": 0.85, "SPEAKER_01": 0.16, "SPEAKER_02": 0.49},
+                "speaker_slots": {"SPEAKER_00": "right", "SPEAKER_01": "left", "SPEAKER_02": "left"},
+                "speaker_visuals": {
+                    "SPEAKER_00": "Right host",
+                    "SPEAKER_01": "Left host",
+                    "SPEAKER_02": "Center host",
+                },
+                "speaker_casting": {
+                    "SPEAKER_00": "Adult male deep",
+                    "SPEAKER_01": "Adult male mid",
+                    "SPEAKER_02": "Adult male bright",
+                },
+                "speaker_anchor_spans": {
+                    "SPEAKER_00": [35.0, 37.5],
+                    "SPEAKER_01": [12.5, 14.5],
+                    "SPEAKER_02": [50.0, 52.5],
+                },
+                "needs_high_fps": True,
+            }
+            return {
+                "candidates": [{"content": {"parts": [{"text": json.dumps(body)}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 120, "thoughtsTokenCount": 50},
+            }
+        chunk_requests.append(payload)
+        chunk_body = {
+            "segments": [
+                {
+                    "index": 0,
+                    "speaker_id": "SPEAKER_00",
+                    "speaker_slot": "right",
+                    "speaker_x": 0.85,
+                    "start": 1.0,
+                    "end": 4.0,
+                    "source_text": "Hello",
+                    "translated_text": "Hola",
+                },
+            ],
+        }
+        return {
+            "candidates": [{"content": {"parts": [{"text": json.dumps(chunk_body)}]}}],
+            "usageMetadata": {"promptTokenCount": 1200, "candidatesTokenCount": 100, "thoughtsTokenCount": 80},
+        }
+
+    monkeypatch.setattr("app.pipeline.director.vertex_http_json", fake_http)
+    settings = Settings(GOOGLE_CLOUD_PROJECT="test-proj", DUBSYNC_MOCK_PIPELINE=False)
+    res = run_hydrogen_director_chunked(
+        src,
+        tmp_path / "job_orch",
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian)",
+        multi_speaker=True,
+        num_chunks=2,
+        use_speaker_anchors=True,
+        settings=settings,
+    )
+    assert len(chunk_requests) == 2
+    # Option B: 3+ speaker / wide-shot banter upgrades to 3 solo audio-visual anchors + 1fps MEDIA_RESOLUTION_HIGH + MEDIUM thinking!
+    for req in chunk_requests:
+        v_parts = [p for p in req["contents"][0]["parts"] if "inlineData" in p]
+        assert len(v_parts) == 4
+        assert [p["videoMetadata"]["fps"] for p in v_parts[:3]] == [1.0, 1.0, 1.0]
+        assert "videoMetadata" not in v_parts[3]  # native 1.0fps default path
+        assert req["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_HIGH"
+        assert req["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+    plan = json.loads(res.plan_json_path.read_text())
+    assert plan["effective_chunk_fps"] == 1.0
+    assert plan["effective_chunk_width"] == 640
+    assert plan["thinking_level"] == "MEDIUM"
+    assert plan["media_resolution"] == "MEDIA_RESOLUTION_HIGH"
+    assert sorted(plan["anchors_attached"].keys()) == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"]
+    # Verify +0.50s L-cut leading-edge trim applied to >=2.1s anchors (35.0 -> 35.5, 50.0 -> 50.5)
+    assert plan["anchors_attached"]["SPEAKER_00"] == [35.5, 37.5]
+    assert plan["anchors_attached"]["SPEAKER_02"] == [50.5, 52.5]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_hydrogen_orchestrator_selective_high_detail_spans(tmp_path: Path, monkeypatch) -> None:
+    """Verify `high_detail_spans` upgrades ONLY overlapping banter chunks to HIGH/MEDIUM while monologue chunks stay LOW."""
+    src = tmp_path / "selective.mp4"
+    run_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=25:d=60",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=60:sample_rate=44100",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", str(src),
+    ])
+
+    monkeypatch.setattr("app.pipeline.director.resolve_gcp_access_token", lambda _t: "fake-token")
+    chunk_cfg_by_idx: dict[int, tuple[str, str]] = {}
+
+    def fake_http(url, method="POST", payload=None, access_token="", timeout_s=60.0):
+        parts = payload["contents"][0]["parts"]
+        prompt = parts[-1]["text"]
+        if "CANONICAL GLOBAL SPEAKER REGISTRY" in prompt:
+            body = {
+                "speaker_layout": {"SPEAKER_00": 0.85, "SPEAKER_01": 0.16, "SPEAKER_02": 0.49},
+                "speaker_slots": {"SPEAKER_00": "right", "SPEAKER_01": "left", "SPEAKER_02": "left"},
+                "speaker_visuals": {"SPEAKER_00": "R", "SPEAKER_01": "L", "SPEAKER_02": "C"},
+                "speaker_casting": {"SPEAKER_00": "m0", "SPEAKER_01": "m1", "SPEAKER_02": "m2"},
+                "speaker_anchor_spans": {"SPEAKER_00": [35.0, 37.5], "SPEAKER_01": [12.5, 14.5], "SPEAKER_02": [50.0, 52.5]},
+                "needs_high_fps": True,
+                # Only chunk 0 [0-30s] overlaps [0-20s]; chunk 1 [30-60s] is clean monologue -> stays LOW!
+                "high_detail_spans": [[0.0, 20.0]],
+            }
+            return {
+                "candidates": [{"content": {"parts": [{"text": json.dumps(body)}]}}],
+                "usageMetadata": {"promptTokenCount": 400, "candidatesTokenCount": 100, "thoughtsTokenCount": 40},
+            }
+        idx = 0 if "Chunk 1 of 2" in prompt else 1
+        chunk_cfg_by_idx[idx] = (
+            payload["generationConfig"].get("mediaResolution", ""),
+            payload["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        )
+        chunk_body = {
+            "segments": [
+                {"index": 0, "speaker_id": "SPEAKER_00", "speaker_slot": "right", "start": 1.0, "end": 4.0, "source_text": "Hi", "translated_text": "Hola"},
+            ],
+        }
+        return {
+            "candidates": [{"content": {"parts": [{"text": json.dumps(chunk_body)}]}}],
+            "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 80, "thoughtsTokenCount": 50},
+        }
+
+    monkeypatch.setattr("app.pipeline.director.vertex_http_json", fake_http)
+    settings = Settings(GOOGLE_CLOUD_PROJECT="test-proj", DUBSYNC_MOCK_PIPELINE=False)
+    res = run_hydrogen_director_chunked(
+        src,
+        tmp_path / "job_sel",
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian)",
+        multi_speaker=True,
+        num_chunks=2,
+        use_speaker_anchors=True,
+        settings=settings,
+    )
+    assert chunk_cfg_by_idx[0] == ("MEDIA_RESOLUTION_HIGH", "MEDIUM")
+    assert chunk_cfg_by_idx[1] == ("MEDIA_RESOLUTION_LOW", "LOW")
+    plan = json.loads(res.plan_json_path.read_text())
+    assert plan["high_detail_chunks"] == [0]
+    assert plan["high_detail_spans"] == [[0.0, 20.0]]
+
+
 def test_colab_dev_worker_imports_without_modal_and_health_ok(tmp_path: Path) -> None:
     """Verify deploy/colab_dev_worker.py imports deploy/modal_worker.py cleanly with zero Modal SDK & serves /health."""
     import importlib.util
@@ -310,34 +664,69 @@ def test_unified_single_h100_dubsync_worker_architecture(tmp_path: Path) -> None
         assert dead_token not in src_text, f"Legacy fallback token {dead_token} should be removed"
 
 
-def test_speaker_visuals_injection_into_qwen4_vision_tiebreak() -> None:
-    """Stage 2 speaker_visuals must inject as GROUND TRUTH into Qwen4 Direct Vision Routing."""
-    captured_messages: list[list[dict]] = []
+def test_speaker_visuals_parsing_and_direct_vision_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage 2 speaker_visuals must parse cleanly and inject as GROUND TRUTH into Direct Vision Routing."""
+    from app.config import Settings
+    from app.pipeline import director as dmod
 
-    def _fake_chat(messages, **_kw):
-        captured_messages.append(messages)
-        return {
-            "content": json.dumps(
+    raw_json = json.dumps(
+        {
+            "speaker_casting": {"SPEAKER_00": "Gruff middle-aged male commander"},
+            "speaker_visuals": {
+                "SPEAKER_00": "Stocky man in red jacket with mechanical red eye implant",
+                "SPEAKER_01": "Young Black man behind stone columns aiming a rifle",
+            },
+            "speaker_layout": {"SPEAKER_00": 0.45, "SPEAKER_01": 0.50},
+            "segments": [
                 {
-                    "assignments": [
-                        {
-                            "shot_id": 3,
-                            "speaker_id": "SPEAKER_00",
-                            "track_id": 1,
-                            "reason": "T1 is the red-jacket man with red eye implant",
-                        }
-                    ]
+                    "index": 0,
+                    "speaker_id": "SPEAKER_00",
+                    "start": 1.0,
+                    "end": 3.0,
+                    "source_text": "All systems go!",
+                    "translated_text": "¡Todos los sistemas en marcha!",
                 }
-            ),
-            "prompt_tokens": 500,
-            "completion_tokens": 40,
-            "usd": 0.0015,
+            ],
+        }
+    )
+    visuals = dmod.parse_hydrogen_speaker_visuals(raw_json)
+    assert visuals["SPEAKER_00"] == "Stocky man in red jacket with mechanical red eye implant"
+    assert visuals["SPEAKER_01"] == "Young Black man behind stone columns aiming a rifle"
+
+    captured_payloads: list[dict] = []
+
+    def _fake_http(url: str, *, method: str, payload: dict, access_token: str, timeout_s: float) -> dict:
+        captured_payloads.append(payload)
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "assignments": [
+                                            {
+                                                "shot_id": 3,
+                                                "speaker_id": "SPEAKER_00",
+                                                "track_id": 1,
+                                                "reason": "T1 is the red-jacket man with red eye implant",
+                                            }
+                                        ]
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 40, "thoughtsTokenCount": 30},
         }
 
-    visuals = {
-        "SPEAKER_00": "Stocky man in red jacket with mechanical red eye implant",
-        "SPEAKER_01": "Young Black man behind stone columns aiming a rifle",
-    }
+    monkeypatch.setattr(dmod, "resolve_gcp_access_token", lambda _tok="": "fake-token")
+    monkeypatch.setattr(dmod, "vertex_http_json", _fake_http)
+
+    settings = Settings(google_cloud_project="test-proj", vertex_location="global", mock_pipeline=False)
     candidates = [
         {
             "shot_id": 3,
@@ -347,16 +736,17 @@ def test_speaker_visuals_injection_into_qwen4_vision_tiebreak() -> None:
             "active_speakers": [{"speaker_id": "SPEAKER_00"}],
         }
     ]
-    assignments, usd, _ = assign_shots_with_qwen4(
+    assignments, usd, _ = assign_shots_with_hydrogen(
         b"\xff\xd8\xff\xd9",
         candidates,
-        chat_fn=_fake_chat,
         speaker_visuals=visuals,
         speaker_casting={"SPEAKER_00": "Gruff middle-aged male"},
+        settings=settings,
     )
     assert assignments == {(3, "SPEAKER_00"): 1}
-    assert usd == pytest.approx(0.0015)
-    prompt_text = str(captured_messages[0])
+    assert usd > 0.0
+    prompt_text = captured_payloads[0]["contents"][0]["parts"][1]["text"]
+    assert "SPEAKER VISUAL IDENTITIES" in prompt_text
     assert "mechanical red eye implant" in prompt_text
 
 
@@ -600,11 +990,14 @@ def test_pipeline_options_voice_cloning_defaults() -> None:
     assert abs(opts.voice_cloning_tau - 0.3) < 1e-6
 
 
-def test_extract_vocal_windows_from_clean_envelope() -> None:
-    """Clean-vocal envelope yields exact speech windows for timing & reference analysis."""
+def test_extract_vocal_windows_and_director_acoustic_ruler_prompt() -> None:
+    """Clean-vocal envelope yields exact speech windows and injects a chunk-aware ruler into Hydrogen's prompt."""
+    from app.pipeline.director import build_chunked_director_prompt, build_hydrogen_director_prompt
     from app.pipeline.multispeaker import extract_vocal_windows_from_envelope
 
     fps = 25.0
+    # 10s clip (250 frames): silent (-75 dB) except speech at [0.72..2.60s], brief 0.20s chuckle at [3.16..3.36s],
+    # and walkie-talkie line at [5.20..6.20s] + reply at [6.84..8.48s]
     rms_db = [-75.0] * 250
     for f in range(int(0.72 * fps), int(2.60 * fps)):
         rms_db[f] = -18.0
@@ -616,7 +1009,36 @@ def test_extract_vocal_windows_from_clean_envelope() -> None:
         rms_db[f] = -20.0
 
     wins = extract_vocal_windows_from_envelope(rms_db, fps=fps, min_window_s=0.30, merge_gap_s=0.28)
-    assert wins == [(0.72, 2.6), (5.2, 6.2), (6.84, 8.48)]
+    assert len(wins) == 3
+    assert wins[0] == (0.72, 2.6)
+    assert wins[1] == (5.2, 6.2)
+    assert wins[2] == (6.84, 8.48)
+
+    prompt = build_hydrogen_director_prompt(
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        multi_speaker=True,
+        acoustic_speech_windows=wins,
+    )
+    assert "EXACT ACOUSTIC SPEECH TIMELINE" in prompt
+    assert "5.20s – 6.20s (1.00s)" in prompt
+
+    # Chunked prompt must shift windows onto chunk-local [0..dur] coordinates
+    chunk_prompt = build_chunked_director_prompt(
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        multi_speaker=True,
+        chunk_index=1,
+        num_chunks=2,
+        chunk_start_s=5.0,
+        chunk_end_s=10.0,
+        acoustic_speech_windows=wins,
+    )
+    assert "0.20s – 1.20s (1.00s)" in chunk_prompt
+    assert "1.84s – 3.48s (1.64s)" in chunk_prompt
+    assert "0.72s – 2.60s" not in chunk_prompt
 
 
 def test_tbdub_teacher_12step_config_and_wiring(tmp_path: Path) -> None:
@@ -665,10 +1087,31 @@ def test_active_rms_hubert_normalization_and_tight_crop(tmp_path: Path) -> None:
     assert x1 < 400 and x2 > 560 and y1 < 200 and y2 > 400
 
 
-def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
-    """Verify Setup B anchor text selection and FishDrama3Worker + Qwen4DirectorWorker wiring."""
+def test_hydrogen_voice_clone_refs_and_setup_b_fish_drama3_wiring(tmp_path: Path) -> None:
+    """Hydrogen Director parses `speaker_voice_refs`, and modal_worker exposes Setup B (OpenVoice v2 + FishDrama3Worker)."""
+    from app.pipeline.director import (
+        build_global_speaker_registry_prompt,
+        build_hydrogen_director_prompt,
+        parse_hydrogen_voice_refs,
+    )
     from app.pipeline.voice import TTSBatch, select_speaker_anchor_text
 
+    p1 = build_hydrogen_director_prompt(source_lang="en", target_lang="es", accent="Castilian Spanish", multi_speaker=True)
+    p2 = build_global_speaker_registry_prompt(source_lang="en", target_lang="es", accent="Castilian Spanish")
+    assert "speaker_voice_refs" in p1
+    assert "speaker_voice_refs" in p2
+
+    raw = json.dumps({
+        "speaker_voice_refs": {
+            "SPEAKER_00": [0.72, 2.60],
+            "SPEAKER_01": [6.84, 8.48],
+            "SPEAKER_TINY": [1.0, 1.2],  # too short (<0.6s) -> skipped
+        }
+    })
+    parsed = parse_hydrogen_voice_refs(raw, max_duration_s=28.0)
+    assert parsed == {"SPEAKER_00": [0.72, 2.6], "SPEAKER_01": [6.84, 8.48]}
+
+    # Setup B anchor selector: sweet-spot single batch, XML tag strip, tiny-line padding
     b_sweet = TTSBatch(
         index=0,
         speaker_id="SPEAKER_00",
@@ -678,7 +1121,7 @@ def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
         text="Aquí en la zona de operaciones del róver <short pause> el equipo avanza cada día por terreno marciano.",
         delivery_style="warm",
         energy_offset_db=0.0,
-        segments=(),
+        segments=[],
     )
     anc0 = select_speaker_anchor_text([b_sweet], "es")
     assert "<short pause>" not in anc0
@@ -693,7 +1136,7 @@ def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
         text="Pues eso es perfecto.",
         delivery_style="excited",
         energy_offset_db=0.0,
-        segments=(),
+        segments=[],
     )
     anc1 = select_speaker_anchor_text([b_tiny], "es")
     assert anc1.startswith("Pues eso es perfecto.")
@@ -702,10 +1145,8 @@ def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
     mw = _load_modal_worker_for_test(tmp_path)
     assert hasattr(mw, "_OpenVoiceV2Converter")
     assert hasattr(mw, "FishDrama3Worker")
-    assert hasattr(mw.FishDrama3Worker, "synthesize_stock_anchors")
     assert hasattr(mw.FishDrama3Worker, "synthesize_batch")
-    assert hasattr(mw, "Qwen4DirectorWorker")
-    assert hasattr(mw.Qwen4DirectorWorker, "chat_completion")
+    assert hasattr(mw.FishDrama3Worker, "warmup")
     patched = mw._patch_fish_omni_fastboot_yaml(
         "fish_speech_dac_cuda_graphs: true\nmax_num_seqs: 128\ncudagraph_capture_sizes: [1, 2, 4096]\n"
     )
@@ -714,11 +1155,13 @@ def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
     assert "cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32]" in patched
 
 
-def test_setup_b_open_weight_stock_anchor_voice_synthesis_flow(tmp_path: Path) -> None:
-    """Open-weight Setup B synthesizes stock Drama 3 anchors, adapts via OpenVoice v2, and clones all batches via Drama 3 with zero GCP."""
+def test_setup_b_hybrid_voice_synthesis_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setup B synthesizes only 1 Gemini anchor per speaker, adapts via OpenVoice v2, and clones all batches via Drama 3."""
+    import base64
     import io
     import math
     import wave
+    from app.config import Settings
     from app.pipeline import voice as vmod
 
     def _make_wav_bytes(dur_s: float = 1.5, sr: int = 24000) -> bytes:
@@ -735,23 +1178,31 @@ def test_setup_b_open_weight_stock_anchor_voice_synthesis_flow(tmp_path: Path) -
             wf.writeframes(bytes(pcm))
         return buf.getvalue()
 
-    stock_calls: list[str] = []
+    wav_b = _make_wav_bytes(1.6)
+    wav_b64 = base64.b64encode(wav_b).decode("ascii")
+    tts_calls: list[str] = []
+
+    def _fake_vertex(url: str, *, method: str, payload: dict | None, access_token: str, timeout_s: float = 90.0):
+        if method == "POST" and url.endswith("/voices"):
+            return {"id": f"v_{len(tts_calls)}", "usage": {"promptTokenCount": 5, "candidatesTokenCount": 0}}
+        if method == "DELETE":
+            return {}
+        txt = payload["contents"][0]["parts"][0]["text"]
+        tts_calls.append(txt)
+        return {
+            "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/wav", "data": wav_b64}}]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20},
+        }
+
+    monkeypatch.setattr(vmod, "resolve_gcp_access_token", lambda _tok: "fake-token")
+    monkeypatch.setattr(vmod, "vertex_http_json", _fake_vertex)
+
     anchor_built_for: list[str] = []
     drama3_calls: list[tuple[list[int], str]] = []
 
-    def _fake_stock_anchors(specs):
-        out = {}
-        for s in specs:
-            spk = str(s["speaker_id"])
-            stock_calls.append(spk)
-            p = tmp_path / f"stock_{spk}.wav"
-            p.write_bytes(_make_wav_bytes(3.0))
-            out[spk] = p
-        return out, {"wall_s": 1.2, "usd": 0.002}
-
     def _fake_anchor_builder(native_anchors, ordered_segs):
         anchor_built_for.extend(sorted(native_anchors.keys()))
-        # SPEAKER_01 skipped by OpenVoice v2 -> must fall back cleanly to its unadapted stock Drama 3 anchor!
+        # Only SPEAKER_00 gets an anchor; SPEAKER_01 simulates missing ref -> must cleanly fall back to Gemini TTS!
         out = {}
         if "SPEAKER_00" in native_anchors:
             p, txt = native_anchors["SPEAKER_00"]
@@ -767,14 +1218,14 @@ def test_setup_b_open_weight_stock_anchor_voice_synthesis_flow(tmp_path: Path) -
             p = out_dir / f"seg_{b.index:04d}{suffix}.wav"
             p.write_bytes(_make_wav_bytes(max(0.8, b.duration)))
             out[b.index] = p
-        return out, {"clips_synthesized": len(batches), "total_audio_s": 6.0, "wall_s": 1.1, "rtf": 0.18, "usd": 0.0014}
+        return out, {"clips_synthesized": len(batches), "total_audio_s": 3.5, "wall_s": 1.1, "rtf": 0.31, "usd": 0.0014}
 
     segs = [
         SpeechSegment(index=0, start=0.0, end=2.0, text="Line one", translated_text="Primera línea de prueba en español.", speaker_id="SPEAKER_00"),
         SpeechSegment(index=1, start=3.0, end=5.0, text="Line two", translated_text="Segunda línea del mismo hablante.", speaker_id="SPEAKER_00"),
         SpeechSegment(index=2, start=6.0, end=8.0, text="Other", translated_text="Línea del segundo hablante.", speaker_id="SPEAKER_01"),
     ]
-    settings = Settings(GOOGLE_CLOUD_PROJECT="", DUBSYNC_MOCK_PIPELINE=False)
+    settings = Settings(google_cloud_project="test-proj", mock_pipeline=True)
     res = vmod.run_voice_synthesis(
         segs,
         None,
@@ -785,32 +1236,46 @@ def test_setup_b_open_weight_stock_anchor_voice_synthesis_flow(tmp_path: Path) -
         enable_duration_feedback=False,
         multi_speaker=True,
         mix_room_tone=False,
-        stock_anchor_synthesizer=_fake_stock_anchors,
         hybrid_anchor_builder=_fake_anchor_builder,
         hybrid_batch_synthesizer=_fake_drama3_synth,
         settings=settings,
     )
 
-    assert sorted(stock_calls) == ["SPEAKER_00", "SPEAKER_01"]
     assert anchor_built_for == ["SPEAKER_00", "SPEAKER_01"]
-    # Both SPEAKER_00 (OpenVoice-adapted) and SPEAKER_01 (unadapted stock fallback) synthesized via Drama 3!
-    assert drama3_calls == [([0, 1, 2], "")]
+    # Gemini TTS called 2 times for anchors + 1 time for SPEAKER_01 fallback (NOT for SPEAKER_00's 2 lines!)
+    assert len(tts_calls) == 3
+    # Fish Audio Drama 3 synthesized both of SPEAKER_00's batches
+    assert drama3_calls == [([0, 1], "")]
     assert res.voice_cloning_stats["engine"] == "setup_b_openvoice_v2_fish_drama3"
-    assert res.voice_cloning_stats["speakers_cloned"] == ["SPEAKER_00", "SPEAKER_01"]
+    assert res.voice_cloning_stats["speakers_cloned"] == ["SPEAKER_00"]
     assert res.dubbed_audio_wav.exists()
 
 
-def test_qwen4_to_fish_drama3_tag_and_delivery_style_mapping(tmp_path: Path) -> None:
-    """Qwen4 delivery_style + inline vocal/scoped tags must translate cleanly to Fish Audio Drama 3 syntax."""
+def test_hydrogen_to_fish_drama3_tag_and_delivery_style_mapping(tmp_path: Path) -> None:
+    """Hydrogen delivery_style + inline vocal/scoped tags must translate cleanly to Fish Audio Drama 3 syntax."""
+    from app.pipeline.director import sanitize_vocal_tags, strip_vocal_tags
+    from app.pipeline.voice import _strip_scoped_tags_for_gemini_tts
+
     raw = "Vale, <sigh> <short pause> <whisper>no digas nada</whisper> y ¡<emphasis>vamos</emphasis>! <bogus>"
     san = sanitize_vocal_tags(raw)
     assert "<sigh>" in san and "<short pause>" in san
     assert "<whisper>no digas nada</whisper>" in san
     assert "<emphasis>vamos</emphasis>" in san
     assert "<bogus>" not in san
+
+    # Unbalanced scoped tag is stripped cleanly
     assert sanitize_vocal_tags("Hola <whisper>mundo") == "Hola mundo"
+
+    # Subtitles get clean unwrapped text with no extra Spanish punctuation spaces
     assert strip_vocal_tags(san) == "Vale, no digas nada y ¡vamos!"
 
+    # Gemini TTS keeps standalone cues but unwraps Drama-3-only scoped tags
+    gem = _strip_scoped_tags_for_gemini_tts(san)
+    assert "<sigh>" in gem and "<short pause>" in gem
+    assert "<whisper>" not in gem and "</whisper>" not in gem
+    assert "no digas nada" in gem
+
+    # Modal FishDrama3Worker formatter maps style -> [bracket], cues -> [cue], keeps scoped tags, strips ref_text
     mw = _load_modal_worker_for_test(tmp_path)
     formatted = mw._clean_text_for_drama3(san, delivery_style="Intense, hyped-up shouting", is_ref_text=False)
     assert formatted.startswith("[Intense, hyped-up shouting] ")
@@ -822,6 +1287,7 @@ def test_qwen4_to_fish_drama3_tag_and_delivery_style_mapping(tmp_path: Path) -> 
     ref_clean = mw._clean_text_for_drama3(formatted, delivery_style="Ignored", is_ref_text=True)
     assert ref_clean == "Vale, no digas nada y ¡vamos!"
 
+    # Opening with an inline cue (`<chuckle>`) must STILL prepend `[delivery_style]` (not drop it)
     leading_cue = mw._clean_text_for_drama3(
         "<chuckle> Oye, <whisper>esto va a ser increíble</whisper>!",
         delivery_style="Playful, conspiratorial excitement",

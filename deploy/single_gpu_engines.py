@@ -1,23 +1,19 @@
-"""Lean, Modular Single-GPU Engine Adapters for DubSync Studio (1 Strong Engine per Stage).
+"""Lean, Modular Single-GPU Engine Adapters for DubSync Studio (Hydrogen Director + 1x GPU).
 
-Each heavy GPU stage runs as its own isolated process/venv behind a standard local HTTP boundary
-so you can iterate on or replace any single stage without rebuilding a monolithic image:
+Gemini 4 Hydrogen handles Stage 2 (native audio+video Director), Pass-2 feedback, and Stage 4
+(Vision Tiebreak) via Vertex AI, keeping the local/cloud GPU 100% focused on heavy media stages:
 
-  1. Prepare (in-process core venv): 3-pass RoFormer + Resemble-Enhance || 25 fps BT.709 normalize
-     -> 25 fps GPU RetinaFace-R34 + OC-SORT + Light-ASD + Whisper-large-v3-turbo + SpeechBrain ECAPA.
-  2. Director & Vision Tiebreak (`VLLMDirectorEngine` on :8011, OpenAI `/v1/chat/completions`):
-     `Qwen/Qwen4-35B-A3B-FP8` via vLLM with `--load-format fastsafetensors`, trimmed CUDA graphs
-     `[1, 2, 4]`, persistent NVMe cache, and `--enable-sleep-mode` (`POST /sleep?level=1` hibernates
-     VRAM -> host RAM in ~2-3s; `POST /wake_up` resumes in ~1-3s). Pass `--qwen4-url` to swap in
-     any external OpenAI-compatible VLM without touching this worker.
-  3. Voice (`VLLMOmniDrama3Engine` on :8012, OpenAI `/v1/audio/speech` + OpenVoice v2 MIT 131 MB):
-     `fishaudio/drama-3` via `vllm-omni` with auto-patched `fish_omni_fastboot.yaml`
-     (`fish_speech_dac_cuda_graphs: false`, `max_num_seqs: 16`, `cudagraph_capture_sizes: [1,2,4,8,16]`).
-     Pass `--drama3-url` to swap in any external `/v1/audio/speech` server.
-  4. Render (core venv): `TBDub V1.1` Teacher 12-step FP8+Sage with persistent `TORCHINDUCTOR_CACHE_DIR`
-     on NVMe (`torch.compile` cached across restarts) + chunked causal `Wan2.2_VAE` (`chunk_t=12`) + `V3_CRISP`.
+  1. Prepare (core venv): 3-pass RoFormer + Resemble-Enhance || 25 fps BT.709 normalize
+     -> 25 fps GPU RetinaFace-R34 + OC-SORT + Light-ASD.
+  2. Voice (`VLLMOmniDrama3Engine` on :8012, OpenAI `/v1/audio/speech` + OpenVoice v2 MIT 131 MB):
+     `fishaudio/drama-3` via `vllm-omni` with in-place patched `fish_omni.yaml`
+     (`fish_speech_dac_cuda_graphs: false`, `max_num_seqs: 32`, `cudagraph_capture_sizes: [1..32]`).
+     Because Hydrogen Pass-2 feedback runs in the cloud (~6s), Fish Drama 3 stays HOT in VRAM
+     across Pass-1 and Pass-2 (zero second reboot!).
+  3. Render (core venv): `TBDub V1.1` Teacher 12-step FP8+Sage with persistent `TORCHINDUCTOR_CACHE_DIR`
+     on NVMe/volume (`torch.compile` cached across restarts) + chunked causal `Wan2.2_VAE` + `V3_CRISP`.
 
-Also provides `GanttRecorder` for exact millisecond-level `(stage, sub_stage, engine, phase, start_s, end_s, vram_gb)`
+Also provides `GanttRecorder` for exact millisecond `(stage, sub_stage, engine, phase, start_s, end_s, vram_gb)`
 timeline telemetry exposed via `GET /timeline`.
 """
 
@@ -37,7 +33,7 @@ from typing import Any
 
 
 def _nvidia_smi_used_gb() -> float:
-    """Query total GPU 0 VRAM used across all processes (including vLLM / vLLM-Omni subprocesses)."""
+    """Query total GPU 0 VRAM used across all processes (including vLLM-Omni subprocesses)."""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -136,7 +132,7 @@ class GanttRecorder:
             "stage": stage,
             "sub_stage": sub_stage,
             "engine": engine,
-            "phase": phase,  # "load" | "compute" | "sleep" | "wake" | "unload" | "remux"
+            "phase": phase,  # "load" | "compute" | "unload" | "remux"
             "start_s": round(start_s, 3),
             "end_s": round(end_s, 3),
             "duration_s": round(max(0.0, end_s - start_s), 3),
@@ -173,261 +169,6 @@ class GanttRecorder:
             return list(self._events)
 
 
-@dataclass
-class VLLMDirectorEngine:
-    """Isolated vLLM process for Qwen4-35B-A3B-FP8 (trimmed CUDA graphs + fastsafetensors + Sleep Mode Level 1)."""
-
-    model_ref: str = "Qwen/Qwen4-35B-A3B-FP8"
-    served_model_name: str = "Qwen/Qwen4-35B-A3B-FP8"
-    vllm_bin: str = "vllm"
-    port: int = 8011
-    external_url: str = ""
-    max_model_len: int = 65536
-    gpu_memory_utilization: float = 0.85
-    cudagraph_capture_sizes: tuple[int, ...] = (1, 2, 4, 8)
-    load_format: str = "auto"  # set to "fastsafetensors" when installed
-    enable_sleep_mode: bool = True
-    enforce_eager: bool = False
-    enable_mtp: bool = True
-    cache_dir: Path | None = None
-    name: str = "vllm_qwen4"
-    state: str = "unloaded"
-    _proc: subprocess.Popen[Any] | None = field(default=None, init=False, repr=False)
-    _log_path: Path | None = field(default=None, init=False, repr=False)
-
-    @property
-    def base_url(self) -> str:
-        if self.external_url.strip():
-            return self.external_url.rstrip("/")
-        return f"http://127.0.0.1:{self.port}/v1"
-
-    def _build_command_for(
-        self,
-        *,
-        load_format: str,
-        enable_mtp: bool,
-        fp8_kv_mtp_share: bool,
-        enable_sleep_mode: bool,
-        enforce_eager: bool,
-    ) -> list[str]:
-        comp_cfg = json.dumps({"cudagraph_capture_sizes": list(self.cudagraph_capture_sizes)})
-        cmd = [
-            self.vllm_bin,
-            "serve",
-            self.model_ref,
-            "--served-model-name",
-            self.served_model_name,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.port),
-            "--max-model-len",
-            str(self.max_model_len),
-            "--gpu-memory-utilization",
-            str(self.gpu_memory_utilization),
-            "--enable-prefix-caching",
-            "--disable-flashinfer-autotune",
-            "--reasoning-parser",
-            "qwen4",
-            "--limit-mm-per-prompt",
-            '{"image": 160}',
-            "--trust-remote-code",
-        ]
-        if fp8_kv_mtp_share:
-            cmd.extend(
-                [
-                    "--kv-cache-dtype",
-                    "fp8",
-                    "--attention-config.indexer_kv_dtype",
-                    "fp8",
-                    "--speculative-config",
-                    '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}',
-                ]
-            )
-        elif enable_mtp:
-            cmd.extend(["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}'])
-        if load_format and load_format != "auto":
-            cmd.extend(["--load-format", load_format])
-        if enforce_eager:
-            cmd.append("--enforce-eager")
-        else:
-            cmd.extend(["--compilation-config", comp_cfg])
-        if enable_sleep_mode:
-            cmd.append("--enable-sleep-mode")
-        return cmd
-
-    def build_command(self) -> list[str]:
-        return self._build_command_for(
-            load_format=self.load_format,
-            enable_mtp=self.enable_mtp,
-            fp8_kv_mtp_share=self.enable_mtp,
-            enable_sleep_mode=self.enable_sleep_mode,
-            enforce_eager=self.enforce_eager,
-        )
-
-    def ensure_awake(self, recorder: GanttRecorder, *, stage: str = "Stage 2 Direct") -> None:
-        if self.external_url.strip():
-            self.state = "awake"
-            return
-        if self.state == "awake" and self._proc is not None and self._proc.poll() is None:
-            return
-        if self.state == "sleeping" and self._proc is not None and self._proc.poll() is None:
-            with recorder.span(stage=stage, sub_stage="Qwen4 wake_up (RAM->VRAM)", engine=self.name, phase="wake"):
-                _http_post(f"http://127.0.0.1:{self.port}/wake_up", timeout_s=120.0)
-                self.state = "awake"
-            return
-
-        self.unload(recorder)
-        env = dict(os.environ)
-        if self.cache_dir is not None:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            env["VLLM_CACHE_ROOT"] = str(self.cache_dir)
-            env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "inductor")
-            env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
-        self._log_path = Path(tempfile.gettempdir()) / f"dubsync_{self.name}_{self.port}.log"
-
-        profiles = [
-            (
-                f"Qwen4 vLLM boot (fp8_kv_mtp, sleep={self.enable_sleep_mode})",
-                self.load_format,
-                self.enable_mtp,
-                self.enable_mtp,
-                self.enable_sleep_mode,
-                self.enforce_eager,
-            ),
-            (
-                f"Qwen4 vLLM boot (standard_mtp, sleep={self.enable_sleep_mode})",
-                "auto",
-                True,
-                False,
-                self.enable_sleep_mode,
-                self.enforce_eager,
-            ),
-            (
-                "Qwen4 vLLM boot (safe_minimal)",
-                "auto",
-                False,
-                False,
-                False,
-                False,
-            ),
-        ]
-        seen_cfg: set[tuple[str, bool, bool, bool, bool]] = set()
-        unique_profiles = []
-        for label, lf, mtp, fp8_kv, slp, eager in profiles:
-            key = (lf, mtp, fp8_kv, slp, eager)
-            if key not in seen_cfg:
-                seen_cfg.add(key)
-                unique_profiles.append((label, lf, mtp, fp8_kv, slp, eager))
-
-        last_err: Exception | None = None
-        for label, lf, mtp, fp8_kv, slp, eager in unique_profiles:
-            run_env = dict(env)
-            if slp:
-                run_env["VLLM_SERVER_DEV_MODE"] = "1"
-            cmd = self._build_command_for(
-                load_format=lf,
-                enable_mtp=mtp,
-                fp8_kv_mtp_share=fp8_kv,
-                enable_sleep_mode=slp,
-                enforce_eager=eager,
-            )
-            log_f = open(self._log_path, "wb")
-            try:
-                with recorder.span(stage=stage, sub_stage=label, engine=self.name, phase="load"):
-                    self._proc = subprocess.Popen(cmd, env=run_env, stdout=log_f, stderr=subprocess.STDOUT)
-                    _wait_http_ready(
-                        f"http://127.0.0.1:{self.port}/health",
-                        proc=self._proc,
-                        timeout_s=480.0,
-                        log_path=self._log_path,
-                    )
-                    self.enable_sleep_mode = slp
-                    self.state = "awake"
-                    return
-            except Exception as exc:
-                last_err = exc
-                print(f"[VLLMDirectorEngine] Profile '{label}' failed: {exc}", flush=True)
-                _stop_proc(self._proc)
-                self._proc = None
-                self.state = "unloaded"
-            finally:
-                log_f.close()
-        assert last_err is not None
-        raise last_err
-
-    def sleep_or_unload(self, recorder: GanttRecorder, *, prefer_sleep: bool = True) -> None:
-        if self.external_url.strip():
-            return
-        if self.state != "awake" or self._proc is None or self._proc.poll() is not None:
-            return
-        if prefer_sleep and self.enable_sleep_mode:
-            try:
-                with recorder.span(
-                    stage="Swap",
-                    sub_stage="Qwen4 sleep level=1 (VRAM->RAM)",
-                    engine=self.name,
-                    phase="sleep",
-                ):
-                    _http_post(f"http://127.0.0.1:{self.port}/sleep?level=1", timeout_s=60.0)
-                    self.state = "sleeping"
-                return
-            except Exception:
-                pass
-        self.unload(recorder)
-
-    def unload(self, recorder: GanttRecorder) -> None:
-        if self.external_url.strip():
-            return
-        if self._proc is not None:
-            with recorder.span(stage="Swap", sub_stage="Qwen4 unload", engine=self.name, phase="unload"):
-                _stop_proc(self._proc)
-                self._proc = None
-                self.state = "unloaded"
-
-    def chat(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        reasoning_effort: str = "low",
-        max_tokens: int = 16384,
-        temperature: float | None = None,
-        top_p: float | None = None,
-    ) -> dict[str, Any]:
-        is_thinking = reasoning_effort != "off"
-        eff_temp = (0.6 if is_thinking else 0.25) if temperature is None else float(temperature)
-        eff_top_p = (0.95 if is_thinking else 0.80) if top_p is None else float(top_p)
-        t0 = time.monotonic()
-        raw = _http_post(
-            f"{self.base_url}/chat/completions",
-            {
-                "model": self.served_model_name,
-                "messages": messages,
-                "max_tokens": int(max_tokens),
-                "temperature": eff_temp,
-                "top_p": eff_top_p,
-                "chat_template_kwargs": {
-                    "enable_thinking": is_thinking,
-                    **({"reasoning_effort": reasoning_effort} if is_thinking else {}),
-                },
-            },
-            timeout_s=360.0,
-        )
-        data = json.loads(raw.decode("utf-8"))
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        usage = data.get("usage") or {}
-        return {
-            "content": str(msg.get("content") or ""),
-            "reasoning": str(msg.get("reasoning") or msg.get("reasoning_content") or ""),
-            "finish_reason": str(choice.get("finish_reason") or ""),
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(usage.get("completion_tokens") or 0),
-            "wall_s": round(time.monotonic() - t0, 2),
-            "usd": 0.0,
-        }
-
-
 def find_and_patch_fish_omni_fastboot_yaml(vllm_bin: str, out_path: Path, patch_fn: Any) -> Path | None:
     """Locate `fish_omni.yaml` inside the `vllm-omni` venv, patch it in-place and save a copy."""
     try:
@@ -462,7 +203,7 @@ def find_and_patch_fish_omni_fastboot_yaml(vllm_bin: str, out_path: Path, patch_
 
 @dataclass
 class VLLMOmniDrama3Engine:
-    """Isolated vLLM-Omni process for Fish Audio Drama 3 with fastboot-patched `fish_omni_fastboot.yaml`."""
+    """Isolated vLLM-Omni process for Fish Audio Drama 3 with in-place patched `fish_omni.yaml`."""
 
     model_ref: str = "fishaudio/drama-3"
     vllm_bin: str = "vllm"
@@ -482,9 +223,8 @@ class VLLMOmniDrama3Engine:
         return f"http://127.0.0.1:{self.port}"
 
     def build_command(self) -> list[str]:
-        # Note: `find_and_patch_fish_omni_fastboot_yaml()` already patches `vllm_omni/deploy/fish_omni.yaml`
-        # in-place (the exact file auto-loaded by `vllm serve ... --omni`); passing it to `--stage-configs-path`
-        # breaks vllm-omni's stage_list YAML schema.
+        # `find_and_patch_fish_omni_fastboot_yaml()` already patches `vllm_omni/deploy/fish_omni.yaml`
+        # in-place (auto-loaded by `vllm serve ... --omni`); never pass it to `--stage-configs-path`.
         return [
             self.vllm_bin,
             "serve",
@@ -521,10 +261,6 @@ class VLLMOmniDrama3Engine:
                 log_path=self._log_path,
             )
             self.state = "awake"
-
-    def sleep_or_unload(self, recorder: GanttRecorder, *, prefer_sleep: bool = True) -> None:
-        del prefer_sleep
-        self.unload(recorder)
 
     def unload(self, recorder: GanttRecorder) -> None:
         if self.external_url.strip():

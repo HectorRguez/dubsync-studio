@@ -7,8 +7,8 @@ Lifecycle:
   2. Atomically claims the next queued job from Firestore (`claim_next_gpu_job`), or runs
      `DUBSYNC_TARGET_JOB_ID` when explicitly triggered for a job.
   3. Downloads `source.mp4` + any existing prior-stage artifacts (for stage resume/re-run) from GCS.
-  4. Executes `run_dubbing_pipeline()` (100% open-weight Stage 1 Prepare -> Qwen4-35B-A3B Director ->
-     OpenVoice v2 + Fish Audio Drama 3 -> Alibaba TBDub V1.1), streaming stage status, logs, segments,
+  4. Executes `run_dubbing_pipeline()` (C++20 `dubsync_stems` -> Vertex Gemini 4 Hydrogen ->
+     Vertex Gemini 3.8 TTS -> C++20/GGML `dubsync_tbdub`), streaming stage status, logs, segments,
      voice casting, artifacts, and cost telemetry live to Firestore + GCS!
   5. Warm-drains any additional queued jobs before exiting cleanly to scale back to 0 GPUs!
 """
@@ -242,6 +242,16 @@ def _process_one_job(
         log.info("Job %s finished with status=%s", job.id, job.status.value)
 
     except PipelineCancelledError:
+        from app.pipeline.voice import delete_vertex_voices
+
+        stale_vids = list(
+            dict.fromkeys(
+                [v for v in job.locked_voice_ids.values() if v]
+                + [vp.voice_id for vp in job.voice_previews if vp.voice_id]
+            )
+        )
+        if stale_vids:
+            delete_vertex_voices(stale_vids, settings=settings)
         job.locked_voice_ids = {}
         job.status = JobStatus.CANCELLED
         job.current_stage = None

@@ -36,7 +36,7 @@
   <rect x="236" y="246" width="11" height="11" rx="2.5" fill="#1f5f4a" />
   <text x="252" y="256" font-size="10.5" fill="#59636e">Prepare (3-Pass + ASD)</text>
   <rect x="406" y="246" width="11" height="11" rx="2.5" fill="#2764a8" />
-  <text x="422" y="256" font-size="10.5" fill="#59636e">Direct (Qwen4-35B)</text>
+  <text x="422" y="256" font-size="10.5" fill="#59636e">Direct (Hydrogen)</text>
   <rect x="542" y="246" width="11" height="11" rx="2.5" fill="#5c9ce6" />
   <text x="558" y="256" font-size="10.5" fill="#59636e">OV2 + Drama 3 + Vis</text>
   <rect x="696" y="246" width="11" height="11" rx="2.5" fill="#c28c2c" />

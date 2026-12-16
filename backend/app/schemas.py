@@ -79,7 +79,7 @@ class PipelineOptions(BaseModel):
     target_lang: str = Field(default="es", description="ISO-639-1 target language code")
     accent: str = Field(
         default="Spain (Castilian Madrid)",
-        description="Target regional accent preset for Stage 2 Qwen4 Director & Stage 3 Fish Audio Drama 3",
+        description="Target regional accent preset for Gemini 4 Hydrogen direction & Vertex TTS",
     )
     accent_style_prompt: str = Field(
         default="",
@@ -114,14 +114,6 @@ class PipelineOptions(BaseModel):
         le=0.7,
         description="OpenVoice v2 tone-color conversion temperature for anchor/clip adaptation (0.3 recommended).",
     )
-    director_engine: Literal["qwen4_open"] = Field(
-        default="qwen4_open",
-        description=(
-            "100% open-weight Stage 2 Director + Stage 3a Anchor + Stage 4 Vision Tiebreak backend: "
-            "Whisper-large-v3-turbo + SpeechBrain ECAPA/Light-ASD + Qwen4-35B-A3B-FP8 + MIT syllables.py "
-            "+ stock Fish Drama 3 anchors (zero Google Cloud / Vertex AI credentials)."
-        ),
-    )
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)
     burn_subtitles: bool = Field(default=False)
@@ -135,7 +127,7 @@ class PipelineOptions(BaseModel):
     )
     segments_override: list[SegmentOverride] | None = Field(
         default=None,
-        description="Optional human-in-the-loop edited turns bypassing Stage 2 Qwen4 Director.",
+        description="Optional human-in-the-loop edited turns bypassing Stage 2 Gemini 4 Hydrogen.",
     )
 
 
