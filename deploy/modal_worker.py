@@ -1,14 +1,20 @@
-"""DubSync Studio — Unified Single-H100 Modal GPU Worker (Stage 1 Stems + GPU Vision/ASD + Stage 4 TBDub V1.1).
+"""DubSync Studio — Single-GPU Serverless Engine on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB).
 
-Engineered around ONE unified Modal GPU class (`DubSyncWorker` on NVIDIA H100 80 GB) that holds:
-  - Stage 1 3-Pass RoFormer Audio Separation (BS-RoFormer Music + Mel-Band RoFormer Crowd +
-    Mel-Band RoFormer Denoise, ~4 GB VRAM) — routes real room/mic ambience cleanly into `bg_stem`
-    so pauses stay continuous AND produces studio-clean dry vocals for ASD & voice cloning.
-  - Stage 1 GPU Face Tracking & Active Speaker Detection: 25 fps `RetinaFace ResNet-34` (MIT,
-    CUDA EP) + standard `OC-SORT` Kalman tracker (MIT) + `Light-ASD` audio-visual active speaker
-    detection (MIT, ~4 MB) scored directly on the denoised foreground vocals stem.
-  - Stage 4 Lip-Sync (Alibaba TBDub V1.1 12-Step Teacher FastDiT `FP8+Sage+compile`,
-    `audio_cfg=5.0 / ref_cfg=2.5`, Active-RMS HuBERT, `1.26x` mouth-centered framing + Chunked Wan2.2 VAE + V3_CRISP, ~32 GB VRAM)
+Tailored exclusively for a single-GPU serverless setup (scale-to-zero `scaledown_window=60`,
+`max_containers=1`) paired with Gemini 4 Hydrogen (Vertex AI native audio+video Director,
+Pass-2 feedback, & Stage 4 Vision Tiebreak):
+
+  - Stage 1 Prepare (core env): parallel 25 fps BT.709 normalize || 3-pass RoFormer +
+    Resemble-Enhance stems (with 10 Hz vocal RMS envelope) -> 25 fps GPU RetinaFace-R34 +
+    OC-SORT + Light-ASD -> explicit VRAM release.
+  - Stage 3 Voice (Setup B): OpenVoice v2 (MIT, 131 MB) timbre adaptation + isolated
+    `/opt/venvs/drama3` (`vllm-omni`, `fishaudio/drama-3`, high-batch `max_num_seqs=32`,
+    `max_workers=16`, persistent `/models_llm/vllm_cache`). Drama 3 stays HOT in VRAM while
+    Gemini 4 Hydrogen runs Pass-2 feedback in the cloud (~6s) — zero second reboot!
+  - Stage 5 Lip-Sync (core env): cleanly unloads Drama 3 -> TBDub V1.1 Teacher 12-step
+    (`fast_fp8_sage_compile`, `audio_cfg=5.0 / ref_cfg=2.5`, persistent `/models/inductor_cache_sm120`)
+    + streaming `Wan2.2_VAE` + `V3_CRISP`.
+  - Telemetry: millisecond `GanttRecorder` spans & VRAM trace via `get_timeline()` / `reset_timeline()`.
 
 Deploy:
   modal deploy deploy/modal_worker.py
@@ -16,11 +22,13 @@ Deploy:
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -32,13 +40,15 @@ MODELS_MOUNT = "/models"
 JOBS_VOLUME_NAME = "dubsync-jobs-tmp"
 JOBS_MOUNT = "/jobs"
 DRAMA3_VOLUME_NAME = "dubsync-models"
-DRAMA3_DIR = f"{MODELS_MOUNT}/drama-3"
+LLM_MODELS_MOUNT = "/models_llm"
+DRAMA3_DIR = f"{LLM_MODELS_MOUNT}/drama-3"
+DRAMA3_VLLM_BIN = "/opt/venvs/drama3/bin/vllm"
 
 app = modal.App(APP_NAME)
 models_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 jobs_vol = modal.Volume.from_name(JOBS_VOLUME_NAME, create_if_missing=True)
 drama3_vol = modal.Volume.from_name(DRAMA3_VOLUME_NAME, create_if_missing=True)
-SHARED_VOLUMES = {MODELS_MOUNT: models_vol, JOBS_MOUNT: jobs_vol}
+SHARED_VOLUMES = {MODELS_MOUNT: models_vol, LLM_MODELS_MOUNT: drama3_vol}
 
 
 gpu_image = (
@@ -57,6 +67,8 @@ gpu_image = (
         "libsndfile1",
         "build-essential",
     )
+    .pip_install("uv")
+    # Layer 1: Core Stage 1 (Stems + RetinaFace/Light-ASD) + OpenVoice v2 + Stage 5 (TBDub V1.1 Teacher)
     .pip_install(
         "torch==2.7.1",
         "torchvision==0.22.1",
@@ -65,7 +77,7 @@ gpu_image = (
     )
     .env({"CC": "gcc", "CXX": "g++"})
     .pip_install(
-        "torchao>=0.11.0",
+        "torchao==0.11.0",
         "diffusers==0.36.0",
         "transformers>=4.50.0,<6.0.0",
         "safetensors==0.7.0",
@@ -84,70 +96,61 @@ gpu_image = (
         "ffmpeg-python==0.2.0",
         "opencv-python-headless==4.10.0.84",
         "scikit-image==0.25.2",
-        "mediapipe==0.10.21",
         "ftfy==6.3.1",
         "regex>=2024.11.6",
         "soundfile",
+        "librosa",
+        "pydub",
         "audio-separator[gpu]",
         "onnxruntime-gpu",
+        "ninja",
+        "packaging",
+        "wheel",
+        "setuptools",
     )
     .run_commands(
         "git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub",
         "pip install --no-deps --force-reinstall numpy==1.26.4 torchao==0.11.0",
-        "python -c 'import torch, torchao, transformers, mediapipe; print(\"OK\", torch.__version__, torchao.__version__)'",
+        "pip install --no-deps sageattention==1.0.6",
+        "PYTHONPATH=/opt/TBDub python -c 'import torch, torchao, transformers, sageattention; "
+        "from diffsynth.pipelines.tbdub import TBDubPipeline; "
+        "print(\"Core OK:\", torch.__version__, torchao.__version__)'",
+    )
+    # Layer 2: Isolated Fish Audio Drama 3 venv (`vllm==0.35.0` + `vllm-omni`) — independently iterable!
+    .run_commands(
+        "uv venv /opt/venvs/drama3 --python 3.12",
+        "uv pip install --python /opt/venvs/drama3/bin/python -q vllm==0.35.0",
+        "uv pip install --python /opt/venvs/drama3/bin/python -q git+https://github.com/vllm-project/vllm-omni.git hf-transfer soundfile scipy",
+        "/opt/venvs/drama3/bin/python -c \"import vllm, vllm_omni, pathlib; "
+        "from vllm_omni.entrypoints.cli.main import main; "
+        "p = list(pathlib.Path(vllm_omni.__file__).parent.rglob('fish_omni.yaml')); assert p; "
+        "print('Drama3 venv OK:', vllm.__version__, vllm_omni.__version__, p[0])\"",
     )
     .env(
         {
             "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "PYTHONUNBUFFERED": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "TORCHINDUCTOR_CACHE_DIR": "/models/inductor_cache",
+            "TORCHINDUCTOR_CACHE_DIR": "/models/inductor_cache_sm120",
+            "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
             "OMP_NUM_THREADS": "8",
         }
     )
-    .run_commands(
-        "pip install --no-cache-dir ninja packaging wheel setuptools",
-        "bash -lc 'git clone --depth 1 https://github.com/thu-ml/SageAttention.git /opt/SageAttention && "
-        "cd /opt/SageAttention && "
-        "TORCH_CUDA_ARCH_LIST=\"8.9;9.0;10.0;12.0\" EXT_PARALLEL=4 MAX_JOBS=8 "
-        "NVCC_APPEND_FLAGS=\"--threads 4\" "
-        "pip install --no-build-isolation --no-deps . || pip install --no-deps sageattention==1.0.6'",
-        "python -c 'import sageattention; print(\"SageAttention OK:\", getattr(sageattention, \"__version__\", \"2.x\"), hasattr(sageattention, \"sageattn\"))'",
-    )
-    .run_commands(
-        "pip install --no-cache-dir omegaconf && "
-        "pip install --no-cache-dir --no-deps conformer==0.3.2 s3tokenizer==0.3.0 chatterbox-tts==0.1.7 && "
-        "python -c 'import importlib.util, sys, types, torch, numpy; "
-        "assert torch.__version__.startswith(\"2.7.1\") and numpy.__version__ == \"1.26.4\"; "
-        "m = types.ModuleType(\"diffusers.models.lora\"); m.LoRACompatibleLinear = torch.nn.Linear; "
-        "sys.modules[\"diffusers.models.lora\"] = m; "
-        "sp = importlib.util.find_spec(\"chatterbox\"); "
-        "pkg = types.ModuleType(\"chatterbox\"); pkg.__path__ = list(sp.submodule_search_locations); "
-        "sys.modules[\"chatterbox\"] = pkg; "
-        "from chatterbox.models.s3gen import S3Gen; print(\"ChatterboxVC S3Gen OK\")'",
+    .add_local_file(
+        str(Path(__file__).resolve().parent / "drama3_engine.py"),
+        remote_path="/root/drama3_engine.py",
     )
 )
 
-drama3_image = (
-    modal.Image.from_registry("vllm/vllm-omni:nightly-x86_64")
-    .entrypoint([])
-    .env(
-        {
-            "HF_HUB_OFFLINE": "0",
-            "PYTHONUNBUFFERED": "1",
-            "VLLM_CACHE_ROOT": "/models/vllm_cache",
-            "TORCHINDUCTOR_CACHE_DIR": "/models/vllm_cache/inductor",
-        }
-    )
-)
-
-# Modal official per-second rates (USD/s) for single unified H100 container
+# Modal official per-second rates (USD/s) for 1x NVIDIA RTX PRO 6000 Blackwell (96 GB) serverless container
+RTX_PRO_6000_RATE_PER_S = 0.000942
 H100_RATE_PER_S = 0.001192
 MODAL_CPU_PER_CORE_S = 0.0000131
 MODAL_MEM_PER_GIB_S = 0.00000222
 
 
-def _container_rate_per_s(cpu_cores: float = 8.0, mem_gib: float = 32.0) -> float:
-    return H100_RATE_PER_S + cpu_cores * MODAL_CPU_PER_CORE_S + mem_gib * MODAL_MEM_PER_GIB_S
+def _container_rate_per_s(cpu_cores: float = 8.0, mem_gib: float = 64.0) -> float:
+    return RTX_PRO_6000_RATE_PER_S + cpu_cores * MODAL_CPU_PER_CORE_S + mem_gib * MODAL_MEM_PER_GIB_S
 
 
 RETINAFACE_R34_URL = (
@@ -3764,450 +3767,164 @@ MODAL_SCALEDOWN_S = max(30, int(os.environ.get("DUBSYNC_MODAL_SCALEDOWN_S", "60"
 
 
 @app.cls(
-    image=drama3_image,
-    volumes={MODELS_MOUNT: drama3_vol},
-    gpu="H100",
-    cpu=8.0,
-    memory=32768,
-    timeout=1800,
-    max_containers=MODAL_MAX_CONTAINERS,
-    scaledown_window=MODAL_SCALEDOWN_S,
-)
-class FishDrama3Worker:
-    """Persistent warm H100 vLLM-Omni server running Fish Audio Drama 3 (`fishaudio/drama-3`, 44.1 kHz).
-
-    Consumes 1-per-speaker target-language OpenVoice v2 anchors (Setup B: "Hector's Hybrid") so
-    Drama 3 performs pure same-language cloning (ES -> ES, FR -> FR, ZH -> ZH, EN -> EN) with
-    zero cross-lingual accent bleed and studio 44.1 kHz broadcast vocal clarity (~3-6x real-time).
-    """
-
-    @modal.enter()
-    def startup(self):
-        import io as _io
-        import json as _json
-        import shutil as _sh
-        import threading as _th
-        import urllib.request as _ureq
-        import wave as _wave
-        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-
-        import vllm_omni
-
-        t0 = time.monotonic()
-        self._work_dir = Path(tempfile.mkdtemp(prefix="dubsync_drama3_"))
-        self._refs_dir = self._work_dir / "refs"
-        self._refs_dir.mkdir(parents=True, exist_ok=True)
-        self._proc = None
-        self._httpd = None
-
-        # Ensure weights exist on `dubsync-models` volume (`/models/drama-3`)
-        target = Path(DRAMA3_DIR)
-        if not (target / "config.json").exists():
-            from huggingface_hub import snapshot_download
-
-            target.mkdir(parents=True, exist_ok=True)
-            print(f"[FishDrama3Worker] Downloading fishaudio/drama-3 -> {DRAMA3_DIR} ...", flush=True)
-            snapshot_download(repo_id="fishaudio/drama-3", local_dir=str(target))
-            try:
-                drama3_vol.commit()
-            except Exception:
-                pass
-
-        # Patch `fish_omni.yaml` for fast serverless dubbing boot (avoids 86-shape DAC graph stall)
-        orig_yaml_p = Path(vllm_omni.__file__).parent / "deploy/fish_omni.yaml"
-        if orig_yaml_p.exists():
-            orig_yaml = orig_yaml_p.read_text(encoding="utf-8")
-            fast_yaml = _patch_fish_omni_fastboot_yaml(orig_yaml)
-            if fast_yaml != orig_yaml:
-                orig_yaml_p.write_text(fast_yaml, encoding="utf-8")
-
-        refs_root = str(self._refs_dir)
-
-        class _QuietRefHandler(SimpleHTTPRequestHandler):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, directory=refs_root, **kwargs)
-
-            def log_message(self, fmt, *args):
-                return
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 8765), _QuietRefHandler)
-        _th.Thread(target=self._httpd.serve_forever, daemon=True).start()
-
-        vllm_bin = _sh.which("vllm") or "/usr/local/bin/vllm"
-        cmd = [vllm_bin, "serve", DRAMA3_DIR, "--omni", "--port", "8000", "--host", "127.0.0.1"]
-        print("[FishDrama3Worker] Launching:", " ".join(cmd), flush=True)
-        self._proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-        )
-        tail_lines: list[str] = []
-
-        def _pump() -> None:
-            assert self._proc is not None and self._proc.stdout is not None
-            for ln in self._proc.stdout:
-                tail_lines.append(ln)
-                if len(tail_lines) > 250:
-                    del tail_lines[:80]
-                if any(
-                    k in ln
-                    for k in (
-                        "EngineCore",
-                        "Application startup",
-                        "Loading weights",
-                        "CUDA graphs",
-                        "ERROR",
-                        "Traceback",
-                        "RuntimeError",
-                    )
-                ):
-                    print(f"  [drama3/vllm] {ln.rstrip()}", flush=True)
-
-        _th.Thread(target=_pump, daemon=True).start()
-
-        ready = False
-        while time.monotonic() - t0 < 480.0:
-            if self._proc.poll() is not None:
-                raise RuntimeError(
-                    f"FishDrama3 vllm exited rc={self._proc.returncode}:\n{''.join(tail_lines)[-3000:]}"
-                )
-            try:
-                with _ureq.urlopen("http://127.0.0.1:8000/health", timeout=2.0) as resp:
-                    if resp.status == 200:
-                        ready = True
-                        break
-            except Exception:
-                pass
-            time.sleep(1.5)
-
-        if not ready:
-            raise RuntimeError(f"FishDrama3 /health timeout:\n{''.join(tail_lines)[-3000:]}")
-        self._boot_s = round(time.monotonic() - t0, 2)
-
-        # Warm up Stage-1 DAC kernel with a tiny 1.5s valid WAV ref so first real job is instant
-        t_w0 = time.monotonic()
-        self._warm_s = 0.0
-        try:
-            warm_ref = self._refs_dir / "_warmup.wav"
-            sr = 44100
-            n_samp = int(1.5 * sr)
-            buf = _io.BytesIO()
-            with _wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                # Tiny low-level sine avoids zero-energy edge cases in codec warmup
-                pcm = bytearray(n_samp * 2)
-                for i in range(n_samp):
-                    v = int(600 * math.sin(2.0 * math.pi * 220.0 * i / sr))
-                    pcm[2 * i : 2 * i + 2] = v.to_bytes(2, "little", signed=True)
-                wf.writeframes(bytes(pcm))
-            warm_ref.write_bytes(buf.getvalue())
-            req = _ureq.Request(
-                "http://127.0.0.1:8000/v1/audio/speech",
-                data=_json.dumps(
-                    {
-                        "model": DRAMA3_DIR,
-                        "input": "Hola.",
-                        "voice": "default",
-                        "ref_audio": "http://127.0.0.1:8765/_warmup.wav",
-                        "ref_text": "Hola.",
-                        "response_format": "wav",
-                    }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with _ureq.urlopen(req, timeout=240.0) as resp:
-                resp.read()
-            self._warm_s = round(time.monotonic() - t_w0, 2)
-        except Exception as exc:
-            print(f"[FishDrama3Worker] Warmup warning (will warm on first request): {exc}", flush=True)
-
-        print(
-            f"[FishDrama3Worker/H100] Ready! boot={self._boot_s}s warmup={self._warm_s}s",
-            flush=True,
-        )
-
-    @modal.exit()
-    def shutdown(self):
-        import shutil as _sh
-
-        if getattr(self, "_proc", None) is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=10)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-        if getattr(self, "_httpd", None) is not None:
-            try:
-                self._httpd.shutdown()
-            except Exception:
-                pass
-        if getattr(self, "_work_dir", None) is not None:
-            _sh.rmtree(self._work_dir, ignore_errors=True)
-
-    @modal.method()
-    def warmup(self) -> dict:
-        return {
-            "gpu": "H100",
-            "engine": "fish_drama3_44k",
-            "boot_s": getattr(self, "_boot_s", 0.0),
-            "warmup_s": getattr(self, "_warm_s", 0.0),
-            "task_id": os.environ.get("MODAL_TASK_ID", ""),
-        }
-
-    @modal.method()
-    def synthesize_batch(
-        self,
-        refs: dict[str, dict],
-        jobs: list[dict],
-        *,
-        max_workers: int = 4,
-    ) -> tuple[dict[str, bytes], dict]:
-        """Synthesize target-language speech clips in parallel using target-language speaker anchors."""
-        import concurrent.futures
-        import io as _io
-        import json as _json
-        import re as _re
-        import urllib.error as _uerr
-        import urllib.request as _ureq
-        import uuid as _uuid
-        import wave as _wave
-
-        t0 = time.monotonic()
-        req_tag = _uuid.uuid4().hex[:10]
-        created_ref_paths: list[Path] = []
-
-        def _ensure_wav_bytes(raw_b: bytes) -> bytes:
-            if len(raw_b) >= 12 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WAVE":
-                return raw_b
-            # Decode FLAC/other into 44.1 kHz mono PCM16 WAV via soundfile (or ffmpeg fallback)
-            try:
-                import soundfile as sf
-
-                arr, sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
-                mono = arr.mean(axis=1)
-                out_buf = _io.BytesIO()
-                sf.write(out_buf, mono, int(sr), format="WAV", subtype="PCM_16")
-                return out_buf.getvalue()
-            except Exception:
-                in_p = self._refs_dir / f"{req_tag}_tmp_in.bin"
-                out_p = self._refs_dir / f"{req_tag}_tmp_out.wav"
-                try:
-                    in_p.write_bytes(raw_b)
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                            "-i", str(in_p), "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le",
-                            str(out_p),
-                        ],
-                        check=True,
-                    )
-                    return out_p.read_bytes()
-                finally:
-                    in_p.unlink(missing_ok=True)
-                    out_p.unlink(missing_ok=True)
-
-        def _wav_dur_s(wav_b: bytes) -> float:
-            try:
-                with _wave.open(_io.BytesIO(wav_b), "rb") as wf:
-                    return wf.getnframes() / float(max(1, wf.getframerate()))
-            except Exception:
-                return max(0.0, (len(wav_b) - 44) / float(44100 * 2))
-
-        def _encode_flac_or_wav(wav_b: bytes) -> bytes:
-            try:
-                import soundfile as sf
-
-                arr, sr = sf.read(_io.BytesIO(wav_b), dtype="float32", always_2d=True)
-                mono = arr.mean(axis=1)
-                out_buf = _io.BytesIO()
-                sf.write(out_buf, mono, int(sr), format="FLAC", subtype="PCM_16")
-                return out_buf.getvalue()
-            except Exception:
-                return wav_b
-
-        ref_urls: dict[str, tuple[str, str]] = {}
-        try:
-            for spk_id, info in refs.items():
-                safe_spk = _re.sub(r"[^A-Za-z0-9_-]", "_", str(spk_id))
-                fn = f"{req_tag}_{safe_spk}.wav"
-                rp = self._refs_dir / fn
-                rp.write_bytes(_ensure_wav_bytes(bytes(info["wav_bytes"])))
-                created_ref_paths.append(rp)
-                ref_urls[str(spk_id)] = (
-                    f"http://127.0.0.1:8765/{fn}",
-                    _clean_text_for_drama3(str(info.get("ref_text") or ""), is_ref_text=True),
-                )
-
-            def _call_one(job: dict) -> tuple[str, bytes, float, float]:
-                key = str(job["key"])
-                spk = str(job["speaker_id"])
-                if spk not in ref_urls:
-                    raise KeyError(f"Missing Fish Drama 3 anchor ref for speaker '{spk}'")
-                ref_url, ref_text = ref_urls[spk]
-                text_in = _clean_text_for_drama3(
-                    str(job["text"]),
-                    delivery_style=str(job.get("delivery_style") or ""),
-                    is_ref_text=False,
-                )
-                target_s = max(0.25, float(job.get("target_dur_s") or 2.0))
-                runaway_limit_s = max(target_s * 2.5, target_s + 5.5)
-
-                best_wav: bytes | None = None
-                best_dur = float("inf")
-                tj0 = time.monotonic()
-                for attempt in range(3):
-                    prompt_txt = text_in
-                    if attempt > 0 and prompt_txt and prompt_txt[-1] not in ".!?":
-                        prompt_txt = f"{prompt_txt}."
-                    payload = {
-                        "model": DRAMA3_DIR,
-                        "input": prompt_txt,
-                        "voice": "default",
-                        "ref_audio": ref_url,
-                        "ref_text": ref_text,
-                        "response_format": "wav",
-                    }
-                    req = _ureq.Request(
-                        "http://127.0.0.1:8000/v1/audio/speech",
-                        data=_json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    try:
-                        with _ureq.urlopen(req, timeout=180.0) as resp:
-                            wav_b = resp.read()
-                    except _uerr.HTTPError as he:
-                        body = he.read().decode(errors="replace")[:800]
-                        raise RuntimeError(f"FishDrama3 HTTP {he.code} on {key}: {body}") from he
-                    dur = _wav_dur_s(wav_b)
-                    if dur < best_dur:
-                        best_dur = dur
-                        best_wav = wav_b
-                    if dur <= runaway_limit_s:
-                        break
-                    print(
-                        f"  [drama3] {key} runaway ({dur:.1f}s vs target {target_s:.2f}s) retry {attempt + 1}/3",
-                        flush=True,
-                    )
-
-                assert best_wav is not None
-                wall_j = time.monotonic() - tj0
-                return key, _encode_flac_or_wav(best_wav), best_dur, wall_j
-
-            out_map: dict[str, bytes] = {}
-            total_audio_s = 0.0
-            n_workers = max(1, min(int(max_workers), len(jobs)))
-            if n_workers > 1:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    for key, audio_b, dur_s, _wj in pool.map(_call_one, jobs):
-                        out_map[key] = audio_b
-                        total_audio_s += dur_s
-            else:
-                for job in jobs:
-                    key, audio_b, dur_s, _wj = _call_one(job)
-                    out_map[key] = audio_b
-                    total_audio_s += dur_s
-
-            wall_s = round(time.monotonic() - t0, 2)
-            rtf = round(wall_s / max(0.1, total_audio_s), 3)
-            stats = {
-                "engine": "fish_drama3_44k",
-                "clips_synthesized": len(out_map),
-                "speakers": sorted(ref_urls.keys()),
-                "total_audio_s": round(total_audio_s, 2),
-                "wall_s": wall_s,
-                "rtf": rtf,
-                "usd": round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
-                "task_id": os.environ.get("MODAL_TASK_ID", ""),
-            }
-            print(
-                f"[FishDrama3Worker/synth] {len(out_map)} clip(s) ({total_audio_s:.1f}s audio) "
-                f"in {wall_s:.2f}s (RTF={rtf:.2f}, ${stats['usd']:.4f})",
-                flush=True,
-            )
-            return out_map, stats
-        finally:
-            for rp in created_ref_paths:
-                rp.unlink(missing_ok=True)
-
-
-# ==============================================================================
-# UNIFIED SINGLE-H100 MODAL WORKER (Stems + Denoise + RetinaFace/OC-SORT/ASD + OpenVoice v2 + TBDub)
-# ==============================================================================
-@app.cls(
     image=gpu_image,
     volumes=SHARED_VOLUMES,
-    gpu="H100",
+    gpu="RTX-PRO-6000",
     cpu=8.0,
-    memory=32768,
+    memory=65536,
     timeout=3600,
     max_containers=MODAL_MAX_CONTAINERS,
     scaledown_window=MODAL_SCALEDOWN_S,
 )
 class DubSyncWorker:
-    """Single unified H100 worker holding DubSync Stage 1 + Stage 3a Anchor + Stage 4 TBDub (~35 GB of 80 GB VRAM):
+    """THE single-GPU serverless DubSync worker on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB).
 
-      - Stage 1 Audio: BS-RoFormer Music + Mel-Band RoFormer Crowd + Resemble-Enhance Denoise (~3.2 GB)
-      - Stage 1 Vision/ASD: RetinaFace-R34 FP16 (MIT) + OC-SORT (MIT) + Light-ASD (MIT) (~0.1 GB)
-      - Stage 3a Voice Anchor: OpenVoice v2 ToneColorConverter (MIT, ~0.13 GB) — creates 1 clean
-        target-language anchor per speaker for Fish Audio Drama 3 (Setup B: "Hector's Hybrid")
-      - Stage 4 Lip-Sync: TBDub V1.1 Teacher 12-Step `fast_fp8_sage_compile` (`audio_cfg=5.0, ref_cfg=2.5`,
-        Active-RMS HuBERT, `1.26x` mouth-centered framing, 41.9-46.5 dB mouth-ROI PSNR vs BF16, ~32 GB)
-
-    One universal container handles every clip length and speaker count:
-      - `prepare_media_and_stems`: runs 3-pass Stems+Denoise concurrently with 25fps BT.709 normalization,
-        then immediately runs 25 fps GPU RetinaFace + OC-SORT + Light-ASD on the studio-clean denoised vocals.
-      - `convert_speaker_voices`: adapts 1-line native target-language Gemini TTS anchors to match each
-        speaker's studio-clean denoised timbre via OpenVoice v2 (MIT) on local NVMe (~0.3s on H100).
-      - `run_lipsync_slice`: renders directly from the local NVMe `source_25fps.mp4` cache with
-        5-frame camera-cut pre-roll + V3_CRISP compositing.
+    Pairs with Gemini 4 Hydrogen (Vertex AI native audio+video Director, Pass-2 feedback, & Vision Tiebreak)
+    and scales cleanly to zero (`scaledown_window=60`, `max_containers=1`):
+      - Stage 1 (`prepare_media_and_stems`): parallel 3-pass Stems+Denoise (10Hz envelope) || 25fps BT.709
+        -> 25fps GPU RetinaFace-R34 + OC-SORT + Light-ASD -> immediate CUDA release.
+      - Stage 3a (`convert_speaker_voices`): OpenVoice v2 (MIT, 131 MB) timbre adaptation on CUDA/CPU.
+      - Stage 3c (`synthesize_drama3_batch`): isolated `/opt/venvs/drama3` (`vllm-omni`, `fishaudio/drama-3`,
+        high-batch `max_num_seqs=32`, `max_workers=16`, persistent `/models_llm/vllm_cache`). Stays HOT in VRAM
+        while Gemini 4 Hydrogen runs Pass-2 feedback in the cloud (~6s) — zero second reboot!
+      - Stage 5 (`run_lipsync_slice`): unloads Drama 3 -> loads TBDub V1.1 Teacher (`fast_fp8_sage_compile`,
+        persistent `/models/inductor_cache_sm120`) -> renders all spans + commits persistent `sm_120` caches once.
+      - Telemetry: `get_timeline()` / `reset_timeline()` expose exact millisecond Gantt spans & VRAM trace.
     """
 
     @modal.enter()
     def startup(self):
         t0 = time.monotonic()
-        self._base_tmp = Path(tempfile.mkdtemp(prefix="dubsync_h100_"))
+        self._gpu_lock = threading.Lock()
+        self._base_tmp = Path(tempfile.mkdtemp(prefix="dubsync_rtx6000_"))
         self._local_jobs_dir = self._base_tmp / "jobs"
         self._local_jobs_dir.mkdir(parents=True, exist_ok=True)
         self._recent_job_ids: list[str] = []
+        self._active_engine = "idle"
+        self._caches_committed = False
 
-        self.sep1, self.sep2, self.sep3 = _build_stems_separators(
-            "H100",
-            str(self._base_tmp / "stems_p1"),
-            str(self._base_tmp / "stems_p2"),
-            str(self._base_tmp / "stems_p3"),
-        )
-        retina_p, asd_p, _ = _ensure_vision_asd_weights(Path(MODELS_MOUNT) / "tbdub_student")
-        self._retinaface = _RetinaFaceGPU(retina_p, max_width=640)
-        self._light_asd = _LightASDScorer(asd_p, device="cuda:0")
-
-        ov_repo, ov_cfg, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
-        self._voice_converter = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
-
-        self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline()
+        # Lazy heavy stage handles (never pre-allocate 70 GB on cold start — load strictly on demand!)
+        self._stems_seps = None
+        self._retinaface = None
+        self._light_asd = None
+        self._voice_converter = None
+        self.pipeline = None
+        self.prompt_embedding = None
         self._active_mode: str | None = None
         self._fast_model_fn = None
+
+        # Import modular single-GPU engine manager bundled in image
+        for cand in ("/root", str(Path(__file__).resolve().parent)):
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+        from drama3_engine import (
+            GanttRecorder,
+            VLLMOmniDrama3Engine,
+            find_and_patch_fish_omni_fastboot_yaml,
+        )
+
+        self._recorder = GanttRecorder()
+
+        # Ensure persistent sm_120 cache directories exist on the mounted Modal volumes
+        inductor_dir = Path(MODELS_MOUNT) / "inductor_cache_sm120"
+        inductor_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_dir)
+        os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
+
+        drama3_cache = Path(LLM_MODELS_MOUNT) / "vllm_cache"
+        drama3_cache.mkdir(parents=True, exist_ok=True)
+        fastboot_yaml = find_and_patch_fish_omni_fastboot_yaml(
+            DRAMA3_VLLM_BIN,
+            self._base_tmp / "fish_omni_fastboot.yaml",
+            _patch_fish_omni_fastboot_yaml,
+        )
+        drama3_local = Path(DRAMA3_DIR)
+        self._drama3_engine = VLLMOmniDrama3Engine(
+            model_ref=str(drama3_local) if (drama3_local / "config.json").exists() else "fishaudio/drama-3",
+            vllm_bin=DRAMA3_VLLM_BIN,
+            port=8012,
+            stage_configs_path=fastboot_yaml,
+            cache_dir=drama3_cache,
+        )
         print(
-            f"[DubSyncWorker/H100] Loaded 3-Pass Stems/Denoise + RetinaFace-R34 ({self._retinaface.provider}) "
-            f"+ Light-ASD + OpenVoice v2 (MIT) + TBDub V1.1 Teacher ({TBDUB_TEACHER_NUM_STEPS}s) in {time.monotonic() - t0:.2f}s (80 GB VRAM)",
+            f"[DubSyncWorker/RTX-PRO-6000] Serverless single-GPU container ready in {time.monotonic() - t0:.2f}s "
+            f"(drama3_local={(drama3_local / 'config.json').exists()}, fastboot_yaml={bool(fastboot_yaml)})",
             flush=True,
         )
 
-    def _ensure_mode(self, mode: str = "fast_fp8_sage_compile") -> None:
+    @modal.exit()
+    def shutdown(self):
+        try:
+            self._drama3_engine.unload(self._recorder)
+        except Exception:
+            pass
+        self._free_local_torch()
+
+    def _free_local_torch(self) -> None:
+        self._stems_seps = None
+        self._retinaface = None
+        self._light_asd = None
+        self._voice_converter = None
+        self.pipeline = None
+        self.prompt_embedding = None
+        self._active_mode = None
+        self._fast_model_fn = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _prepare_for_engine(self, target: str) -> None:
+        if self._active_engine == target:
+            return
+        if target != "drama3":
+            self._drama3_engine.unload(self._recorder)
+        if target not in ("stems", "tbdub"):
+            self._free_local_torch()
+        elif self._active_engine in ("stems", "tbdub") and self._active_engine != target:
+            self._free_local_torch()
+        self._active_engine = target
+
+    def _ensure_tbdub_mode(self, mode: str = "fast_fp8_sage_compile") -> None:
+        if self.pipeline is None:
+            with self._recorder.span(
+                stage="Stage 5 Render",
+                sub_stage="Load TBDub V1.1 Teacher + Wan2.2 VAE + HuBERT",
+                engine="tbdub_teacher",
+                phase="load",
+            ):
+                self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline()
         if self._active_mode != mode:
-            use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
-            self._fast_model_fn = _build_fast_dit_engine(
-                self.pipeline,
-                self.prompt_embedding,
-                use_sage=use_sage,
-                use_fp8=use_fp8,
-                use_compile=use_compile,
-            )
-            self._active_mode = mode
+            with self._recorder.span(
+                stage="Stage 5 Render",
+                sub_stage=f"Build FastDiT ({mode})",
+                engine="tbdub_teacher",
+                phase="load",
+            ):
+                use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
+                self._fast_model_fn = _build_fast_dit_engine(
+                    self.pipeline,
+                    self.prompt_embedding,
+                    use_sage=use_sage,
+                    use_fp8=use_fp8,
+                    use_compile=use_compile,
+                )
+                self._active_mode = mode
+
+    def _commit_persistent_caches_once(self) -> None:
+        if self._caches_committed:
+            return
+        self._caches_committed = True
+        for name, vol in (("models_vol", models_vol), ("drama3_vol", drama3_vol)):
+            try:
+                vol.commit()
+                print(f"[DubSyncWorker/RTX-PRO-6000] Committed {name} persistent sm_120 cache.", flush=True)
+            except Exception:
+                pass
 
     def _prune_local_jobs(self, keep: int = 3) -> None:
         import shutil as _sh
@@ -4217,12 +3934,13 @@ class DubSyncWorker:
             _sh.rmtree(self._local_jobs_dir / old_id, ignore_errors=True)
 
     @modal.method()
-    def warmup(self, mode: str = "fast_fp8_sage_compile", hold_s: float = 0.0) -> dict:
-        self._ensure_mode(mode)
-        ws = _warmup_fast_dit_engine(self.pipeline, self._fast_model_fn)
-        if hold_s > 0.0:
-            time.sleep(min(15.0, float(hold_s)))
-        return {"gpu": "H100", "mode": mode, "warmup_s": ws, "task_id": os.environ.get("MODAL_TASK_ID", "")}
+    def reset_timeline(self) -> dict:
+        self._recorder.reset()
+        return {"ok": True}
+
+    @modal.method()
+    def get_timeline(self) -> list[dict]:
+        return self._recorder.snapshot()
 
     @modal.method()
     def prepare_media_and_stems(
@@ -4236,73 +3954,90 @@ class DubSyncWorker:
         stage_job_id: str | None = None,
         stage_to_volume: bool = False,
     ) -> tuple[bytes, dict, dict]:
-        """Run 3-pass Stems+Denoise || 25fps BT.709 normalize, then 25fps GPU RetinaFace+OC-SORT+Light-ASD in 1 RPC."""
+        """Stage 1 Prepare: parallel 3-pass Stems+Denoise (10Hz env) || 25fps BT.709 -> GPU RetinaFace+ASD -> free VRAM."""
         import concurrent.futures
 
-        del det_max_width, frame_stride, score_thresh
+        del frame_stride, score_thresh
         t0 = time.monotonic()
         if stage_job_id:
             if stage_job_id not in self._recent_job_ids:
                 self._recent_job_ids.append(stage_job_id)
             self._prune_local_jobs(keep=3)
 
-        with tempfile.TemporaryDirectory(prefix="dubsync_prep_") as tmp:
-            work = Path(tmp)
-            job_dir = (self._local_jobs_dir / stage_job_id) if stage_job_id else work
-            job_dir.mkdir(parents=True, exist_ok=True)
-            clean_vox_16k = job_dir / "clean_vocals_16k.wav"
-            clean_vox_44k = job_dir / "clean_vocals_44k.wav"
+        with self._gpu_lock:
+            self._prepare_for_engine("stems")
+            if self._stems_seps is None:
+                with self._recorder.span(stage="Stage 1 Prepare", sub_stage="Load RoFormer + Resemble", engine="prepare", phase="load"):
+                    self._stems_seps = _build_stems_separators(
+                        "RTX-PRO-6000",
+                        str(self._base_tmp / "stems_p1"),
+                        str(self._base_tmp / "stems_p2"),
+                        str(self._base_tmp / "stems_p3"),
+                    )
 
-            def _do_stems() -> tuple[bytes, dict]:
-                _, bg_flac, st_stats = _run_stems_impl(
-                    video_bytes,
-                    "H100",
-                    preloaded_seps=(self.sep1, self.sep2, self.sep3),
-                    return_flac_bg_only=True,
-                    save_clean_vocals_16k_path=clean_vox_16k,
-                    save_clean_vocals_44k_path=clean_vox_44k,
-                )
-                return bg_flac, st_stats
+            with tempfile.TemporaryDirectory(prefix="dubsync_prep_") as tmp:
+                work = Path(tmp)
+                job_dir = (self._local_jobs_dir / stage_job_id) if stage_job_id else work
+                job_dir.mkdir(parents=True, exist_ok=True)
+                clean_vox_16k = job_dir / "clean_vocals_16k.wav"
+                clean_vox_44k = job_dir / "clean_vocals_44k.wav"
 
-            def _do_norm() -> tuple[Path, Path, float, float]:
-                return _normalize_video_to_25fps_bt709(
-                    video_bytes,
-                    already_25fps=already_25fps,
-                    stage_job_id=stage_job_id,
-                    local_stage_dir=self._local_jobs_dir,
-                    stage_to_volume=stage_to_volume,
-                    fallback_work_dir=work,
-                )
+                with self._recorder.span(stage="Stage 1 Prepare", sub_stage="3-pass Stems+Denoise || 25fps BT.709", engine="prepare", phase="compute"):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        f_stems = pool.submit(
+                            _run_stems_impl,
+                            video_bytes,
+                            "RTX-PRO-6000",
+                            preloaded_seps=self._stems_seps,
+                            return_flac_bg_only=True,
+                            save_clean_vocals_16k_path=clean_vox_16k,
+                            save_clean_vocals_44k_path=clean_vox_44k,
+                        )
+                        f_norm = pool.submit(
+                            _normalize_video_to_25fps_bt709,
+                            video_bytes,
+                            already_25fps=already_25fps,
+                            stage_job_id=stage_job_id,
+                            local_stage_dir=self._local_jobs_dir,
+                            stage_to_volume=stage_to_volume,
+                            fallback_work_dir=work,
+                        )
+                        _, bg_flac, stems_stats = f_stems.result()
+                        _in_mp4, video_25fps, norm_s, commit_s = f_norm.result()
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_stems = pool.submit(_do_stems)
-                f_norm = pool.submit(_do_norm)
-                bg_flac, stems_stats = f_stems.result()
-                _in_mp4, video_25fps, norm_s, commit_s = f_norm.result()
+                with self._recorder.span(stage="Stage 1 Prepare", sub_stage="25fps GPU RetinaFace + OC-SORT + Light-ASD", engine="prepare", phase="compute"):
+                    retina_p, asd_p, _ = _ensure_vision_asd_weights(Path(MODELS_MOUNT) / "tbdub_student")
+                    retinaface = _RetinaFaceGPU(retina_p, max_width=det_max_width)
+                    light_asd = _LightASDScorer(asd_p, device="cuda:0")
+                    try:
+                        raw_tracks = _extract_tracks_and_asd_gpu(
+                            str(video_25fps),
+                            retinaface,
+                            light_asd,
+                            clean_vox_16k if clean_vox_16k.exists() else None,
+                            fps=25.0,
+                        )
+                    finally:
+                        del retinaface, light_asd
 
-            raw_tracks = _extract_tracks_and_asd_gpu(
-                str(video_25fps),
-                self._retinaface,
-                self._light_asd,
-                clean_vox_16k if clean_vox_16k.exists() else None,
-                fps=25.0,
-            )
+            # Release Stage 1 VRAM immediately so 100% of 96 GB is free for Stage 3 Fish Audio Drama 3!
+            with self._recorder.span(stage="Swap", sub_stage="Release Stage 1 models", engine="prepare", phase="unload"):
+                self._free_local_torch()
+                self._active_engine = "idle"
+
             raw_tracks["stats"]["norm_s"] = round(norm_s, 2)
             raw_tracks["stats"]["commit_s"] = round(commit_s, 2)
             raw_tracks["stats"]["cpu_usd"] = 0.0
 
         wall_s = round(time.monotonic() - t0, 2)
-        rate_s = _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0)
+        rate_s = _container_rate_per_s(cpu_cores=8.0, mem_gib=64.0)
         raw_tracks["stats"]["wall_s"] = wall_s
         stems_stats["combined_prepare_s"] = wall_s
         stems_stats["usd"] = round(wall_s * rate_s, 5)
         stems_stats["task_id"] = os.environ.get("MODAL_TASK_ID", "")
         print(
             f"[DubSyncWorker/prepare] {raw_tracks['total_frames']}f in {wall_s:.2f}s "
-            f"(stems={stems_stats['total_s']}s [p1={stems_stats['pass1_s']}s, p2={stems_stats['pass2_s']}s, "
-            f"p3_denoise={stems_stats['pass3_denoise_s']}s, noise={stems_stats['room_noise_rms_db']}dB], "
-            f"norm={norm_s:.2f}s, det={raw_tracks['stats'].get('det_s')}s, ocsort={raw_tracks['stats'].get('ocsort_s')}s, "
-            f"asd={raw_tracks['stats']['asd_s']}s, shots={len(raw_tracks['shots'])}, ${stems_stats['usd']:.4f})",
+            f"(stems={stems_stats['total_s']}s, norm={norm_s:.2f}s, shots={len(raw_tracks['shots'])}, ${stems_stats['usd']:.4f})",
             flush=True,
         )
         return bg_flac, stems_stats, raw_tracks
@@ -4317,52 +4052,173 @@ class DubSyncWorker:
         fallback_video_bytes: bytes = b"",
         tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict]:
-        """Adapt Gemini Native TTS clips to match each speaker's studio-clean Stage 1 vocal timbre (OpenVoice v2 MIT)."""
+        """Stage 3a: Adapt 1-line native target-language anchors via OpenVoice v2 (MIT) without unloading Drama 3."""
         t0 = time.monotonic()
         clean_vox_44k = (
             (self._local_jobs_dir / stage_job_id / "clean_vocals_44k.wav")
             if stage_job_id
             else None
         )
-
-        with tempfile.TemporaryDirectory(prefix="dubsync_ov2_") as tmp:
-            work = Path(tmp)
-            ref_path = clean_vox_44k
-            rebuilt_ref = False
-            if ref_path is None or not ref_path.exists():
-                if not fallback_video_bytes:
-                    raise FileNotFoundError(
-                        f"Staged clean_vocals_44k.wav missing for job={stage_job_id} and no fallback_video_bytes provided"
+        with self._gpu_lock:
+            with tempfile.TemporaryDirectory(prefix="dubsync_ov2_") as tmp:
+                work = Path(tmp)
+                ref_path = clean_vox_44k
+                rebuilt_ref = False
+                if ref_path is None or not ref_path.exists():
+                    if not fallback_video_bytes:
+                        raise FileNotFoundError(
+                            f"Staged clean_vocals_44k.wav missing for job={stage_job_id} and no fallback_video_bytes provided"
+                        )
+                    ref_path = work / "clean_vocals_44k.wav"
+                    seps = _build_stems_separators(
+                        "RTX-PRO-6000",
+                        str(work / "p1"),
+                        str(work / "p2"),
+                        str(work / "p3"),
                     )
-                ref_path = work / "clean_vocals_44k.wav"
-                _run_stems_impl(
-                    fallback_video_bytes,
-                    "H100",
-                    preloaded_seps=(self.sep1, self.sep2, self.sep3),
-                    return_flac_bg_only=True,
-                    save_clean_vocals_44k_path=ref_path,
-                )
-                rebuilt_ref = True
+                    _run_stems_impl(
+                        fallback_video_bytes,
+                        "RTX-PRO-6000",
+                        preloaded_seps=seps,
+                        return_flac_bg_only=True,
+                        save_clean_vocals_44k_path=ref_path,
+                    )
+                    del seps
+                    rebuilt_ref = True
 
-            converted_clips, stats = self._voice_converter.convert_speaker_clips(
-                ref_path,
-                speaker_ref_windows,
-                clips_by_speaker,
-                tau=tau,
-            )
+                ov_repo, ov_cfg, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
+                ov_device = "cpu" if self._active_engine == "drama3" else "cuda:0"
+                with self._recorder.span(stage="Stage 3 Voice", sub_stage=f"OpenVoice v2 timbre adapt ({ov_device})", engine="openvoice_v2", phase="compute"):
+                    conv = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device=ov_device)
+                    converted_clips, stats = conv.convert_speaker_clips(
+                        ref_path,
+                        speaker_ref_windows,
+                        clips_by_speaker,
+                        tau=tau,
+                    )
+                    del conv
+                    if ov_device != "cpu":
+                        gc.collect()
+                        try:
+                            import torch
+
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        except Exception:
+                            pass
 
         wall_s = round(time.monotonic() - t0, 2)
         stats["wall_s"] = wall_s
         stats["rebuilt_ref"] = rebuilt_ref
-        stats["usd"] = round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5)
+        stats["usd"] = round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=64.0), 5)
         stats["task_id"] = os.environ.get("MODAL_TASK_ID", "")
         print(
             f"[DubSyncWorker/voice_clone] {stats['clips_converted']} clip(s) across "
-            f"{len(stats['speakers_cloned'])} speaker(s) in {wall_s:.2f}s "
-            f"(tau={tau}, skipped={stats['speakers_skipped']}, ${stats['usd']:.4f})",
+            f"{len(stats['speakers_cloned'])} speaker(s) in {wall_s:.2f}s (${stats['usd']:.4f})",
             flush=True,
         )
         return converted_clips, stats
+
+    @modal.method()
+    def synthesize_drama3_batch(
+        self,
+        refs: dict[str, dict],
+        jobs: list[dict],
+        *,
+        max_workers: int = 16,
+    ) -> tuple[dict[str, bytes], dict]:
+        """Stage 3c: High-batch Fish Audio Drama 3 synthesis (44.1 kHz, stays HOT across Hydrogen Pass-2!)."""
+        import concurrent.futures
+        import shutil as _sh
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from drama3_engine import _http_post
+
+        t0 = time.monotonic()
+        workers = max(1, min(32, int(max_workers or 16)))
+        with self._gpu_lock:
+            self._prepare_for_engine("drama3")
+            # Download weights once onto drama3_vol if absent
+            target = Path(DRAMA3_DIR)
+            if not (target / "config.json").exists():
+                from huggingface_hub import snapshot_download
+
+                target.mkdir(parents=True, exist_ok=True)
+                print(f"[DubSyncWorker/drama3] Downloading fishaudio/drama-3 -> {DRAMA3_DIR} ...", flush=True)
+                snapshot_download(repo_id="fishaudio/drama-3", local_dir=str(target))
+                drama3_vol.commit()
+                self._drama3_engine.model_ref = str(target)
+
+            self._drama3_engine.ensure_awake(self._recorder, stage="Stage 3 Voice")
+            base = self._drama3_engine.base_url
+
+            ref_tmp = Path(tempfile.mkdtemp(prefix="dubsync_d3_refs_"))
+            ref_urls: dict[str, str] = {}
+            for spk, entry in (refs or {}).items():
+                wb = entry.get("wav_bytes")
+                if wb:
+                    fn = f"ref_{spk}.wav"
+                    (ref_tmp / fn).write_bytes(wb)
+                    ref_urls[spk] = fn
+
+            class _QuietRefHandler(SimpleHTTPRequestHandler):
+                def __init__(self_h, *a, **kw):
+                    super().__init__(*a, directory=str(ref_tmp), **kw)
+
+                def log_message(self_h, fmt, *a):
+                    return
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietRefHandler)
+            ref_port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+            def _synth_one(job: dict) -> tuple[str, bytes]:
+                key = str(job["key"])
+                spk = str(job["speaker_id"])
+                ref = (refs or {}).get(spk) or {}
+                formatted = _clean_text_for_drama3(str(job["text"]), str(job.get("delivery_style") or ""))
+                body: dict = {
+                    "model": self._drama3_engine.model_ref,
+                    "input": formatted,
+                    "voice": "default",
+                    "response_format": "wav",
+                    "temperature": 0.7,
+                    "top_p": 0.85,
+                }
+                if spk in ref_urls:
+                    body["ref_audio"] = f"http://127.0.0.1:{ref_port}/{ref_urls[spk]}"
+                    body["ref_text"] = _clean_text_for_drama3(str(ref.get("ref_text") or ""), is_ref_text=True)
+                wav_b = _http_post(f"{base}/v1/audio/speech", body, timeout_s=180.0)
+                return key, wav_b
+
+            out_map: dict[str, bytes] = {}
+            try:
+                with self._recorder.span(
+                    stage="Stage 3 Voice",
+                    sub_stage=f"Fish Drama 3 batch ({len(jobs)} clauses, w={workers})",
+                    engine=self._drama3_engine.name,
+                    phase="compute",
+                ):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                        for k, wb in pool.map(_synth_one, jobs):
+                            out_map[k] = wb
+            finally:
+                httpd.shutdown()
+                _sh.rmtree(ref_tmp, ignore_errors=True)
+
+        wall_s = round(time.monotonic() - t0, 2)
+        usd = round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=64.0), 5)
+        stats = {
+            "clips_synthesized": len(out_map),
+            "wall_s": wall_s,
+            "usd": usd,
+            "gpu_key": "RTX-PRO-6000",
+            "task_id": os.environ.get("MODAL_TASK_ID", ""),
+        }
+        print(
+            f"[DubSyncWorker/drama3] Synthesized {len(out_map)} batch(es) in {wall_s:.2f}s (w={workers}, ${usd:.4f})",
+            flush=True,
+        )
+        return out_map, stats
 
     @modal.method()
     def run_lipsync_slice(
@@ -4377,26 +4233,37 @@ class DubSyncWorker:
         frame_range: tuple[int, int] | None = None,
         audio_offset_frames: int = 0,
     ) -> tuple[bytes, dict]:
-        self._ensure_mode(mode)
-        local_v25 = (
-            str(self._local_jobs_dir / stage_job_id / "source_25fps.mp4")
-            if stage_job_id
-            else None
-        )
-        return _run_tbdub_slice_impl(
-            video_slice_bytes,
-            local_render_jobs,
-            audio_slice_bytes_map,
-            mode=mode,
-            gpu_key="H100",
-            already_25fps=already_25fps,
-            chunk_index=chunk_index,
-            stage_job_id=stage_job_id,
-            frame_range=frame_range,
-            preloaded=(self.pipeline, self.prompt_embedding, self._fast_model_fn),
-            local_v25_path=local_v25,
-            audio_offset_frames=audio_offset_frames,
-        )
+        """Stage 5 Render: unloads Drama 3 -> loads TBDub V1.1 Teacher -> renders & commits persistent sm_120 caches."""
+        with self._gpu_lock:
+            self._prepare_for_engine("tbdub")
+            self._ensure_tbdub_mode(mode)
+            local_v25 = (
+                str(self._local_jobs_dir / stage_job_id / "source_25fps.mp4")
+                if stage_job_id
+                else None
+            )
+            with self._recorder.span(
+                stage="Stage 5 Render",
+                sub_stage=f"TBDub V1.1 12-step render ({len(local_render_jobs)} spans)",
+                engine="tbdub_teacher",
+                phase="compute",
+            ):
+                mp4_bytes, stats = _run_tbdub_slice_impl(
+                    video_slice_bytes,
+                    local_render_jobs,
+                    audio_slice_bytes_map,
+                    mode=mode,
+                    gpu_key="RTX-PRO-6000",
+                    already_25fps=already_25fps,
+                    chunk_index=chunk_index,
+                    stage_job_id=stage_job_id,
+                    frame_range=frame_range,
+                    preloaded=(self.pipeline, self.prompt_embedding, self._fast_model_fn),
+                    local_v25_path=local_v25,
+                    audio_offset_frames=audio_offset_frames,
+                )
+            self._commit_persistent_caches_once()
+        return mp4_bytes, stats
 
     @modal.method()
     def cleanup_job(self, stage_job_id: str) -> bool:

@@ -812,6 +812,8 @@ def run_dubbing_pipeline(
         if need_prepare:
             if _cancelled():
                 raise PipelineCancelledError("Job cancelled before Stage 1 Prepare")
+            if hasattr(gpu, "reset_timeline"):
+                gpu.reset_timeline()
             if will_run_stems:
                 _stage(
                     StageName.STEMS,
@@ -822,16 +824,6 @@ def run_dubbing_pipeline(
             _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id})...")
             prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             prep_fut = prep_pool.submit(_run_prepare_task)
-
-        # Overlap Fish Audio Drama 3 warm boot concurrently with Stage 1 Prepare + Stage 2 Director
-        if (
-            will_run_voice
-            and options.enable_voice_cloning
-            and options.voice_cloning_engine == "fish_drama3_hybrid"
-            and hasattr(gpu, "spawn_drama3_warmup")
-        ):
-            _log("Pre-warming Fish Audio Drama 3 H100 worker in parallel with Stage 1 & Stage 2...")
-            gpu.spawn_drama3_warmup()
 
         def _consume_prepare() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             nonlocal raw_tracks, prepare_consumed, source_vocal_rms_10hz_db
@@ -1511,6 +1503,11 @@ def run_dubbing_pipeline(
             precreate_pool.shutdown(wait=False)
         if prepare_staged_remote:
             gpu.cleanup(run_id)
+
+    if hasattr(gpu, "get_timeline"):
+        gantt = gpu.get_timeline()
+        if gantt:
+            metrics["gantt_events"] = gantt
 
     total_wall_s = round(time.monotonic() - t_pipe0, 2)
     total_usd = round(sum(float(v) for v in metrics["costs_usd"].values()), 5)

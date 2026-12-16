@@ -339,9 +339,9 @@ def test_fast_pcm_mix_and_dry_isolation_without_loudnorm(tmp_path: Path) -> None
     assert probe_media_duration(iso_wav) == pytest.approx(3.0, abs=0.1)
 
 
-def test_modal_h100_client_render_retries_with_video_bytes_on_cold_restart() -> None:
-    """If the H100 container scaled down between prepare() and render(), ModalH100Client resends video_bytes once."""
-    from app.pipeline.gpu_client import ModalH100Client
+def test_gpu_client_render_retries_with_video_bytes_on_cold_restart() -> None:
+    """If the serverless container scaled to zero between prepare() and render(), GPUClient resends video_bytes once."""
+    from app.pipeline.gpu_client import GPUClient
 
     render_calls: list[dict] = []
 
@@ -355,7 +355,7 @@ def test_modal_h100_client_render_retries_with_video_bytes_on_cold_restart() -> 
     class FakeWorker:
         run_lipsync_slice = FakeRemote()
 
-    client = ModalH100Client(_worker=FakeWorker())
+    client = GPUClient(_worker=FakeWorker())
     mp4, stats = client.render([{"f0": 0, "f1": 10}], {"s0.wav": b"flac"}, stage_job_id="j1", video_bytes=b"src-mp4")
     assert mp4 == b"mp4-ok"
     assert stats["spans_rendered"] == 1
@@ -527,36 +527,88 @@ def test_hydrogen_orchestrator_selective_high_detail_spans(tmp_path: Path, monke
     assert plan["high_detail_spans"] == [[0.0, 20.0]]
 
 
-def test_colab_dev_worker_imports_without_modal_and_health_ok(tmp_path: Path) -> None:
-    """Verify deploy/colab_dev_worker.py imports deploy/modal_worker.py cleanly with zero Modal SDK & serves /health."""
+def _load_modal_worker_for_test(tmp_path: Path):
     import importlib.util
-    from fastapi.testclient import TestClient
+    import sys
+    import types
 
-    colab_path = Path(__file__).resolve().parents[2] / "deploy" / "colab_dev_worker.py"
-    spec = importlib.util.spec_from_file_location("colab_dev_worker_test", str(colab_path))
+    if "modal" not in sys.modules:
+        shim = types.ModuleType("modal")
+
+        class _NoOpImage:
+            @classmethod
+            def debian_slim(cls, *a, **kw): return cls()
+            @classmethod
+            def from_registry(cls, *a, **kw): return cls()
+            def apt_install(self, *a, **kw): return self
+            def pip_install(self, *a, **kw): return self
+            def env(self, *a, **kw): return self
+            def run_commands(self, *a, **kw): return self
+            def entrypoint(self, *a, **kw): return self
+            def add_local_file(self, *a, **kw): return self
+
+        class _NoOpVolume:
+            @classmethod
+            def from_name(cls, *a, **kw): return cls()
+            def reload(self): return None
+            def commit(self): return None
+
+        class _NoOpApp:
+            def __init__(self, *a, **kw): pass
+            def function(self, *a, **kw): return lambda fn: fn
+            def cls(self, *a, **kw): return lambda cls_obj: cls_obj
+
+        shim.Image = _NoOpImage
+        shim.Volume = _NoOpVolume
+        shim.App = _NoOpApp
+        shim.enter = lambda *a, **kw: (lambda fn: fn)
+        shim.exit = lambda *a, **kw: (lambda fn: fn)
+        shim.method = lambda *a, **kw: (lambda fn: fn)
+        sys.modules["modal"] = shim
+
+    mw_path = Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py"
+    spec = importlib.util.spec_from_file_location("modal_worker_single_gpu_test", str(mw_path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-
-    app = mod.create_app(tmp_path / "models", tmp_path / "jobs", eager_load_mw=True)
-    client = TestClient(app)
-    r = client.get("/health")
-    assert r.status_code == 200
-    data = r.json()
-    assert data["status"] == "ok"
-    assert data["recommended_mode"] in ("fast_fp8_sage_compile", "fast_bf16_compile")
-    assert data["models_dir"] == str(tmp_path / "models")
+    (tmp_path / "models").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "jobs").mkdir(parents=True, exist_ok=True)
+    mod.MODELS_MOUNT = str(tmp_path / "models")
+    mod.JOBS_MOUNT = str(tmp_path / "jobs")
+    return mod
 
 
-def _load_modal_worker_for_test(tmp_path: Path):
-    import importlib.util
+def test_single_gpu_serverless_worker_and_engines_contract(tmp_path: Path) -> None:
+    """Verify DubSync is tailored exclusively for ONE single-GPU serverless worker + isolated Drama 3 engine."""
+    import sys
 
-    colab_path = Path(__file__).resolve().parents[2] / "deploy" / "colab_dev_worker.py"
-    spec = importlib.util.spec_from_file_location("colab_loader_test", str(colab_path))
-    assert spec is not None and spec.loader is not None
-    cmod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cmod)
-    return cmod.load_modal_worker_module(tmp_path / "models", tmp_path / "jobs")
+    mw = _load_modal_worker_for_test(tmp_path)
+    assert hasattr(mw, "DubSyncWorker")
+    assert not hasattr(mw, "FishDrama3Worker"), "Dual-GPU FishDrama3Worker must be removed"
+    for method in (
+        "prepare_media_and_stems",
+        "convert_speaker_voices",
+        "synthesize_drama3_batch",
+        "run_lipsync_slice",
+        "reset_timeline",
+        "get_timeline",
+        "cleanup_job",
+    ):
+        assert hasattr(mw.DubSyncWorker, method), f"DubSyncWorker missing {method}"
+    assert mw.MODAL_MAX_CONTAINERS == 1
+    assert mw.MODAL_SCALEDOWN_S == 60
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
+    from drama3_engine import GanttRecorder, VLLMOmniDrama3Engine
+
+    d3 = VLLMOmniDrama3Engine(model_ref="/models_llm/drama-3")
+    cmd = d3.build_command()
+    assert "--omni" in cmd and "--stage-configs-path" not in cmd
+
+    rec = GanttRecorder()
+    with rec.span(stage="Stage 3 Voice", sub_stage="Drama 3 batch", engine="vllm_omni_drama3", phase="compute"):
+        pass
+    assert len(rec.snapshot()) == 1
 
 
 def test_merge_scene_cuts_catches_dark_studio_zooms_without_false_positives(tmp_path: Path) -> None:
@@ -1144,9 +1196,9 @@ def test_hydrogen_voice_clone_refs_and_setup_b_fish_drama3_wiring(tmp_path: Path
 
     mw = _load_modal_worker_for_test(tmp_path)
     assert hasattr(mw, "_OpenVoiceV2Converter")
-    assert hasattr(mw, "FishDrama3Worker")
-    assert hasattr(mw.FishDrama3Worker, "synthesize_batch")
-    assert hasattr(mw.FishDrama3Worker, "warmup")
+    assert hasattr(mw, "DubSyncWorker")
+    assert not hasattr(mw, "FishDrama3Worker")
+    assert hasattr(mw.DubSyncWorker, "synthesize_drama3_batch")
     patched = mw._patch_fish_omni_fastboot_yaml(
         "fish_speech_dac_cuda_graphs: true\nmax_num_seqs: 128\ncudagraph_capture_sizes: [1, 2, 4096]\n"
     )

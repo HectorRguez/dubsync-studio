@@ -43,11 +43,10 @@ class Settings(BaseSettings):
     cloud_run_region: str = Field(default="europe-west1", alias="DUBSYNC_CLOUD_RUN_REGION")
     cloud_run_worker_job: str = Field(default="dubsync-worker-l4", alias="DUBSYNC_CLOUD_RUN_WORKER_JOB")
 
-    # Local Storage & Unified GPU Worker (Modal 1x H100 `DubSyncWorker` or Colab HTTP Dev URL)
+    # Local Storage & Single-GPU Serverless Worker (Modal 1x RTX PRO 6000 `DubSyncWorker`)
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
     modal_app_name: str = Field(default="dubsync-modal-engine", alias="DUBSYNC_MODAL_APP_NAME")
-    colab_worker_url: str = Field(default="", alias="DUBSYNC_COLAB_WORKER_URL")
 
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
@@ -89,13 +88,12 @@ class Settings(BaseSettings):
         return self.storage_backend == "gcp"
 
     def venv_readiness(self) -> dict[str, bool]:
-        gpu_configured = bool(self.colab_worker_url.strip() or self.modal_app_name.strip())
+        gpu_configured = bool(self.modal_app_name.strip())
         return {"stems": gpu_configured, "tbdub": gpu_configured}
 
     def cpp_engine_readiness(self) -> dict[str, bool]:
         return {
-            "modal_h100": bool(self.modal_app_name.strip()),
-            "colab_http": bool(self.colab_worker_url.strip()),
+            "modal_rtx_pro_6000": bool(self.modal_app_name.strip()),
         }
 
     def ensure_dirs(self) -> None:

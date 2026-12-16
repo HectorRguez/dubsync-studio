@@ -183,7 +183,6 @@ def run_clip(
     target_lang: str | None = None,
     accent: str | None = None,
     multi_speaker: bool | None = None,
-    colab_url: str | None = None,
     out_root: Path = DEFAULT_OUT_ROOT,
     keep_temp: bool = False,
 ) -> dict:
@@ -205,7 +204,6 @@ def run_clip(
         VERTEX_LOCATION="global",
         DUBSYNC_MOCK_PIPELINE=False,
         DUBSYNC_MODAL_APP_NAME=MODAL_APP_NAME,
-        DUBSYNC_COLAB_WORKER_URL=colab_url or "",
     )
     options = PipelineOptions(
         source_lang=src_lang,
@@ -278,7 +276,6 @@ def main() -> int:
     parser.add_argument("--accent", default=None, help="Target accent label")
     parser.add_argument("--multi", dest="multi", action="store_true", default=None)
     parser.add_argument("--solo", dest="multi", action="store_false")
-    parser.add_argument("--colab-url", default="", help="Route GPU work to Colab dev server ($0 Modal)")
     parser.add_argument("--stop-after", action="store_true", help="Stop DubSync Modal containers immediately when done")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_ROOT)
     parser.add_argument("--keep-temp", action="store_true")
@@ -299,7 +296,6 @@ def main() -> int:
                     target_lang=args.tgt,
                     accent=args.accent,
                     multi_speaker=args.multi,
-                    colab_url=args.colab_url or None,
                     out_root=args.out_dir,
                     keep_temp=args.keep_temp,
                 )
@@ -313,13 +309,12 @@ def main() -> int:
                         target_lang=args.tgt,
                         accent=args.accent,
                         multi_speaker=args.multi,
-                        colab_url=args.colab_url or None,
                         out_root=args.out_dir,
                         keep_temp=args.keep_temp,
                     )
                 )
     finally:
-        if args.stop_after and not args.colab_url:
+        if args.stop_after:
             _stop_dubsync_modal_containers()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

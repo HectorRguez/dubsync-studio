@@ -1,19 +1,27 @@
-"""Unified GPU worker client for DubSync Studio (Modal 1x H100 `DubSyncWorker` or Colab HTTP)."""
+"""Single-GPU Serverless Client for DubSync Studio (`deploy/modal_worker.py::DubSyncWorker`).
+
+Tailored exclusively for ONE serverless GPU container (`gpu="RTX-PRO-6000"`, 96 GB VRAM,
+`scaledown_window=60`, `max_containers=1`) paired with Gemini 4 Hydrogen (Vertex AI):
+  - Stage 1 Prepare: parallel 3-pass Stems+Denoise (10Hz vocal envelope) || 25fps BT.709
+    -> 25fps GPU RetinaFace-R34 + OC-SORT + Light-ASD -> VRAM released.
+  - Stage 3a Anchor: OpenVoice v2 (MIT) timbre adaptation on local NVMe.
+  - Stage 3c Voice: Isolated high-batch Fish Audio Drama 3 (`vllm-omni`, `max_workers=16`,
+    stays HOT in VRAM while Gemini 4 Hydrogen runs Pass-2 feedback in the cloud!).
+  - Stage 5 Lip-Sync: Unloads Drama 3 -> TBDub V1.1 Teacher 12-step (`fast_fp8_sage_compile`,
+    persistent `/models/inductor_cache_sm120`) + streaming `Wan2.2_VAE` + `V3_CRISP`.
+"""
 
 from __future__ import annotations
 
-import base64
-import json
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
-
-import httpx
 
 from app.config import Settings
 
 
 class GPUWorkerClient(Protocol):
-    """Minimal GPU worker interface for Stage 1 Stems/ASD + Setup B Voice Cloning (OpenVoice v2 + Fish Drama 3) + TBDub Rendering."""
+    """Minimal contract for the single-GPU serverless DubSync worker."""
 
     backend_name: str
     default_mode: str
@@ -47,12 +55,6 @@ class GPUWorkerClient(Protocol):
         max_workers: int = 16,
     ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
 
-    def spawn_drama3_warmup(self) -> None: ...
-
-    def reset_timeline(self) -> None: ...
-
-    def get_timeline(self) -> list[dict[str, Any]]: ...
-
     def render(
         self,
         render_jobs: list[dict[str, Any]],
@@ -63,64 +65,42 @@ class GPUWorkerClient(Protocol):
         mode: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]: ...
 
+    def reset_timeline(self) -> None: ...
+
+    def get_timeline(self) -> list[dict[str, Any]]: ...
+
     def cleanup(self, stage_job_id: str) -> bool: ...
 
 
 @dataclass
-class ModalH100Client:
-    """Client talking to the Modal H100 `DubSyncWorker` + `FishDrama3Worker` classes."""
+class GPUClient:
+    """Serverless GPU client targeting Modal `dubsync-modal-engine::DubSyncWorker` (1x RTX PRO 6000)."""
 
     app_name: str = "dubsync-modal-engine"
     class_name: str = "DubSyncWorker"
-    drama3_class_name: str = "FishDrama3Worker"
     default_mode: str = "fast_fp8_sage_compile"
-    backend_name: str = "modal_h100"
+    backend_name: str = "modal_rtx_pro_6000"
     _worker: Any = None
-    _drama3_worker: Any = None
 
     def _get_worker(self) -> Any:
-        if self._worker is None:
-            import modal
+        if self._worker is not None:
+            return self._worker
+        import modal
 
-            self._worker = modal.Cls.from_name(self.app_name, self.class_name)()
-        return self._worker
+        return modal.Cls.from_name(self.app_name, self.class_name)()
 
-    def _get_drama3_worker(self) -> Any:
-        if self._drama3_worker is None:
-            import modal
-
-            self._drama3_worker = modal.Cls.from_name(self.app_name, self.drama3_class_name)()
-        return self._drama3_worker
-
-    def warmup(self, mode: str | None = None) -> dict[str, Any]:
-        return dict(self._get_worker().warmup.remote(mode=mode or self.default_mode))
-
-    def spawn_drama3_warmup(self) -> None:
-        """Fire-and-forget warmup so Fish Audio Drama 3 boots in parallel with Stage 1 & Stage 2."""
+    def reset_timeline(self) -> None:
         try:
-            self._get_drama3_worker().warmup.spawn()
+            self._get_worker().reset_timeline.remote()
         except Exception:
             pass
 
-    def synthesize_drama3(
-        self,
-        refs: dict[str, dict[str, Any]],
-        jobs: list[dict[str, Any]],
-        *,
-        max_workers: int = 16,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        out_map, stats = self._get_drama3_worker().synthesize_batch.remote(
-            refs,
-            jobs,
-            max_workers=max_workers,
-        )
-        return {str(k): bytes(v) for k, v in out_map.items()}, dict(stats)
-
-    def reset_timeline(self) -> None:
-        return None
-
     def get_timeline(self) -> list[dict[str, Any]]:
-        return []
+        try:
+            ev = self._get_worker().get_timeline.remote()
+            return list(ev) if isinstance(ev, list) else []
+        except Exception:
+            return []
 
     def prepare(
         self,
@@ -132,6 +112,7 @@ class ModalH100Client:
         score_thresh: float = 0.45,
         already_25fps: bool = False,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        t0 = time.monotonic()
         bg_flac, stems_stats, raw_tracks = self._get_worker().prepare_media_and_stems.remote(
             video_bytes,
             det_max_width=det_max_width,
@@ -141,7 +122,9 @@ class ModalH100Client:
             stage_job_id=stage_job_id,
             stage_to_volume=False,
         )
-        return bytes(bg_flac), dict(stems_stats), dict(raw_tracks)
+        stems_stats = dict(stems_stats)
+        stems_stats.setdefault("client_wall_s", round(time.monotonic() - t0, 2))
+        return bytes(bg_flac), stems_stats, dict(raw_tracks)
 
     def convert_voices(
         self,
@@ -152,27 +135,28 @@ class ModalH100Client:
         fallback_video_bytes: bytes = b"",
         tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        worker = self._get_worker()
-        try:
-            converted, stats = worker.convert_speaker_voices.remote(
-                speaker_ref_windows,
-                clips_by_speaker,
-                stage_job_id=stage_job_id,
-                fallback_video_bytes=b"",
-                tau=tau,
-            )
-            return {str(k): bytes(v) for k, v in converted.items()}, dict(stats)
-        except Exception as exc:
-            if fallback_video_bytes and ("FileNotFoundError" in repr(exc) or "clean_vocals_44k.wav missing" in str(exc)):
-                converted, stats = worker.convert_speaker_voices.remote(
-                    speaker_ref_windows,
-                    clips_by_speaker,
-                    stage_job_id=None,
-                    fallback_video_bytes=fallback_video_bytes,
-                    tau=tau,
-                )
-                return {str(k): bytes(v) for k, v in converted.items()}, dict(stats)
-            raise
+        converted, stats = self._get_worker().convert_speaker_voices.remote(
+            speaker_ref_windows,
+            clips_by_speaker,
+            stage_job_id=stage_job_id,
+            fallback_video_bytes=fallback_video_bytes,
+            tau=tau,
+        )
+        return {str(k): bytes(v) for k, v in converted.items()}, dict(stats)
+
+    def synthesize_drama3(
+        self,
+        refs: dict[str, dict[str, Any]],
+        jobs: list[dict[str, Any]],
+        *,
+        max_workers: int = 16,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
+        out_map, stats = self._get_worker().synthesize_drama3_batch.remote(
+            refs,
+            jobs,
+            max_workers=max_workers,
+        )
+        return {str(k): bytes(v) for k, v in out_map.items()}, dict(stats)
 
     def render(
         self,
@@ -183,8 +167,8 @@ class ModalH100Client:
         video_bytes: bytes = b"",
         mode: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        worker = self._get_worker()
         use_mode = mode or self.default_mode
+        worker = self._get_worker()
         try:
             mp4_bytes, stats = worker.run_lipsync_slice.remote(
                 b"",
@@ -198,23 +182,21 @@ class ModalH100Client:
                 audio_offset_frames=0,
             )
             return bytes(mp4_bytes), dict(stats)
-        except Exception as exc:
-            # If the container scaled down between prepare() and render() (e.g. after a UI pause),
-            # transparently resend source video_bytes once so render always succeeds without Modal Volume writes.
-            if video_bytes and ("FileNotFoundError" in repr(exc) or "Staged 25fps video missing" in str(exc)):
-                mp4_bytes, stats = worker.run_lipsync_slice.remote(
-                    video_bytes,
-                    render_jobs,
-                    audio_bytes_map,
-                    mode=use_mode,
-                    already_25fps=False,
-                    chunk_index=0,
-                    stage_job_id=None,
-                    frame_range=None,
-                    audio_offset_frames=0,
-                )
-                return bytes(mp4_bytes), dict(stats)
-            raise
+        except FileNotFoundError:
+            if not video_bytes:
+                raise
+            mp4_bytes, stats = worker.run_lipsync_slice.remote(
+                video_bytes,
+                render_jobs,
+                audio_bytes_map,
+                mode=use_mode,
+                already_25fps=False,
+                chunk_index=0,
+                stage_job_id=None,
+                frame_range=None,
+                audio_offset_frames=0,
+            )
+            return bytes(mp4_bytes), dict(stats)
 
     def cleanup(self, stage_job_id: str) -> bool:
         try:
@@ -223,180 +205,7 @@ class ModalH100Client:
             return False
 
 
-class ColabHTTPClient:
-    """Client talking to `deploy/colab_dev_worker.py` over HTTP/HTTPS (zero Modal spend)."""
-
-    backend_name: str = "colab_http"
-
-    def __init__(self, base_url: str, *, timeout_s: float = 900.0) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.timeout_s = timeout_s
-        self.default_mode = "fast_bf16_compile"
-        try:
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.get(f"{self.base_url}/health")
-                resp.raise_for_status()
-                info = resp.json()
-                self.default_mode = str(info.get("recommended_mode") or self.default_mode)
-        except Exception:
-            pass
-
-    def prepare(
-        self,
-        video_bytes: bytes,
-        *,
-        stage_job_id: str,
-        det_max_width: int = 640,
-        frame_stride: int = 3,
-        score_thresh: float = 0.45,
-        already_25fps: bool = False,
-    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
-        with httpx.Client(timeout=self.timeout_s) as client:
-            r_stems = client.post(
-                f"{self.base_url}/stems",
-                params={"return_flac_bg_only": "true", "stage_job_id": stage_job_id},
-                content=video_bytes,
-            )
-            r_stems.raise_for_status()
-            bg_flac = r_stems.content
-            stems_stats = json.loads(r_stems.headers.get("X-Stems-Stats", "{}"))
-
-            r_track = client.post(
-                f"{self.base_url}/track",
-                params={
-                    "det_max_width": det_max_width,
-                    "frame_stride": frame_stride,
-                    "score_thresh": score_thresh,
-                    "already_25fps": str(already_25fps).lower(),
-                    "stage_job_id": stage_job_id,
-                },
-                content=video_bytes,
-            )
-            r_track.raise_for_status()
-            raw_tracks = r_track.json()
-
-        for shot in raw_tracks.get("shots", []):
-            if "keyframe_jpg_b64" in shot:
-                shot["keyframe_jpg"] = base64.b64decode(shot.pop("keyframe_jpg_b64"))
-        return bg_flac, stems_stats, raw_tracks
-
-    def convert_voices(
-        self,
-        speaker_ref_windows: dict[str, list[list[float]]],
-        clips_by_speaker: dict[str, list[tuple[str, bytes]]],
-        *,
-        stage_job_id: str,
-        fallback_video_bytes: bytes = b"",
-        tau: float = 0.3,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        del fallback_video_bytes
-        payload = {
-            "stage_job_id": stage_job_id,
-            "tau": tau,
-            "speaker_ref_windows": speaker_ref_windows,
-            "clips_by_speaker_b64": {
-                spk: [[k, base64.b64encode(v).decode("ascii")] for k, v in entries]
-                for spk, entries in clips_by_speaker.items()
-            },
-        }
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(f"{self.base_url}/convert_voices", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-        converted = {k: base64.b64decode(v) for k, v in (data.get("converted_b64") or {}).items()}
-        return converted, dict(data.get("stats") or {})
-
-    def render(
-        self,
-        render_jobs: list[dict[str, Any]],
-        audio_bytes_map: dict[str, bytes],
-        *,
-        stage_job_id: str,
-        video_bytes: bytes = b"",
-        mode: str | None = None,
-    ) -> tuple[bytes, dict[str, Any]]:
-        use_mode = mode or self.default_mode
-        audio_b64 = {k: base64.b64encode(v).decode("ascii") for k, v in audio_bytes_map.items()}
-        payload = {
-            "video_slice_b64": "",
-            "local_render_jobs": render_jobs,
-            "audio_slice_b64_map": audio_b64,
-            "mode": use_mode,
-            "already_25fps": True,
-            "chunk_index": 0,
-            "stage_job_id": stage_job_id,
-            "frame_range": None,
-            "audio_offset_frames": 0,
-        }
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(f"{self.base_url}/lipsync_slice", json=payload)
-            if resp.status_code >= 500 and video_bytes:
-                payload["video_slice_b64"] = base64.b64encode(video_bytes).decode("ascii")
-                payload["already_25fps"] = False
-                payload["stage_job_id"] = None
-                resp = client.post(f"{self.base_url}/lipsync_slice", json=payload)
-            resp.raise_for_status()
-            stats = json.loads(resp.headers.get("X-Slice-Stats", "{}"))
-            return resp.content, stats
-
-    def synthesize_drama3(
-        self,
-        refs: dict[str, dict[str, Any]],
-        jobs: list[dict[str, Any]],
-        *,
-        max_workers: int = 16,
-    ) -> tuple[dict[str, bytes], dict[str, Any]]:
-        payload_refs = {
-            spk: {
-                "wav_b64": base64.b64encode(entry["wav_bytes"]).decode("ascii"),
-                "ref_text": str(entry.get("ref_text") or ""),
-            }
-            for spk, entry in refs.items()
-            if entry.get("wav_bytes")
-        }
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(
-                f"{self.base_url}/drama3/synthesize",
-                json={"refs": payload_refs, "jobs": jobs, "max_workers": max_workers},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        audio_map = {k: base64.b64decode(v) for k, v in (data.get("audio_b64") or {}).items()}
-        return audio_map, dict(data.get("stats") or {})
-
-    def spawn_drama3_warmup(self) -> None:
-        return None
-
-    def reset_timeline(self) -> None:
-        try:
-            with httpx.Client(timeout=10.0) as client:
-                client.post(f"{self.base_url}/timeline/reset")
-        except Exception:
-            pass
-
-    def get_timeline(self) -> list[dict[str, Any]]:
-        try:
-            with httpx.Client(timeout=15.0) as client:
-                r = client.get(f"{self.base_url}/timeline")
-                if r.status_code == 200:
-                    return list((r.json() or {}).get("events") or [])
-        except Exception:
-            pass
-        return []
-
-    def cleanup(self, stage_job_id: str) -> bool:
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                r = client.post(f"{self.base_url}/cleanup/{stage_job_id}")
-                return r.status_code == 200
-        except Exception:
-            return False
-
-
 def create_gpu_client(settings: Settings) -> GPUWorkerClient:
-    """Instantiate the configured GPU client (Colab HTTP if set, else Modal H100 `DubSyncWorker`)."""
-    colab_url = (getattr(settings, "colab_worker_url", "") or "").strip()
-    if colab_url:
-        return ColabHTTPClient(colab_url)
+    """Instantiate the Modal serverless GPU client (`dubsync-modal-engine::DubSyncWorker`)."""
     app_name = getattr(settings, "modal_app_name", "dubsync-modal-engine") or "dubsync-modal-engine"
-    return ModalH100Client(app_name=app_name)
+    return GPUClient(app_name=app_name)

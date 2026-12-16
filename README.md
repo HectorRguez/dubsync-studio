@@ -4,7 +4,7 @@
 
 Commercial AI video dubbing APIs charge $1.50–$5.20/min once visual lip-sync is enabled, and zero-shot cross-lingual voice cloning routinely bleeds source-language accents into the dubbed target language. Open-source stacks avoid the API bill, but usually fail on moving cameras, silent bystanders next to the speaker, press-room noise/laughter, camera-cut lip lag, and multi-speaker identity swaps.
 
-DubSync Studio is an end-to-end video dubbing and visual lip-sync pipeline built around **one universal 5-step DAG** running on **scale-to-zero NVIDIA H100 Modal workers (`DubSyncWorker` + `FishDrama3Worker`)** paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI run the exact same pipeline, with an optional $0 Modal Google Colab Pro HTTP dev worker drop-in.
+DubSync Studio is an end-to-end video dubbing and visual lip-sync pipeline built around **one universal 5-step DAG** tailored for a **single-GPU scale-to-zero Modal worker (`DubSyncWorker` on 1× NVIDIA RTX PRO 6000 Blackwell 96 GB, `scaledown_window=60`, `max_containers=1`)** paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI execute the exact same pipeline.
 
 Across 10 multi-language renders of 5 legally clear CC-BY and U.S. Government Public Domain clips — including two 2-minute 4–5 speaker press briefings (*White House Press Briefing* and *NASA Artemis II Post-Launch News Conference*) — warm steady-state runs deliver frame-exact BT.709 dubbed video with **12-step TBDub V1.1 Teacher lip-sync**, **44.1 kHz expressive voice cloning**, and **original-vocal 10 Hz envelope loudness matching** at **`$0.32–$0.41/min`** all-in (**`$0.362/min`** warm average on v2 2-minute briefings, down to **`$0.322/min`** on the 5-speaker Artemis II briefing — **4.1–4.7× lower** than HeyGen Precision `$1.50/min` and **14–16× lower** than ElevenLabs + Sync Labs `$5.20/min`).
 
@@ -37,16 +37,16 @@ Across 10 multi-language renders of 5 legally clear CC-BY and U.S. Government Pu
   </picture>
 </p>
 
-Every video — whether 28 seconds or 20 minutes, single host or 5-speaker press briefing, web UI or CLI — executes the same five steps in [`backend/app/pipeline/runner.py`](backend/app/pipeline/runner.py) (`Prepare ∥ Direct ∥ Drama3 Warmup` → `Voice ∥ Route` → `Render`):
+Every video — whether 28 seconds or 20 minutes, single host or 5-speaker press briefing, web UI or CLI — executes the same five steps in [`backend/app/pipeline/runner.py`](backend/app/pipeline/runner.py) (`Prepare ∥ Direct` → `Voice ∥ Route` → `Render`) on **one serverless GPU**:
 
-1. **Prepare (`DubSyncWorker.prepare_media_and_stems`, 1× H100):** Runs a 3-pass MIT audio cascade (`BS-RoFormer ep_317` → `Mel-Band RoFormer Crowd` → `Resemble-Enhance Denoise`), extracts a **10 Hz (`100 ms`) clean-vocal RMS envelope** for Stage 3 loudness matching, normalizes video to 25 fps BT.709 on local NVMe (`norm_s = 0.0 s` on Render), and runs 25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` (all MIT) directly against the studio-clean Pass-3 vocals. Also emits a grounded clean-vocal acoustic speech timeline ruler for Stage 2 and spawns `FishDrama3Worker.warmup` in parallel.
-2. **Direct (`gemini-4-hydrogen`, Vertex AI, 0 MB local VRAM):** Ingests a compact proxy video+audio stream plus the Stage 1 clean-vocal timeline ruler and emits `speaker_casting`, `speaker_visuals`, clean baseline `speaker_voice_refs` (`[start_s, end_s]` per speaker), and syllable-budgeted `segments` annotated with plain-language `delivery_style` stage directions and inline/scoped vocal cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`). Clips `<= 60 s` run in one call; longer videos extract a global speaker registry followed by parallel silence-aligned chunks.
+1. **Prepare (`DubSyncWorker.prepare_media_and_stems`, 1× RTX PRO 6000):** Runs a 3-pass MIT audio cascade (`BS-RoFormer ep_317` → `Mel-Band RoFormer Crowd` → `Resemble-Enhance Denoise`), extracts a **10 Hz (`100 ms`) clean-vocal RMS envelope** for Stage 3 loudness matching, normalizes video to 25 fps BT.709 on local NVMe (`norm_s = 0.0 s` on Render), runs 25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` (all MIT) directly against the studio-clean Pass-3 vocals, and immediately releases Stage 1 VRAM.
+2. **Direct (`gemini-4-hydrogen`, Vertex AI, 0 MB local VRAM):** Runs concurrently with Stage 1, ingesting a compact proxy video+audio stream and emitting `speaker_casting`, `speaker_visuals`, clean baseline `speaker_voice_refs` (`[start_s, end_s]` per speaker), and syllable-budgeted `segments` annotated with plain-language `delivery_style` stage directions and inline/scoped vocal cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`). Clips `<= 60 s` run in one call; longer videos extract a global speaker registry followed by parallel silence-aligned chunks.
 3. **Voice — Setup B (`OpenVoice v2 → Fish Audio Drama 3`, default) or pure `OpenVoice v2`:**
-   - **Step 3a (Target-Language Anchor):** `gemini-3.8-flash-lite-tts` synthesizes **only 1 clean target-language anchor sentence per speaker**, and `DubSyncWorker`'s `OpenVoice v2` (MIT, 131 MB) adapts each anchor to the speaker's Stage 1 denoised voice (`0.4–0.8 s` on H100).
-   - **Step 3b (Same-Language Expressive Synthesis):** `FishDrama3Worker` (`fishaudio/drama-3`, 44.1 kHz via `vllm-omni` on H100) synthesizes all dialogue batches (plus 1-pass closed-loop Hydrogen duration rewrites) via **same-language cloning** (`ES→ES`, `FR→FR`, `EN→EN`) at **`7–12.8× real-time`** (`0.078–0.136 RTF`), acting out Hydrogen's `[delivery_style]` and vocal/scoped tags with **zero cross-lingual accent bleed**.
+   - **Step 3a (Target-Language Anchor):** `gemini-3.8-flash-lite-tts` synthesizes **only 1 clean target-language anchor sentence per speaker**, and `DubSyncWorker`'s `OpenVoice v2` (MIT, 131 MB) adapts each anchor to the speaker's Stage 1 denoised voice.
+   - **Step 3b (Same-Language Expressive Synthesis):** `DubSyncWorker.synthesize_drama3_batch` launches isolated `/opt/venvs/drama3` (`vllm-omni`, `fishaudio/drama-3`, high-batch `max_num_seqs=32`, `max_workers=16`, persistent `/models_llm/vllm_cache`) and synthesizes all dialogue batches via **same-language cloning** (`ES→ES`, `FR→FR`, `EN→EN`) at **`10–15× real-time`** (`~9.4 s` for 18 clauses). Because Pass-2 closed-loop Hydrogen feedback runs in Vertex AI (`~6 s`), Drama 3 stays **hot in VRAM** across Pass-1 and Pass-2 with zero second reboot.
    - **Original-Vocal 10 Hz Envelope Loudness Matching & Broadcast Mix:** Matches each dubbed clip's 75th-percentile active RMS against the original Pass-3 vocal 10 Hz RMS envelope over its exact `[start_s, end_s]` window (clamped `[-12, +10] dB` with `0.85×` downward damping and `-1.0 dBFS` peak protection), sums matched vocals + `bg_stem.wav` at `0.0 dB` to preserve the original vocal-to-background ratio, and applies one gentle master EBU R128 pass (`-16.0 LUFS`, `alimiter=0.95`). Exports isolated `speaker_<speaker_id>_dry.wav` tracks for HuBERT and writes four clean `.srt`/`.vtt` files (all vocal tags stripped).
 4. **Route (`shot_router.py` + `Light-ASD` + `gemini-4-hydrogen` Vision Tiebreak):** Runs concurrently with Step 3 (`0 s` added critical-path latency). `Light-ASD` resolves clear speaking shots directly at `$0` Vision cost; only genuinely ambiguous multi-face shots invoke an unbiased max-separation contact sheet mapped by Hydrogen Vision (`~$0.007–$0.009`), emitting `union(raw, placed)` spans clipped strictly to `obs_range`.
-5. **Render (`DubSyncWorker.run_lipsync_slice`, 1× H100):** Runs Alibaba **`TBDub V1.1` Teacher (12-step)** (`audio_cfg=5.0, ref_cfg=2.5`) in `fast_fp8_sage_compile` mode (`41.9–46.5 dB` mouth-ROI PSNR vs. BF16) with Active-RMS HuBERT, `1.26×` mouth-centered framing, 5-frame real-frame camera-cut pre-roll, chunked causal `Wan2.2_VAE`, and `V3_CRISP` GPU compositing, then remuxes lossless 192k AAC + soft `mov_text` subtitles.
+5. **Render (`DubSyncWorker.run_lipsync_slice`, 1× RTX PRO 6000):** Cleanly unloads Drama 3, loads Alibaba **`TBDub V1.1` Teacher (12-step)** (`audio_cfg=5.0, ref_cfg=2.5`) in `fast_fp8_sage_compile` mode with persistent `/models/inductor_cache_sm120`, Active-RMS HuBERT, `1.26×` mouth-centered framing, 5-frame real-frame camera-cut pre-roll, chunked causal `Wan2.2_VAE`, and `V3_CRISP` GPU compositing, then remuxes lossless 192k AAC + soft `mov_text` subtitles and scales back to zero (`scaledown_window=60`).
 
 ## 2. ASD-first & vision-anchored shot routing
 
@@ -75,7 +75,7 @@ Standard zero-shot cross-lingual TTS (cloning an English speaker's WAV directly 
 3. **Hydrogen-directed emotional acting & paralinguistics (`director.py` → `modal_worker.py`):** Stage 2 `gemini-4-hydrogen` emits per-segment `delivery_style` stage directions (e.g., `[Intense, hyped-up shouting]`, `[Warm, welcoming broadcast host]`, `[Calm, focused tactical report]`) plus inline/scoped cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`), translated cleanly into Fish Audio Drama 3's native control syntax (`[delivery_style]`, `[chuckle]`, `[short pause]`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`) while stripping tags cleanly for subtitles and `ref_text`.
 4. **1-pass closed-loop timing feedback & original-vocal envelope loudness matching:** Outliers outside `[0.82×, 1.18×]` of their slot undergo one text-only Hydrogen rewrite pass and re-synthesize on the exact same Drama 3 speaker anchor. A C-speed PCM16 mixer matches each clip's 75th-percentile active RMS against the original Pass-3 clean-vocal 10 Hz envelope (keeping cinema shouting roaring loud, distant seated press-room reporters naturally subtle, and trailing consonants smoothly padded/faded), sums vocals + preserved RoFormer Music+SFX+Crowd at `0.0 dB` to retain the original vocal-to-background ratio, and applies one master `-16.0 LUFS` EBU R128 pass.
 
-> **100% MIT/Apache Commercial Mode:** Set `PipelineOptions(voice_cloning_engine="openvoice_v2")` to bypass `FishDrama3Worker` and run strictly on MIT / Apache 2.0 weights + Google Cloud Vertex AI Commercial ToS (see [LICENSES.md](LICENSES.md)).
+> **100% MIT/Apache Commercial Mode:** Set `PipelineOptions(voice_cloning_engine="openvoice_v2")` to bypass Fish Audio Drama 3 and run strictly on MIT / Apache 2.0 weights + Google Cloud Vertex AI Commercial ToS (see [LICENSES.md](LICENSES.md)).
 
 ## 4. TBDub V1.1 Teacher (12-step), streaming VAE, and real-frame pre-roll
 
@@ -108,14 +108,10 @@ All core pipeline models are MIT (`BS-RoFormer`, `Mel-Band RoFormer Crowd`, `Res
 
 ## Quickstart
 
-### 1. Deploy the Modal H100 workers (`DubSyncWorker` + `FishDrama3Worker`)
+### 1. Deploy the single-GPU serverless Modal worker (`DubSyncWorker` on 1× RTX PRO 6000)
 
 ```bash
-# Production: deploy DubSyncWorker + FishDrama3Worker to Modal H100
 modal deploy deploy/modal_worker.py
-
-# Or zero-Modal-spend development on Google Colab Pro (A100 40/80 GB)
-python deploy/colab_dev_worker.py --models-dir /content/drive/MyDrive/dubsync_models --port 8000
 ```
 
 ### 2. Run the unified CLI
@@ -126,23 +122,17 @@ Requires Python 3.11+, `ffmpeg`/`ffprobe`, and Google Cloud Vertex AI credential
 python -m venv backend/.venv
 backend/.venv/bin/pip install -e "backend[dev]"
 
-# Run the universal 5-step Setup B pipeline on any video (stops idle Modal containers immediately)
+# Run the universal 5-step Setup B pipeline on any video (scales to zero automatically; --stop-after skips the 60s window)
 backend/.venv/bin/python deploy/run_dubsync.py \
   --input /path/to/clip.mp4 \
   --src en --tgt es --accent "Spain (Castilian Madrid)" \
   --multi --stop-after
-
-# Or point the exact same CLI at a Colab dev tunnel
-backend/.venv/bin/python deploy/run_dubsync.py \
-  --input /path/to/clip.mp4 \
-  --src en --tgt fr --accent "France (Parisian)" \
-  --colab-url https://your-tunnel.trycloudflare.com
 ```
 
 ### 3. Local web studio & test suite (CPU mock mode)
 
 ```bash
-# Backend tests (75 tests, including Setup B wiring, envelope loudness matching & license hygiene)
+# Backend tests (81 tests covering single-GPU serverless wiring, Setup B, envelope loudness & license hygiene)
 backend/.venv/bin/pytest backend/tests -q
 
 # FastAPI backend (defaults to DUBSYNC_MOCK_PIPELINE=true for CPU-only UI dev)
