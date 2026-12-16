@@ -1,4 +1,4 @@
-"""Unit tests for audio timing utilities, Vertex AI helpers, Hydrogen Director parsing, and TTS payload handling."""
+"""Unit tests for audio timing utilities, Qwen4 Director JSON parsing, and open-weight voice synthesis."""
 
 from __future__ import annotations
 
@@ -18,9 +18,8 @@ from app.pipeline.audio_utils import (
     run_ffmpeg,
     split_words_on_pauses,
 )
-from app.pipeline.director import parse_hydrogen_director_json
-from app.pipeline.vertex_auth import resolve_bcp47_language_code, vertex_api_base
-from app.pipeline.voice import build_voice_design_prompt, write_vertex_audio_payload
+from app.pipeline.qwen4_director import _extract_json_payload, sanitize_vocal_tags
+from app.pipeline.voice import build_voice_design_prompt
 from app.schemas import WordTimestamp
 
 
@@ -75,7 +74,7 @@ def test_build_atempo_filter_chain_handles_normal_and_extreme_ratios() -> None:
         build_atempo_filter_chain(0.0)
 
 
-def test_parse_hydrogen_director_json_handles_thought_and_fences() -> None:
+def test_extract_qwen4_json_handles_thought_and_fences() -> None:
     raw = """<thought>Analyzing lip movement and pauses.</thought>
     ```json
     {
@@ -92,42 +91,18 @@ def test_parse_hydrogen_director_json_handles_thought_and_fences() -> None:
           "source_text": "Hello world.",
           "translated_text": "Hola mundo.",
           "energy_offset_db": 0.5
-        },
-        {
-          "index": 1,
-          "speaker_id": "SPEAKER_00",
-          "speaker_slot": "auto",
-          "start": 1.8,
-          "end": 3.2,
-          "source_text": "Zero accent bleed.",
-          "translated_text": "Sin acento extranjero.",
-          "energy_offset_db": -5.0
         }
       ]
     }
     ```"""
-    segs, casting = parse_hydrogen_director_json(raw, multi_speaker=False)
-    assert len(segs) == 2
-    assert segs[0].translated_text == "Hola mundo."
-    assert segs[0].energy_offset_db == pytest.approx(0.5)
-    assert segs[1].translated_text == "Sin acento extranjero."
-    assert segs[1].energy_offset_db == pytest.approx(-2.0)  # Clamped to [-2, +2]
-    assert "Madrid" in casting["SPEAKER_00"]
+    parsed, clean, err = _extract_json_payload(raw)
+    assert clean is True and err == ""
+    assert parsed["segments"][0]["translated_text"] == "Hola mundo."
+    assert "Madrid" in parsed["speaker_casting"]["SPEAKER_00"]
+    assert sanitize_vocal_tags("Hola <whisper>bajo</whisper> [bad] <unknown>") == "Hola <whisper>bajo</whisper>"
 
 
-def test_vertex_bcp47_resolution_and_api_base() -> None:
-    assert vertex_api_base("global") == "https://aiplatform.googleapis.com"
-    assert vertex_api_base("us-central1") == "https://us-central1-aiplatform.googleapis.com"
-    assert resolve_bcp47_language_code("es", "Spain (Castilian Madrid)") == "es-ES"
-    assert resolve_bcp47_language_code("es", "Mexico (CDMX)") == "es-MX"
-    assert resolve_bcp47_language_code("es", "Argentina (Rioplatense)") == "es-AR"
-    assert resolve_bcp47_language_code("fr", "Metropolitan French (France)") == "fr-FR"
-    assert resolve_bcp47_language_code("fr", "Quebec French (Canada)") == "fr-CA"
-    assert resolve_bcp47_language_code("en", "British English (RP)") == "en-GB"
-    assert resolve_bcp47_language_code("pt", "Brazilian Portuguese") == "pt-BR"
-
-
-def test_voice_design_prompt_and_wav_payload_writer(tmp_path: Path) -> None:
+def test_voice_design_prompt_formatting() -> None:
     prompt = build_voice_design_prompt(
         accent="Mexico (CDMX)",
         accent_style_prompt="Warm documentary tone",
@@ -136,21 +111,6 @@ def test_voice_design_prompt_and_wav_payload_writer(tmp_path: Path) -> None:
     assert "Adult female" in prompt
     assert "Mexico (CDMX)" in prompt
     assert "Warm documentary tone" in prompt
-
-    # Raw L16 PCM payload gets wrapped cleanly into a valid 24 kHz mono WAV
-    pcm_out = tmp_path / "pcm_wrapped.wav"
-    write_vertex_audio_payload(b"\x00\x00" * 2400, "audio/L16;rate=24000", pcm_out)
-    with wave.open(str(pcm_out), "rb") as wf:
-        assert wf.getnchannels() == 1
-        assert wf.getsampwidth() == 2
-        assert wf.getframerate() == 24000
-        assert wf.getnframes() == 2400
-
-    # Existing RIFF WAVE payload is written verbatim
-    wav_bytes = pcm_out.read_bytes()
-    direct_out = tmp_path / "wav_direct.wav"
-    write_vertex_audio_payload(wav_bytes, "audio/wav", direct_out)
-    assert direct_out.read_bytes() == wav_bytes
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -292,8 +252,7 @@ def test_runaway_silence_tail_with_eos_click_and_strict_slot_cap(tmp_path: Path)
     assert ratio2 <= 1.38
 
 
-def test_run_voice_synthesis_retries_runaway_tts_clause(tmp_path: Path) -> None:
-    import base64
+def test_run_voice_synthesis_open_weight_zero_gcp_flow(tmp_path: Path) -> None:
     from unittest.mock import patch
     from app.config import Settings
     from app.pipeline.voice import run_voice_synthesis
@@ -302,34 +261,32 @@ def test_run_voice_synthesis_retries_runaway_tts_clause(tmp_path: Path) -> None:
     settings = Settings(
         DUBSYNC_DATA_DIR=tmp_path / "jobs",
         DUBSYNC_CACHE_DIR=tmp_path / "cache",
-        DUBSYNC_VENV_ROOT=tmp_path / "venvs",
-        GOOGLE_CLOUD_PROJECT="test-project",
-        VERTEX_ACCESS_TOKEN="fake-token",
+        GOOGLE_CLOUD_PROJECT="",
     )
     segs = [
         SpeechSegment(
-            index=0, start=0.2, end=0.8, text="Right?", translated_text="¿Me sigues?",
+            index=0, start=0.2, end=0.9, text="Right?", translated_text="¿Me sigues?",
             speaker_id="SPEAKER_00", speaker_slot="auto",
         )
     ]
-    # Attempt 1 returns 12s runaway PCM; Attempt 2 returns 0.7s clean PCM
-    long_b64 = base64.b64encode(b"\x01\x00" * (24000 * 12)).decode("ascii")
-    short_b64 = base64.b64encode(b"\x01\x00" * int(24000 * 0.7)).decode("ascii")
-    synth_attempts = []
 
-    def fake_http(url: str, *, method: str = "POST", payload=None, **_kw):
-        if method == "POST" and url.endswith("/voices"):
-            return {"id": "v-retry-1"}
-        if method == "POST" and ":generateContent" in url:
-            synth_attempts.append(payload["contents"][0]["parts"][0]["text"])
-            b64 = long_b64 if len(synth_attempts) == 1 else short_b64
-            return {
-                "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/L16;rate=24000", "data": b64}}]}}],
-                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 50},
-            }
-        if method == "DELETE":
-            return {}
-        raise AssertionError(f"Unexpected call {method} {url}")
+    def _mk_wav(p: Path, dur_s: float) -> Path:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * int(24000 * dur_s))
+        return p
+
+    def fake_stock(specs):
+        return {str(s["speaker_id"]): _mk_wav(tmp_path / f"anc_{s['speaker_id']}.wav", 3.0) for s in specs}, {"usd": 0.0}
+
+    def fake_ov2(native_anchors, _segs):
+        return {spk: (p.read_bytes(), txt) for spk, (p, txt) in native_anchors.items()}, {"usd": 0.0, "wall_s": 0.2}
+
+    def fake_drama3(_anchors, batches, suffix):
+        return {b.index: _mk_wav(tmp_path / f"b_{b.index}{suffix}.wav", 0.65) for b in batches}, {"usd": 0.0, "clips_synthesized": len(batches)}
 
     def fake_fit(raw_wav, aligned_wav, **_kw):
         aligned_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -343,14 +300,19 @@ def test_run_voice_synthesis_retries_runaway_tts_clause(tmp_path: Path) -> None:
         return output_wav
 
     with (
-        patch("app.pipeline.voice.vertex_http_json", side_effect=fake_http),
+        patch("app.pipeline.voice.trim_tts_silence", side_effect=lambda src, dst, **_kw: dst.write_bytes(src.read_bytes()) or dst),
         patch("app.pipeline.voice.fit_segment_to_window", side_effect=fake_fit),
         patch("app.pipeline.voice.assemble_timeline_and_mix", side_effect=fake_assemble),
     ):
         res = run_voice_synthesis(
             segs, None, tmp_path / "job",
             target_lang="es", accent="Spain (Castilian Madrid)",
-            total_duration_s=5.0, settings=settings,
+            total_duration_s=5.0,
+            stock_anchor_synthesizer=fake_stock,
+            hybrid_anchor_builder=fake_ov2,
+            hybrid_batch_synthesizer=fake_drama3,
+            enable_duration_feedback=False,
+            settings=settings,
         )
-    assert len(synth_attempts) == 2
+    assert len(res.aligned_clips) == 1
     assert res.aligned_clips[0].end_s - res.aligned_clips[0].start_s < 1.0

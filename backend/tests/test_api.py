@@ -71,8 +71,8 @@ def test_health_and_defaults_endpoints(client: TestClient) -> None:
     assert len(d["stack"]) == 4
     stack_by_stage = {item["stage"]: item for item in d["stack"]}
     assert "BS-RoFormer" in stack_by_stage["stems"]["model"]
-    assert "gemini-4-hydrogen" in stack_by_stage["director"]["model"]
-    assert "gemini-3.8-flash-lite-tts" in stack_by_stage["voice"]["model"]
+    assert "Qwen4-35B-A3B" in stack_by_stage["director"]["model"]
+    assert "Fish Audio Drama 3" in stack_by_stage["voice"]["model"]
     assert "TBDub" in stack_by_stage["lipsync"]["model"]
 
     opts = d["default_options"]

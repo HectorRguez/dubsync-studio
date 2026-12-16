@@ -201,9 +201,8 @@ def run_clip(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     settings = Settings(
-        GOOGLE_CLOUD_PROJECT=os.environ.get("GOOGLE_CLOUD_PROJECT", "hectorr-lab"),
-        VERTEX_LOCATION="global",
         DUBSYNC_MOCK_PIPELINE=False,
+        DUBSYNC_SINGLE_GPU_MODE=True,
         DUBSYNC_MODAL_APP_NAME=MODAL_APP_NAME,
         DUBSYNC_COLAB_WORKER_URL=colab_url or "",
     )

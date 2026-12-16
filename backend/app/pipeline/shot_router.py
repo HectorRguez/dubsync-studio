@@ -8,7 +8,7 @@ static studio podcasts, or moving multi-actor cinema):
      audio-visual Light-ASD lip-motion scores over original `src_turns` (zero LLM calls, zero
      cost — handles solo close-ups, silent listener cutaways, bystanders, and sequential
      multi-speaker handoffs automatically!).
-  3. `select_anchor_shots` + `build_contact_sheet_ffmpeg` + `assign_shots_with_hydrogen`:
+  3. `select_anchor_shots` + `build_contact_sheet_ffmpeg` + `assign_shots_with_qwen4`:
      invoked ONLY on genuinely ambiguous simultaneous-crosstalk shots (where >=2 faces move
      their lips concurrently during overlapping speech).
   4. `resolve_render_jobs_from_vision`: emits final shot-aligned, `obs_range`-clipped TBDub
@@ -210,7 +210,7 @@ def classify_shots_by_asd(
       - Gray zone (`asd_silent_thresh < top_score < asd_active_thresh`), close multi-face tie, track
         collision between two speakers, missing `asd_scores`, or genuine simultaneous crosstalk
         (`>=2` speakers overlapping by `>= crosstalk_min_frames` with `>=2` active faces) -> escalate
-        ONLY that shot to `ambiguous_candidates` for Hydrogen Vision tiebreak.
+        ONLY that shot to `ambiguous_candidates` for Qwen4 Vision tiebreak.
     """
     asd_assignments: dict[tuple[int, str], int | None] = {}
     ambiguous_candidates: list[dict] = []
@@ -399,8 +399,8 @@ def build_contact_sheet_ffmpeg(
     if not panels:
         return b""
 
-    cols = 4 if len(panels) >= 4 else max(1, len(panels))
-    cell_w, img_h, bar_h = 320, 180, 40
+    cols = 2 if len(panels) <= 4 else 4
+    cell_w, img_h, bar_h = 640, 360, 52
     cell_h = img_h + bar_h
 
     with tempfile.TemporaryDirectory(prefix="dubsync_sheet_") as tmp:
@@ -416,19 +416,19 @@ def build_contact_sheet_ffmpeg(
             p_jpg.write_bytes(c["keyframe_jpg"])
             inputs.extend(["-i", str(p_jpg)])
 
-            hdr1 = _escape_drawtext(f"S{sid} {c['time_range']} ({c['num_faces']}f)")
+            hdr1 = _escape_drawtext(f"S{sid}  {c['time_range']}  ({c['num_faces']} faces)")
             spk_short = ", ".join(
                 sp["speaker_id"].replace("SPEAKER_", "S") for sp in c["active_speakers"][:3]
             )
-            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:46])
+            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:52])
 
             lbl = f"[p{idx}]"
             filter_parts.append(
                 f"[{idx}:v]scale={cell_w}:{img_h},"
-                f"pad={cell_w}:{cell_h}:0:{bar_h}:color=0x181c24,"
-                f"drawtext=text='{hdr1}':x=6:y=4:fontsize=12:fontcolor=white,"
-                f"drawtext=text='{hdr2}':x=6:y=21:fontsize=12:fontcolor=0xa0f0ff,"
-                f"drawbox=x=0:y=0:w={cell_w}:h={cell_h}:color=0x464c5a:t=1{lbl}"
+                f"pad={cell_w}:{cell_h}:0:{bar_h}:color=0x141820,"
+                f"drawtext=text='{hdr1}':x=10:y=6:fontsize=18:fontcolor=white,"
+                f"drawtext=text='{hdr2}':x=10:y=28:fontsize=17:fontcolor=0x80f0ff,"
+                f"drawbox=x=0:y=0:w={cell_w}:h={cell_h}:color=0x4a5568:t=2{lbl}"
             )
             stack_inputs.append(lbl)
             r, col = divmod(idx, cols)

@@ -119,31 +119,31 @@ SUPPORTED_LANGUAGES: list[LanguageOption] = [
 COMMERCIAL_SAFE_STACK: list[StackComponentInfo] = [
     StackComponentInfo(
         stage=StageName.STEMS,
-        name="Prepare: 3-Pass Stems, Speech Denoise & 25fps Vision/ASD (1x H100)",
-        model="BS-RoFormer ep_317 + Crowd-RoFormer + Resemble-Enhance Denoiser (MIT) + RetinaFace-R34 (MIT) + OC-SORT (MIT) + Light-ASD (MIT)",
+        name="Prepare: 3-Pass Stems, Speech Denoise, 25fps Vision/ASD & Clean-Vocal ASR/Diarization",
+        model="BS-RoFormer ep_317 + Crowd-RoFormer + Resemble-Enhance (MIT) + RetinaFace-R34 (MIT) + OC-SORT (MIT) + Light-ASD (MIT) + Whisper-large-v3-turbo (MIT) + SpeechBrain ECAPA (Apache 2.0)",
         license="MIT / Apache 2.0",
-        description="Single H100 RPC: 3-pass audio separation + pure-PyTorch FP16 RetinaFace-R34, OC-SORT tracking & audio-visual Light-ASD cached on local NVMe.",
+        description="Single GPU RPC: 3-pass audio separation + 10 Hz vocal loudness envelope + 25 fps RetinaFace-R34/OC-SORT/Light-ASD + clean-vocal Whisper ASR + audio-visual ECAPA/F0 diarization.",
     ),
     StackComponentInfo(
         stage=StageName.DIRECTOR,
-        name="Direct: Multimodal Translation & Casting",
-        model="gemini-4-hydrogen (Vertex AI)",
-        license="Google Cloud Vertex AI",
-        description="0 MB GPU VRAM: native video+audio ASR, speaker voice casting, visual appearance descriptions, pause splits & duration-matched translation.",
+        name="Direct: 100% Open-Weight Multimodal Translation & Casting",
+        model="Qwen/Qwen4-35B-A3B-FP8 (Apache 2.0) + MIT syllables.py",
+        license="Apache 2.0 / MIT",
+        description="Zero Google Cloud / Vertex AI: 1 fps visual context + Whisper/ECAPA/prosody + deterministic MIT syllable-budget verify-and-repair, speaker visuals, delivery_style & vocal tags.",
     ),
     StackComponentInfo(
         stage=StageName.VOICE,
-        name="Voice: Native TTS + ChatterboxVC 24kHz Timbre Cloning (1x H100)",
-        model="gemini-3.8-flash-lite-tts (Vertex AI) + Resemble AI ChatterboxVC S3Gen (MIT)",
-        license="Google Cloud Vertex AI / MIT",
-        description="Native target-language TTS with 1-pass duration feedback, 24 kHz ChatterboxVC S3Gen voice cloning from denoised Stage 1 vocals, per-speaker dry tracks & -16 LUFS mix.",
+        name="Voice: Stock Fish Drama 3 Anchors + OpenVoice v2 + Fish Audio Drama 3 (44.1 kHz)",
+        model="Fish Audio Drama 3 (Community v1.0) + OpenVoice v2 (MIT) + 10 Hz Vocal-Envelope Matching",
+        license="Fish Audio Community v1.0 / MIT",
+        description="Zero-ref target-language base anchors -> OpenVoice v2 timbre adaptation (with YIN F0 pitch guard) -> Fish Audio Drama 3 44.1 kHz target->target synthesis, Qwen4 feedback & -16 LUFS mastering.",
     ),
     StackComponentInfo(
         stage=StageName.LIPSYNC,
-        name="Route & Render: ASD-First Routing + TBDub V1.1 (1x H100)",
-        model="Light-ASD (MIT) + Hydrogen Vision tiebreak + Alibaba TBDub V1.1 FP8+SageAttention + Wan2.2_VAE + V3_CRISP",
+        name="Route & Render: ASD-First Routing + Qwen4 Vision Tiebreak + TBDub V1.1",
+        model="Light-ASD (MIT) + Qwen4-35B-A3B Vision tiebreak (Apache 2.0) + Alibaba TBDub V1.1 FP8+SageAttention + Wan2.2_VAE + V3_CRISP",
         license="Apache 2.0 / MIT",
-        description="ASD-first shot routing (Vision tiebreak only on crosstalk/gray-zone shots) + single H100 FP8/SageAttention lip-sync with 5-frame cut pre-roll.",
+        description="ASD-first shot routing (hi-res 640x360 Qwen4 Vision tiebreak only on ambiguous shots) + TBDub V1.1 Teacher lip-sync with 5-frame cut pre-roll.",
     ),
 ]
 
@@ -195,7 +195,7 @@ def create_app(
         version="3.2.0",
         description=(
             "Single Commercial-Safe 4-Stage Zero-PyTorch C++20/CUDA Serverless Dubbing Studio "
-            "(BS-RoFormer + Crowd RoFormer -> Gemini 4 Hydrogen -> Gemini 3.8 TTS -> Alibaba TBDub V1.1)"
+            "(BS-RoFormer + Whisper/ECAPA -> Qwen4-35B-A3B -> OpenVoice v2 + Fish Drama 3 -> Alibaba TBDub V1.1)"
         ),
     )
     app.state.settings = cfg

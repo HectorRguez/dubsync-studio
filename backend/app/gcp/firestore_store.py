@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.gcp.gpu_queue import ACTIVE_STATUSES, claim_next_gpu_job, plan_gpu_queue
-from app.pipeline.vertex_auth import resolve_gcp_access_token
+from app.gcp.auth import resolve_gcp_access_token
 from app.schemas import JobRecord, JobStatus
 
 log = logging.getLogger("dubsync.firestore")

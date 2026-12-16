@@ -1,0 +1,164 @@
+"""Dedicated unit tests for the 100% open-weight Qwen4 + Single-GPU + Modal cost-cap stack."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+from app.config import Settings
+from app.pipeline.gpu_client import SingleGPUHTTPClient, create_gpu_client
+from app.pipeline.qwen4_director import (
+    apply_segments_override,
+    run_qwen4_director,
+)
+from app.schemas import SegmentOverride
+
+
+def test_qwen4_director_batched_syllable_repair_and_slot_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Qwen4 Director repairs out-of-band lines using MIT syllables.py and normalizes speaker_slot='center'."""
+    import app.pipeline.qwen4_director as qmod
+
+    monkeypatch.setattr(qmod, "_extract_1fps_frame_uris", lambda *_a, **_kw: [(0.5, "data:image/jpeg;base64,ZmFrZQ==")])
+    call_count = 0
+
+    def fake_chat(messages, *, reasoning_effort="low", max_tokens=16384, **_kw):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # Initial pass: clause 0 way too long (~30 syllables for a 2.0s = 14 syl budget!) + speaker_slot='center'
+            return {
+                "content": json.dumps(
+                    {
+                        "speaker_casting": {"SPEAKER_00": "Adult male host, warm baritone"},
+                        "speaker_visuals": {"SPEAKER_00": "Man in navy suit at podium"},
+                        "segments": [
+                            {
+                                "index": 0,
+                                "speaker_id": "SPEAKER_00",
+                                "speaker_slot": "center",
+                                "start": 0.0,
+                                "end": 2.0,
+                                "source_text": "All systems are ready to go right now.",
+                                "translated_text": "Todos los sistemas principales de la estación ya están completamente preparados para arrancar ahora mismo.",
+                                "delivery_style": "Excited, energetic shouting",
+                                "energy_offset_db": 1.0,
+                            }
+                        ],
+                    }
+                ),
+                "prompt_tokens": 800,
+                "completion_tokens": 120,
+                "usd": 0.005,
+            }
+        # Repair pass: tightens to ~13 syllables (within [0.82x, 1.18x] of 14!)
+        assert max_tokens >= 12288
+        return {
+            "content": json.dumps(
+                {
+                    "rewrites": [
+                        {
+                            "index": 0,
+                            "translated_text": "Todos los sistemas ya están listos.",
+                        }
+                    ]
+                }
+            ),
+            "prompt_tokens": 300,
+            "completion_tokens": 40,
+            "usd": 0.001,
+        }
+
+    asr_diar = {
+        "clauses": [
+            {
+                "index": 0,
+                "start": 0.0,
+                "end": 2.0,
+                "speaker_id": "SPEAKER_00",
+                "source_text": "All systems are ready to go right now.",
+                "prosody": {"rms_rel_db": 4.2, "loudness_cue": "LOUD", "f0_hz": 128.0},
+            }
+        ],
+        "speaker_voice_refs": {"SPEAKER_00": [0.0, 2.0]},
+        "speaker_f0_hz": {"SPEAKER_00": 128.0},
+    }
+    res = run_qwen4_director(
+        tmp_path / "dummy.mp4",
+        tmp_path / "job",
+        asr_diarization=asr_diar,
+        chat_fn=fake_chat,
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        multi_speaker=True,
+        settings=Settings(GOOGLE_CLOUD_PROJECT=""),
+    )
+    assert call_count >= 2
+    assert len(res.segments) == 1
+    assert res.segments[0].speaker_slot in ("auto", "left", "right")  # normalized from 'center'
+    assert res.segments[0].translated_text == "Todos los sistemas ya están listos."
+    assert res.speaker_visuals["SPEAKER_00"] == "Man in navy suit at podium"
+    assert res.estimated_cost_usd >= 0.006
+
+
+def test_apply_segments_override_sanitizes_tags_and_clamps_energy() -> None:
+    segs = apply_segments_override(
+        [
+            SegmentOverride(
+                start=0.5,
+                end=2.0,
+                text="<chuckle> Hola <whisper>secreto</whisper> <unknown>",
+                speaker_id="SPEAKER_01",
+                speaker_slot="right",
+                energy_offset_db=2.8,
+            )
+        ]
+    )
+    assert len(segs) == 1
+    assert segs[0].translated_text == "<chuckle> Hola <whisper>secreto</whisper>"
+    assert segs[0].text == "Hola secreto"
+    assert segs[0].energy_offset_db == pytest.approx(2.0)
+
+
+def test_modal_worker_enforces_single_container_and_60s_scaledown_defaults(tmp_path: Path) -> None:
+    """Guard against Modal billing leaks: max_containers=1 and scaledown_window=60 by default."""
+    repo_root = Path(__file__).resolve().parents[2]
+    src = (repo_root / "deploy" / "modal_worker.py").read_text(encoding="utf-8")
+    assert 'MODAL_MAX_CONTAINERS = max(1, int(os.environ.get("DUBSYNC_MODAL_MAX_CONTAINERS", "1")))' in src
+    assert 'MODAL_SCALEDOWN_S = max(30, int(os.environ.get("DUBSYNC_MODAL_SCALEDOWN_S", "60")))' in src
+    assert src.count("max_containers=MODAL_MAX_CONTAINERS") == 3
+    assert src.count("scaledown_window=MODAL_SCALEDOWN_S") == 3
+    assert "scaledown_window=480" not in src
+    assert "scaledown_window=360" not in src
+
+
+def test_single_gpu_http_client_and_worker_routes(tmp_path: Path) -> None:
+    """Verify SingleGPUHTTPClient selection and that deploy/colab_dev_worker.py exposes all 5 open-weight endpoints."""
+    settings = Settings(DUBSYNC_GPU_WORKER_URL="http://127.0.0.1:8099", DUBSYNC_SINGLE_GPU_MODE=True)
+    client = create_gpu_client(settings)
+    assert isinstance(client, SingleGPUHTTPClient)
+    assert client.backend_name == "single_gpu_http"
+    assert settings.single_gpu_mode is True
+
+    colab_path = Path(__file__).resolve().parents[2] / "deploy" / "colab_dev_worker.py"
+    spec = importlib.util.spec_from_file_location("single_gpu_worker_routes_test", str(colab_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    app = mod.create_app(tmp_path / "models", tmp_path / "jobs", eager_load_mw=False)
+    routes = {getattr(r, "path", "") for r in app.routes}
+    for required in (
+        "/health",
+        "/prepare",
+        "/qwen4/chat",
+        "/drama3/stock_anchors",
+        "/drama3/synthesize",
+        "/convert_voices",
+        "/lipsync_slice",
+        "/cleanup/{stage_job_id}",
+    ):
+        assert required in routes, f"Single-GPU worker missing route {required}"

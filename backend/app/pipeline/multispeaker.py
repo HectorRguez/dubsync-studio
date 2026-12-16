@@ -1,7 +1,7 @@
 """Multi-speaker timeline routing, active-span merging, and per-speaker dry audio isolation.
 
-Used cleanly across Stage 2 (Gemini 4 Hydrogen `[LEFT]`/`[RIGHT]` speaker attribution),
-Stage 3 (per-speaker Vertex TTS Voice Design + isolated dry tracks), and Stage 4
+Used cleanly across Stage 2 (Whisper-turbo + ECAPA/ASD + Qwen4-35B-A3B `[LEFT]`/`[RIGHT]` speaker attribution),
+Stage 3 (per-speaker Fish Audio Drama 3 + OpenVoice v2 cloning & isolated dry tracks), and Stage 4
 (Alibaba TBDub V1.1 active-span multi-speaker rendering with 6-frame cosine crossfade).
 """
 
@@ -360,7 +360,7 @@ def extract_vocal_windows_from_envelope(
 
     Uses an adaptive `max(-58 dB, p95 - 22 dB)` threshold so loud action movies (`p95 ~ -11 dB`)
     and quiet broadcasts (`p95 ~ -33 dB`) both yield exact vocal activity spans (zero extra ML models).
-    Fed directly into Stage 2 Hydrogen Director as its acoustic timeline ruler so timestamps and
+    Fed into Stage 2/3 timing utilities as a clean-vocal acoustic speech window ruler.
     syllable budgets are natively accurate with zero post-hoc boundary patching.
     """
     if not vocal_rms_db or fps <= 0:
