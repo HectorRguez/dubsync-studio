@@ -527,6 +527,96 @@ def _build_stems_separators(
     return sep1, sep2, denoiser
 
 
+def _apply_vocal_snr_reference_gate(
+    dry_vox_wav,
+    combined_bg,
+    sr: int,
+    *,
+    frame_ms: float = 50.0,
+    min_snr_db: float = 6.0,
+    min_vocal_db: float = -52.0,
+    fade_ms: float = 15.0,
+):
+    """Apply a click-free 50 ms vocal-vs-BG SNR gate to the reference vocal stem.
+
+    Keeps frames where `vocal_db - bg_db >= +6 dB` (and `vocal_db >= -52 dBFS`) so residual
+    camera shutters, crowd bursts, or music bleed never pollute OpenVoice v2 / Fish Audio
+    reference clips or the 10 Hz loudness envelope. Never touches `combined_bg` or the final mix.
+    Falls back cleanly (+3 dB, then ungated) if a scene is continuously below threshold so a
+    speaker's only reference is never wiped out.
+    """
+    import numpy as np
+
+    vox = np.asarray(dry_vox_wav, dtype=np.float32)
+    bg = np.asarray(combined_bg, dtype=np.float32)
+    n = min(len(vox), len(bg))
+    if n == 0 or sr <= 0:
+        return vox, {"applied": False, "threshold_db": min_snr_db, "kept_active_pct": 100.0, "gated_active_frames": 0}
+
+    vox_m = vox[:n].mean(axis=1) if vox.ndim > 1 else vox[:n]
+    bg_m = bg[:n].mean(axis=1) if bg.ndim > 1 else bg[:n]
+
+    hop = max(1, int(round(sr * (frame_ms / 1000.0))))
+    n_frames = (n + hop - 1) // hop
+    vox_db = np.empty(n_frames, dtype=np.float32)
+    bg_db = np.empty(n_frames, dtype=np.float32)
+    for fi in range(n_frames):
+        a = fi * hop
+        b = min(n, a + hop)
+        vr = float(np.sqrt(np.mean(vox_m[a:b].astype(np.float64) ** 2)) + 1e-12)
+        br = float(np.sqrt(np.mean(bg_m[a:b].astype(np.float64) ** 2)) + 1e-12)
+        vox_db[fi] = max(-80.0, float(20.0 * math.log10(vr)))
+        bg_db[fi] = max(-80.0, float(20.0 * math.log10(br)))
+
+    snr_db = vox_db - bg_db
+    active = vox_db >= float(min_vocal_db)
+    n_active = int(np.sum(active))
+    if n_active == 0:
+        return vox, {"applied": False, "threshold_db": min_snr_db, "kept_active_pct": 0.0, "gated_active_frames": 0}
+
+    used_thresh = float(min_snr_db)
+    keep = active & (snr_db >= used_thresh)
+    if int(np.sum(keep)) < max(1, int(0.15 * n_active)):
+        used_thresh = 3.0
+        keep = active & (snr_db >= used_thresh)
+        if int(np.sum(keep)) < max(1, int(0.15 * n_active)):
+            return vox, {
+                "applied": False,
+                "reason": "low_snr_fallback_ungated",
+                "threshold_db": used_thresh,
+                "kept_active_pct": 100.0,
+                "gated_active_frames": 0,
+            }
+
+    # Expand per-frame mask to samples and smooth with a click-free fade kernel
+    sample_mask = np.repeat(keep.astype(np.float32), hop)[:n]
+    fade_n = max(1, int(round(sr * (fade_ms / 1000.0))))
+    if fade_n > 1 and n > fade_n:
+        kernel = np.ones(fade_n, dtype=np.float32) / float(fade_n)
+        sample_mask = np.convolve(sample_mask, kernel, mode="same").astype(np.float32)
+        sample_mask = np.clip(sample_mask, 0.0, 1.0)
+
+    out = vox.copy()
+    if out.ndim > 1:
+        out[:n] *= sample_mask[:, None]
+    else:
+        out[:n] *= sample_mask
+
+    kept_active = int(np.sum(keep))
+    gated_active = max(0, n_active - kept_active)
+    mean_snr = float(np.mean(snr_db[keep])) if kept_active > 0 else 0.0
+    return out, {
+        "applied": True,
+        "frame_ms": float(frame_ms),
+        "threshold_db": round(used_thresh, 1),
+        "active_frames": n_active,
+        "kept_active_frames": kept_active,
+        "gated_active_frames": gated_active,
+        "kept_active_pct": round(100.0 * kept_active / float(n_active), 1),
+        "mean_kept_snr_db": round(mean_snr, 1),
+    }
+
+
 def _run_stems_impl(
     source_audio_bytes: bytes,
     gpu_key: str,
@@ -700,29 +790,40 @@ def _run_stems_impl(
         room_noise_db = _rms_db(room_noise_wav)
         clean_vox_db = _rms_db(dry_vox_wav)
 
-        # 10 Hz (100 ms) RMS envelope in dBFS over Pass-3 Resemble-Enhance clean vocals
+        # Keep natural recorded level (no dynamic AGC pumping); fold real extracted room/mic ambience
+        # straight into `combined_bg` so speech pauses preserve real background ambience cleanly!
+        crowd_scale = 0.70 if music_db < -34.0 else 1.0
+        combined_bg = np.clip(music_wav + crowd_scale * crowd_wav + room_noise_wav, -0.98, 0.98).astype(np.float32)
+
+        # 50 ms vocal-vs-BG SNR gate (+6 dB) on the reference/analysis vocal stem ONLY (never on `combined_bg`
+        # or the final mix!) so residual shutters/music/crowd bleed never pollute voice-cloning references
+        # or spike the 10 Hz original-vocal loudness envelope.
+        ref_vox_wav, ref_snr_stats = _apply_vocal_snr_reference_gate(
+            dry_vox_wav,
+            combined_bg,
+            sr,
+            frame_ms=50.0,
+            min_snr_db=6.0,
+        )
+
+        # 10 Hz (100 ms) RMS envelope in dBFS over SNR-gated clean vocals
         # so Stage 3 preserves exact original speaker loudness dynamics & vocal-to-BG balance.
         hop_10hz = max(1, int(round(sr * 0.1)))
-        n_bins_10hz = max(1, (len(dry_vox_wav) + hop_10hz - 1) // hop_10hz)
+        n_bins_10hz = max(1, (len(ref_vox_wav) + hop_10hz - 1) // hop_10hz)
         vocals_rms_10hz_db: list[float] = []
         for bi in range(n_bins_10hz):
-            seg_b = dry_vox_wav[bi * hop_10hz : (bi + 1) * hop_10hz]
+            seg_b = ref_vox_wav[bi * hop_10hz : (bi + 1) * hop_10hz]
             if len(seg_b) == 0:
                 vocals_rms_10hz_db.append(-80.0)
             else:
                 b_rms = float(np.sqrt(np.mean(seg_b.astype(np.float64) ** 2)) + 1e-12)
                 vocals_rms_10hz_db.append(round(max(-80.0, float(20.0 * math.log10(b_rms))), 1))
 
-        # Keep natural recorded level (no dynamic AGC pumping); fold real extracted room/mic ambience
-        # straight into `combined_bg` so speech pauses preserve real background ambience cleanly!
-        crowd_scale = 0.70 if music_db < -34.0 else 1.0
-        combined_bg = np.clip(music_wav + crowd_scale * crowd_wav + room_noise_wav, -0.98, 0.98).astype(np.float32)
-
         dry_vox_p = work / "dry_vocals_44k.wav"
         sf.write(str(dry_vox_p), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
         if save_clean_vocals_44k_path is not None:
             save_clean_vocals_44k_path.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(save_clean_vocals_44k_path), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
+            sf.write(str(save_clean_vocals_44k_path), np.clip(ref_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
 
         if save_clean_vocals_16k_path is not None:
             save_clean_vocals_16k_path.parent.mkdir(parents=True, exist_ok=True)
@@ -768,7 +869,8 @@ def _run_stems_impl(
             "room_noise_rms_db": round(room_noise_db, 2),
             "clean_vocals_rms_db": round(clean_vox_db, 2),
             "vocals_rms_10hz_db": vocals_rms_10hz_db,
-            "usd": round(total_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
+            "ref_snr_gate": ref_snr_stats,
+            "usd": round(total_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=64.0), 5),
         },
     )
 

@@ -1480,14 +1480,43 @@ def test_trim_tail_decay_and_mid_phrase_short_pause_coalescing(tmp_path: Path) -
     assert "nos centramos en los <short pause> próximos diez días." == batches[0].text
 
 
+def test_vocal_snr_reference_gate_strips_bleed_and_preserves_clean_speech(tmp_path: Path) -> None:
+    """50ms +6dB SNR reference gate suppresses leaked background bursts while preserving clean speech & fallback."""
+    import importlib.util
 
+    mw = _load_modal_worker_for_test(tmp_path)
+    assert callable(getattr(mw, "_apply_vocal_snr_reference_gate", None))
+    if importlib.util.find_spec("numpy") is None:
+        return
 
+    import numpy as np
 
+    sr = 16000
+    n = sr * 2  # 2.0s total: [0..1.0s] clean speech (+16 dB SNR), [1.0..2.0s] loud BG burst with leaked vocal (-6 dB SNR)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    vox = np.zeros(n, dtype=np.float32)
+    bg = np.zeros(n, dtype=np.float32)
 
+    # First second: clean vocal (-14 dBFS) over quiet room (-34 dBFS) -> SNR = +20 dB (must KEEP)
+    vox[:sr] = 0.28 * np.sin(2.0 * np.pi * 220.0 * t[:sr])
+    bg[:sr] = 0.028 * np.sin(2.0 * np.pi * 90.0 * t[:sr])
+    # Second second: loud shutter/music burst in BG (-10 dBFS) leaking into vocal (-16 dBFS) -> SNR = -6 dB (must GATE)
+    vox[sr:] = 0.22 * np.sin(2.0 * np.pi * 600.0 * t[sr:])
+    bg[sr:] = 0.45 * np.sin(2.0 * np.pi * 600.0 * t[sr:])
 
+    gated, stats = mw._apply_vocal_snr_reference_gate(vox, bg, sr, frame_ms=50.0, min_snr_db=6.0)
+    assert stats["applied"] is True
+    assert stats["threshold_db"] == 6.0
+    assert stats["gated_active_frames"] >= 18
+    clean_rms = float(np.sqrt(np.mean(gated[sr // 4 : (3 * sr) // 4] ** 2)))
+    bleed_rms = float(np.sqrt(np.mean(gated[sr + sr // 4 : n - sr // 4] ** 2)))
+    assert clean_rms > 0.18, f"Clean speech attenuated unexpectedly: {clean_rms}"
+    assert bleed_rms < 1e-4, f"Bleed burst was not gated cleanly: {bleed_rms}"
 
-
-
-
-
+    # Fallback check: continuously loud BG (SNR = 0 dB everywhere) must fall back ungated rather than returning silence
+    noisy_vox = 0.20 * np.sin(2.0 * np.pi * 220.0 * t)
+    noisy_bg = 0.20 * np.sin(2.0 * np.pi * 90.0 * t)
+    fb_out, fb_stats = mw._apply_vocal_snr_reference_gate(noisy_vox, noisy_bg, sr, frame_ms=50.0, min_snr_db=6.0)
+    assert fb_stats["applied"] is False
+    assert float(np.sqrt(np.mean(fb_out**2))) > 0.12
 
