@@ -273,6 +273,12 @@ def _build_pass1_prompt(
         dur = max(0.15, float(cl["end"]) - float(cl["start"]))
         budget = syl_mod.compute_clause_budget(dur, target_lang)
         p = cl.get("prosody") or {}
+        f0_hz = float(p.get("f0_mean_hz") or 0.0)
+        voice_reg = (
+            "male_pitch"
+            if 60.0 <= f0_hz <= 165.0
+            else ("female_pitch" if f0_hz >= 175.0 else "neutral_pitch")
+        )
         enriched.append(
             {
                 "index": int(cl["index"]),
@@ -282,6 +288,8 @@ def _build_pass1_prompt(
                 "duration_s": round(dur, 2),
                 "target_syllables": budget,
                 "source_text": str(cl["source_text"]),
+                "f0_hz": round(f0_hz, 1) if f0_hz > 0.0 else None,
+                "voice_register": voice_reg,
                 "rms_rel_db": p.get("rms_rel_db", 0.0),
                 "loudness_cue": p.get("loudness_cue", "NORMAL"),
                 "internal_pauses": cl.get("internal_pauses", []),
@@ -313,9 +321,10 @@ def _build_pass1_prompt(
         "  * Always close `<emphasis>...</emphasis>` and `<whisper>...</whisper>` cleanly.\n\n"
         "SPEAKER CONSISTENCY & VISUAL MERGING (CRITICAL):\n"
         "- Preserve ALL clauses in exact chronological order with their exact `start` and `end` timestamps.\n"
-        "- CHECK THE VIDEO FRAMES CAREFULLY: If the audio diarizer split ONE visible actor across two IDs (for example,\n"
-        "  the same bearded man talking calmly as `SPEAKER_00` and later shouting as `SPEAKER_02`), MERGE them into the\n"
-        "  earlier canonical ID (`SPEAKER_00`) across ALL their segments and omit the duplicate ID!\n"
+        "- CHECK THE VIDEO FRAMES & ACOUSTIC PITCH CAREFULLY: Only merge two speaker IDs if they have the SAME\n"
+        "  `voice_register` / compatible `f0_hz` (within ~35 Hz) AND are unmistakably the same visible actor.\n"
+        "  NEVER merge a `male_pitch` (~100–160 Hz) speaker into a `female_pitch` (~180–260 Hz) speaker (or vice versa),\n"
+        "  even when two people stand next to each other at a podium!\n"
         "- Emit `speaker_layout` (typical wide-shot face X in `[0.0, 1.0]`, or `0.5` if solo/off-camera), "
         "`speaker_casting` (vivid English voice-actor casting description matching observed gender/age/timbre and "
         f"native {accent} accent; do NOT mention speaking speed), `speaker_visuals` (unmistakable visual appearance: "
@@ -363,6 +372,78 @@ def _build_surgical_repair_prompt(
         f"Clauses to repair:\n{json.dumps(items, ensure_ascii=False)}\n\n"
         'Return ONLY compact JSON: {"rewrites":[{"index":0,"translated_text":"..."}]}'
     )
+
+
+def _enforce_acoustic_f0_speaker_guard(
+    raw_segments: list[dict[str, Any]],
+    asr_clauses: Sequence[dict[str, Any]],
+    *,
+    max_f0_delta_hz: float = 40.0,
+) -> int:
+    """Reject Qwen4 speaker reassignments that contradict acoustic vocal pitch (F0).
+
+    Prevents visual-proximity merges (e.g. two officials standing side-by-side at a podium)
+    from assigning a ~120 Hz male speaker's lines to a ~230 Hz female speaker (or vice versa),
+    while still allowing valid same-register merges of the same visible actor.
+    """
+    if not raw_segments or not asr_clauses:
+        return 0
+
+    spk_f0s: dict[str, list[float]] = {}
+    asr_by_idx: dict[int, dict[str, Any]] = {}
+    for cl in asr_clauses:
+        idx = int(cl.get("index", -1))
+        if idx >= 0:
+            asr_by_idx[idx] = cl
+        spk = str(cl.get("speaker_id") or "")
+        f0 = float((cl.get("prosody") or {}).get("f0_mean_hz") or 0.0)
+        if spk and 60.0 <= f0 <= 380.0:
+            spk_f0s.setdefault(spk, []).append(f0)
+
+    def _median(vals: list[float]) -> float:
+        s = sorted(vals)
+        n = len(s)
+        return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+    spk_med_f0 = {spk: _median(vals) for spk, vals in spk_f0s.items() if vals}
+
+    def _is_male(f0: float) -> bool:
+        return 60.0 <= f0 <= 165.0
+
+    def _is_female(f0: float) -> bool:
+        return f0 >= 175.0
+
+    reverted = 0
+    for seg in raw_segments:
+        q_spk = str(seg.get("speaker_id") or "")
+        # Match to source ASR clause by index first, else max temporal overlap
+        cl = asr_by_idx.get(int(seg.get("index", -1)))
+        if cl is None:
+            s0, s1 = float(seg.get("start", 0.0)), float(seg.get("end", 0.0))
+            best_ov = 0.0
+            for cand in asr_clauses:
+                ov = min(s1, float(cand.get("end", 0.0))) - max(s0, float(cand.get("start", 0.0)))
+                if ov > best_ov:
+                    best_ov = ov
+                    cl = cand
+        if cl is None:
+            continue
+
+        asr_spk = str(cl.get("speaker_id") or "")
+        if not asr_spk or asr_spk == q_spk:
+            continue
+
+        cl_f0 = float((cl.get("prosody") or {}).get("f0_mean_hz") or 0.0)
+        src_f0 = cl_f0 if 60.0 <= cl_f0 <= 380.0 else spk_med_f0.get(asr_spk, 0.0)
+        dst_f0 = spk_med_f0.get(q_spk, 0.0)
+        if src_f0 <= 0.0 or dst_f0 <= 0.0:
+            continue
+
+        cross_gender = (_is_male(src_f0) and _is_female(dst_f0)) or (_is_female(src_f0) and _is_male(dst_f0))
+        if cross_gender or abs(src_f0 - dst_f0) >= max_f0_delta_hz:
+            seg["speaker_id"] = asr_spk
+            reverted += 1
+    return reverted
 
 
 def run_qwen4_director(
@@ -508,6 +589,11 @@ def run_qwen4_director(
     raw_segments.sort(key=lambda s: float(s.get("start", 0.0)))
     for idx, s in enumerate(raw_segments):
         s["index"] = idx
+
+    # Hard acoustic F0 guard: reject cross-gender or large-F0 (>=40 Hz) speaker flips by Qwen4!
+    reverted_flips = _enforce_acoustic_f0_speaker_guard(raw_segments, clauses)
+    if reverted_flips:
+        print(f"[qwen4_director] Acoustic F0 guard reverted {reverted_flips} cross-pitch speaker flip(s).", flush=True)
 
     # Deterministic MIT `syllables.py` verify-and-repair loop (batched <= 3 clauses/call, max_tokens=12288)
     audit = syl_mod.evaluate_segments_budget(raw_segments, target_lang, low_ratio=0.88, high_ratio=1.12)

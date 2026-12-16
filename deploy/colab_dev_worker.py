@@ -136,6 +136,54 @@ def load_modal_worker_module(models_dir: Path, jobs_dir: Path) -> types.ModuleTy
     return mod
 
 
+def _median_f0_hz_yin(wav_b: bytes) -> float:
+    """Fast <5ms pure-NumPy YIN (CMND) F0 estimator — prevents male/female anchor drift in single-GPU mode."""
+    import io as _io
+    import wave as _wave
+
+    try:
+        import numpy as _np
+
+        with _wave.open(_io.BytesIO(wav_b), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            pcm = _np.frombuffer(wf.readframes(wf.getnframes()), dtype=_np.int16).astype(_np.float32)
+        if ch > 1:
+            pcm = pcm.reshape(-1, ch).mean(axis=1)
+        dec = max(1, sr // 11025)
+        x = pcm[::dec]
+        sr_d = sr / float(dec)
+        win = int(0.045 * sr_d)
+        hop = int(0.020 * sr_d)
+        min_lag = max(2, int(sr_d / 360.0))
+        max_lag = min(win // 2 - 2, int(sr_d / 65.0))
+        if max_lag <= min_lag or len(x) <= win:
+            return 0.0
+        f0s: list[float] = []
+        taus = _np.arange(1, max_lag + 1)
+        n_fft = 1 << ((win - 1).bit_length() + 1)
+        for start in range(0, len(x) - win, hop):
+            fr = x[start : start + win]
+            if float(_np.mean(fr * fr)) < 2e4:
+                continue
+            fr = fr - float(_np.mean(fr))
+            F = _np.fft.rfft(fr, n=n_fft)
+            ac = _np.fft.irfft(F * _np.conj(F), n=n_fft)[: max_lag + 1]
+            sq = _np.cumsum(fr * fr)
+            d = _np.maximum(0.0, sq[win - 1 - taus] + (sq[win - 1] - sq[taus - 1]) - 2.0 * ac[1 : max_lag + 1])
+            cmnd = d * taus / _np.maximum(_np.cumsum(d), 1e-9)
+            sub = cmnd[min_lag - 1 :]
+            below = _np.where(sub < 0.15)[0]
+            if len(below):
+                k = int(below[0])
+                while k + 1 < len(sub) and sub[k + 1] <= sub[k]:
+                    k += 1
+                f0s.append(sr_d / float(min_lag + k))
+        return round(float(_np.median(f0s)), 1) if len(f0s) >= 3 else 0.0
+    except Exception:
+        return 0.0
+
+
 def _detect_gpu_key() -> tuple[str, float, str]:
     try:
         import torch
@@ -188,6 +236,8 @@ def create_app(
     cache_dir = models_dir / ".engine_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     inductor_dir = (models_dir / "inductor_cache") if (models_dir / "inductor_cache").exists() else (cache_dir / "inductor")
+    qwen4_cache_dir = (models_dir / "vllm_qwen4_cache") if (models_dir / "vllm_qwen4_cache").exists() else cache_dir
+    drama3_cache_dir = (models_dir / "vllm_cache") if (models_dir / "vllm_cache").exists() else cache_dir
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
 
@@ -202,7 +252,7 @@ def create_app(
         load_format=qwen4_load_format,
         enable_sleep_mode=qwen4_sleep_mode,
         enforce_eager=qwen4_enforce_eager,
-        cache_dir=cache_dir,
+        cache_dir=qwen4_cache_dir,
     )
 
     drama3_local = models_dir / "drama-3"
@@ -222,7 +272,7 @@ def create_app(
         port=drama3_port,
         external_url=drama3_url,
         stage_configs_path=fastboot_yaml,
-        cache_dir=cache_dir,
+        cache_dir=drama3_cache_dir,
     )
 
     state: dict[str, Any] = {
@@ -539,30 +589,73 @@ def create_app(
 
             def _gen_one(spec: dict[str, Any]) -> tuple[str, bytes, float]:
                 spk = str(spec["speaker_id"])
-                text = mw._clean_text_for_drama3(str(spec["text"]), str(spec.get("delivery_style") or ""))
-                tgt_gender = str(spec.get("target_gender") or "").lower()
+                raw_txt = mw._clean_text_for_drama3(str(spec["text"]), is_ref_text=True)
+                style = str(spec.get("delivery_style") or "").strip()
+                tgt_gender = str(spec.get("target_gender") or "").strip().lower()
+                try:
+                    tgt_f0 = float(spec.get("target_f0_hz") or 0.0)
+                except Exception:
+                    tgt_f0 = 0.0
+                if not tgt_gender and tgt_f0 > 50.0:
+                    if tgt_f0 < 162.0:
+                        tgt_gender = "male"
+                    elif tgt_f0 >= 182.0:
+                        tgt_gender = "female"
+
+                gender_cues = (
+                    [
+                        style or "Calm, clear adult male baritone voice",
+                        "Deep, steady adult male baritone voice, calm neutral narration",
+                        "Natural adult male voice, warm clear baritone, studio reading",
+                        "Mature male speaker, low steady voice, neutral tone",
+                        "Adult male announcer, calm clear voice",
+                    ]
+                    if tgt_gender == "male"
+                    else [
+                        style or "Calm, clear adult female voice",
+                        "Clear, poised adult female mezzo-soprano voice, calm neutral narration",
+                        "Natural adult female voice, bright clear tone, studio reading",
+                        "Adult female speaker, warm clear alto voice, neutral tone",
+                        "Adult female broadcast host, calm clear voice",
+                    ]
+                    if tgt_gender == "female"
+                    else [style, "Calm, clear neutral voice", ""]
+                )
+                max_tries = 5 if tgt_gender in ("male", "female") else 3
                 best_wav = b""
                 best_f0 = 0.0
-                for attempt in range(3):
+                best_dist = 1e9
+                for attempt in range(max_tries):
+                    cue = gender_cues[attempt % len(gender_cues)]
+                    p_in = f"[{cue}] {raw_txt}" if cue else raw_txt
+                    if p_in and p_in[-1] not in ".!?":
+                        p_in = f"{p_in}."
                     wav_b = _http_post(
                         f"{base}/v1/audio/speech",
                         {
                             "model": drama3_engine.model_ref,
-                            "input": text,
+                            "input": p_in,
                             "voice": "default",
                             "response_format": "wav",
-                            "temperature": 0.7 + 0.1 * attempt,
+                            "temperature": 0.7 + 0.05 * attempt,
                         },
                         timeout_s=180.0,
                     )
-                    f0_hz = mw._median_f0_hz(wav_b) if hasattr(mw, "_median_f0_hz") else 0.0
-                    best_wav, best_f0 = wav_b, f0_hz
-                    if tgt_gender == "male" and 65.0 <= f0_hz <= 165.0:
-                        break
-                    if tgt_gender == "female" and 175.0 <= f0_hz <= 330.0:
-                        break
-                    if not tgt_gender:
-                        break
+                    f0_hz = _median_f0_hz_yin(wav_b)
+                    # Track closest gender-compatible take even if all attempts drift slightly
+                    if tgt_gender == "male":
+                        ok = 65.0 <= f0_hz <= 165.0
+                        dist = abs(f0_hz - (tgt_f0 if tgt_f0 > 50.0 else 120.0)) if f0_hz > 0.0 else 500.0
+                    elif tgt_gender == "female":
+                        ok = 175.0 <= f0_hz <= 330.0
+                        dist = abs(f0_hz - (tgt_f0 if tgt_f0 > 50.0 else 215.0)) if f0_hz > 0.0 else 500.0
+                    else:
+                        ok = True
+                        dist = 0.0
+                    if ok:
+                        return spk, wav_b, f0_hz
+                    if dist < best_dist or not best_wav:
+                        best_wav, best_f0, best_dist = wav_b, f0_hz, dist
                 return spk, best_wav, best_f0
 
             with recorder.span(stage="Stage 3 Voice", sub_stage=f"Fish Drama 3 stock anchors ({len(anchors)} spk)", engine=drama3_engine.name, phase="compute"):

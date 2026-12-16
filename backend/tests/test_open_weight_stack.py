@@ -193,3 +193,50 @@ def test_single_gpu_http_client_and_worker_routes(tmp_path: Path) -> None:
         pass
     assert len(rec.snapshot()) == 1
     assert rec.snapshot()[0]["stage"] == "Stage 1"
+
+    # Verify single-GPU YIN F0 estimator exists and accurately distinguishes male vs female pitch when numpy is present
+    assert callable(getattr(mod, "_median_f0_hz_yin", None))
+    if importlib.util.find_spec("numpy") is not None:
+        import io, wave, numpy as np
+
+        def _tone_wav(hz: float, dur_s: float = 0.6, sr: int = 24000) -> bytes:
+            t = np.arange(int(sr * dur_s), dtype=np.float32) / float(sr)
+            sig = 0.6 * np.sin(2.0 * np.pi * hz * t) + 0.25 * np.sin(4.0 * np.pi * hz * t)
+            pcm = np.clip(sig * 28000.0, -32767, 32767).astype(np.int16)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            return buf.getvalue()
+
+        male_f0 = mod._median_f0_hz_yin(_tone_wav(120.0))
+        female_f0 = mod._median_f0_hz_yin(_tone_wav(225.0))
+        assert 110.0 <= male_f0 <= 130.0, f"Unexpected male F0: {male_f0}"
+        assert 215.0 <= female_f0 <= 235.0, f"Unexpected female F0: {female_f0}"
+
+
+def test_qwen4_acoustic_f0_guard_blocks_cross_gender_flips() -> None:
+    """Verify Qwen4 cannot flip a male speaker (~120 Hz) onto a female speaker (~235 Hz) at a shared podium."""
+    from app.pipeline.qwen4_director import _enforce_acoustic_f0_speaker_guard
+
+    asr_clauses = [
+        {"index": 0, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0, "prosody": {"f0_mean_hz": 236.8}},
+        {"index": 1, "speaker_id": "SPEAKER_02", "start": 32.0, "end": 42.9, "prosody": {"f0_mean_hz": 124.2}},
+        {"index": 2, "speaker_id": "SPEAKER_02", "start": 43.2, "end": 51.8, "prosody": {"f0_mean_hz": 113.4}},
+        # Same-gender shout split of SPEAKER_02 (valid merge candidate: 132 Hz -> 124 Hz)
+        {"index": 3, "speaker_id": "SPEAKER_05", "start": 52.0, "end": 56.0, "prosody": {"f0_mean_hz": 132.0}},
+    ]
+    raw_segments = [
+        {"index": 0, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0},
+        {"index": 1, "speaker_id": "SPEAKER_01", "start": 32.0, "end": 42.9},  # cross-gender flip!
+        {"index": 2, "speaker_id": "SPEAKER_01", "start": 43.2, "end": 51.8},  # cross-gender flip!
+        {"index": 3, "speaker_id": "SPEAKER_02", "start": 52.0, "end": 56.0},  # valid same-register merge!
+    ]
+    reverted = _enforce_acoustic_f0_speaker_guard(raw_segments, asr_clauses)
+    assert reverted == 2
+    assert raw_segments[0]["speaker_id"] == "SPEAKER_01"
+    assert raw_segments[1]["speaker_id"] == "SPEAKER_02"
+    assert raw_segments[2]["speaker_id"] == "SPEAKER_02"
+    assert raw_segments[3]["speaker_id"] == "SPEAKER_02"
