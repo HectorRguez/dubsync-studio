@@ -400,7 +400,7 @@ class ColabHTTPClient:
         self,
         anchors: list[dict[str, Any]],
         *,
-        max_workers: int = 4,
+        max_workers: int = 8,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         payload = {"anchors": anchors, "max_workers": int(max_workers)}
         with httpx.Client(timeout=self.timeout_s) as client:
@@ -415,7 +415,7 @@ class ColabHTTPClient:
         refs: dict[str, dict[str, Any]],
         jobs: list[dict[str, Any]],
         *,
-        max_workers: int = 4,
+        max_workers: int = 16,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         refs_b64 = {
             spk: {
@@ -498,6 +498,23 @@ class ColabHTTPClient:
                 return r.status_code == 200
         except Exception:
             return False
+
+    def reset_timeline(self) -> None:
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                client.post(f"{self.base_url}/timeline/reset")
+        except Exception:
+            pass
+
+    def get_timeline(self) -> list[dict[str, Any]]:
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                r = client.get(f"{self.base_url}/timeline")
+                if r.status_code == 200:
+                    return list(r.json().get("events") or [])
+        except Exception:
+            pass
+        return []
 
 
 SingleGPUHTTPClient = ColabHTTPClient

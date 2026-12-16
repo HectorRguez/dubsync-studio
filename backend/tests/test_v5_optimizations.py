@@ -710,8 +710,8 @@ def test_setup_b_anchor_selector_and_fish_drama3_wiring(tmp_path: Path) -> None:
         "fish_speech_dac_cuda_graphs: true\nmax_num_seqs: 128\ncudagraph_capture_sizes: [1, 2, 4096]\n"
     )
     assert "fish_speech_dac_cuda_graphs: false" in patched
-    assert "max_num_seqs: 16" in patched
-    assert "cudagraph_capture_sizes: [1, 2, 4, 8, 16]" in patched
+    assert "max_num_seqs: 32" in patched
+    assert "cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32]" in patched
 
 
 def test_setup_b_open_weight_stock_anchor_voice_synthesis_flow(tmp_path: Path) -> None:

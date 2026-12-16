@@ -723,6 +723,11 @@ def run_dubbing_pipeline(
 
     t_pipe0 = time.monotonic()
     gpu = gpu_client or create_gpu_client(settings)
+    if hasattr(gpu, "reset_timeline"):
+        try:
+            gpu.reset_timeline()
+        except Exception:
+            pass
     start_from = options.start_from_stage
     stop_after = options.stop_after_stage
     run_id = stage_job_id or f"ds_{uuid.uuid4().hex[:10]}"
@@ -1274,7 +1279,7 @@ def run_dubbing_pipeline(
                 audio_map, d3_stats = gpu.synthesize_drama3(
                     refs_payload,
                     jobs_payload,
-                    max_workers=4,
+                    max_workers=16,
                 )
                 raw_dir = job_dir / "voice" / "raw_segments"
                 raw_dir.mkdir(parents=True, exist_ok=True)
@@ -1363,7 +1368,7 @@ def run_dubbing_pipeline(
                 )
                 audio_map, st_stats = gpu.synthesize_drama3_stock_anchors(
                     anchor_specs,
-                    max_workers=4,
+                    max_workers=8,
                 )
                 anc_dir = job_dir / "voice" / "anchors"
                 anc_dir.mkdir(parents=True, exist_ok=True)
@@ -1633,6 +1638,11 @@ def run_dubbing_pipeline(
     metrics["costs_usd"]["total"] = total_usd
     metrics["rt_multiple"] = round(duration_s / max(0.01, total_wall_s), 2)
     metrics["usd_per_min"] = round(total_usd / max(0.01, duration_s / 60.0), 4)
+    if hasattr(gpu, "get_timeline"):
+        try:
+            metrics["gantt_events"] = gpu.get_timeline()
+        except Exception:
+            pass
 
     return PipelineArtifacts(
         source_mp4=source_video,

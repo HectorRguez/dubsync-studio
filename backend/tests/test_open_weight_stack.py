@@ -153,6 +153,8 @@ def test_single_gpu_http_client_and_worker_routes(tmp_path: Path) -> None:
     routes = {getattr(r, "path", "") for r in app.routes}
     for required in (
         "/health",
+        "/timeline",
+        "/timeline/reset",
         "/prepare",
         "/qwen4/chat",
         "/drama3/stock_anchors",
@@ -162,3 +164,32 @@ def test_single_gpu_http_client_and_worker_routes(tmp_path: Path) -> None:
         "/cleanup/{stage_job_id}",
     ):
         assert required in routes, f"Single-GPU worker missing route {required}"
+
+    # Verify VLLMDirectorEngine low-cold-start flags (trimmed CUDA graphs + sleep mode + fastsafetensors)
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
+    from single_gpu_engines import GanttRecorder, VLLMDirectorEngine, VLLMOmniDrama3Engine
+
+    q_eng = VLLMDirectorEngine(
+        model_ref="/models/qwen4",
+        load_format="fastsafetensors",
+        enable_sleep_mode=True,
+    )
+    cmd = q_eng.build_command()
+    assert "--enable-sleep-mode" in cmd
+    assert "--load-format" in cmd and "fastsafetensors" in cmd
+    assert "--compilation-config" in cmd and "[1, 2, 4, 8]" in " ".join(cmd)
+
+    # Verify Drama 3 engine uses standard `--omni` (in-place patched `fish_omni.yaml`, never `--stage-configs-path`)
+    fb_yaml = tmp_path / "fish_omni_fastboot.yaml"
+    fb_yaml.write_text("max_num_seqs: 32\n", encoding="utf-8")
+    d3_eng = VLLMOmniDrama3Engine(model_ref="/models/drama3", stage_configs_path=fb_yaml)
+    d3_cmd = d3_eng.build_command()
+    assert "--omni" in d3_cmd and "--stage-configs-path" not in d3_cmd
+
+    rec = GanttRecorder()
+    with rec.span(stage="Stage 1", sub_stage="Test", engine="prepare", phase="compute"):
+        pass
+    assert len(rec.snapshot()) == 1
+    assert rec.snapshot()[0]["stage"] == "Stage 1"

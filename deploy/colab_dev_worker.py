@@ -1,29 +1,21 @@
 #!/usr/bin/env python3
-"""DubSync Studio — 100% Open-Weight Single-GPU Worker (Local GPU, Single VM, or Google Colab Pro).
+"""DubSync Studio — Lean 100% Open-Weight Single-GPU Worker (RTX PRO 6000 96 GB / H100 / A100 / Colab G4).
 
-Runs the ENTIRE 5-stage DubSync pipeline on ONE NVIDIA GPU with ZERO Modal spend and ZERO Google Cloud:
-  - Stage 1 (`/prepare`): 3-pass RoFormer + Resemble-Enhance stems + 10 Hz vocal envelope +
-    25 fps RetinaFace-R34 / OC-SORT / Light-ASD + Whisper-large-v3-turbo + SpeechBrain ECAPA + F0 Cannot-Link.
-  - Stage 2 & 4 (`/qwen4/chat`): `Qwen/Qwen4-35B-A3B-FP8` (Apache 2.0 via managed single-GPU vLLM subprocess
-    or external `--qwen4-url`) — runs Stage 2 Direct and Stage 4 Vision Tiebreak back-to-back while hot!
-  - Stage 3a & 3c (`/drama3/stock_anchors`, `/drama3/synthesize`): Fish Audio Drama 3 (`fishaudio/drama-3`,
-    44.1 kHz via managed `vllm-omni` subprocess or external `--drama3-url`) with YIN F0 gender verification.
-  - Stage 3b (`/convert_voices`): OpenVoice v2 (MIT, <1 GB VRAM) timbre adaptation.
-  - Stage 5 (`/lipsync_slice`): Alibaba TBDub V1.1 Teacher (`fast_fp8_sage_compile` on H100/L40S/B200/RTX-Pro-6000,
-    `fast_bf16_compile` on A100) + Wan2.2_VAE + V3_CRISP.
+Runs ONE strong, independently-iterable engine per stage behind clean local HTTP boundaries,
+with aggressive low-cold-start & high-batch optimizations for 80-96 GB single-GPU machines:
 
-Strict single-GPU VRAM policy:
-  - Holds ONLY ONE heavy GPU model/subprocess resident at a time (`_unload_gpu_models()` cleanly
-    terminates managed vLLM / vLLM-Omni servers and clears CUDA cache before loading the next stage).
-  - Supports isolated Python virtualenvs (`--qwen4-vllm-bin`, `--drama3-vllm-bin`) so vLLM (`Qwen4`)
-    and vLLM-Omni (`Fish Audio Drama 3`) never collide on `transformers` versions on the same GPU.
-
-Example (Local 1x GPU or Google Colab Pro H100 / G4 / A100):
-  python deploy/colab_dev_worker.py \
-    --models-dir /opt/dubsync/models \
-    --qwen4-vllm-bin /opt/dubsync/venvs/qwen4/bin/vllm \
-    --drama3-vllm-bin /opt/dubsync/venvs/drama3/bin/vllm \
-    --port 8000
+  - Stage 1 (`/prepare`): Parallel 25 fps BT.709 normalize || 3-pass RoFormer + Resemble-Enhance stems
+    -> 25 fps GPU RetinaFace-R34 + OC-SORT + Light-ASD + Whisper-large-v3-turbo + SpeechBrain ECAPA
+    -> explicit CUDA release before Stage 2.
+  - Stage 2 & 4 (`/qwen4/chat`): Isolated vLLM process (`Qwen/Qwen4-35B-A3B-FP8`) with trimmed CUDA graphs
+    `[1,2,4,8]`, optional `fastsafetensors`, persistent NVMe cache, and `--enable-sleep-mode` Level 1
+    (hibernates VRAM -> CPU RAM in ~2-3s when handing off to Stage 3, wakes in ~2s if needed for Pass-2!).
+  - Stage 3 (`/drama3/stock_anchors`, `/convert_voices`, `/drama3/synthesize`): Isolated `vllm-omni` process
+    (`fishaudio/drama-3`) with auto-patched fastboot YAML (`max_num_seqs: 32`, `cudagraph_capture_sizes: [1..32]`,
+    `fish_speech_dac_cuda_graphs: false`), high-batch `max_workers=16` continuous batching, and OpenVoice v2 (MIT).
+  - Stage 5 (`/lipsync_slice`): `TBDub V1.1` Teacher 12-step (`fast_fp8_sage_compile` on Blackwell/Hopper/Ada,
+    `fast_bf16_compile` on Ampere) with persistent `TORCHINDUCTOR_CACHE_DIR` on NVMe + Wan2.2_VAE + V3_CRISP.
+  - Telemetry (`GET /timeline`, `POST /timeline/reset`): Exact millisecond Gantt spans for every load/compute/sleep/unload phase.
 """
 
 from __future__ import annotations
@@ -36,18 +28,30 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 import types
 import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
+
+_DEPLOY_DIR = Path(__file__).resolve().parent
+if str(_DEPLOY_DIR) not in sys.path:
+    sys.path.insert(0, str(_DEPLOY_DIR))
+
+from single_gpu_engines import (  # noqa: E402
+    GanttRecorder,
+    VLLMDirectorEngine,
+    VLLMOmniDrama3Engine,
+    _http_post,
+    find_and_patch_fish_omni_fastboot_yaml,
+)
 
 
 def _install_modal_shim() -> None:
@@ -114,7 +118,7 @@ def _install_modal_shim() -> None:
 def load_modal_worker_module(models_dir: Path, jobs_dir: Path) -> types.ModuleType:
     """Import `deploy/modal_worker.py` with local disk paths bound to MODELS_MOUNT and JOBS_MOUNT."""
     _install_modal_shim()
-    mw_path = Path(__file__).resolve().parent / "modal_worker.py"
+    mw_path = _DEPLOY_DIR / "modal_worker.py"
     spec = importlib.util.spec_from_file_location("dubsync_single_gpu_mw", str(mw_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load modal_worker.py from {mw_path}")
@@ -160,46 +164,6 @@ def _detect_gpu_key() -> tuple[str, float, str]:
         return "CPU", 0.0, "CPU"
 
 
-def _stop_proc(proc: subprocess.Popen[Any] | None) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-    except Exception:
-        pass
-
-
-def _wait_http_ready(url: str, *, proc: subprocess.Popen[Any] | None = None, timeout_s: float = 420.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            raise RuntimeError(f"Managed GPU server exited early with rc={proc.returncode}")
-        try:
-            with urllib.request.urlopen(url, timeout=3.0) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            time.sleep(1.5)
-    raise TimeoutError(f"Timed out waiting for managed GPU server at {url} ({timeout_s:.0f}s)")
-
-
-def _http_post_json(url: str, payload: dict[str, Any], *, timeout_s: float = 300.0) -> bytes:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return resp.read()
-
-
 def create_app(
     models_dir: Path,
     jobs_dir: Path,
@@ -209,16 +173,60 @@ def create_app(
     qwen4_model: str = "Qwen/Qwen4-35B-A3B-FP8",
     qwen4_vllm_bin: str = "vllm",
     qwen4_port: int = 8011,
+    qwen4_load_format: str = "auto",
+    qwen4_sleep_mode: bool = True,
+    qwen4_enforce_eager: bool = False,
     drama3_url: str = "",
     drama3_model: str = "fishaudio/drama-3",
     drama3_vllm_bin: str = "vllm",
     drama3_port: int = 8012,
 ) -> FastAPI:
-    """Create the Single-GPU FastAPI worker app with strict one-engine-at-a-time VRAM management."""
-    app = FastAPI(title="DubSync Single-GPU Open-Weight Worker", version="6.0")
+    """Create the Single-GPU FastAPI worker app with strict one-stage-at-a-time VRAM management."""
     gpu_lock = threading.Lock()
+    recorder = GanttRecorder()
+
+    cache_dir = models_dir / ".engine_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    inductor_dir = (models_dir / "inductor_cache") if (models_dir / "inductor_cache").exists() else (cache_dir / "inductor")
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(inductor_dir))
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+
+    mw_initial = load_modal_worker_module(models_dir, jobs_dir) if eager_load_mw else None
+    qwen4_local = models_dir / "qwen4-35b-a3b-fp8"
+    qwen4_engine = VLLMDirectorEngine(
+        model_ref=str(qwen4_local) if (qwen4_local / "config.json").exists() else qwen4_model,
+        served_model_name=qwen4_model,
+        vllm_bin=qwen4_vllm_bin,
+        port=qwen4_port,
+        external_url=qwen4_url,
+        load_format=qwen4_load_format,
+        enable_sleep_mode=qwen4_sleep_mode,
+        enforce_eager=qwen4_enforce_eager,
+        cache_dir=cache_dir,
+    )
+
+    drama3_local = models_dir / "drama-3"
+    patch_fn = getattr(mw_initial, "_patch_fish_omni_fastboot_yaml", None) if mw_initial is not None else None
+    fastboot_yaml = (
+        find_and_patch_fish_omni_fastboot_yaml(
+            drama3_vllm_bin,
+            cache_dir / "fish_omni_fastboot.yaml",
+            patch_fn,
+        )
+        if (patch_fn is not None and not drama3_url.strip())
+        else None
+    )
+    drama3_engine = VLLMOmniDrama3Engine(
+        model_ref=str(drama3_local) if (drama3_local / "config.json").exists() else drama3_model,
+        vllm_bin=drama3_vllm_bin,
+        port=drama3_port,
+        external_url=drama3_url,
+        stage_configs_path=fastboot_yaml,
+        cache_dir=cache_dir,
+    )
+
     state: dict[str, Any] = {
-        "mw": load_modal_worker_module(models_dir, jobs_dir) if eager_load_mw else None,
+        "mw": mw_initial,
         "models_dir": models_dir,
         "jobs_dir": jobs_dir,
         "active_engine": "idle",
@@ -228,28 +236,27 @@ def create_app(
         "tbdub_prompt_emb": None,
         "tbdub_fast_fn": None,
         "tbdub_mode": None,
-        "qwen4_proc": None,
-        "qwen4_base_url": qwen4_url.rstrip("/"),
-        "drama3_proc": None,
-        "drama3_base_url": drama3_url.rstrip("/"),
     }
 
     def _get_mw() -> types.ModuleType:
         if state["mw"] is None:
             state["mw"] = load_modal_worker_module(models_dir, jobs_dir)
+            if drama3_engine.stage_configs_path is None and not drama3_url.strip():
+                p_fn = getattr(state["mw"], "_patch_fish_omni_fastboot_yaml", None)
+                if p_fn is not None:
+                    drama3_engine.stage_configs_path = find_and_patch_fish_omni_fastboot_yaml(
+                        drama3_vllm_bin,
+                        cache_dir / "fish_omni_fastboot.yaml",
+                        p_fn,
+                    )
         return state["mw"]
 
-    def _unload_gpu_models() -> None:
-        _stop_proc(state.get("qwen4_proc"))
-        state["qwen4_proc"] = None
-        _stop_proc(state.get("drama3_proc"))
-        state["drama3_proc"] = None
+    def _free_local_torch() -> None:
         state["stems_seps"] = None
         state["tbdub_pipeline"] = None
         state["tbdub_prompt_emb"] = None
         state["tbdub_fast_fn"] = None
         state["tbdub_mode"] = None
-        state["active_engine"] = "idle"
         gc.collect()
         try:
             import torch
@@ -259,62 +266,36 @@ def create_app(
         except Exception:
             pass
 
-    def _ensure_qwen4_server() -> str:
-        if qwen4_url.strip():
-            return qwen4_url.rstrip("/")
-        if state["active_engine"] == "qwen4" and state["qwen4_proc"] is not None and state["qwen4_proc"].poll() is None:
-            return f"http://127.0.0.1:{qwen4_port}/v1"
-        _unload_gpu_models()
-        model_path = models_dir / "qwen4-35b-a3b-fp8"
-        model_ref = str(model_path) if (model_path / "config.json").exists() else qwen4_model
-        cmd = [
-            qwen4_vllm_bin,
-            "serve",
-            model_ref,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(qwen4_port),
-            "--max-model-len",
-            "32768",
-            "--gpu-memory-utilization",
-            "0.88",
-            "--reasoning-parser",
-            "qwen3",
-            "--limit-mm-per-prompt",
-            '{"image": 160}',
-            "--trust-remote-code",
-        ]
-        proc = subprocess.Popen(cmd)
-        state["qwen4_proc"] = proc
-        state["active_engine"] = "qwen4"
-        _wait_http_ready(f"http://127.0.0.1:{qwen4_port}/health", proc=proc, timeout_s=480.0)
-        return f"http://127.0.0.1:{qwen4_port}/v1"
+    def _prepare_for_engine(target: str, *, allow_qwen4_sleep: bool = True) -> None:
+        if state["active_engine"] == target:
+            return
+        if target != "qwen4":
+            if allow_qwen4_sleep:
+                qwen4_engine.sleep_or_unload(recorder, prefer_sleep=True)
+            else:
+                qwen4_engine.unload(recorder)
+        if target != "drama3":
+            drama3_engine.unload(recorder)
+        if target not in ("stems", "tbdub"):
+            _free_local_torch()
+        elif state["active_engine"] in ("stems", "tbdub") and state["active_engine"] != target:
+            _free_local_torch()
+        state["active_engine"] = target
 
-    def _ensure_drama3_server() -> str:
-        if drama3_url.strip():
-            return drama3_url.rstrip("/")
-        if state["active_engine"] == "drama3" and state["drama3_proc"] is not None and state["drama3_proc"].poll() is None:
-            return f"http://127.0.0.1:{drama3_port}"
-        _unload_gpu_models()
-        model_path = models_dir / "drama-3"
-        model_ref = str(model_path) if (model_path / "config.json").exists() else drama3_model
-        cmd = [
-            drama3_vllm_bin,
-            "serve",
-            model_ref,
-            "--omni",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(drama3_port),
-            "--trust-remote-code",
-        ]
-        proc = subprocess.Popen(cmd)
-        state["drama3_proc"] = proc
-        state["active_engine"] = "drama3"
-        _wait_http_ready(f"http://127.0.0.1:{drama3_port}/health", proc=proc, timeout_s=360.0)
-        return f"http://127.0.0.1:{drama3_port}"
+    def _unload_all() -> None:
+        qwen4_engine.unload(recorder)
+        drama3_engine.unload(recorder)
+        _free_local_torch()
+        state["active_engine"] = "idle"
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            _unload_all()
+
+    app = FastAPI(title="DubSync Single-GPU Open-Weight Worker", version="6.1", lifespan=_lifespan)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -332,9 +313,20 @@ def create_app(
             "vram_gb": vram_gb,
             "recommended_mode": recommended_mode,
             "active_engine": state["active_engine"],
+            "qwen4_state": qwen4_engine.state,
+            "drama3_state": drama3_engine.state,
             "models_dir": str(models_dir),
             "weights_present": (models_dir / "tbdub_student" / "tbdub_teacher.safetensors").exists(),
         }
+
+    @app.get("/timeline")
+    def get_timeline_ep() -> dict[str, Any]:
+        return {"events": recorder.snapshot(), "now_s": recorder.now_s()}
+
+    @app.post("/timeline/reset")
+    def reset_timeline_ep() -> dict[str, Any]:
+        recorder.reset()
+        return {"ok": True}
 
     @app.post("/ensure_weights")
     def ensure_weights_ep() -> dict[str, Any]:
@@ -352,45 +344,115 @@ def create_app(
         run_asr: bool = Query(True),
         source_lang: str | None = Query(None),
     ) -> JSONResponse:
-        """Full Stage 1 Prepare on a single GPU: Stems + 10Hz envelope + RetinaFace/OC-SORT/ASD + Whisper/ECAPA."""
+        """Full Stage 1 Prepare: parallel 25fps normalize || 3-pass stems -> Vision/ASD -> Whisper/ECAPA -> free VRAM."""
         video_bytes = await request.body()
         mw = _get_mw()
         gpu_key, _, _ = _detect_gpu_key()
-        clean_vox_44k = jobs_dir / stage_job_id / "clean_vocals_44k.wav"
-        clean_vox_44k.parent.mkdir(parents=True, exist_ok=True)
+        job_stage_dir = jobs_dir / stage_job_id
+        job_stage_dir.mkdir(parents=True, exist_ok=True)
+        clean_vox_16k = job_stage_dir / "clean_vocals_16k.wav"
+        clean_vox_44k = job_stage_dir / "clean_vocals_44k.wav"
         with gpu_lock:
-            if state["active_engine"] != "stems":
-                _unload_gpu_models()
-                base_tmp = Path(tempfile.mkdtemp(prefix="sgpu_stems_"))
-                state["stems_tmp"] = base_tmp
-                state["stems_seps"] = mw._build_stems_separators(
-                    gpu_key, str(base_tmp / "p1"), str(base_tmp / "p2")
-                )
-                state["active_engine"] = "stems"
-            _, bg_flac, stems_stats = mw._run_stems_impl(
-                video_bytes,
-                gpu_key,
-                preloaded_seps=state["stems_seps"],
-                return_flac_bg_only=True,
-                save_clean_vocals_44k_path=clean_vox_44k,
-            )
-            raw_tracks = mw.extract_raw_tracks_cpu(
-                video_bytes,
-                det_max_width=det_max_width,
-                frame_stride=frame_stride,
-                score_thresh=score_thresh,
-                already_25fps=already_25fps,
-                stage_job_id=stage_job_id,
-                local_stage_dir=jobs_dir,
-                stage_to_volume=False,
-                clean_vocals_wav_path=clean_vox_44k if clean_vox_44k.exists() else None,
-            )
-            if run_asr and clean_vox_44k.exists() and hasattr(mw, "_run_clean_vocal_asr_diarization_prosody"):
-                stems_stats["asr_diarization"] = mw._run_clean_vocal_asr_diarization_prosody(
-                    clean_vox_44k,
-                    source_lang=source_lang,
-                    raw_tracks=raw_tracks,
-                )
+            _prepare_for_engine("stems", allow_qwen4_sleep=False)
+            if state["stems_seps"] is None:
+                with recorder.span(stage="Stage 1 Prepare", sub_stage="Load RoFormer + Resemble", engine="prepare", phase="load"):
+                    base_tmp = Path(tempfile.mkdtemp(prefix="sgpu_stems_"))
+                    state["stems_tmp"] = base_tmp
+                    state["stems_seps"] = mw._build_stems_separators(
+                        gpu_key,
+                        str(base_tmp / "p1"),
+                        str(base_tmp / "p2"),
+                        str(base_tmp / "p3"),
+                    )
+
+            # Run 25 fps BT.709 normalize on CPU in parallel with 3-pass Stems+Denoise on GPU!
+            with recorder.span(stage="Stage 1 Prepare", sub_stage="3-pass Stems+Denoise || 25fps BT.709", engine="prepare", phase="compute"):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    norm_fut = pool.submit(
+                        mw._normalize_video_to_25fps_bt709,
+                        video_bytes,
+                        already_25fps=already_25fps,
+                        stage_job_id=stage_job_id,
+                        local_stage_dir=jobs_dir,
+                        stage_to_volume=False,
+                        fallback_work_dir=job_stage_dir,
+                    )
+                    _, bg_flac, stems_stats = mw._run_stems_impl(
+                        video_bytes,
+                        gpu_key,
+                        preloaded_seps=state["stems_seps"],
+                        return_flac_bg_only=True,
+                        save_clean_vocals_16k_path=clean_vox_16k,
+                        save_clean_vocals_44k_path=clean_vox_44k,
+                    )
+                    _, video_25fps, norm_s, _ = norm_fut.result()
+
+            with recorder.span(stage="Stage 1 Prepare", sub_stage="25fps GPU RetinaFace + OC-SORT + Light-ASD", engine="prepare", phase="compute"):
+                if hasattr(mw, "_extract_tracks_and_asd_gpu") and hasattr(mw, "_RetinaFaceGPU"):
+                    retina_p, asd_p, _ = mw._ensure_vision_asd_weights(models_dir / "tbdub_student")
+                    retinaface = mw._RetinaFaceGPU(retina_p, max_width=det_max_width)
+                    light_asd = mw._LightASDScorer(asd_p, device="cuda:0")
+                    try:
+                        raw_tracks = mw._extract_tracks_and_asd_gpu(
+                            str(video_25fps),
+                            retinaface,
+                            light_asd,
+                            clean_vox_16k if clean_vox_16k.exists() else None,
+                            fps=25.0,
+                        )
+                    finally:
+                        del retinaface, light_asd
+                else:
+                    raw_tracks = mw.extract_raw_tracks_cpu(
+                        video_25fps.read_bytes(),
+                        det_max_width=det_max_width,
+                        frame_stride=frame_stride,
+                        score_thresh=score_thresh,
+                        already_25fps=True,
+                        stage_job_id=stage_job_id,
+                        local_stage_dir=jobs_dir,
+                        stage_to_volume=False,
+                        clean_vocals_16k_path=clean_vox_16k if clean_vox_16k.exists() else None,
+                    )
+                if isinstance(raw_tracks.get("stats"), dict):
+                    raw_tracks["stats"]["norm_s"] = round(norm_s, 2)
+
+            if run_asr and clean_vox_16k.exists() and hasattr(mw, "_run_clean_vocal_asr_diarization_prosody"):
+                with recorder.span(stage="Stage 1 Prepare", sub_stage="Whisper-turbo + ECAPA + F0 Cannot-Link", engine="prepare", phase="compute"):
+                    from faster_whisper import WhisperModel
+                    from speechbrain.inference.speaker import EncoderClassifier
+
+                    w_dir = models_dir / "whisper_turbo"
+                    e_dir = models_dir / "sb_ecapa"
+                    w_dir.mkdir(parents=True, exist_ok=True)
+                    e_dir.mkdir(parents=True, exist_ok=True)
+                    whisper_m = WhisperModel(
+                        "dropbox-dash/faster-whisper-large-v3-turbo",
+                        device="cuda",
+                        compute_type="float16",
+                        download_root=str(w_dir),
+                    )
+                    ecapa_m = EncoderClassifier.from_hparams(
+                        source="speechbrain/spkrec-ecapa-voxceleb",
+                        savedir=str(e_dir),
+                        run_opts={"device": "cuda:0"},
+                    )
+                    try:
+                        stems_stats["asr_diarization"] = mw._run_clean_vocal_asr_diarization_prosody(
+                            clean_vox_16k,
+                            raw_tracks,
+                            whisper_model=whisper_m,
+                            ecapa_model=ecapa_m,
+                            source_lang=source_lang,
+                        )
+                    finally:
+                        del whisper_m, ecapa_m
+
+            # Release Stage 1 models immediately so 100% of VRAM is free for Qwen4!
+            with recorder.span(stage="Swap", sub_stage="Release Stage 1 models", engine="prepare", phase="unload"):
+                _free_local_torch()
+                state["active_engine"] = "idle"
+
             stems_stats["usd"] = 0.0
             stems_stats["backend"] = "single_gpu"
             shots_out = []
@@ -415,60 +477,65 @@ def create_app(
 
     @app.post("/qwen4/chat")
     async def qwen4_chat_ep(request: Request) -> JSONResponse:
-        """Stage 2 Direct + Stage 3 Feedback + Stage 4 Vision Tiebreak on the single GPU."""
-        payload = await request.json()
-        reasoning_effort = str(payload.get("reasoning_effort") or "low")
-        max_tokens = int(payload.get("max_tokens") or 16384)
-        is_thinking = reasoning_effort != "off"
-        temp = payload.get("temperature")
-        top_p = payload.get("top_p")
-        eff_temp = (0.6 if is_thinking else 0.25) if temp is None else float(temp)
-        eff_top_p = (0.95 if is_thinking else 0.80) if top_p is None else float(top_p)
+        """Stage 2 Direct + Stage 4 Vision Tiebreak (+ optional Pass-2 feedback) via isolated vLLM Qwen4."""
+        import asyncio
 
-        with gpu_lock:
-            base = _ensure_qwen4_server()
-            t0 = time.monotonic()
-            vllm_payload = {
-                "model": qwen4_model,
-                "messages": payload.get("messages") or [],
-                "max_tokens": max_tokens,
-                "temperature": eff_temp,
-                "top_p": eff_top_p,
-                "chat_template_kwargs": {
-                    "enable_thinking": is_thinking,
-                    **({"reasoning_effort": reasoning_effort} if is_thinking else {}),
-                },
-            }
-            raw = _http_post_json(f"{base}/chat/completions", vllm_payload, timeout_s=360.0)
-            data = json.loads(raw.decode("utf-8"))
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            usage = data.get("usage") or {}
-            wall_s = round(time.monotonic() - t0, 2)
-        return JSONResponse(
-            content={
-                "content": str(msg.get("content") or ""),
-                "reasoning": str(msg.get("reasoning") or msg.get("reasoning_content") or ""),
-                "finish_reason": str(choice.get("finish_reason") or ""),
-                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                "completion_tokens": int(usage.get("completion_tokens") or 0),
-                "wall_s": wall_s,
-                "usd": 0.0,
-            }
+        payload = await request.json()
+        messages = payload.get("messages") or []
+        has_img = any(
+            isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+            for m in messages
         )
+        sub_label = "Qwen4 multimodal call" if has_img else "Qwen4 text repair/feedback"
+
+        def _ensure_qwen4() -> None:
+            with gpu_lock:
+                _prepare_for_engine("qwen4", allow_qwen4_sleep=True)
+                qwen4_engine.ensure_awake(recorder, stage="Stage 2+4 Qwen4")
+
+        def _run_chat() -> dict[str, Any]:
+            with recorder.span(stage="Stage 2+4 Qwen4", sub_stage=sub_label, engine=qwen4_engine.name, phase="compute"):
+                return qwen4_engine.chat(
+                    messages,
+                    reasoning_effort=str(payload.get("reasoning_effort") or "low"),
+                    max_tokens=int(payload.get("max_tokens") or 16384),
+                    temperature=payload.get("temperature"),
+                    top_p=payload.get("top_p"),
+                )
+
+        await asyncio.to_thread(_ensure_qwen4)
+        # Run chat in worker thread so FastAPI dispatches all parallel chunks & repair batches into vLLM continuous batching!
+        result = await asyncio.to_thread(_run_chat)
+        return JSONResponse(content=result)
+
+    def _ensure_drama3_awake() -> None:
+        try:
+            drama3_engine.ensure_awake(recorder, stage="Stage 3 Voice")
+        except Exception as exc:
+            if qwen4_engine.state == "sleeping":
+                print(
+                    f"[Single-GPU Worker] Drama 3 boot failed while Qwen4 sleeping ({exc}); unloading Qwen4 and retrying...",
+                    flush=True,
+                )
+                qwen4_engine.unload(recorder)
+                drama3_engine.ensure_awake(recorder, stage="Stage 3 Voice")
+            else:
+                raise
 
     @app.post("/drama3/stock_anchors")
     async def drama3_stock_anchors_ep(request: Request) -> JSONResponse:
-        """Stage 3a zero-ref target-language base anchor synthesis with YIN F0 gender verification."""
+        """Stage 3a zero-ref target-language base anchors with YIN F0 verification (high-batch)."""
         payload = await request.json()
         mw = _get_mw()
         anchors = payload.get("anchors") or []
-        max_workers = max(1, min(4, int(payload.get("max_workers") or 4)))
+        max_workers = max(1, min(16, int(payload.get("max_workers") or 8)))
         with gpu_lock:
-            base = _ensure_drama3_server()
+            _prepare_for_engine("drama3", allow_qwen4_sleep=True)
+            _ensure_drama3_awake()
             t0 = time.monotonic()
             out_b64: dict[str, str] = {}
             f0_report: dict[str, float] = {}
+            base = drama3_engine.base_url
 
             def _gen_one(spec: dict[str, Any]) -> tuple[str, bytes, float]:
                 spk = str(spec["speaker_id"])
@@ -477,11 +544,12 @@ def create_app(
                 best_wav = b""
                 best_f0 = 0.0
                 for attempt in range(3):
-                    wav_b = _http_post_json(
+                    wav_b = _http_post(
                         f"{base}/v1/audio/speech",
                         {
-                            "model": drama3_model,
+                            "model": drama3_engine.model_ref,
                             "input": text,
+                            "voice": "default",
                             "response_format": "wav",
                             "temperature": 0.7 + 0.1 * attempt,
                         },
@@ -497,10 +565,11 @@ def create_app(
                         break
                 return spk, best_wav, best_f0
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                for spk, wb, f0 in pool.map(_gen_one, anchors):
-                    out_b64[spk] = base64.b64encode(wb).decode("ascii")
-                    f0_report[spk] = round(float(f0), 1)
+            with recorder.span(stage="Stage 3 Voice", sub_stage=f"Fish Drama 3 stock anchors ({len(anchors)} spk)", engine=drama3_engine.name, phase="compute"):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    for spk, wb, f0 in pool.map(_gen_one, anchors):
+                        out_b64[spk] = base64.b64encode(wb).decode("ascii")
+                        f0_report[spk] = round(float(f0), 1)
             wall_s = round(time.monotonic() - t0, 2)
         return JSONResponse(
             content={
@@ -511,16 +580,40 @@ def create_app(
 
     @app.post("/drama3/synthesize")
     async def drama3_synth_ep(request: Request) -> JSONResponse:
-        """Stage 3c Fish Audio Drama 3 44.1 kHz target->target synthesis on the single GPU."""
+        """Stage 3c Fish Audio Drama 3 44.1 kHz target->target synthesis with high-batch concurrency (up to 16 parallel)."""
         payload = await request.json()
         mw = _get_mw()
         refs = payload.get("refs") or {}
         jobs = payload.get("jobs") or []
-        max_workers = max(1, min(4, int(payload.get("max_workers") or 4)))
+        max_workers = max(1, min(32, int(payload.get("max_workers") or 16)))
         with gpu_lock:
-            base = _ensure_drama3_server()
+            _prepare_for_engine("drama3", allow_qwen4_sleep=True)
+            _ensure_drama3_awake()
             t0 = time.monotonic()
             out_b64: dict[str, str] = {}
+            base = drama3_engine.base_url
+
+            # Serve per-speaker reference WAVs on a tiny ephemeral localhost HTTP server (exact vllm-omni protocol)
+            from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+            ref_tmp = Path(tempfile.mkdtemp(prefix="sgpu_d3_refs_"))
+            ref_urls: dict[str, str] = {}
+            for spk, entry in refs.items():
+                if entry.get("wav_b64"):
+                    fn = f"ref_{spk}.wav"
+                    (ref_tmp / fn).write_bytes(base64.b64decode(entry["wav_b64"]))
+                    ref_urls[spk] = fn
+
+            class _QuietRefHandler(SimpleHTTPRequestHandler):
+                def __init__(self_h, *a, **kw):
+                    super().__init__(*a, directory=str(ref_tmp), **kw)
+
+                def log_message(self_h, fmt, *a):
+                    return
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietRefHandler)
+            ref_port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
             def _synth_one(job: dict[str, Any]) -> tuple[str, bytes]:
                 key = str(job["key"])
@@ -528,21 +621,27 @@ def create_app(
                 ref = refs.get(spk) or {}
                 formatted = mw._clean_text_for_drama3(str(job["text"]), str(job.get("delivery_style") or ""))
                 body: dict[str, Any] = {
-                    "model": drama3_model,
+                    "model": drama3_engine.model_ref,
                     "input": formatted,
+                    "voice": "default",
                     "response_format": "wav",
                     "temperature": 0.7,
                     "top_p": 0.85,
                 }
-                if ref.get("wav_b64"):
-                    body["ref_audio"] = f"data:audio/wav;base64,{ref['wav_b64']}"
+                if spk in ref_urls:
+                    body["ref_audio"] = f"http://127.0.0.1:{ref_port}/{ref_urls[spk]}"
                     body["ref_text"] = mw._clean_text_for_drama3(str(ref.get("ref_text") or ""), is_ref_text=True)
-                wav_b = _http_post_json(f"{base}/v1/audio/speech", body, timeout_s=180.0)
+                wav_b = _http_post(f"{base}/v1/audio/speech", body, timeout_s=180.0)
                 return key, wav_b
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                for k, wb in pool.map(_synth_one, jobs):
-                    out_b64[k] = base64.b64encode(wb).decode("ascii")
+            try:
+                with recorder.span(stage="Stage 3 Voice", sub_stage=f"Fish Drama 3 batch ({len(jobs)} clauses, w={max_workers})", engine=drama3_engine.name, phase="compute"):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        for k, wb in pool.map(_synth_one, jobs):
+                            out_b64[k] = base64.b64encode(wb).decode("ascii")
+            finally:
+                httpd.shutdown()
+                shutil.rmtree(ref_tmp, ignore_errors=True)
             wall_s = round(time.monotonic() - t0, 2)
         return JSONResponse(
             content={
@@ -567,14 +666,13 @@ def create_app(
         gpu_key, _, _ = _detect_gpu_key()
         clean_vox_44k = (jobs_dir / stage_job_id / "clean_vocals_44k.wav") if stage_job_id else None
         with gpu_lock:
-            if state["active_engine"] != "stems":
-                _unload_gpu_models()
+            _prepare_for_engine("stems", allow_qwen4_sleep=False)
+            if state["stems_seps"] is None:
                 base_tmp = Path(tempfile.mkdtemp(prefix="colab_stems_"))
                 state["stems_tmp"] = base_tmp
                 state["stems_seps"] = mw._build_stems_separators(
                     gpu_key, str(base_tmp / "p1"), str(base_tmp / "p2")
                 )
-                state["active_engine"] = "stems"
             _, bg_bytes, stats = mw._run_stems_impl(
                 audio_bytes,
                 gpu_key,
@@ -605,17 +703,17 @@ def create_app(
         if ref_path is None or not ref_path.exists():
             return JSONResponse(status_code=404, content={"error": "clean_vocals_44k.wav missing"})
         with gpu_lock:
-            # OpenVoice v2 is only ~130 MB VRAM; runs on CPU or GPU cleanly without disturbing Drama 3
             ov_repo, ov_cfg, ov_ckpt = mw._ensure_openvoice_v2_weights(models_dir)
             ov_device = "cpu" if state["active_engine"] in ("qwen4", "drama3") else "cuda:0"
-            conv = mw._OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device=ov_device)
-            converted, stats = conv.convert_speaker_clips(
-                ref_path,
-                speaker_ref_windows,
-                clips_by_speaker,
-                tau=tau,
-            )
-            del conv
+            with recorder.span(stage="Stage 3 Voice", sub_stage=f"OpenVoice v2 timbre adapt ({ov_device})", engine="openvoice_v2", phase="compute"):
+                conv = mw._OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device=ov_device)
+                converted, stats = conv.convert_speaker_clips(
+                    ref_path,
+                    speaker_ref_windows,
+                    clips_by_speaker,
+                    tau=tau,
+                )
+                del conv
             stats["usd"] = 0.0
             stats["backend"] = "single_gpu"
         return JSONResponse(
@@ -665,7 +763,7 @@ def create_app(
         payload = await request.json()
         mw = _get_mw()
         gpu_key, _, _ = _detect_gpu_key()
-        req_mode = str(payload.get("mode") or "fast_bf16_compile")
+        req_mode = str(payload.get("mode") or "fast_fp8_sage_compile")
         if gpu_key.startswith("A100") and "fp8" in req_mode:
             req_mode = "fast_bf16_compile"
 
@@ -678,39 +776,42 @@ def create_app(
         frame_range = (int(fr_raw[0]), int(fr_raw[1])) if fr_raw else None
 
         with gpu_lock:
-            if state["active_engine"] != "tbdub":
-                _unload_gpu_models()
-                pipe, p_emb, _ = mw._load_tbdub_pipeline()
-                state["tbdub_pipeline"] = pipe
-                state["tbdub_prompt_emb"] = p_emb
-                state["active_engine"] = "tbdub"
+            # Stage 5 Render: full unload of Qwen4/Drama3 so TBDub has clean headroom & zero cuMem contention
+            _prepare_for_engine("tbdub", allow_qwen4_sleep=False)
+            if state["tbdub_pipeline"] is None:
+                with recorder.span(stage="Stage 5 Render", sub_stage="Load TBDub V1.1 Teacher + Wan2.2 VAE + HuBERT", engine="tbdub_teacher", phase="load"):
+                    pipe, p_emb, _ = mw._load_tbdub_pipeline()
+                    state["tbdub_pipeline"] = pipe
+                    state["tbdub_prompt_emb"] = p_emb
             if state["tbdub_mode"] != req_mode:
-                use_sage, use_fp8, use_compile = mw._parse_mode_flags(req_mode)
-                state["tbdub_fast_fn"] = mw._build_fast_dit_engine(
-                    state["tbdub_pipeline"],
-                    state["tbdub_prompt_emb"],
-                    use_sage=use_sage,
-                    use_fp8=use_fp8,
-                    use_compile=use_compile,
-                )
-                state["tbdub_mode"] = req_mode
+                with recorder.span(stage="Stage 5 Render", sub_stage=f"Build FastDiT ({req_mode})", engine="tbdub_teacher", phase="load"):
+                    use_sage, use_fp8, use_compile = mw._parse_mode_flags(req_mode)
+                    state["tbdub_fast_fn"] = mw._build_fast_dit_engine(
+                        state["tbdub_pipeline"],
+                        state["tbdub_prompt_emb"],
+                        use_sage=use_sage,
+                        use_fp8=use_fp8,
+                        use_compile=use_compile,
+                    )
+                    state["tbdub_mode"] = req_mode
 
             stage_id = payload.get("stage_job_id")
             local_v25 = str(jobs_dir / stage_id / "source_25fps.mp4") if stage_id else None
-            mp4_bytes, stats = mw._run_tbdub_slice_impl(
-                vid_bytes,
-                payload.get("local_render_jobs") or [],
-                audio_map,
-                mode=req_mode,
-                gpu_key=gpu_key,
-                already_25fps=bool(payload.get("already_25fps", True)),
-                chunk_index=int(payload.get("chunk_index", 0)),
-                stage_job_id=stage_id,
-                frame_range=frame_range,
-                preloaded=(state["tbdub_pipeline"], state["tbdub_prompt_emb"], state["tbdub_fast_fn"]),
-                local_v25_path=local_v25,
-                audio_offset_frames=int(payload.get("audio_offset_frames", 0)),
-            )
+            with recorder.span(stage="Stage 5 Render", sub_stage=f"TBDub V1.1 12-step render ({len(payload.get('local_render_jobs') or [])} spans)", engine="tbdub_teacher", phase="compute"):
+                mp4_bytes, stats = mw._run_tbdub_slice_impl(
+                    vid_bytes,
+                    payload.get("local_render_jobs") or [],
+                    audio_map,
+                    mode=req_mode,
+                    gpu_key=gpu_key,
+                    already_25fps=bool(payload.get("already_25fps", True)),
+                    chunk_index=int(payload.get("chunk_index", 0)),
+                    stage_job_id=stage_id,
+                    frame_range=frame_range,
+                    preloaded=(state["tbdub_pipeline"], state["tbdub_prompt_emb"], state["tbdub_fast_fn"]),
+                    local_v25_path=local_v25,
+                    audio_offset_frames=int(payload.get("audio_offset_frames", 0)),
+                )
             stats["actual_run_usd"] = 0.0
             stats["backend"] = "single_gpu"
             stats["task_id"] = "single-gpu-0"
@@ -728,10 +829,6 @@ def create_app(
             return {"cleaned": True, "stage_job_id": stage_job_id}
         return {"cleaned": False, "stage_job_id": stage_job_id}
 
-    @app.on_event("shutdown")
-    def _shutdown_cleanup() -> None:
-        _unload_gpu_models()
-
     return app
 
 
@@ -741,16 +838,19 @@ def main() -> int:
     parser.add_argument("--jobs-dir", type=Path, default=Path("/tmp/dubsync_jobs"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--qwen4-url", default="", help="Optional already-running OpenAI-compatible Qwen4 vLLM base URL")
+    parser.add_argument("--qwen4-url", default="", help="Optional external OpenAI-compatible VLM base URL")
     parser.add_argument("--qwen4-model", default="Qwen/Qwen4-35B-A3B-FP8")
-    parser.add_argument("--qwen4-vllm-bin", default="vllm", help="Path to vllm executable for managed Qwen4 server")
+    parser.add_argument("--qwen4-vllm-bin", default="vllm", help="Path to isolated vllm binary for Qwen4")
     parser.add_argument("--qwen4-port", type=int, default=8011)
-    parser.add_argument("--drama3-url", default="", help="Optional already-running Fish Audio Drama 3 vLLM-Omni base URL")
+    parser.add_argument("--qwen4-load-format", default="auto", help="vLLM --load-format (e.g. fastsafetensors or auto)")
+    parser.add_argument("--no-qwen4-sleep", action="store_true", help="Disable vLLM --enable-sleep-mode")
+    parser.add_argument("--qwen4-enforce-eager", action="store_true", help="Pass --enforce-eager to vLLM")
+    parser.add_argument("--drama3-url", default="", help="Optional external /v1/audio/speech base URL")
     parser.add_argument("--drama3-model", default="fishaudio/drama-3")
-    parser.add_argument("--drama3-vllm-bin", default="vllm", help="Path to vllm executable for managed Fish Drama 3 server")
+    parser.add_argument("--drama3-vllm-bin", default="vllm", help="Path to isolated vllm-omni binary for Drama 3")
     parser.add_argument("--drama3-port", type=int, default=8012)
     parser.add_argument("--ensure-weights", action="store_true", help="Download/verify weights before starting server")
-    parser.add_argument("--ensure-weights-only", action="store_true", help="Download/verify weights and exit without starting server")
+    parser.add_argument("--ensure-weights-only", action="store_true", help="Download/verify weights and exit")
     args = parser.parse_args()
 
     if args.ensure_weights or args.ensure_weights_only:
@@ -769,6 +869,9 @@ def main() -> int:
         qwen4_model=args.qwen4_model,
         qwen4_vllm_bin=args.qwen4_vllm_bin,
         qwen4_port=args.qwen4_port,
+        qwen4_load_format=args.qwen4_load_format,
+        qwen4_sleep_mode=not args.no_qwen4_sleep,
+        qwen4_enforce_eager=args.qwen4_enforce_eager,
         drama3_url=args.drama3_url,
         drama3_model=args.drama3_model,
         drama3_vllm_bin=args.drama3_vllm_bin,

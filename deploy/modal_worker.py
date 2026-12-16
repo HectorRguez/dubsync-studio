@@ -3811,18 +3811,17 @@ def _clean_text_for_drama3(
 
 
 def _patch_fish_omni_fastboot_yaml(orig_yaml: str) -> str:
-    """Trim datacenter 128-stream CUDA graph capture in `fish_omni.yaml` for fast serverless dubbing boot."""
+    """Trim datacenter 128-stream CUDA graph capture while keeping high-batch throughput (up to 32 concurrent seqs) on 80-96 GB GPUs."""
     import re as _re
 
     fast = orig_yaml.replace("fish_speech_dac_cuda_graphs: true", "fish_speech_dac_cuda_graphs: false")
     fast = fast.replace("fish_speech_dac_stateful: true", "fish_speech_dac_stateful: false")
-    fast = fast.replace("max_num_seqs: 128", "max_num_seqs: 16")
-    fast = fast.replace("gpu_memory_utilization: 0.78", "gpu_memory_utilization: 0.72")
-    fast = fast.replace("max_num_batched_tokens: 4096", "max_num_batched_tokens: 2048")
-    fast = fast.replace("max_cudagraph_capture_size: 4096", "max_cudagraph_capture_size: 16")
+    fast = fast.replace("max_num_seqs: 128", "max_num_seqs: 32")
+    fast = fast.replace("gpu_memory_utilization: 0.78", "gpu_memory_utilization: 0.80")
+    fast = fast.replace("max_cudagraph_capture_size: 4096", "max_cudagraph_capture_size: 32")
     fast = _re.sub(
         r"cudagraph_capture_sizes:\s*\[[^\]]+\]",
-        "cudagraph_capture_sizes: [1, 2, 4, 8, 16]",
+        "cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32]",
         fast,
         count=1,
     )
