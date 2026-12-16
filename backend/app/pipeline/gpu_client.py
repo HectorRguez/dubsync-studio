@@ -13,7 +13,7 @@ from app.config import Settings
 
 
 class GPUWorkerClient(Protocol):
-    """Minimal 4-method interface for GPU Stems/ASD + OpenVoice v2 Cloning + TBDub Rendering."""
+    """Minimal GPU worker interface for Stage 1 Stems/ASD + Setup B Voice Cloning (OpenVoice v2 + Fish Drama 3) + TBDub Rendering."""
 
     backend_name: str
     default_mode: str
@@ -39,6 +39,16 @@ class GPUWorkerClient(Protocol):
         tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
 
+    def synthesize_drama3(
+        self,
+        refs: dict[str, dict[str, Any]],
+        jobs: list[dict[str, Any]],
+        *,
+        max_workers: int = 4,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]: ...
+
+    def spawn_drama3_warmup(self) -> None: ...
+
     def render(
         self,
         render_jobs: list[dict[str, Any]],
@@ -54,13 +64,15 @@ class GPUWorkerClient(Protocol):
 
 @dataclass
 class ModalH100Client:
-    """Client talking to the single unified Modal H100 `DubSyncWorker` class."""
+    """Client talking to the Modal H100 `DubSyncWorker` + `FishDrama3Worker` classes."""
 
     app_name: str = "dubsync-modal-engine"
     class_name: str = "DubSyncWorker"
+    drama3_class_name: str = "FishDrama3Worker"
     default_mode: str = "fast_fp8_sage_compile"
     backend_name: str = "modal_h100"
     _worker: Any = None
+    _drama3_worker: Any = None
 
     def _get_worker(self) -> Any:
         if self._worker is None:
@@ -69,8 +81,36 @@ class ModalH100Client:
             self._worker = modal.Cls.from_name(self.app_name, self.class_name)()
         return self._worker
 
+    def _get_drama3_worker(self) -> Any:
+        if self._drama3_worker is None:
+            import modal
+
+            self._drama3_worker = modal.Cls.from_name(self.app_name, self.drama3_class_name)()
+        return self._drama3_worker
+
     def warmup(self, mode: str | None = None) -> dict[str, Any]:
         return dict(self._get_worker().warmup.remote(mode=mode or self.default_mode))
+
+    def spawn_drama3_warmup(self) -> None:
+        """Fire-and-forget warmup so Fish Audio Drama 3 boots in parallel with Stage 1 & Stage 2."""
+        try:
+            self._get_drama3_worker().warmup.spawn()
+        except Exception:
+            pass
+
+    def synthesize_drama3(
+        self,
+        refs: dict[str, dict[str, Any]],
+        jobs: list[dict[str, Any]],
+        *,
+        max_workers: int = 4,
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
+        out_map, stats = self._get_drama3_worker().synthesize_batch.remote(
+            refs,
+            jobs,
+            max_workers=max_workers,
+        )
+        return {str(k): bytes(v) for k, v in out_map.items()}, dict(stats)
 
     def prepare(
         self,

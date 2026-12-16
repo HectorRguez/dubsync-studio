@@ -124,8 +124,11 @@ _FIT_TABLE_SECONDS = (1.0, 2.0, 3.0, 4.5, 6.0)
 
 _THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 
-# Verified non-speech inline vocal tags supported natively by Vertex AI `gemini-3.8-flash-lite-tts`
-# (angle-bracket syntax ONLY; never [square brackets]).
+# Verified non-speech inline vocal tags emitted by Hydrogen Director:
+# - Standalone cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`):
+#   supported natively by Gemini TTS and translated to `[cue]` for Fish Audio Drama 3.
+# - Paired word-level tags (`<whisper>...</whisper>`, `<emphasis>...</emphasis>`):
+#   passed natively to Fish Audio Drama 3 and unwrapped cleanly for Gemini TTS / subtitles.
 ALLOWED_VOCAL_TAGS: tuple[str, ...] = (
     "laugh",
     "chuckle",
@@ -134,28 +137,46 @@ ALLOWED_VOCAL_TAGS: tuple[str, ...] = (
     "breath",
     "short pause",
 )
+ALLOWED_SCOPED_TAGS: tuple[str, ...] = (
+    "whisper",
+    "emphasis",
+)
 _ALLOWED_VOCAL_TAG_SET = frozenset(ALLOWED_VOCAL_TAGS)
+_ALLOWED_SCOPED_TAG_SET = frozenset(ALLOWED_SCOPED_TAGS)
 _ANGLE_TAG_RE = re.compile(r"<([^<>]{1,32})>")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
 
 def sanitize_vocal_tags(text: str) -> str:
-    """Normalize whitelisted inline vocal tags to lowercase `<tag>` and drop any unknown `<...>` markup."""
+    """Normalize whitelisted inline vocal & balanced scoped tags, dropping unknown `<...>` markup."""
+    balanced_scoped: set[str] = set()
+    for tag in _ALLOWED_SCOPED_TAG_SET:
+        opens = len(re.findall(rf"<{tag}>", text, flags=re.IGNORECASE))
+        closes = len(re.findall(rf"</{tag}>", text, flags=re.IGNORECASE))
+        if opens > 0 and opens == closes:
+            balanced_scoped.add(tag)
 
     def _repl(match: re.Match[str]) -> str:
         inner = _MULTI_SPACE_RE.sub(" ", match.group(1)).strip().lower()
-        return f"<{inner}>" if inner in _ALLOWED_VOCAL_TAG_SET else " "
+        if inner in _ALLOWED_VOCAL_TAG_SET:
+            return f"<{inner}>"
+        is_close = inner.startswith("/")
+        tag_name = inner[1:].strip() if is_close else inner
+        if tag_name in balanced_scoped:
+            return f"</{tag_name}>" if is_close else f"<{tag_name}>"
+        return " "
 
     cleaned = _ANGLE_TAG_RE.sub(_repl, text)
     return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
 
 
 def strip_vocal_tags(text: str) -> str:
-    """Remove all `<...>` inline vocal cue tags for clean subtitle/caption display."""
+    """Remove all `<...>` inline vocal/scoped tags for clean subtitle/caption display."""
     cleaned = _ANGLE_TAG_RE.sub(" ", text)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
-    # Fix space before punctuation left behind if a tag sat immediately before `, . ! ?`
+    # Fix space before punctuation or after opening Spanish punctuation left by stripped tags
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([¡¿])\s+", r"\1", cleaned)
     return cleaned.strip()
 
 
@@ -167,6 +188,7 @@ class DirectorResult:
     speaker_casting: dict[str, str] = field(default_factory=dict)
     speaker_layout: dict[str, float] = field(default_factory=dict)
     speaker_visuals: dict[str, str] = field(default_factory=dict)
+    speaker_voice_refs: dict[str, list[float]] = field(default_factory=dict)
     model_id: str = VERTEX_HYDROGEN_MODEL_DEFAULT
     usage: dict[str, int] = field(default_factory=dict)
     estimated_cost_usd: float = 0.0
@@ -579,19 +601,26 @@ def build_hydrogen_director_prompt(
         "speaker in English (clothing color/style, hair/beard, gender/age, glasses, or distinctive props "
         "like a red jacket or cybernetic eye implant) so downstream face routing never confuses the "
         "speaker with a silent bystander standing nearby.\n"
-        "- For every segment, emit `delivery_style`: a concise English acting cue (2-6 words) "
-        "capturing the speaker's exact emotional affect, warmth, resonance, and intensity as seen and "
-        "heard in that moment (e.g., `'Warm, amused podcast banter'`, `'Earnest, leaning-in emphasis'`, "
-        "`'Dry deadpan skepticism'`, `'Animated, excited storytelling'`). Hold the SAME `delivery_style` "
-        "across consecutive segments by the same speaker whenever their mood has not genuinely shifted; "
-        "only change `delivery_style` at a real emotional beat or speaker switch — never mid-sentence. "
-        "Focus strictly on emotion and vocal attitude — NEVER put tempo/speed instructions (`'slowly'`, "
-        "`'fast'`, `'drawn out'`) in `delivery_style`, because tempo overrides break `syllable_budget`.\n"
-        "- Use clean spoken punctuation (`¿?`, `¡!`, commas, periods). NEVER put `[square bracket]` cues, "
-        "XML/SSML tags, or trailing `...` ellipses inside `translated_text`. You MAY embed ONLY these "
-        "exact English angle-bracket vocal tags sparingly inside `translated_text` when genuinely seen "
-        "or heard in the source video/audio: `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, "
-        "`<short pause>`. Never invent fake laughs or overuse tags.\n"
+        "- For `speaker_voice_refs`, choose ONE ideal `[start_s, end_s]` reference clip (1.5-8.5s) per "
+        "speaker for voice timbre cloning. Pick a complete, uninterrupted phrase or sentence spoken in "
+        "that speaker's normal, natural, unstrained baseline voice — ZERO overlapping speakers, ZERO "
+        "screaming/shouting/laughter, ZERO walkie-talkie/radio distortion, and clean silence boundaries "
+        "(never cut mid-word).\n"
+        "- For every segment, emit `delivery_style`: a concise plain-language English stage direction "
+        "(2-8 words) directly driving Fish Audio Drama 3's vocal acting, emotion, and intensity as seen "
+        "and heard in that moment (e.g., `'Warm, amused podcast banter'`, `'Intense, hyped-up shouting'`, "
+        "`'Calm, focused tactical report'`, `'Dry deadpan skepticism'`, `'Soft, heartfelt vulnerability'`). "
+        "Hold the SAME `delivery_style` across consecutive segments by the same speaker whenever their "
+        "mood has not genuinely shifted; only change `delivery_style` at a real emotional beat or speaker "
+        "switch — never mid-sentence. Focus strictly on emotion and vocal attitude — NEVER put tempo/speed "
+        "instructions (`'slowly'`, `'fast'`, `'drawn out'`) in `delivery_style`, because tempo overrides "
+        "break `syllable_budget`.\n"
+        "- Use clean spoken punctuation (`¿?`, `¡!`, commas, periods). NEVER put `[square bracket]` cues "
+        "or trailing `...` ellipses inside `translated_text`. You MAY embed ONLY these exact English "
+        "angle-bracket vocal tags sparingly inside `translated_text` when genuinely seen or heard in the "
+        "source video/audio: standalone `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, "
+        "`<short pause>`, plus paired word-level `<whisper>...</whisper>` or `<emphasis>...</emphasis>` "
+        "(translated natively to Fish Audio Drama 3 control tags). Never invent fake laughs or overuse tags.\n"
         "- Emit `energy_offset_db` in `[-2.0, 2.0]` (e.g. `0.0` normal, `-1.5` quiet backchannel, "
         "`+1.5` emphatic).\n"
         f"{style_rule}"
@@ -603,6 +632,9 @@ def build_hydrogen_director_prompt(
         "  },\n"
         '  "speaker_visuals": {\n'
         '    "SPEAKER_00": "Man in dark blazer with short brown hair and glasses"\n'
+        "  },\n"
+        '  "speaker_voice_refs": {\n'
+        '    "SPEAKER_00": [0.25, 6.40]\n'
         "  },\n"
         '  "speaker_layout": {\n'
         '    "SPEAKER_00": 0.18\n'
@@ -785,6 +817,40 @@ def parse_hydrogen_speaker_visuals(raw_content: str) -> dict[str, str]:
     return out
 
 
+def parse_hydrogen_voice_refs(
+    raw_content: str,
+    *,
+    max_duration_s: float | None = None,
+) -> dict[str, list[float]]:
+    """Extract optional `speaker_voice_refs` (`{SPEAKER_XX: [start_s, end_s]}`) chosen by Gemini 4 Hydrogen."""
+    try:
+        parsed = _extract_json_payload(raw_content)
+    except Exception:
+        return {}
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        parsed = parsed[0]
+    out: dict[str, list[float]] = {}
+    if isinstance(parsed, dict):
+        raw_refs = parsed.get("speaker_voice_refs") or {}
+        if isinstance(raw_refs, dict):
+            for spk, span in raw_refs.items():
+                if not isinstance(span, (list, tuple)) or len(span) < 2:
+                    continue
+                try:
+                    a = max(0.0, float(span[0]))
+                    b = float(span[1])
+                except (TypeError, ValueError):
+                    continue
+                if max_duration_s is not None and max_duration_s > 0:
+                    b = min(float(max_duration_s), b)
+                if b - a < 0.6:
+                    continue
+                if b - a > 9.5:
+                    b = a + 9.5
+                out[str(spk).strip()] = [round(a, 3), round(b, 3)]
+    return out
+
+
 def parse_hydrogen_director_json(
     raw_content: str,
     *,
@@ -865,10 +931,14 @@ def build_global_speaker_registry_prompt(
         "speaker has one anywhere in the video — start 0.3s AFTER the shot cut so the previous speaker's last "
         "syllable never leaks into the clip! NEVER pick a multi-person wide shot or rapid banter exchange if a "
         "solo close-up exists for that speaker!\n"
-        "  6. `needs_high_fps`: boolean — `true` if there are 3+ speakers OR multi-person wide shots "
+        "  6. `speaker_voice_refs`: for EVERY speaker, pick ONE ideal `[start_s, end_s]` reference clip "
+        "(1.5–8.5s) for voice timbre cloning — a complete, uninterrupted phrase or sentence spoken in that "
+        "speaker's normal, natural, unstrained baseline voice with ZERO overlapping voices, ZERO screaming/"
+        "shouting/laughter, ZERO radio/walkie-talkie distortion, and clean phrase boundaries (never mid-word).\n"
+        "  7. `needs_high_fps`: boolean — `true` if there are 3+ speakers OR multi-person wide shots "
         "with rapid turn-taking / overlapping banter (where higher spatial detail helps lip-motion attribution), "
         "else `false` (e.g., clean 2-speaker close-up interview cuts).\n"
-        "  7. `high_detail_spans`: list of `[start_s, end_s]` time windows where 2+ speakers actively "
+        "  8. `high_detail_spans`: list of `[start_s, end_s]` time windows where 2+ speakers actively "
         "banter or overlap inside a multi-person wide shot (so only those hard banter chunks use high "
         "visual detail, while single-speaker narration / close-up sections stay fast and lean; `[]` if none).\n"
         f"{style_note}"
@@ -886,6 +956,7 @@ def build_global_speaker_registry_prompt(
         '    "SPEAKER_01": "Adult male, late 30s, brighter crisp mid-tenor, energetic articulation, charismatic warmth, authentic native speaker..."\n'
         "  },\n"
         '  "speaker_anchor_spans": {"SPEAKER_00": [12.5, 15.0], "SPEAKER_01": [35.0, 38.0]},\n'
+        '  "speaker_voice_refs": {"SPEAKER_00": [10.2, 16.4], "SPEAKER_01": [33.5, 39.8]},\n'
         '  "needs_high_fps": false,\n'
         '  "high_detail_spans": []\n'
         "}"
@@ -1279,6 +1350,7 @@ def run_hydrogen_director_chunked(
             "speaker_slots": {},
             "speaker_visuals": {},
             "speaker_anchor_spans": {},
+            "speaker_voice_refs": {},
             "needs_high_fps": bool(parsed.get("needs_high_fps", False)),
             "high_detail_spans": [],
         }
@@ -1313,6 +1385,7 @@ def run_hydrogen_director_chunked(
                         reg["speaker_anchor_spans"][str(spk).strip()] = [round(a, 2), round(b, 2)]
                 except (TypeError, ValueError):
                     pass
+        reg["speaker_voice_refs"] = parse_hydrogen_voice_refs(content, max_duration_s=total_dur)
         for hspan in (parsed.get("high_detail_spans") or []):
             if isinstance(hspan, (list, tuple)) and len(hspan) >= 2:
                 try:
@@ -1678,6 +1751,7 @@ def run_hydrogen_director_chunked(
     speaker_visuals = dict(speaker_registry.get("speaker_visuals") or {})
     for k, v in fallback_visuals.items():
         speaker_visuals.setdefault(k, v)
+    speaker_voice_refs = dict(speaker_registry.get("speaker_voice_refs") or {})
     speaker_slots = dict(speaker_registry.get("speaker_slots") or {})
 
     segments = merge_chunked_director_segments(
@@ -1719,6 +1793,7 @@ def run_hydrogen_director_chunked(
         "speaker_casting": speaker_casting,
         "speaker_layout": speaker_layout,
         "speaker_visuals": speaker_visuals,
+        "speaker_voice_refs": speaker_voice_refs,
         "segments": [s.model_dump() for s in segments],
     }
     plan_path.write_text(json.dumps(plan_doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1736,6 +1811,7 @@ def run_hydrogen_director_chunked(
         speaker_casting=speaker_casting,
         speaker_layout=speaker_layout,
         speaker_visuals=speaker_visuals,
+        speaker_voice_refs=speaker_voice_refs,
         model_id=model_id,
         usage=plan_doc["usage"],
         estimated_cost_usd=est_usd,
@@ -1871,6 +1947,7 @@ def run_hydrogen_director(
         content, multi_speaker=multi_speaker
     )
     speaker_visuals = parse_hydrogen_speaker_visuals(content)
+    speaker_voice_refs = parse_hydrogen_voice_refs(content)
 
     raw_usage = resp.get("usageMetadata") or {}
     in_tok = int(raw_usage.get("promptTokenCount", 0) or 0)
@@ -1894,6 +1971,7 @@ def run_hydrogen_director(
         "speaker_casting": speaker_casting,
         "speaker_layout": speaker_layout,
         "speaker_visuals": speaker_visuals,
+        "speaker_voice_refs": speaker_voice_refs,
         "segments": [s.model_dump() for s in segments],
     }
     plan_path.write_text(json.dumps(plan_doc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1910,6 +1988,7 @@ def run_hydrogen_director(
         speaker_casting=speaker_casting,
         speaker_layout=speaker_layout,
         speaker_visuals=speaker_visuals,
+        speaker_voice_refs=speaker_voice_refs,
         model_id=model_id,
         usage=plan_doc["usage"],
         estimated_cost_usd=est_usd,

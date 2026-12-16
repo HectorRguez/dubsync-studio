@@ -453,6 +453,97 @@ class VoiceResult:
     estimated_cost_usd: float = 0.0
 
 
+def _clean_text_for_drama3(text: str) -> str:
+    """Strip inline tags and brackets into clean verbatim speech text for anchor selection."""
+    t = re.sub(r"\[[^\]]*\]", " ", text)
+    t = re.sub(r"\s*<short pause>\s*", ", ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*<breath>\s*", ", ", t, flags=re.IGNORECASE)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r",\s*,+", ",", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"([¡¿])\s+", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _strip_scoped_tags_for_gemini_tts(text: str) -> str:
+    """Unwrap Drama-3-only paired tags (`<whisper>`, `<emphasis>`) while keeping Gemini inline cues."""
+    t = re.sub(r"</?(?:whisper|emphasis)>", "", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_TARGET_LANG_ANCHOR_PAD: dict[str, str] = {
+    "es": "Hoy vamos a repasar cada detalle paso a paso con total claridad y naturalidad.",
+    "en": "Today we are going to walk through every detail clearly and naturally step by step.",
+    "fr": "Aujourd'hui, nous allons passer en revue chaque détail avec clarté et naturel.",
+    "de": "Heute gehen wir jedes Detail Schritt für Schritt klar und natürlich durch.",
+    "pt": "Hoje vamos analisar cada detalhe passo a passo com toda a clareza e naturalidade.",
+    "it": "Oggi vedremo ogni dettaglio passo dopo passo con grande chiarezza e naturalezza.",
+    "zh": "今天我们将清晰自然地一步步了解每一个重要细节。",
+    "ja": "今日はすべての重要なポイントをわかりやすく自然な口調で順番にご紹介します。",
+    "ko": "오늘은 모든 중요한 내용을 자연스럽고 또렷하게 하나씩 살펴보겠습니다.",
+}
+
+
+def select_speaker_anchor_text(spk_batches: Sequence[TTSBatch], target_lang: str) -> str:
+    """Pick a clean, complete-sentence ~5-8s target-language anchor text for Setup B cloning.
+
+    Avoids mid-word/mid-sentence slicing (which causes onset stutters) and ensures speakers with
+    only short exclamations still get a rich >=55-char anchor for high-fidelity Fish Drama 3 cloning.
+    """
+    lang_key = (target_lang or "en").strip().lower().split("-")[0].split("_")[0]
+    min_chars = 22 if lang_key in {"zh", "ja", "ko"} else 55
+    ideal_chars = 48 if lang_key in {"zh", "ja", "ko"} else 125
+    max_chars = 95 if lang_key in {"zh", "ja", "ko"} else 230
+
+    cleaned: list[str] = []
+    for b in spk_batches:
+        txt = _clean_text_for_drama3(b.text)
+        if txt:
+            cleaned.append(txt)
+
+    # 1. Prefer a single complete batch already in the sweet spot [min_chars, max_chars]
+    in_band = [t for t in cleaned if min_chars <= len(t) <= max_chars]
+    if in_band:
+        return min(in_band, key=lambda t: abs(len(t) - ideal_chars))
+
+    # 2. If a single batch is longer than max_chars, cleanly take its first 1-2 complete sentences
+    long_ones = [t for t in cleaned if len(t) > max_chars]
+    if long_ones:
+        best = long_ones[0]
+        parts = re.split(r"(?<=[.!?。！？])\s+", best)
+        acc = ""
+        for p in parts:
+            cand = f"{acc} {p}".strip() if acc else p.strip()
+            if len(cand) <= max_chars:
+                acc = cand
+                if len(acc) >= min_chars:
+                    return acc
+            elif not acc:
+                # Single very long clause: trim at comma/space boundary cleanly
+                cut = p[:max_chars]
+                comma = max(cut.rfind(","), cut.rfind("，"), cut.rfind(" "))
+                return (cut[:comma] if comma >= min_chars else cut).strip().rstrip(",") + "."
+        if acc:
+            return acc
+
+    # 3. Combine short batches up to max_chars on clean sentence boundaries
+    combined = ""
+    for t in cleaned:
+        t_term = t if t[-1] in ".!?。！？" else f"{t}."
+        cand = f"{combined} {t_term}".strip() if combined else t_term
+        if len(cand) <= max_chars:
+            combined = cand
+        if len(combined) >= min_chars:
+            return combined
+
+    # 4. Speaker only has tiny lines (<min_chars): append a neutral native anchor sentence
+    pad_sent = _TARGET_LANG_ANCHOR_PAD.get(lang_key, _TARGET_LANG_ANCHOR_PAD["en"])
+    if combined:
+        return f"{combined} {pad_sent}".strip()
+    return pad_sent
+
+
 def run_voice_synthesis(
     segments: Sequence[SpeechSegment],
     bg_stem_wav: Path | None,
@@ -471,6 +562,14 @@ def run_voice_synthesis(
     total_duration_s: float,
     bg_stem_resolver: Callable[[], Path | None] | None = None,
     voice_converter: Callable[[list[AlignedClip], list[SpeechSegment]], tuple[list[AlignedClip], dict[str, object]]] | None = None,
+    hybrid_anchor_builder: Callable[
+        [dict[str, tuple[Path, str]], list[SpeechSegment]],
+        tuple[dict[str, tuple[bytes, str]], dict[str, object]],
+    ] | None = None,
+    hybrid_batch_synthesizer: Callable[
+        [dict[str, tuple[bytes, str]], list[TTSBatch], str],
+        tuple[dict[int, Path], dict[str, object]],
+    ] | None = None,
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
@@ -697,7 +796,7 @@ def run_voice_synthesis(
         # Synthesize every batch in parallel with Lever A (`speechMetadata.style`), Lever B (inline tags),
         # runaway-hallucination duration guard, and expired-audition-voice fallback
         def _synth_one(batch: TTSBatch, suffix: str = "") -> tuple[int, Path, int, int]:
-            text_to_speak = batch.text.strip()
+            text_to_speak = _strip_scoped_tags_for_gemini_tts(batch.text.strip())
             style_cue = batch.delivery_style.strip()
             voice_id = active_voice_ids.get(batch.speaker_id)
             if not voice_id:
@@ -803,12 +902,87 @@ def run_voice_synthesis(
             return batch.index, raw_wav, seg_pt, seg_ct
 
         t_p1_tts0 = time.monotonic()
-        max_workers = min(20, max(1, len(tts_batches)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for batch_idx, raw_wav, pt, ct in pool.map(_synth_one, tts_batches):
-                raw_segment_wavs[batch_idx] = raw_wav
+        ordered_segments = sorted(segments, key=lambda s: (s.start, s.end, s.index))
+        use_setup_b = hybrid_anchor_builder is not None and hybrid_batch_synthesizer is not None
+        hybrid_anchors: dict[str, tuple[bytes, str]] = {}
+        hybrid_anchor_stats: dict[str, object] = {}
+        drama3_p1_stats: dict[str, object] = {}
+        drama3_p2_stats: dict[str, object] = {}
+
+        if use_setup_b:
+            assert hybrid_anchor_builder is not None and hybrid_batch_synthesizer is not None
+            batches_by_spk: dict[str, list[TTSBatch]] = {}
+            for b in tts_batches:
+                batches_by_spk.setdefault(b.speaker_id, []).append(b)
+
+            # Setup B Step 1: Synthesize ONLY 1 clean target-language anchor per speaker via Gemini Native TTS
+            anchor_dir = voice_dir / "anchors"
+            anchor_dir.mkdir(parents=True, exist_ok=True)
+            anchor_batches: list[TTSBatch] = []
+            for a_idx, (spk_id, spk_bs) in enumerate(sorted(batches_by_spk.items())):
+                anchor_txt = select_speaker_anchor_text(spk_bs, target_lang)
+                first_b = spk_bs[0]
+                anchor_batches.append(
+                    TTSBatch(
+                        index=9000 + a_idx,
+                        speaker_id=spk_id,
+                        speaker_slot=first_b.speaker_slot,
+                        start=0.0,
+                        end=max(3.0, min(10.0, len(anchor_txt) / 14.0)),
+                        text=anchor_txt,
+                        delivery_style=first_b.delivery_style,
+                        energy_offset_db=0.0,
+                        segments=first_b.segments[:1],
+                    )
+                )
+
+            t_anc_tts0 = time.monotonic()
+            native_anchors: dict[str, tuple[Path, str]] = {}
+            if len(anchor_batches) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(anchor_batches)) as apool:
+                    for b_idx, r_wav, pt, ct in apool.map(lambda ab: _synth_one(ab, "_anchor"), anchor_batches):
+                        ab = next(x for x in anchor_batches if x.index == b_idx)
+                        t_anc = anchor_dir / f"native_anchor_{_safe_speaker_key(ab.speaker_id)}.wav"
+                        trim_tts_silence(r_wav, t_anc, ffmpeg_bin=settings.ffmpeg_bin)
+                        native_anchors[ab.speaker_id] = (t_anc, ab.text)
+                        total_text_tokens += pt
+                        total_audio_tokens += ct
+            elif len(anchor_batches) == 1:
+                ab = anchor_batches[0]
+                _, r_wav, pt, ct = _synth_one(ab, "_anchor")
+                t_anc = anchor_dir / f"native_anchor_{_safe_speaker_key(ab.speaker_id)}.wav"
+                trim_tts_silence(r_wav, t_anc, ffmpeg_bin=settings.ffmpeg_bin)
+                native_anchors[ab.speaker_id] = (t_anc, ab.text)
                 total_text_tokens += pt
                 total_audio_tokens += ct
+            timings["anchor_tts_s"] = round(time.monotonic() - t_anc_tts0, 2)
+
+            # Setup B Step 2: OpenVoice v2 (MIT) timbre adaptation on the 1-per-speaker target-language anchors
+            t_anc_vc0 = time.monotonic()
+            hybrid_anchors, hybrid_anchor_stats = hybrid_anchor_builder(native_anchors, ordered_segments)
+            timings["anchor_ov2_s"] = round(time.monotonic() - t_anc_vc0, 2)
+
+            # Setup B Step 3: Fish Audio Drama 3 synthesizes all batches for anchored speakers (target -> target!)
+            drama3_batches = [b for b in tts_batches if b.speaker_id in hybrid_anchors]
+            fallback_batches = [b for b in tts_batches if b.speaker_id not in hybrid_anchors]
+
+            if drama3_batches:
+                d3_wavs, drama3_p1_stats = hybrid_batch_synthesizer(hybrid_anchors, drama3_batches, "")
+                raw_segment_wavs.update(d3_wavs)
+            if fallback_batches:
+                fb_workers = min(20, max(1, len(fallback_batches)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=fb_workers) as fbpool:
+                    for batch_idx, raw_wav, pt, ct in fbpool.map(_synth_one, fallback_batches):
+                        raw_segment_wavs[batch_idx] = raw_wav
+                        total_text_tokens += pt
+                        total_audio_tokens += ct
+        else:
+            max_workers = min(20, max(1, len(tts_batches)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for batch_idx, raw_wav, pt, ct in pool.map(_synth_one, tts_batches):
+                    raw_segment_wavs[batch_idx] = raw_wav
+                    total_text_tokens += pt
+                    total_audio_tokens += ct
         timings["pass1_tts_s"] = round(time.monotonic() - t_p1_tts0, 2)
 
         # 2b. Fast parallel silence trim + duration audit -> Closed-Loop Hydrogen feedback for out-of-band batches
@@ -922,14 +1096,19 @@ def run_voice_synthesis(
                 if candidates:
                     t_p2_0 = time.monotonic()
                     v2_raws: dict[int, Path] = {}
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(candidates))) as rpool:
-                        futs = {rpool.submit(_synth_one, cand_b, "_v2"): (pos, cand_b, old_d) for pos, cand_b, old_d in candidates}
-                        for fut in concurrent.futures.as_completed(futs):
-                            pos, cand_b, old_d = futs[fut]
-                            b_idx, v2_wav, pt, ct = fut.result()
-                            v2_raws[b_idx] = v2_wav
-                            total_text_tokens += pt
-                            total_audio_tokens += ct
+                    d3_cands = [cand_b for _, cand_b, _ in candidates if use_setup_b and cand_b.speaker_id in hybrid_anchors]
+                    gem_cands = [(pos, cand_b, old_d) for pos, cand_b, old_d in candidates if not (use_setup_b and cand_b.speaker_id in hybrid_anchors)]
+                    if d3_cands and hybrid_batch_synthesizer is not None:
+                        d3_v2_wavs, drama3_p2_stats = hybrid_batch_synthesizer(hybrid_anchors, d3_cands, "_v2")
+                        v2_raws.update(d3_v2_wavs)
+                    if gem_cands:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(gem_cands))) as rpool:
+                            futs = {rpool.submit(_synth_one, cand_b, "_v2"): (pos, cand_b, old_d) for pos, cand_b, old_d in gem_cands}
+                            for fut in concurrent.futures.as_completed(futs):
+                                b_idx, v2_wav, pt, ct = fut.result()
+                                v2_raws[b_idx] = v2_wav
+                                total_text_tokens += pt
+                                total_audio_tokens += ct
 
                     v2_trim_items = [(cand_b.index, v2_raws[cand_b.index], "_v2") for _, cand_b, _ in candidates]
                     v2_trimmed: dict[int, tuple[Path, float]] = {}
@@ -986,7 +1165,6 @@ def run_voice_synthesis(
 
         # 3. Trim silence, apply bounded atempo, enforce strict non-overlap slot caps in parallel per batch
         t_fit0 = time.monotonic()
-        ordered_segments = sorted(segments, key=lambda s: (s.start, s.end, s.index))
 
         def _compute_hard_end(pos: int, start_s: float) -> float:
             batch = tts_batches[pos]
@@ -1112,11 +1290,32 @@ def run_voice_synthesis(
                 )
         timings["fit_s"] = round(time.monotonic() - t_fit0, 2)
 
-        # 3.5 Optional OpenVoice v2 (MIT) Tone-Color Adaptation BEFORE mastering & per-speaker isolation!
-        # Runs strictly over active fitted speech clips so BOTH `dubbed_audio.wav` AND per-speaker
-        # TBDub dry tracks share exact cloned vocal timbre with zero timing drift and zero silence hiss.
+        # 3.5 Voice Cloning Stats (Setup B: OpenVoice v2 Anchor -> Fish Audio Drama 3) or Direct OpenVoice v2 VC
         voice_cloning_stats: dict[str, object] = {}
-        if voice_converter is not None and aligned_clips:
+        if use_setup_b:
+            anc_s = float(hybrid_anchor_stats.get("wall_s") or hybrid_anchor_stats.get("convert_s") or 0.0)
+            anc_usd = float(hybrid_anchor_stats.get("usd") or 0.0)
+            d3_p1_s = float(drama3_p1_stats.get("wall_s") or 0.0)
+            d3_p1_usd = float(drama3_p1_stats.get("usd") or 0.0)
+            d3_p2_s = float(drama3_p2_stats.get("wall_s") or 0.0)
+            d3_p2_usd = float(drama3_p2_stats.get("usd") or 0.0)
+            total_vc_s = round(anc_s + d3_p1_s + d3_p2_s, 2)
+            total_vc_usd = round(anc_usd + d3_p1_usd + d3_p2_usd, 5)
+            voice_cloning_stats = {
+                "enabled": True,
+                "engine": "setup_b_openvoice_v2_fish_drama3",
+                "speakers_cloned": sorted(hybrid_anchors.keys()),
+                "speakers_skipped": hybrid_anchor_stats.get("speakers_skipped", {}),
+                "clips_converted": int(drama3_p1_stats.get("clips_synthesized", 0))
+                + int(drama3_p2_stats.get("clips_synthesized", 0)),
+                "wall_s": total_vc_s,
+                "usd": total_vc_usd,
+                "anchor_stats": hybrid_anchor_stats,
+                "drama3_pass1_stats": drama3_p1_stats,
+                "drama3_pass2_stats": drama3_p2_stats,
+            }
+            timings["voice_clone_s"] = total_vc_s
+        elif voice_converter is not None and aligned_clips:
             t_vc0 = time.monotonic()
             aligned_clips, voice_cloning_stats = voice_converter(aligned_clips, ordered_segments)
             timings["voice_clone_s"] = round(time.monotonic() - t_vc0, 2)

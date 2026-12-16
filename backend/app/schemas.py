@@ -95,13 +95,24 @@ class PipelineOptions(BaseModel):
     )
     enable_voice_cloning: bool = Field(
         default=True,
-        description="Adapt Gemini Native TTS tone color to match each original speaker's voice via OpenVoice v2 (MIT).",
+        description=(
+            "Clone each original speaker's voice without cross-lingual accent bleed "
+            "(Setup B: OpenVoice v2 target-language anchor -> Fish Audio Drama 3)."
+        ),
+    )
+    voice_cloning_engine: Literal["fish_drama3_hybrid", "openvoice_v2"] = Field(
+        default="fish_drama3_hybrid",
+        description=(
+            "Voice cloning strategy when `enable_voice_cloning=True`: "
+            "'fish_drama3_hybrid' (Setup B: 1-line OpenVoice v2 target-language anchor -> Fish Audio Drama 3 44.1 kHz) "
+            "or 'openvoice_v2' (fast single-H100 OpenVoice v2 tone-color adaptation)."
+        ),
     )
     voice_cloning_tau: float = Field(
         default=0.3,
         ge=0.1,
         le=0.7,
-        description="OpenVoice v2 tone-color conversion temperature (0.3 recommended for crisp native accent + strong timbre).",
+        description="OpenVoice v2 tone-color conversion temperature for anchor/clip adaptation (0.3 recommended).",
     )
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)

@@ -31,10 +31,13 @@ VOLUME_NAME = "dubsync-tbdub-weights"
 MODELS_MOUNT = "/models"
 JOBS_VOLUME_NAME = "dubsync-jobs-tmp"
 JOBS_MOUNT = "/jobs"
+DRAMA3_VOLUME_NAME = "dubsync-models"
+DRAMA3_DIR = f"{MODELS_MOUNT}/drama-3"
 
 app = modal.App(APP_NAME)
 models_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 jobs_vol = modal.Volume.from_name(JOBS_VOLUME_NAME, create_if_missing=True)
+drama3_vol = modal.Volume.from_name(DRAMA3_VOLUME_NAME, create_if_missing=True)
 SHARED_VOLUMES = {MODELS_MOUNT: models_vol, JOBS_MOUNT: jobs_vol}
 
 
@@ -124,6 +127,19 @@ gpu_image = (
     )
 )
 
+drama3_image = (
+    modal.Image.from_registry("vllm/vllm-omni:nightly-x86_64")
+    .entrypoint([])
+    .env(
+        {
+            "HF_HUB_OFFLINE": "0",
+            "PYTHONUNBUFFERED": "1",
+            "VLLM_CACHE_ROOT": "/models/vllm_cache",
+            "TORCHINDUCTOR_CACHE_DIR": "/models/vllm_cache/inductor",
+        }
+    )
+)
+
 # Modal official per-second rates (USD/s) for single unified H100 container
 H100_RATE_PER_S = 0.001192
 MODAL_CPU_PER_CORE_S = 0.0000131
@@ -192,23 +208,48 @@ def _ensure_vision_asd_weights(tbdub_dir: Path) -> tuple[Path, Path, Path]:
     return retina_path, asd_path, den_path
 
 
-def _ensure_chatterbox_vc_weights(models_root: Path) -> Path:
-    """Ensure MIT Resemble AI ChatterboxVC (`s3gen.safetensors`, ~1.06 GB) exists on `/models`."""
+def _ensure_openvoice_v2_weights(models_root: Path) -> tuple[Path, Path, Path]:
+    """Ensure MIT OpenVoice v2 repo + converter weights (~131 MB) exist on `/models`."""
     import shutil as _sh
     from huggingface_hub import hf_hub_download
 
-    cb_dir = models_root / "chatterbox_vc"
-    cb_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_p = cb_dir / "s3gen.safetensors"
-    if not ckpt_p.exists() or ckpt_p.stat().st_size < 500_000_000:
-        dl = Path(hf_hub_download("ResembleAI/chatterbox", "s3gen.safetensors", local_dir=str(cb_dir)))
-        if dl.resolve() != ckpt_p.resolve():
-            _sh.copy2(dl, ckpt_p)
+    repo_dir = models_root / "openvoice_repo"
+    ov_dir = models_root / "openvoice_v2"
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    cfg_p = ov_dir / "config.json"
+    ckpt_p = ov_dir / "checkpoint.pth"
+    downloaded = False
+
+    if not (repo_dir / "openvoice" / "models.py").exists():
+        tmp_repo = models_root / f".openvoice_repo_tmp_{os.getpid()}"
+        if tmp_repo.exists():
+            _sh.rmtree(tmp_repo, ignore_errors=True)
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/myshell-ai/OpenVoice.git", str(tmp_repo)],
+            check=True,
+        )
+        if repo_dir.exists():
+            _sh.rmtree(repo_dir, ignore_errors=True)
+        tmp_repo.rename(repo_dir)
+        downloaded = True
+
+    if not cfg_p.exists() or cfg_p.stat().st_size < 100:
+        dl_cfg = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/config.json", local_dir=str(ov_dir)))
+        if dl_cfg.resolve() != cfg_p.resolve():
+            _sh.copy2(dl_cfg, cfg_p)
+        downloaded = True
+    if not ckpt_p.exists() or ckpt_p.stat().st_size < 50_000_000:
+        dl_ckpt = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/checkpoint.pth", local_dir=str(ov_dir)))
+        if dl_ckpt.resolve() != ckpt_p.resolve():
+            _sh.copy2(dl_ckpt, ckpt_p)
+        downloaded = True
+
+    if downloaded:
         try:
             models_vol.commit()
         except Exception:
             pass
-    return ckpt_p
+    return repo_dir, cfg_p, ckpt_p
 
 
 @app.function(
@@ -250,14 +291,14 @@ def ensure_weights() -> dict:
             hf_hub_download(repo_id=repo, filename=fn, local_dir=str(dst))
 
     retina_p, asd_p, den_p = _ensure_vision_asd_weights(tbdub_dir)
-    cb_ckpt = _ensure_chatterbox_vc_weights(Path(MODELS_MOUNT))
+    _, _, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
     models_vol.commit()
     return {
         "elapsed_s": round(time.monotonic() - t0, 2),
         "retinaface_bytes": retina_p.stat().st_size,
         "light_asd_bytes": asd_p.stat().st_size,
         "resemble_denoiser_bytes": den_p.stat().st_size,
-        "chatterbox_vc_bytes": cb_ckpt.stat().st_size,
+        "openvoice_v2_bytes": ov_ckpt.stat().st_size,
     }
 
 
@@ -3383,45 +3424,68 @@ def cleanup_staged_job_cpu(stage_job_id: str, local_stage_dir: Path | None = Non
 
 
 # ==============================================================================
-# STAGE 3.5 VOICE TIMBRE ADAPTATION: OpenVoice v2 ToneColorConverter (MIT, 131 MB)
+# STAGE 3a VOICE TIMBRE ANCHOR: OpenVoice v2 ToneColorConverter (MIT, 131 MB)
 # ==============================================================================
-class _ChatterboxVCConverter:
-    """MIT-licensed Resemble AI ChatterboxVC (`S3Gen` 24 kHz Flow-Matching + HiFi-GAN, ~1.2 GB VRAM).
+class _OpenVoiceV2Converter:
+    """MIT-licensed OpenVoice v2 ToneColorConverter hosted directly inside DubSyncWorker (~131 MB VRAM).
 
-    Preserves 100% of Gemini Native TTS accent, rapid alveolar trills (`/r/`, `/rr/`), intonation, and
-    millisecond timing while adapting vocal timbre to each speaker's studio-clean denoised Stage 1 reference.
+    Used in Setup B ("Hector's Hybrid") to convert ONE clean native target-language Gemini TTS
+    anchor line per speaker into the original actor's vocal timbre (zero accent bleed!), which is
+    then fed into Fish Audio Drama 3 for studio-quality same-language (target -> target) voice cloning.
     """
 
-    def __init__(self, ckpt_path: Path, *, device: str = "cuda:0") -> None:
-        import importlib.util as _iu
-        import types as _types
+    def __init__(self, repo_dir: Path, cfg_path: Path, ckpt_path: Path, *, device: str = "cuda:0") -> None:
+        import json as _json
         import torch
-        from safetensors.torch import load_file
 
-        # Compatibility shim: diffusers>=0.32 removed deprecated `diffusers.models.lora.LoRACompatibleLinear`
-        if "diffusers.models.lora" not in sys.modules:
-            _lora_mod = _types.ModuleType("diffusers.models.lora")
-            _lora_mod.LoRACompatibleLinear = torch.nn.Linear  # type: ignore[attr-defined]
-            sys.modules["diffusers.models.lora"] = _lora_mod
-
-        # Load `chatterbox.models.s3gen` directly without triggering TTS-only eager imports in `chatterbox/__init__.py`
-        if "chatterbox" not in sys.modules:
-            _sp = _iu.find_spec("chatterbox")
-            if _sp is not None and _sp.submodule_search_locations:
-                _pkg = _types.ModuleType("chatterbox")
-                _pkg.__path__ = list(_sp.submodule_search_locations)  # type: ignore[attr-defined]
-                sys.modules["chatterbox"] = _pkg
-
-        from chatterbox.models.s3gen import S3GEN_SR, S3Gen
-        from chatterbox.models.s3tokenizer import S3_SR
+        if str(repo_dir) not in sys.path:
+            sys.path.insert(0, str(repo_dir))
+        from openvoice.models import SynthesizerTrn
 
         self.device = device if torch.cuda.is_available() else "cpu"
-        self.sr = int(S3GEN_SR)  # 24000
-        self.tok_sr = int(S3_SR)  # 16000
-        self.s3gen = S3Gen()
-        self.s3gen.load_state_dict(load_file(str(ckpt_path)), strict=False)
-        self.s3gen.to(self.device).eval()
-        print(f"[ChatterboxVC] Loaded MIT S3Gen 24kHz on {self.device}", flush=True)
+        raw_cfg = _json.loads(cfg_path.read_text(encoding="utf-8"))
+        data_cfg = raw_cfg["data"]
+        model_cfg = raw_cfg["model"]
+        self.sr = int(data_cfg["sampling_rate"])  # 22050
+        self.filter_length = int(data_cfg["filter_length"])  # 1024
+        self.hop_length = int(data_cfg["hop_length"])  # 256
+        self.win_length = int(data_cfg["win_length"])  # 1024
+        n_speakers = int(data_cfg.get("n_speakers", 0))
+        symbols = raw_cfg.get("symbols") or []
+
+        self.model = SynthesizerTrn(
+            len(symbols),
+            self.filter_length // 2 + 1,
+            n_speakers=n_speakers,
+            **model_cfg,
+        ).to(self.device)
+        self.model.eval()
+        ckpt = torch.load(str(ckpt_path), map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["model"], strict=False)
+        self._hann_win = torch.hann_window(self.win_length, device=self.device, dtype=torch.float32)
+        print(f"[OpenVoiceV2] Loaded MIT ToneColorConverter on {self.device} (sr={self.sr})", flush=True)
+
+    def _spectrogram(self, y: "torch.Tensor") -> "torch.Tensor":
+        import torch
+        import torch.nn.functional as F
+
+        pad = (self.filter_length - self.hop_length) // 2
+        if y.shape[-1] <= pad:
+            y = F.pad(y, (0, pad - y.shape[-1] + 2))
+        y_p = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+        spec_c = torch.stft(
+            y_p,
+            self.filter_length,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self._hann_win,
+            center=False,
+            pad_mode="reflect",
+            normalized=False,
+            onesided=True,
+            return_complex=True,
+        )
+        return torch.sqrt(spec_c.real.pow(2) + spec_c.imag.pow(2) + 1e-6)
 
     def _resample_1d(self, wav_np: "np.ndarray", orig_sr: int, target_sr: int) -> "torch.Tensor":
         import torch
@@ -3432,47 +3496,14 @@ class _ChatterboxVCConverter:
             return t
         return torchaudio.functional.resample(t, orig_sr, target_sr, resampling_method="sinc_interp_kaiser")
 
-    def _convert_single_16k(self, wav_16k: "torch.Tensor", ref_dict: dict) -> "np.ndarray":
-        import numpy as np
+    def _extract_se(self, wav_22k: "torch.Tensor") -> "torch.Tensor":
         import torch
 
-        max_chunk = int(26.0 * self.tok_sr)
-        ov_16 = int(1.0 * self.tok_sr)
-        n_in = int(wav_16k.shape[0])
-
-        def _run_chunk(chunk_16: torch.Tensor) -> np.ndarray:
-            s3_tokens, _ = self.s3gen.tokenizer(chunk_16.float().unsqueeze(0))
-            wav_24, _ = self.s3gen.inference(speech_tokens=s3_tokens, ref_dict=ref_dict)
-            return wav_24.squeeze(0).detach().float().cpu().numpy()
-
-        if n_in <= int(28.0 * self.tok_sr):
-            return _run_chunk(wav_16k)
-
-        # Overlap-add for long >28s clauses (Whisper S3Tokenizer 30s positional cap)
-        step_16 = max_chunk - ov_16
-        ov_24 = int(round(ov_16 * self.sr / float(self.tok_sr)))
-        pieces: list[np.ndarray] = []
-        pos = 0
-        while pos < n_in:
-            end = min(n_in, pos + max_chunk)
-            c_out = _run_chunk(wav_16k[pos:end])
-            if not pieces:
-                pieces.append(c_out)
-            else:
-                prev = pieces[-1]
-                fade = min(ov_24, len(prev) // 2, len(c_out) // 2)
-                if fade >= 8:
-                    w = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-                    pieces[-1] = prev[:-fade]
-                    blended = prev[-fade:] * (1.0 - w) + c_out[:fade] * w
-                    pieces.append(blended)
-                    pieces.append(c_out[fade:])
-                else:
-                    pieces.append(c_out)
-            if end >= n_in:
-                break
-            pos += step_16
-        return np.concatenate(pieces, axis=0)
+        peak = float(wav_22k.abs().max().item())
+        normed = (wav_22k / max(peak, 1e-5) * 0.90).unsqueeze(0)
+        spec = self._spectrogram(normed)
+        with torch.inference_mode():
+            return self.model.ref_enc(spec.transpose(1, 2)).unsqueeze(-1).detach()
 
     def convert_speaker_clips(
         self,
@@ -3481,16 +3512,15 @@ class _ChatterboxVCConverter:
         clips_by_speaker: dict[str, list[tuple[str, bytes]]],
         *,
         tau: float = 0.3,
-        min_ref_s: float = 1.0,
-        max_ref_s: float = 9.8,
+        min_ref_s: float = 0.8,
+        max_ref_s: float = 20.0,
     ) -> tuple[dict[str, bytes], dict]:
-        """Adapt timbre of all Gemini TTS clips per speaker using clean denoised Stage 1 vocals."""
+        """Adapt timbre of target-language anchor/TTS clips per speaker using clean denoised Stage 1 vocals."""
         import io as _io
         import numpy as np
         import soundfile as sf
         import torch
 
-        del tau
         t0 = time.monotonic()
         ref_arr, ref_sr = sf.read(str(clean_vocals_wav), dtype="float32", always_2d=True)
         ref_mono = ref_arr.mean(axis=1)
@@ -3505,7 +3535,7 @@ class _ChatterboxVCConverter:
             if not clip_entries:
                 continue
 
-            # 1. Slice speaker's clean non-overlapping denoised reference speech (<= 9.8s for S3Gen)
+            # 1. Slice speaker's clean non-overlapping denoised reference speech (up to max_ref_s)
             win_list = speaker_ref_windows.get(spk_id) or []
             ref_parts: list[np.ndarray] = []
             acc_s = 0.0
@@ -3519,7 +3549,12 @@ class _ChatterboxVCConverter:
                 need = int(round((max_ref_s - acc_s) * ref_sr))
                 if need <= 0:
                     break
-                piece = ref_mono[s0 : min(s1, s0 + need)]
+                piece = ref_mono[s0 : min(s1, s0 + need)].copy()
+                fn = min(int(0.015 * ref_sr), len(piece) // 4)
+                if fn >= 4:
+                    ramp_r = np.linspace(0.0, 1.0, fn, dtype=np.float32)
+                    piece[:fn] *= ramp_r
+                    piece[-fn:] *= ramp_r[::-1]
                 ref_parts.append(piece)
                 acc_s += len(piece) / float(ref_sr)
 
@@ -3534,40 +3569,59 @@ class _ChatterboxVCConverter:
                 speakers_skipped[spk_id] = f"ref_too_quiet_{ref_rms_db:.1f}dB"
                 continue
 
-            # Gentle RMS normalization to studio -21 dB with soft peak ceiling (no overdrive/clipping)
-            ref_norm = ref_concat * (0.09 / ref_rms)
-            ref_pk = float(np.abs(ref_norm).max())
-            if ref_pk > 0.85:
-                ref_norm = ref_norm * (0.85 / ref_pk)
+            tgt_22k = self._resample_1d(ref_concat, ref_sr, self.sr)
+            tgt_se = self._extract_se(tgt_22k)
 
-            ref_24k = self._resample_1d(ref_norm, ref_sr, self.sr)
-            with torch.inference_mode():
-                ref_dict = self.s3gen.embed_ref(ref_24k, self.sr, device=self.device)
+            # 2. Decode source TTS clips & compute shared src_se over active speech
+            decoded_clips: list[tuple[str, np.ndarray, int, float]] = []
+            src_22k_parts: list[torch.Tensor] = []
+            src_acc_s = 0.0
+            for clip_key, raw_b in clip_entries:
+                arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
+                mono = arr.mean(axis=1)
+                orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
+                decoded_clips.append((clip_key, mono, int(c_sr), orig_rms))
+                if src_acc_s < max_ref_s and len(mono) >= int(0.15 * c_sr):
+                    t22 = self._resample_1d(mono, int(c_sr), self.sr)
+                    keep_n = min(t22.shape[0], int(round((max_ref_s - src_acc_s) * self.sr)))
+                    if keep_n > 0:
+                        src_22k_parts.append(t22[:keep_n])
+                        src_acc_s += keep_n / float(self.sr)
 
-            # 2. Convert each active Gemini TTS clip preserving exact timing, crisp consonants & clean dynamics
+            if not src_22k_parts or src_acc_s < 0.3:
+                speakers_skipped[spk_id] = "src_tts_too_short"
+                continue
+
+            src_se = self._extract_se(torch.cat(src_22k_parts, dim=0))
+
+            # 3. Convert each clip preserving exact length, natural loudness, and clean fades
             with torch.inference_mode():
-                for clip_key, raw_b in clip_entries:
-                    arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
-                    mono = arr.mean(axis=1)
+                for clip_key, mono, c_sr, orig_rms in decoded_clips:
                     if len(mono) < int(0.08 * c_sr):
                         continue
-                    peak_in = float(np.abs(mono).max())
-                    if peak_in < 1e-5:
+                    t22 = self._resample_1d(mono, c_sr, self.sr)
+                    peak = float(t22.abs().max().item())
+                    if peak < 1e-5:
                         continue
-                    orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
+                    t22_norm = (t22 / peak * 0.90).unsqueeze(0)
+                    spec = self._spectrogram(t22_norm)
+                    spec_len = torch.LongTensor([spec.size(-1)]).to(self.device)
+                    out_22k = self.model.voice_conversion(
+                        spec,
+                        spec_len,
+                        sid_src=src_se,
+                        sid_tgt=tgt_se,
+                        tau=float(tau),
+                    )[0][0, 0]
 
-                    wav_16k = self._resample_1d(mono, int(c_sr), self.tok_sr)
-                    out_24k = self._convert_single_16k(wav_16k, ref_dict)
-                    out_44k = self._resample_1d(out_24k, self.sr, 44100).float().cpu().numpy()
+                    out_44k = self._resample_1d(out_22k.float().cpu().numpy(), self.sr, 44100).float().cpu().numpy()
 
-                    # Match exact target sample count at 44.1 kHz (zero timing drift!)
                     target_len_44k = int(round(len(mono) * 44100.0 / float(c_sr)))
                     if len(out_44k) > target_len_44k:
                         out_44k = out_44k[:target_len_44k]
                     elif len(out_44k) < target_len_44k:
                         out_44k = np.pad(out_44k, (0, target_len_44k - len(out_44k)), mode="constant")
 
-                    # Match original Gemini clip RMS cleanly with soft peak ceiling at 0.88 (zero hard clipping!)
                     out_rms = float(np.sqrt(np.mean(out_44k**2)) + 1e-12)
                     gain = max(0.5, min(2.0, orig_rms / out_rms))
                     out_44k = out_44k * gain
@@ -3576,7 +3630,6 @@ class _ChatterboxVCConverter:
                         out_44k = out_44k * (0.88 / out_pk)
                     out_44k = out_44k.astype(np.float32)
 
-                    # Gentle 8 ms edge fade prevents boundary clicks
                     fade_n = min(352, len(out_44k) // 6)
                     if fade_n >= 4:
                         ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
@@ -3592,14 +3645,476 @@ class _ChatterboxVCConverter:
 
         wall_s = round(time.monotonic() - t0, 2)
         stats = {
-            "engine": "chatterbox_vc_s3gen_24k",
+            "engine": "openvoice_v2_mit",
             "convert_s": wall_s,
+            "tau": float(tau),
             "speakers_cloned": speakers_cloned,
             "speakers_skipped": speakers_skipped,
             "clips_converted": clips_converted,
             "usd": round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
         }
         return converted_clips, stats
+
+
+# ==============================================================================
+# STAGE 3b SETUP B VOICE CLONING: Fish Audio Drama 3 (`vllm-omni`, 44.1 kHz H100)
+# ==============================================================================
+_DRAMA3_INLINE_CUE_MAP: dict[str, str] = {
+    "laugh": "[laugh]",
+    "chuckle": "[chuckle]",
+    "sigh": "[sigh]",
+    "gasp": "[gasp]",
+    "breath": "[breath]",
+    "short pause": "[short pause]",
+}
+_DRAMA3_SCOPED_TAGS: frozenset[str] = frozenset({"whisper", "emphasis"})
+
+
+def _clean_text_for_drama3(
+    text: str,
+    delivery_style: str = "",
+    *,
+    is_ref_text: bool = False,
+) -> str:
+    """Format Hydrogen-directed text for Fish Audio Drama 3.
+
+    - When `is_ref_text=True` (speaker anchor transcript): strips all inline tags and brackets
+      so `ref_text` matches the verbatim spoken words in the anchor WAV.
+    - When `is_ref_text=False` (synthesis input):
+      1. Maps Hydrogen's `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`
+         to Fish Audio Drama 3's native `[bracket]` paralinguistic cues.
+      2. Preserves paired word-level Drama 3 tags (`<whisper>...</whisper>`, `<emphasis>...</emphasis>`).
+      3. Prepends Hydrogen's plain-language `delivery_style` as a `[stage direction]` cue so Drama 3
+         acts out emotion, shouting, warmth, and intensity directly from Stage 2 multimodal direction.
+    """
+    import re as _re
+
+    raw = str(text or "")
+    if is_ref_text:
+        t = _re.sub(r"\[[^\]]*\]", " ", raw)
+        t = _re.sub(r"<[^>]+>", " ", t)
+        t = _re.sub(r"\s+([,.;:!?])", r"\1", t)
+        t = _re.sub(r"([¡¿])\s+", r"\1", t)
+        return _re.sub(r"\s+", " ", t).strip()
+
+    # Track balanced scoped tags (`<whisper>...</whisper>`, `<emphasis>...</emphasis>`)
+    balanced_scoped: set[str] = set()
+    for tag in _DRAMA3_SCOPED_TAGS:
+        opens = len(_re.findall(rf"<{tag}>", raw, flags=_re.IGNORECASE))
+        closes = len(_re.findall(rf"</{tag}>", raw, flags=_re.IGNORECASE))
+        if opens > 0 and opens == closes:
+            balanced_scoped.add(tag)
+
+    def _replace_angle_tag(m: "_re.Match[str]") -> str:
+        inner = _re.sub(r"\s+", " ", m.group(1)).strip().lower()
+        if inner in _DRAMA3_INLINE_CUE_MAP:
+            return f" {_DRAMA3_INLINE_CUE_MAP[inner]} "
+        is_close = inner.startswith("/")
+        tag_name = inner[1:].strip() if is_close else inner
+        if tag_name in balanced_scoped:
+            return f"</{tag_name}>" if is_close else f"<{tag_name}>"
+        return " "
+
+    t = _re.sub(r"<([^<>]{1,32})>", _replace_angle_tag, raw)
+    t = _re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = _re.sub(r"([¡¿])\s+", r"\1", t)
+    t = _re.sub(r"\s+", " ", t).strip()
+
+    style = _re.sub(r"[\[\]]+", "", str(delivery_style or ""))
+    style = _re.sub(r"\s+", " ", style).strip().strip(".,;:")
+    if style and t and not t.lower().startswith(f"[{style.lower()}]"):
+        return f"[{style}] {t}"
+    return t
+
+
+def _patch_fish_omni_fastboot_yaml(orig_yaml: str) -> str:
+    """Trim datacenter 128-stream CUDA graph capture in `fish_omni.yaml` for fast serverless dubbing boot."""
+    import re as _re
+
+    fast = orig_yaml.replace("fish_speech_dac_cuda_graphs: true", "fish_speech_dac_cuda_graphs: false")
+    fast = fast.replace("fish_speech_dac_stateful: true", "fish_speech_dac_stateful: false")
+    fast = fast.replace("max_num_seqs: 128", "max_num_seqs: 16")
+    fast = fast.replace("gpu_memory_utilization: 0.78", "gpu_memory_utilization: 0.72")
+    fast = fast.replace("max_num_batched_tokens: 4096", "max_num_batched_tokens: 2048")
+    fast = fast.replace("max_cudagraph_capture_size: 4096", "max_cudagraph_capture_size: 16")
+    fast = _re.sub(
+        r"cudagraph_capture_sizes:\s*\[[^\]]+\]",
+        "cudagraph_capture_sizes: [1, 2, 4, 8, 16]",
+        fast,
+        count=1,
+    )
+    return fast
+
+
+@app.cls(
+    image=drama3_image,
+    volumes={MODELS_MOUNT: drama3_vol},
+    gpu="H100",
+    cpu=8.0,
+    memory=32768,
+    timeout=1800,
+    scaledown_window=480,
+)
+class FishDrama3Worker:
+    """Persistent warm H100 vLLM-Omni server running Fish Audio Drama 3 (`fishaudio/drama-3`, 44.1 kHz).
+
+    Consumes 1-per-speaker target-language OpenVoice v2 anchors (Setup B: "Hector's Hybrid") so
+    Drama 3 performs pure same-language cloning (ES -> ES, FR -> FR, ZH -> ZH, EN -> EN) with
+    zero cross-lingual accent bleed and studio 44.1 kHz broadcast vocal clarity (~3-6x real-time).
+    """
+
+    @modal.enter()
+    def startup(self):
+        import io as _io
+        import json as _json
+        import shutil as _sh
+        import threading as _th
+        import urllib.request as _ureq
+        import wave as _wave
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+        import vllm_omni
+
+        t0 = time.monotonic()
+        self._work_dir = Path(tempfile.mkdtemp(prefix="dubsync_drama3_"))
+        self._refs_dir = self._work_dir / "refs"
+        self._refs_dir.mkdir(parents=True, exist_ok=True)
+        self._proc = None
+        self._httpd = None
+
+        # Ensure weights exist on `dubsync-models` volume (`/models/drama-3`)
+        target = Path(DRAMA3_DIR)
+        if not (target / "config.json").exists():
+            from huggingface_hub import snapshot_download
+
+            target.mkdir(parents=True, exist_ok=True)
+            print(f"[FishDrama3Worker] Downloading fishaudio/drama-3 -> {DRAMA3_DIR} ...", flush=True)
+            snapshot_download(repo_id="fishaudio/drama-3", local_dir=str(target))
+            try:
+                drama3_vol.commit()
+            except Exception:
+                pass
+
+        # Patch `fish_omni.yaml` for fast serverless dubbing boot (avoids 86-shape DAC graph stall)
+        orig_yaml_p = Path(vllm_omni.__file__).parent / "deploy/fish_omni.yaml"
+        if orig_yaml_p.exists():
+            orig_yaml = orig_yaml_p.read_text(encoding="utf-8")
+            fast_yaml = _patch_fish_omni_fastboot_yaml(orig_yaml)
+            if fast_yaml != orig_yaml:
+                orig_yaml_p.write_text(fast_yaml, encoding="utf-8")
+
+        refs_root = str(self._refs_dir)
+
+        class _QuietRefHandler(SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=refs_root, **kwargs)
+
+            def log_message(self, fmt, *args):
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 8765), _QuietRefHandler)
+        _th.Thread(target=self._httpd.serve_forever, daemon=True).start()
+
+        vllm_bin = _sh.which("vllm") or "/usr/local/bin/vllm"
+        cmd = [vllm_bin, "serve", DRAMA3_DIR, "--omni", "--port", "8000", "--host", "127.0.0.1"]
+        print("[FishDrama3Worker] Launching:", " ".join(cmd), flush=True)
+        self._proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        tail_lines: list[str] = []
+
+        def _pump() -> None:
+            assert self._proc is not None and self._proc.stdout is not None
+            for ln in self._proc.stdout:
+                tail_lines.append(ln)
+                if len(tail_lines) > 250:
+                    del tail_lines[:80]
+                if any(
+                    k in ln
+                    for k in (
+                        "EngineCore",
+                        "Application startup",
+                        "Loading weights",
+                        "CUDA graphs",
+                        "ERROR",
+                        "Traceback",
+                        "RuntimeError",
+                    )
+                ):
+                    print(f"  [drama3/vllm] {ln.rstrip()}", flush=True)
+
+        _th.Thread(target=_pump, daemon=True).start()
+
+        ready = False
+        while time.monotonic() - t0 < 480.0:
+            if self._proc.poll() is not None:
+                raise RuntimeError(
+                    f"FishDrama3 vllm exited rc={self._proc.returncode}:\n{''.join(tail_lines)[-3000:]}"
+                )
+            try:
+                with _ureq.urlopen("http://127.0.0.1:8000/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(1.5)
+
+        if not ready:
+            raise RuntimeError(f"FishDrama3 /health timeout:\n{''.join(tail_lines)[-3000:]}")
+        self._boot_s = round(time.monotonic() - t0, 2)
+
+        # Warm up Stage-1 DAC kernel with a tiny 1.5s valid WAV ref so first real job is instant
+        t_w0 = time.monotonic()
+        self._warm_s = 0.0
+        try:
+            warm_ref = self._refs_dir / "_warmup.wav"
+            sr = 44100
+            n_samp = int(1.5 * sr)
+            buf = _io.BytesIO()
+            with _wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                # Tiny low-level sine avoids zero-energy edge cases in codec warmup
+                pcm = bytearray(n_samp * 2)
+                for i in range(n_samp):
+                    v = int(600 * math.sin(2.0 * math.pi * 220.0 * i / sr))
+                    pcm[2 * i : 2 * i + 2] = v.to_bytes(2, "little", signed=True)
+                wf.writeframes(bytes(pcm))
+            warm_ref.write_bytes(buf.getvalue())
+            req = _ureq.Request(
+                "http://127.0.0.1:8000/v1/audio/speech",
+                data=_json.dumps(
+                    {
+                        "model": DRAMA3_DIR,
+                        "input": "Hola.",
+                        "voice": "default",
+                        "ref_audio": "http://127.0.0.1:8765/_warmup.wav",
+                        "ref_text": "Hola.",
+                        "response_format": "wav",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _ureq.urlopen(req, timeout=240.0) as resp:
+                resp.read()
+            self._warm_s = round(time.monotonic() - t_w0, 2)
+        except Exception as exc:
+            print(f"[FishDrama3Worker] Warmup warning (will warm on first request): {exc}", flush=True)
+
+        print(
+            f"[FishDrama3Worker/H100] Ready! boot={self._boot_s}s warmup={self._warm_s}s",
+            flush=True,
+        )
+
+    @modal.exit()
+    def shutdown(self):
+        import shutil as _sh
+
+        if getattr(self, "_proc", None) is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=10)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+        if getattr(self, "_httpd", None) is not None:
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+        if getattr(self, "_work_dir", None) is not None:
+            _sh.rmtree(self._work_dir, ignore_errors=True)
+
+    @modal.method()
+    def warmup(self) -> dict:
+        return {
+            "gpu": "H100",
+            "engine": "fish_drama3_44k",
+            "boot_s": getattr(self, "_boot_s", 0.0),
+            "warmup_s": getattr(self, "_warm_s", 0.0),
+            "task_id": os.environ.get("MODAL_TASK_ID", ""),
+        }
+
+    @modal.method()
+    def synthesize_batch(
+        self,
+        refs: dict[str, dict],
+        jobs: list[dict],
+        *,
+        max_workers: int = 4,
+    ) -> tuple[dict[str, bytes], dict]:
+        """Synthesize target-language speech clips in parallel using target-language speaker anchors."""
+        import concurrent.futures
+        import io as _io
+        import json as _json
+        import re as _re
+        import urllib.error as _uerr
+        import urllib.request as _ureq
+        import uuid as _uuid
+        import wave as _wave
+
+        t0 = time.monotonic()
+        req_tag = _uuid.uuid4().hex[:10]
+        created_ref_paths: list[Path] = []
+
+        def _ensure_wav_bytes(raw_b: bytes) -> bytes:
+            if len(raw_b) >= 12 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WAVE":
+                return raw_b
+            # Decode FLAC/other into 44.1 kHz mono PCM16 WAV via soundfile (or ffmpeg fallback)
+            try:
+                import soundfile as sf
+
+                arr, sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
+                mono = arr.mean(axis=1)
+                out_buf = _io.BytesIO()
+                sf.write(out_buf, mono, int(sr), format="WAV", subtype="PCM_16")
+                return out_buf.getvalue()
+            except Exception:
+                in_p = self._refs_dir / f"{req_tag}_tmp_in.bin"
+                out_p = self._refs_dir / f"{req_tag}_tmp_out.wav"
+                try:
+                    in_p.write_bytes(raw_b)
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(in_p), "-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le",
+                            str(out_p),
+                        ],
+                        check=True,
+                    )
+                    return out_p.read_bytes()
+                finally:
+                    in_p.unlink(missing_ok=True)
+                    out_p.unlink(missing_ok=True)
+
+        def _wav_dur_s(wav_b: bytes) -> float:
+            try:
+                with _wave.open(_io.BytesIO(wav_b), "rb") as wf:
+                    return wf.getnframes() / float(max(1, wf.getframerate()))
+            except Exception:
+                return max(0.0, (len(wav_b) - 44) / float(44100 * 2))
+
+        def _encode_flac_or_wav(wav_b: bytes) -> bytes:
+            try:
+                import soundfile as sf
+
+                arr, sr = sf.read(_io.BytesIO(wav_b), dtype="float32", always_2d=True)
+                mono = arr.mean(axis=1)
+                out_buf = _io.BytesIO()
+                sf.write(out_buf, mono, int(sr), format="FLAC", subtype="PCM_16")
+                return out_buf.getvalue()
+            except Exception:
+                return wav_b
+
+        ref_urls: dict[str, tuple[str, str]] = {}
+        try:
+            for spk_id, info in refs.items():
+                safe_spk = _re.sub(r"[^A-Za-z0-9_-]", "_", str(spk_id))
+                fn = f"{req_tag}_{safe_spk}.wav"
+                rp = self._refs_dir / fn
+                rp.write_bytes(_ensure_wav_bytes(bytes(info["wav_bytes"])))
+                created_ref_paths.append(rp)
+                ref_urls[str(spk_id)] = (
+                    f"http://127.0.0.1:8765/{fn}",
+                    _clean_text_for_drama3(str(info.get("ref_text") or ""), is_ref_text=True),
+                )
+
+            def _call_one(job: dict) -> tuple[str, bytes, float, float]:
+                key = str(job["key"])
+                spk = str(job["speaker_id"])
+                if spk not in ref_urls:
+                    raise KeyError(f"Missing Fish Drama 3 anchor ref for speaker '{spk}'")
+                ref_url, ref_text = ref_urls[spk]
+                text_in = _clean_text_for_drama3(
+                    str(job["text"]),
+                    delivery_style=str(job.get("delivery_style") or ""),
+                    is_ref_text=False,
+                )
+                target_s = max(0.25, float(job.get("target_dur_s") or 2.0))
+                runaway_limit_s = max(target_s * 2.5, target_s + 5.5)
+
+                best_wav: bytes | None = None
+                best_dur = float("inf")
+                tj0 = time.monotonic()
+                for attempt in range(3):
+                    prompt_txt = text_in
+                    if attempt > 0 and prompt_txt and prompt_txt[-1] not in ".!?":
+                        prompt_txt = f"{prompt_txt}."
+                    payload = {
+                        "model": DRAMA3_DIR,
+                        "input": prompt_txt,
+                        "voice": "default",
+                        "ref_audio": ref_url,
+                        "ref_text": ref_text,
+                        "response_format": "wav",
+                    }
+                    req = _ureq.Request(
+                        "http://127.0.0.1:8000/v1/audio/speech",
+                        data=_json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with _ureq.urlopen(req, timeout=180.0) as resp:
+                            wav_b = resp.read()
+                    except _uerr.HTTPError as he:
+                        body = he.read().decode(errors="replace")[:800]
+                        raise RuntimeError(f"FishDrama3 HTTP {he.code} on {key}: {body}") from he
+                    dur = _wav_dur_s(wav_b)
+                    if dur < best_dur:
+                        best_dur = dur
+                        best_wav = wav_b
+                    if dur <= runaway_limit_s:
+                        break
+                    print(
+                        f"  [drama3] {key} runaway ({dur:.1f}s vs target {target_s:.2f}s) retry {attempt + 1}/3",
+                        flush=True,
+                    )
+
+                assert best_wav is not None
+                wall_j = time.monotonic() - tj0
+                return key, _encode_flac_or_wav(best_wav), best_dur, wall_j
+
+            out_map: dict[str, bytes] = {}
+            total_audio_s = 0.0
+            n_workers = max(1, min(int(max_workers), len(jobs)))
+            if n_workers > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    for key, audio_b, dur_s, _wj in pool.map(_call_one, jobs):
+                        out_map[key] = audio_b
+                        total_audio_s += dur_s
+            else:
+                for job in jobs:
+                    key, audio_b, dur_s, _wj = _call_one(job)
+                    out_map[key] = audio_b
+                    total_audio_s += dur_s
+
+            wall_s = round(time.monotonic() - t0, 2)
+            rtf = round(wall_s / max(0.1, total_audio_s), 3)
+            stats = {
+                "engine": "fish_drama3_44k",
+                "clips_synthesized": len(out_map),
+                "speakers": sorted(ref_urls.keys()),
+                "total_audio_s": round(total_audio_s, 2),
+                "wall_s": wall_s,
+                "rtf": rtf,
+                "usd": round(wall_s * _container_rate_per_s(cpu_cores=8.0, mem_gib=32.0), 5),
+                "task_id": os.environ.get("MODAL_TASK_ID", ""),
+            }
+            print(
+                f"[FishDrama3Worker/synth] {len(out_map)} clip(s) ({total_audio_s:.1f}s audio) "
+                f"in {wall_s:.2f}s (RTF={rtf:.2f}, ${stats['usd']:.4f})",
+                flush=True,
+            )
+            return out_map, stats
+        finally:
+            for rp in created_ref_paths:
+                rp.unlink(missing_ok=True)
 
 
 # ==============================================================================
@@ -3612,22 +4127,23 @@ class _ChatterboxVCConverter:
     cpu=8.0,
     memory=32768,
     timeout=3600,
-    scaledown_window=120,
+    scaledown_window=360,
 )
 class DubSyncWorker:
-    """Single unified H100 worker holding all DubSync GPU models together (~34 GB of 80 GB VRAM):
+    """Single unified H100 worker holding DubSync Stage 1 + Stage 3a Anchor + Stage 4 TBDub (~35 GB of 80 GB VRAM):
 
       - Stage 1 Audio: BS-RoFormer Music + Mel-Band RoFormer Crowd + Resemble-Enhance Denoise (~3.2 GB)
       - Stage 1 Vision/ASD: RetinaFace-R34 FP16 (MIT) + OC-SORT (MIT) + Light-ASD (MIT) (~0.1 GB)
-      - Stage 3.5 Voice Cloning: Resemble AI ChatterboxVC S3Gen (24 kHz MIT, ~1.2 GB)
+      - Stage 3a Voice Anchor: OpenVoice v2 ToneColorConverter (MIT, ~0.13 GB) — creates 1 clean
+        target-language anchor per speaker for Fish Audio Drama 3 (Setup B: "Hector's Hybrid")
       - Stage 4 Lip-Sync: TBDub V1.1 Teacher 12-Step `fast_fp8_sage_compile` (`audio_cfg=5.0, ref_cfg=2.5`,
         Active-RMS HuBERT, `1.26x` mouth-centered framing, 41.9-46.5 dB mouth-ROI PSNR vs BF16, ~32 GB)
 
     One universal container handles every clip length and speaker count:
       - `prepare_media_and_stems`: runs 3-pass Stems+Denoise concurrently with 25fps BT.709 normalization,
         then immediately runs 25 fps GPU RetinaFace + OC-SORT + Light-ASD on the studio-clean denoised vocals.
-      - `convert_speaker_voices`: adapts Gemini Native TTS clips to match each speaker's studio-clean
-        denoised timbre on local NVMe with zero cross-lingual accent bleed (~1-3s on H100).
+      - `convert_speaker_voices`: adapts 1-line native target-language Gemini TTS anchors to match each
+        speaker's studio-clean denoised timbre via OpenVoice v2 (MIT) on local NVMe (~0.3s on H100).
       - `run_lipsync_slice`: renders directly from the local NVMe `source_25fps.mp4` cache with
         5-frame camera-cut pre-roll + V3_CRISP compositing.
     """
@@ -3650,15 +4166,15 @@ class DubSyncWorker:
         self._retinaface = _RetinaFaceGPU(retina_p, max_width=640)
         self._light_asd = _LightASDScorer(asd_p, device="cuda:0")
 
-        cb_ckpt = _ensure_chatterbox_vc_weights(Path(MODELS_MOUNT))
-        self._voice_converter = _ChatterboxVCConverter(cb_ckpt, device="cuda:0")
+        ov_repo, ov_cfg, ov_ckpt = _ensure_openvoice_v2_weights(Path(MODELS_MOUNT))
+        self._voice_converter = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
 
         self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline()
         self._active_mode: str | None = None
         self._fast_model_fn = None
         print(
             f"[DubSyncWorker/H100] Loaded 3-Pass Stems/Denoise + RetinaFace-R34 ({self._retinaface.provider}) "
-            f"+ Light-ASD + ChatterboxVC S3Gen (24kHz) + TBDub V1.1 Teacher ({TBDUB_TEACHER_NUM_STEPS}s) in {time.monotonic() - t0:.2f}s (80 GB VRAM, single unified class)",
+            f"+ Light-ASD + OpenVoice v2 (MIT) + TBDub V1.1 Teacher ({TBDUB_TEACHER_NUM_STEPS}s) in {time.monotonic() - t0:.2f}s (80 GB VRAM)",
             flush=True,
         )
 

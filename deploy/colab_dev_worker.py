@@ -65,6 +65,9 @@ def _install_modal_shim() -> None:
         def run_commands(self, *args: Any, **kwargs: Any) -> "_NoOpImage":
             return self
 
+        def entrypoint(self, *args: Any, **kwargs: Any) -> "_NoOpImage":
+            return self
+
     class _NoOpVolume:
         @classmethod
         def from_name(cls, *args: Any, **kwargs: Any) -> "_NoOpVolume":
@@ -90,6 +93,7 @@ def _install_modal_shim() -> None:
     shim.Volume = _NoOpVolume  # type: ignore[attr-defined]
     shim.App = _NoOpApp  # type: ignore[attr-defined]
     shim.enter = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+    shim.exit = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     shim.method = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
     sys.modules["modal"] = shim
 
@@ -255,8 +259,8 @@ def create_app(models_dir: Path, jobs_dir: Path, *, eager_load_mw: bool = True) 
         if ref_path is None or not ref_path.exists():
             return JSONResponse(status_code=404, content={"error": "clean_vocals_44k.wav missing"})
         with gpu_lock:
-            cb_ckpt = mw._ensure_chatterbox_vc_weights(models_dir)
-            conv = mw._ChatterboxVCConverter(cb_ckpt, device="cuda:0")
+            ov_repo, ov_cfg, ov_ckpt = mw._ensure_openvoice_v2_weights(models_dir)
+            conv = mw._OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
             converted, stats = conv.convert_speaker_clips(
                 ref_path,
                 speaker_ref_windows,

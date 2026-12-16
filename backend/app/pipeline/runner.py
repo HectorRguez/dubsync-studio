@@ -735,6 +735,7 @@ def run_dubbing_pipeline(
     final_mp4 = job_dir / "final_dubbed.mp4"
     raw_tracks_pkl = job_dir / "raw_tracks.pkl"
     visuals_json = job_dir / "speaker_visuals.json"
+    voice_refs_json = job_dir / "speaker_voice_refs.json"
     contact_sheet_path = job_dir / "contact_sheet.jpg"
 
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
@@ -753,6 +754,12 @@ def run_dubbing_pipeline(
             speaker_visuals = json.loads(visuals_json.read_text(encoding="utf-8"))
         except Exception:
             speaker_visuals = {}
+    speaker_voice_refs: dict[str, list[float]] = {}
+    if voice_refs_json.exists():
+        try:
+            speaker_voice_refs = json.loads(voice_refs_json.read_text(encoding="utf-8"))
+        except Exception:
+            speaker_voice_refs = {}
 
     raw_tracks: dict[str, Any] | None = None
     if raw_tracks_pkl.exists() and not will_run_stems:
@@ -814,6 +821,16 @@ def run_dubbing_pipeline(
             _log(f"Launching GPU Prepare ({gpu.backend_name}, job={run_id})...")
             prep_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             prep_fut = prep_pool.submit(_run_prepare_task)
+
+        # Overlap Fish Audio Drama 3 warm boot concurrently with Stage 1 Prepare + Stage 2 Director
+        if (
+            will_run_voice
+            and options.enable_voice_cloning
+            and options.voice_cloning_engine == "fish_drama3_hybrid"
+            and hasattr(gpu, "spawn_drama3_warmup")
+        ):
+            _log("Pre-warming Fish Audio Drama 3 H100 worker in parallel with Stage 1 & Stage 2...")
+            gpu.spawn_drama3_warmup()
 
         def _consume_prepare() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             nonlocal raw_tracks, prepare_consumed
@@ -935,6 +952,12 @@ def run_dubbing_pipeline(
             if dir_res.speaker_visuals:
                 speaker_visuals = dict(dir_res.speaker_visuals)
                 visuals_json.write_text(json.dumps(speaker_visuals, ensure_ascii=False, indent=2), encoding="utf-8")
+            if dir_res.speaker_voice_refs:
+                speaker_voice_refs = {k: list(v) for k, v in dir_res.speaker_voice_refs.items()}
+                voice_refs_json.write_text(
+                    json.dumps(speaker_voice_refs, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
 
             _segments(segments)
             _casting(speaker_casting)
@@ -1071,11 +1094,129 @@ def run_dubbing_pipeline(
                     if precreate_pool is not None:
                         precreate_pool.shutdown(wait=False)
 
+            def _resolve_speaker_ref_windows(
+                all_speakers: set[str],
+                ordered_segs: list[SpeechSegment],
+            ) -> dict[str, list[list[float]]]:
+                fallback_refs = build_speaker_reference_windows(ordered_segs, max_total_s=14.0)
+                ref_windows: dict[str, list[list[float]]] = {}
+                for spk in sorted(all_speakers):
+                    h_ref = speaker_voice_refs.get(spk)
+                    if isinstance(h_ref, (list, tuple)) and len(h_ref) >= 2 and float(h_ref[1]) - float(h_ref[0]) >= 0.6:
+                        ref_windows[spk] = [[float(h_ref[0]), float(h_ref[1])]]
+                    elif spk in fallback_refs and fallback_refs[spk]:
+                        best_w = max(fallback_refs[spk], key=lambda w: float(w[1]) - float(w[0]))
+                        ref_windows[spk] = [[float(best_w[0]), float(best_w[1])]]
+                return ref_windows
+
+            def _build_setup_b_anchors_openvoice(
+                native_anchors: dict[str, tuple[Path, str]],
+                ordered_segs: list[SpeechSegment],
+            ) -> tuple[dict[str, tuple[bytes, str]], dict[str, Any]]:
+                all_speakers = {((s or "SPEAKER_00").strip() or "SPEAKER_00") for s in native_anchors.keys()}
+                ref_windows = _resolve_speaker_ref_windows(all_speakers, ordered_segs)
+                if not ref_windows:
+                    return {}, {"enabled": True, "clips_converted": 0, "skipped_reason": "no_clean_ref_windows"}
+
+                clips_by_speaker: dict[str, list[tuple[str, bytes]]] = {}
+                for spk, (anc_wav, _anc_txt) in native_anchors.items():
+                    if not anc_wav.exists() or spk not in ref_windows:
+                        continue
+                    flac_b = _encode_wav_to_flac_bytes(
+                        anc_wav,
+                        sample_rate=24000,
+                        ffmpeg_bin=settings.ffmpeg_bin,
+                    )
+                    clips_by_speaker[spk] = [(f"anchor_{spk}", flac_b)]
+
+                if not clips_by_speaker:
+                    return {}, {"enabled": True, "clips_converted": 0}
+
+                _log(
+                    f"Setup B Step 1/2: Adapting {len(clips_by_speaker)} target-language speaker anchor(s) "
+                    f"via OpenVoice v2 (tau={options.voice_cloning_tau:.2f})..."
+                )
+                converted_map, vc_stats = gpu.convert_voices(
+                    ref_windows,
+                    clips_by_speaker,
+                    stage_job_id=run_id,
+                    fallback_video_bytes=video_bytes,
+                    tau=float(options.voice_cloning_tau),
+                )
+                anchors_out: dict[str, tuple[bytes, str]] = {}
+                anchors_dir = job_dir / "voice" / "anchors"
+                anchors_dir.mkdir(parents=True, exist_ok=True)
+                for spk, (_anc_wav, anc_txt) in native_anchors.items():
+                    conv_flac = converted_map.get(f"anchor_{spk}")
+                    if conv_flac:
+                        ov2_wav = anchors_dir / f"ov2_anchor_{spk}.wav"
+                        _decode_mono_flac_to_wav(conv_flac, ov2_wav, ffmpeg_bin=settings.ffmpeg_bin)
+                        anchors_out[spk] = (ov2_wav.read_bytes(), anc_txt)
+                vc_stats["enabled"] = True
+                _log(
+                    f"OpenVoice v2 built {len(anchors_out)}/{len(native_anchors)} target-language anchor(s) "
+                    f"in {vc_stats.get('wall_s', vc_stats.get('convert_s', 0.0))}s "
+                    f"(skipped={vc_stats.get('speakers_skipped', {})}, ${float(vc_stats.get('usd') or 0.0):.4f})."
+                )
+                return anchors_out, vc_stats
+
+            def _synthesize_setup_b_fish_drama3(
+                anchors: dict[str, tuple[bytes, str]],
+                batches: list[Any],
+                suffix: str,
+            ) -> tuple[dict[int, Path], dict[str, Any]]:
+                refs_payload = {
+                    spk: {"wav_bytes": wav_b, "ref_text": ref_txt}
+                    for spk, (wav_b, ref_txt) in anchors.items()
+                }
+                jobs_payload = [
+                    {
+                        "key": f"batch_{b.index:04d}{suffix}",
+                        "speaker_id": b.speaker_id,
+                        "text": b.text,
+                        "delivery_style": (b.delivery_style or "").strip(),
+                        "target_dur_s": max(0.25, float(b.duration)),
+                    }
+                    for b in batches
+                ]
+                _log(
+                    f"Setup B Step 2/2: Synthesizing {len(jobs_payload)} clause batch(es) via "
+                    f"Fish Audio Drama 3 (44.1 kHz, target->target cloning, suffix='{suffix or 'pass1'}')..."
+                )
+                audio_map, d3_stats = gpu.synthesize_drama3(
+                    refs_payload,
+                    jobs_payload,
+                    max_workers=4,
+                )
+                raw_dir = job_dir / "voice" / "raw_segments"
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                out_wavs: dict[int, Path] = {}
+                for b in batches:
+                    key = f"batch_{b.index:04d}{suffix}"
+                    raw_b = audio_map.get(key)
+                    if not raw_b:
+                        raise RuntimeError(f"Fish Audio Drama 3 returned no audio for {key}")
+                    dst_wav = raw_dir / f"seg_{b.index:04d}{suffix}.wav"
+                    if len(raw_b) >= 12 and raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WAVE":
+                        dst_wav.write_bytes(raw_b)
+                    else:
+                        _decode_mono_flac_to_wav(raw_b, dst_wav, ffmpeg_bin=settings.ffmpeg_bin)
+                    out_wavs[b.index] = dst_wav
+                _log(
+                    f"Fish Audio Drama 3 synthesized {len(out_wavs)} batch(es) "
+                    f"({d3_stats.get('total_audio_s', 0.0)}s audio) in {d3_stats.get('wall_s', 0.0)}s "
+                    f"(RTF={d3_stats.get('rtf', 0.0)}, ${float(d3_stats.get('usd') or 0.0):.4f})."
+                )
+                return out_wavs, d3_stats
+
             def _convert_aligned_clips_openvoice(
                 clips: list[AlignedClip],
                 ordered_segs: list[SpeechSegment],
             ) -> tuple[list[AlignedClip], dict[str, Any]]:
-                ref_windows = build_speaker_reference_windows(ordered_segs, max_total_s=20.0)
+                all_speakers = {
+                    ((c.speaker_id or "SPEAKER_00").strip() or "SPEAKER_00") for c in clips
+                }
+                ref_windows = _resolve_speaker_ref_windows(all_speakers, ordered_segs)
                 if not ref_windows:
                     return clips, {"enabled": True, "clips_converted": 0, "skipped_reason": "no_clean_ref_windows"}
 
@@ -1096,7 +1237,7 @@ def run_dubbing_pipeline(
                     return clips, {"enabled": True, "clips_converted": 0}
 
                 _log(
-                    f"Adapting vocal timbre via ChatterboxVC S3Gen (24kHz MIT) "
+                    f"Adapting vocal timbre via OpenVoice v2 (MIT, tau={options.voice_cloning_tau:.2f}) "
                     f"across {len(clips_by_speaker)} speaker(s)..."
                 )
                 converted_map, vc_stats = gpu.convert_voices(
@@ -1118,16 +1259,22 @@ def run_dubbing_pipeline(
                         updated_clips.append(clip)
                 vc_stats["enabled"] = True
                 _log(
-                    f"ChatterboxVC S3Gen adapted {vc_stats.get('clips_converted', 0)}/{len(clips)} clip(s) "
+                    f"OpenVoice v2 adapted {vc_stats.get('clips_converted', 0)}/{len(clips)} clip(s) "
                     f"in {vc_stats.get('wall_s', vc_stats.get('convert_s', 0.0))}s "
                     f"(cloned={vc_stats.get('speakers_cloned', [])}, skipped={vc_stats.get('speakers_skipped', {})}, "
                     f"${float(vc_stats.get('usd') or 0.0):.4f})."
                 )
                 return updated_clips, vc_stats
 
+            can_setup_b = (
+                options.enable_voice_cloning
+                and options.voice_cloning_engine == "fish_drama3_hybrid"
+                and hasattr(gpu, "convert_voices")
+                and hasattr(gpu, "synthesize_drama3")
+            )
             use_voice_converter = (
                 _convert_aligned_clips_openvoice
-                if (options.enable_voice_cloning and hasattr(gpu, "convert_voices"))
+                if (options.enable_voice_cloning and not can_setup_b and hasattr(gpu, "convert_voices"))
                 else None
             )
 
@@ -1148,6 +1295,8 @@ def run_dubbing_pipeline(
                 target_lufs=options.target_lufs,
                 total_duration_s=duration_s,
                 voice_converter=use_voice_converter,
+                hybrid_anchor_builder=_build_setup_b_anchors_openvoice if can_setup_b else None,
+                hybrid_batch_synthesizer=_synthesize_setup_b_fish_drama3 if can_setup_b else None,
                 settings=settings,
                 log_cb=_log,
             )

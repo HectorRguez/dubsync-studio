@@ -981,11 +981,12 @@ def test_build_speaker_reference_windows_excludes_crosstalk_and_caps_duration() 
 
 
 def test_pipeline_options_voice_cloning_defaults() -> None:
-    """ChatterboxVC MIT voice cloning must be enabled by default."""
+    """Setup B (OpenVoice v2 anchor -> Fish Audio Drama 3) must be enabled by default."""
     from app.schemas import PipelineOptions
 
     opts = PipelineOptions()
     assert opts.enable_voice_cloning is True
+    assert opts.voice_cloning_engine == "fish_drama3_hybrid"
     assert abs(opts.voice_cloning_tau - 0.3) < 1e-6
 
 
@@ -1084,6 +1085,216 @@ def test_active_rms_hubert_normalization_and_tight_crop(tmp_path: Path) -> None:
     side = x2 - x1
     assert 240 <= side <= 280  # ~1.26 * 200 = 252px (tighter than prior ~300px 1.50x)
     assert x1 < 400 and x2 > 560 and y1 < 200 and y2 > 400
+
+
+def test_hydrogen_voice_clone_refs_and_setup_b_fish_drama3_wiring(tmp_path: Path) -> None:
+    """Hydrogen Director parses `speaker_voice_refs`, and modal_worker exposes Setup B (OpenVoice v2 + FishDrama3Worker)."""
+    from app.pipeline.director import (
+        build_global_speaker_registry_prompt,
+        build_hydrogen_director_prompt,
+        parse_hydrogen_voice_refs,
+    )
+    from app.pipeline.voice import TTSBatch, select_speaker_anchor_text
+
+    p1 = build_hydrogen_director_prompt(source_lang="en", target_lang="es", accent="Castilian Spanish", multi_speaker=True)
+    p2 = build_global_speaker_registry_prompt(source_lang="en", target_lang="es", accent="Castilian Spanish")
+    assert "speaker_voice_refs" in p1
+    assert "speaker_voice_refs" in p2
+
+    raw = json.dumps({
+        "speaker_voice_refs": {
+            "SPEAKER_00": [0.72, 2.60],
+            "SPEAKER_01": [6.84, 8.48],
+            "SPEAKER_TINY": [1.0, 1.2],  # too short (<0.6s) -> skipped
+        }
+    })
+    parsed = parse_hydrogen_voice_refs(raw, max_duration_s=28.0)
+    assert parsed == {"SPEAKER_00": [0.72, 2.6], "SPEAKER_01": [6.84, 8.48]}
+
+    # Setup B anchor selector: sweet-spot single batch, XML tag strip, tiny-line padding
+    b_sweet = TTSBatch(
+        index=0,
+        speaker_id="SPEAKER_00",
+        speaker_slot="auto",
+        start=0.0,
+        end=6.0,
+        text="Aquí en la zona de operaciones del róver <short pause> el equipo avanza cada día por terreno marciano.",
+        delivery_style="warm",
+        energy_offset_db=0.0,
+        segments=[],
+    )
+    anc0 = select_speaker_anchor_text([b_sweet], "es")
+    assert "<short pause>" not in anc0
+    assert "terreno marciano." in anc0
+
+    b_tiny = TTSBatch(
+        index=1,
+        speaker_id="SPEAKER_01",
+        speaker_slot="auto",
+        start=6.5,
+        end=8.0,
+        text="Pues eso es perfecto.",
+        delivery_style="excited",
+        energy_offset_db=0.0,
+        segments=[],
+    )
+    anc1 = select_speaker_anchor_text([b_tiny], "es")
+    assert anc1.startswith("Pues eso es perfecto.")
+    assert len(anc1) >= 60
+
+    mw = _load_modal_worker_for_test(tmp_path)
+    assert hasattr(mw, "_OpenVoiceV2Converter")
+    assert hasattr(mw, "FishDrama3Worker")
+    assert hasattr(mw.FishDrama3Worker, "synthesize_batch")
+    assert hasattr(mw.FishDrama3Worker, "warmup")
+    patched = mw._patch_fish_omni_fastboot_yaml(
+        "fish_speech_dac_cuda_graphs: true\nmax_num_seqs: 128\ncudagraph_capture_sizes: [1, 2, 4096]\n"
+    )
+    assert "fish_speech_dac_cuda_graphs: false" in patched
+    assert "max_num_seqs: 16" in patched
+    assert "cudagraph_capture_sizes: [1, 2, 4, 8, 16]" in patched
+
+
+def test_setup_b_hybrid_voice_synthesis_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setup B synthesizes only 1 Gemini anchor per speaker, adapts via OpenVoice v2, and clones all batches via Drama 3."""
+    import base64
+    import io
+    import math
+    import wave
+    from app.config import Settings
+    from app.pipeline import voice as vmod
+
+    def _make_wav_bytes(dur_s: float = 1.5, sr: int = 24000) -> bytes:
+        n = int(dur_s * sr)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            pcm = bytearray(n * 2)
+            for i in range(n):
+                v = int(8000 * math.sin(2.0 * math.pi * 220.0 * i / sr))
+                pcm[2 * i : 2 * i + 2] = v.to_bytes(2, "little", signed=True)
+            wf.writeframes(bytes(pcm))
+        return buf.getvalue()
+
+    wav_b = _make_wav_bytes(1.6)
+    wav_b64 = base64.b64encode(wav_b).decode("ascii")
+    tts_calls: list[str] = []
+
+    def _fake_vertex(url: str, *, method: str, payload: dict | None, access_token: str, timeout_s: float = 90.0):
+        if method == "POST" and url.endswith("/voices"):
+            return {"id": f"v_{len(tts_calls)}", "usage": {"promptTokenCount": 5, "candidatesTokenCount": 0}}
+        if method == "DELETE":
+            return {}
+        txt = payload["contents"][0]["parts"][0]["text"]
+        tts_calls.append(txt)
+        return {
+            "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/wav", "data": wav_b64}}]}}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20},
+        }
+
+    monkeypatch.setattr(vmod, "resolve_gcp_access_token", lambda _tok: "fake-token")
+    monkeypatch.setattr(vmod, "vertex_http_json", _fake_vertex)
+
+    anchor_built_for: list[str] = []
+    drama3_calls: list[tuple[list[int], str]] = []
+
+    def _fake_anchor_builder(native_anchors, ordered_segs):
+        anchor_built_for.extend(sorted(native_anchors.keys()))
+        # Only SPEAKER_00 gets an anchor; SPEAKER_01 simulates missing ref -> must cleanly fall back to Gemini TTS!
+        out = {}
+        if "SPEAKER_00" in native_anchors:
+            p, txt = native_anchors["SPEAKER_00"]
+            out["SPEAKER_00"] = (p.read_bytes(), txt)
+        return out, {"convert_s": 0.4, "usd": 0.0005, "speakers_cloned": ["SPEAKER_00"], "speakers_skipped": {"SPEAKER_01": "ref_too_short"}}
+
+    def _fake_drama3_synth(anchors, batches, suffix):
+        drama3_calls.append(([b.index for b in batches], suffix))
+        out_dir = tmp_path / "voice" / "raw_segments"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = {}
+        for b in batches:
+            p = out_dir / f"seg_{b.index:04d}{suffix}.wav"
+            p.write_bytes(_make_wav_bytes(max(0.8, b.duration)))
+            out[b.index] = p
+        return out, {"clips_synthesized": len(batches), "total_audio_s": 3.5, "wall_s": 1.1, "rtf": 0.31, "usd": 0.0014}
+
+    segs = [
+        SpeechSegment(index=0, start=0.0, end=2.0, text="Line one", translated_text="Primera línea de prueba en español.", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=3.0, end=5.0, text="Line two", translated_text="Segunda línea del mismo hablante.", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=2, start=6.0, end=8.0, text="Other", translated_text="Línea del segundo hablante.", speaker_id="SPEAKER_01"),
+    ]
+    settings = Settings(google_cloud_project="test-proj", mock_pipeline=True)
+    res = vmod.run_voice_synthesis(
+        segs,
+        None,
+        tmp_path,
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        total_duration_s=9.0,
+        enable_duration_feedback=False,
+        multi_speaker=True,
+        mix_room_tone=False,
+        hybrid_anchor_builder=_fake_anchor_builder,
+        hybrid_batch_synthesizer=_fake_drama3_synth,
+        settings=settings,
+    )
+
+    assert anchor_built_for == ["SPEAKER_00", "SPEAKER_01"]
+    # Gemini TTS called 2 times for anchors + 1 time for SPEAKER_01 fallback (NOT for SPEAKER_00's 2 lines!)
+    assert len(tts_calls) == 3
+    # Fish Audio Drama 3 synthesized both of SPEAKER_00's batches
+    assert drama3_calls == [([0, 1], "")]
+    assert res.voice_cloning_stats["engine"] == "setup_b_openvoice_v2_fish_drama3"
+    assert res.voice_cloning_stats["speakers_cloned"] == ["SPEAKER_00"]
+    assert res.dubbed_audio_wav.exists()
+
+
+def test_hydrogen_to_fish_drama3_tag_and_delivery_style_mapping(tmp_path: Path) -> None:
+    """Hydrogen delivery_style + inline vocal/scoped tags must translate cleanly to Fish Audio Drama 3 syntax."""
+    from app.pipeline.director import sanitize_vocal_tags, strip_vocal_tags
+    from app.pipeline.voice import _strip_scoped_tags_for_gemini_tts
+
+    raw = "Vale, <sigh> <short pause> <whisper>no digas nada</whisper> y ¡<emphasis>vamos</emphasis>! <bogus>"
+    san = sanitize_vocal_tags(raw)
+    assert "<sigh>" in san and "<short pause>" in san
+    assert "<whisper>no digas nada</whisper>" in san
+    assert "<emphasis>vamos</emphasis>" in san
+    assert "<bogus>" not in san
+
+    # Unbalanced scoped tag is stripped cleanly
+    assert sanitize_vocal_tags("Hola <whisper>mundo") == "Hola mundo"
+
+    # Subtitles get clean unwrapped text with no extra Spanish punctuation spaces
+    assert strip_vocal_tags(san) == "Vale, no digas nada y ¡vamos!"
+
+    # Gemini TTS keeps standalone cues but unwraps Drama-3-only scoped tags
+    gem = _strip_scoped_tags_for_gemini_tts(san)
+    assert "<sigh>" in gem and "<short pause>" in gem
+    assert "<whisper>" not in gem and "</whisper>" not in gem
+    assert "no digas nada" in gem
+
+    # Modal FishDrama3Worker formatter maps style -> [bracket], cues -> [cue], keeps scoped tags, strips ref_text
+    mw = _load_modal_worker_for_test(tmp_path)
+    formatted = mw._clean_text_for_drama3(san, delivery_style="Intense, hyped-up shouting", is_ref_text=False)
+    assert formatted.startswith("[Intense, hyped-up shouting] ")
+    assert "[sigh]" in formatted and "[short pause]" in formatted
+    assert "<whisper>no digas nada</whisper>" in formatted
+    assert "<emphasis>vamos</emphasis>" in formatted
+    assert "<sigh>" not in formatted
+
+    ref_clean = mw._clean_text_for_drama3(formatted, delivery_style="Ignored", is_ref_text=True)
+    assert ref_clean == "Vale, no digas nada y ¡vamos!"
+
+    # Opening with an inline cue (`<chuckle>`) must STILL prepend `[delivery_style]` (not drop it)
+    leading_cue = mw._clean_text_for_drama3(
+        "<chuckle> Oye, <whisper>esto va a ser increíble</whisper>!",
+        delivery_style="Playful, conspiratorial excitement",
+        is_ref_text=False,
+    )
+    assert leading_cue == "[Playful, conspiratorial excitement] [chuckle] Oye, <whisper>esto va a ser increíble</whisper>!"
+
 
 
 
