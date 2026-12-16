@@ -4882,11 +4882,24 @@ def _run_clean_vocal_asr_diarization_prosody(
             grp_labels = [0]
         else:
             X = np.vstack(grp_embs)
-            # Pairwise cosine distance matrix with F0 Cannot-Link guardrail (|f0_a - f0_b| > 55 Hz -> 2.0)
+            # Pairwise cosine distance matrix with:
+            #  1) Visual Cannot-Link: distinct confident Light-ASD face tracks in the SAME shot -> 2.0 (gender-agnostic!)
+            #  2) Acoustic F0 Cannot-Link: |f0_a - f0_b| > 55 Hz -> 2.0
+            grp_vis_tracks: list[set[tuple[int, int]]] = [
+                {vis_keys[ci] for ci in idxs if vis_keys[ci] is not None} for idxs in group_members
+            ]
             sim_mat = np.clip(X @ X.T, -1.0, 1.0)
             dist_mat = np.maximum(0.0, 1.0 - sim_mat)
             for i in range(ng):
                 for j in range(i + 1, ng):
+                    same_shot_diff_track = any(
+                        sa == sb and ta != tb
+                        for (sa, ta) in grp_vis_tracks[i]
+                        for (sb, tb) in grp_vis_tracks[j]
+                    )
+                    if same_shot_diff_track:
+                        dist_mat[i, j] = dist_mat[j, i] = 2.0
+                        continue
                     fa, fb = grp_f0s[i], grp_f0s[j]
                     if 70.0 < fa < 275.0 and 70.0 < fb < 275.0 and abs(fa - fb) > 55.0:
                         dist_mat[i, j] = dist_mat[j, i] = 2.0
@@ -4948,6 +4961,38 @@ def _run_clean_vocal_asr_diarization_prosody(
             if lb not in remap:
                 remap[lb] = f"SPEAKER_{len(remap):02d}"
             cl["speaker_id"] = remap[lb]
+
+        # Export speaker-agnostic 192-D ECAPA voiceprint similarity matrix + Visual Cannot-Link pairs
+        # so Stage 2 reconciliation works identically for male/male, female/female, and male/female speakers.
+        spk_emb_acc: dict[str, list[tuple[np.ndarray, float]]] = {}
+        spk_vis_set: dict[str, set[tuple[int, int]]] = {}
+        for ci, cl in enumerate(clauses):
+            sp = cl["speaker_id"]
+            spk_emb_acc.setdefault(sp, []).append((raw_embs[ci], durs[ci]))
+            if vis_keys[ci] is not None:
+                spk_vis_set.setdefault(sp, set()).add(vis_keys[ci])
+        spk_cents: dict[str, np.ndarray] = {}
+        for sp, pairs in spk_emb_acc.items():
+            w_tot = sum(w for _, w in pairs)
+            c = sum(v * w for v, w in pairs) / max(w_tot, 1e-6)
+            spk_cents[sp] = c / max(float(np.linalg.norm(c)), 1e-8)
+        spks_sorted = sorted(spk_cents.keys())
+        speaker_ecapa_sim: dict[str, dict[str, float]] = {
+            sa: {sb: round(float(np.clip(np.dot(spk_cents[sa], spk_cents[sb]), -1.0, 1.0)), 3) for sb in spks_sorted}
+            for sa in spks_sorted
+        }
+        visual_cannot_link_pairs: list[list[str]] = []
+        for idx_a, sa in enumerate(spks_sorted):
+            for sb in spks_sorted[idx_a + 1 :]:
+                if any(
+                    sh_a == sh_b and tr_a != tr_b
+                    for (sh_a, tr_a) in spk_vis_set.get(sa, ())
+                    for (sh_b, tr_b) in spk_vis_set.get(sb, ())
+                ):
+                    visual_cannot_link_pairs.append([sa, sb])
+    else:
+        speaker_ecapa_sim = {}
+        visual_cannot_link_pairs = []
     diar_s = round(time.monotonic() - td, 2)
 
     # 4. Acoustic prosody (active p75 RMS vs speaker median, F0, speaking rate) + voice_refs
@@ -5032,6 +5077,8 @@ def _run_clean_vocal_asr_diarization_prosody(
         "num_speakers": len(by_spk_cl),
         "speaker_voice_refs": voice_refs,
         "speaker_f0_hz": speaker_f0_hz,
+        "speaker_ecapa_sim": speaker_ecapa_sim,
+        "visual_cannot_link_pairs": visual_cannot_link_pairs,
         "clauses": clauses,
         "asr_s": asr_s,
         "diar_s": diar_s,

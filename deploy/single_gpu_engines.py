@@ -281,9 +281,9 @@ class VLLMDirectorEngine:
         env = dict(os.environ)
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            env.setdefault("VLLM_CACHE_ROOT", str(self.cache_dir / "vllm"))
-            env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(self.cache_dir / "inductor"))
-            env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+            env["VLLM_CACHE_ROOT"] = str(self.cache_dir)
+            env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "inductor")
+            env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
         self._log_path = Path(tempfile.gettempdir()) / f"dubsync_{self.name}_{self.port}.log"
 
         profiles = [
@@ -506,9 +506,9 @@ class VLLMOmniDrama3Engine:
         env = dict(os.environ)
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            env.setdefault("VLLM_CACHE_ROOT", str(self.cache_dir / "vllm_omni"))
-            env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(self.cache_dir / "inductor"))
-            env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+            env["VLLM_CACHE_ROOT"] = str(self.cache_dir)
+            env["TORCHINDUCTOR_CACHE_DIR"] = str(self.cache_dir / "inductor")
+            env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
         self._log_path = Path(tempfile.gettempdir()) / f"dubsync_{self.name}_{self.port}.log"
         log_f = open(self._log_path, "wb")
         label = "Fish Drama 3 fastboot (patched YAML)" if self.stage_configs_path else "Fish Drama 3 vllm-omni boot"

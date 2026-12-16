@@ -273,12 +273,6 @@ def _build_pass1_prompt(
         dur = max(0.15, float(cl["end"]) - float(cl["start"]))
         budget = syl_mod.compute_clause_budget(dur, target_lang)
         p = cl.get("prosody") or {}
-        f0_hz = float(p.get("f0_mean_hz") or 0.0)
-        voice_reg = (
-            "male_pitch"
-            if 60.0 <= f0_hz <= 165.0
-            else ("female_pitch" if f0_hz >= 175.0 else "neutral_pitch")
-        )
         enriched.append(
             {
                 "index": int(cl["index"]),
@@ -288,8 +282,6 @@ def _build_pass1_prompt(
                 "duration_s": round(dur, 2),
                 "target_syllables": budget,
                 "source_text": str(cl["source_text"]),
-                "f0_hz": round(f0_hz, 1) if f0_hz > 0.0 else None,
-                "voice_register": voice_reg,
                 "rms_rel_db": p.get("rms_rel_db", 0.0),
                 "loudness_cue": p.get("loudness_cue", "NORMAL"),
                 "internal_pauses": cl.get("internal_pauses", []),
@@ -319,12 +311,13 @@ def _build_pass1_prompt(
         "  * If `internal_pauses` lists a 0.25–0.55s pause inside a clause, place `<short pause>` at that break.\n"
         "  * Allowed standalone tags: `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`.\n"
         "  * Always close `<emphasis>...</emphasis>` and `<whisper>...</whisper>` cleanly.\n\n"
-        "SPEAKER CONSISTENCY & VISUAL MERGING (CRITICAL):\n"
-        "- Preserve ALL clauses in exact chronological order with their exact `start` and `end` timestamps.\n"
-        "- CHECK THE VIDEO FRAMES & ACOUSTIC PITCH CAREFULLY: Only merge two speaker IDs if they have the SAME\n"
-        "  `voice_register` / compatible `f0_hz` (within ~35 Hz) AND are unmistakably the same visible actor.\n"
-        "  NEVER merge a `male_pitch` (~100–160 Hz) speaker into a `female_pitch` (~180–260 Hz) speaker (or vice versa),\n"
-        "  even when two people stand next to each other at a podium!\n"
+        "SPEAKER CONSISTENCY (CRITICAL — ACOUSTIC VOICEPRINT IDs ARE AUTHORITATIVE):\n"
+        "- Preserve ALL clauses in exact chronological order with their exact `start`, `end`, and `speaker_id`.\n"
+        "- NEVER change or swap a clause's `speaker_id`! Stage 1 already separated every speaker using 192-D acoustic\n"
+        "  voiceprints + active-speaker face tracking (you only see silent frames, so never guess speaker IDs per clause).\n"
+        "- ONLY if you are 100% certain two speaker IDs belong to the exact same on-screen person (e.g. a brief shouted\n"
+        "  line split from their calm voice), list it in top-level `speaker_merges` as `[duplicate_id, canonical_id]` —\n"
+        "  the pipeline will verify it against the 192-D voiceprint similarity matrix before merging.\n"
         "- Emit `speaker_layout` (typical wide-shot face X in `[0.0, 1.0]`, or `0.5` if solo/off-camera), "
         "`speaker_casting` (vivid English voice-actor casting description matching observed gender/age/timbre and "
         f"native {accent} accent; do NOT mention speaking speed), `speaker_visuals` (unmistakable visual appearance: "
@@ -335,7 +328,7 @@ def _build_pass1_prompt(
         "Return ONLY valid compact JSON (no markdown fences) with exact keys:\n"
         '{"speaker_layout":{"SPEAKER_00":0.5},"speaker_casting":{"SPEAKER_00":"..."},'
         '"speaker_visuals":{"SPEAKER_00":"..."},"speaker_voice_refs":{"SPEAKER_00":[0.0,4.0]},'
-        '"segments":[{"index":0,"speaker_id":"SPEAKER_00","speaker_slot":"left","speaker_x":0.5,'
+        '"speaker_merges":[],"segments":[{"index":0,"speaker_id":"SPEAKER_00","speaker_slot":"left","speaker_x":0.5,'
         '"start":0.0,"end":2.0,"syllable_budget":12,"source_text":"...","translated_text":"...",'
         '"delivery_style":"..."}]}'
     )
@@ -374,49 +367,41 @@ def _build_surgical_repair_prompt(
     )
 
 
-def _enforce_acoustic_f0_speaker_guard(
+def _reconcile_speaker_identities(
     raw_segments: list[dict[str, Any]],
     asr_clauses: Sequence[dict[str, Any]],
     *,
-    max_f0_delta_hz: float = 40.0,
-) -> int:
-    """Reject Qwen4 speaker reassignments that contradict acoustic vocal pitch (F0).
+    proposed_merges: Sequence[tuple[str, str]] = (),
+    speaker_ecapa_sim: dict[str, dict[str, float]] | None = None,
+    visual_cannot_link_pairs: Sequence[Sequence[str]] = (),
+    min_merge_ecapa_sim: float = 0.40,
+    splinter_max_dur_s: float = 2.5,
+    splinter_min_ecapa_sim: float = 0.28,
+) -> dict[str, Any]:
+    """Keep Stage 1's 192-D ECAPA + Light-ASD speaker IDs authoritative (gender-agnostic).
 
-    Prevents visual-proximity merges (e.g. two officials standing side-by-side at a podium)
-    from assigning a ~120 Hz male speaker's lines to a ~230 Hz female speaker (or vice versa),
-    while still allowing valid same-register merges of the same visible actor.
+    1. Restores every segment's canonical Stage 1 `speaker_id` so a silent VLM can never
+       drift or swap speakers per-chunk (works identically for M/M, F/F, and M/F speakers).
+    2. Applies optional explicit `proposed_merges` (e.g. a shouted splinter of the same
+       on-screen actor) ONLY when verified by 192-D ECAPA voiceprint similarity and NOT
+       contradicted by same-shot Visual Cannot-Link.
     """
     if not raw_segments or not asr_clauses:
-        return 0
+        return {"restored_count": 0, "accepted_merges": {}, "rejected_merges": []}
 
-    spk_f0s: dict[str, list[float]] = {}
     asr_by_idx: dict[int, dict[str, Any]] = {}
+    spk_dur: dict[str, float] = {}
     for cl in asr_clauses:
         idx = int(cl.get("index", -1))
         if idx >= 0:
             asr_by_idx[idx] = cl
-        spk = str(cl.get("speaker_id") or "")
-        f0 = float((cl.get("prosody") or {}).get("f0_mean_hz") or 0.0)
-        if spk and 60.0 <= f0 <= 380.0:
-            spk_f0s.setdefault(spk, []).append(f0)
+        sp = str(cl.get("speaker_id") or "")
+        if sp:
+            spk_dur[sp] = spk_dur.get(sp, 0.0) + max(0.0, float(cl.get("end", 0.0)) - float(cl.get("start", 0.0)))
 
-    def _median(vals: list[float]) -> float:
-        s = sorted(vals)
-        n = len(s)
-        return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
-
-    spk_med_f0 = {spk: _median(vals) for spk, vals in spk_f0s.items() if vals}
-
-    def _is_male(f0: float) -> bool:
-        return 60.0 <= f0 <= 165.0
-
-    def _is_female(f0: float) -> bool:
-        return f0 >= 175.0
-
-    reverted = 0
+    # 1. Restore authoritative Stage 1 acoustic speaker_id on every segment
+    restored = 0
     for seg in raw_segments:
-        q_spk = str(seg.get("speaker_id") or "")
-        # Match to source ASR clause by index first, else max temporal overlap
         cl = asr_by_idx.get(int(seg.get("index", -1)))
         if cl is None:
             s0, s1 = float(seg.get("start", 0.0)), float(seg.get("end", 0.0))
@@ -428,22 +413,57 @@ def _enforce_acoustic_f0_speaker_guard(
                     cl = cand
         if cl is None:
             continue
-
         asr_spk = str(cl.get("speaker_id") or "")
-        if not asr_spk or asr_spk == q_spk:
-            continue
-
-        cl_f0 = float((cl.get("prosody") or {}).get("f0_mean_hz") or 0.0)
-        src_f0 = cl_f0 if 60.0 <= cl_f0 <= 380.0 else spk_med_f0.get(asr_spk, 0.0)
-        dst_f0 = spk_med_f0.get(q_spk, 0.0)
-        if src_f0 <= 0.0 or dst_f0 <= 0.0:
-            continue
-
-        cross_gender = (_is_male(src_f0) and _is_female(dst_f0)) or (_is_female(src_f0) and _is_male(dst_f0))
-        if cross_gender or abs(src_f0 - dst_f0) >= max_f0_delta_hz:
+        if asr_spk and str(seg.get("speaker_id") or "") != asr_spk:
             seg["speaker_id"] = asr_spk
-            reverted += 1
-    return reverted
+            restored += 1
+
+    # 2. Verify optional explicit merge proposals against 192-D ECAPA similarity & Visual Cannot-Link
+    cannot_link: set[frozenset[str]] = {
+        frozenset((str(pair[0]), str(pair[1]))) for pair in visual_cannot_link_pairs if len(pair) >= 2
+    }
+    sim_tbl = speaker_ecapa_sim or {}
+    accepted_merges: dict[str, str] = {}
+    rejected_merges: list[dict[str, Any]] = []
+
+    for src_raw, dst_raw in proposed_merges:
+        src = str(src_raw or "").strip()
+        dst = str(dst_raw or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        # Resolve transitive destination if already merged
+        while dst in accepted_merges and accepted_merges[dst] != dst:
+            dst = accepted_merges[dst]
+        if src == dst:
+            continue
+        if frozenset((src, dst)) in cannot_link:
+            rejected_merges.append({"src": src, "dst": dst, "reason": "visual_cannot_link"})
+            continue
+        sim = sim_tbl.get(src, {}).get(dst)
+        if sim is None:
+            sim = sim_tbl.get(dst, {}).get(src)
+        if sim is None:
+            rejected_merges.append({"src": src, "dst": dst, "reason": "no_ecapa_similarity"})
+            continue
+        src_d = spk_dur.get(src, 0.0)
+        is_splinter = 0.0 < src_d <= splinter_max_dur_s
+        thresh = splinter_min_ecapa_sim if is_splinter else min_merge_ecapa_sim
+        if float(sim) >= thresh:
+            accepted_merges[src] = dst
+        else:
+            rejected_merges.append({"src": src, "dst": dst, "sim": round(float(sim), 3), "threshold": thresh})
+
+    if accepted_merges:
+        for seg in raw_segments:
+            sp = str(seg.get("speaker_id") or "")
+            if sp in accepted_merges:
+                seg["speaker_id"] = accepted_merges[sp]
+
+    return {
+        "restored_count": restored,
+        "accepted_merges": accepted_merges,
+        "rejected_merges": rejected_merges,
+    }
 
 
 def run_qwen4_director(
@@ -555,6 +575,7 @@ def run_qwen4_director(
         chunk_outputs = [_run_chunk(0, chunks[0])]
 
     chunk_outputs.sort(key=lambda x: x[0])
+    proposed_merges: list[tuple[str, str]] = []
     for _ci, parsed, res in chunk_outputs:
         total_usd += float(res.get("usd") or 0.0)
         total_pt += int(res.get("prompt_tokens") or 0)
@@ -578,6 +599,9 @@ def run_qwen4_director(
                     merged_voice_refs[str(k)] = [float(v[0]), float(v[1])]
                 except Exception:
                     pass
+        for mp in parsed.get("speaker_merges") or []:
+            if isinstance(mp, (list, tuple)) and len(mp) >= 2:
+                proposed_merges.append((str(mp[0]), str(mp[1])))
         for s in parsed.get("segments") or []:
             s_start = float(s.get("start", 0.0))
             s_end = max(s_start + 0.15, float(s.get("end", s_start + 0.5)))
@@ -590,10 +614,29 @@ def run_qwen4_director(
     for idx, s in enumerate(raw_segments):
         s["index"] = idx
 
-    # Hard acoustic F0 guard: reject cross-gender or large-F0 (>=40 Hz) speaker flips by Qwen4!
-    reverted_flips = _enforce_acoustic_f0_speaker_guard(raw_segments, clauses)
-    if reverted_flips:
-        print(f"[qwen4_director] Acoustic F0 guard reverted {reverted_flips} cross-pitch speaker flip(s).", flush=True)
+    # Speaker-agnostic ECAPA + Audio-Visual identity reconciliation:
+    # keeps Stage 1 voiceprint speaker IDs authoritative across all speakers (M/M, F/F, M/F)
+    # and only accepts explicit `speaker_merges` verified by 192-D ECAPA similarity & Visual Cannot-Link.
+    recon = _reconcile_speaker_identities(
+        raw_segments,
+        clauses,
+        proposed_merges=proposed_merges,
+        speaker_ecapa_sim=asr_diarization.get("speaker_ecapa_sim"),
+        visual_cannot_link_pairs=asr_diarization.get("visual_cannot_link_pairs") or (),
+    )
+    if recon["restored_count"] or recon["accepted_merges"] or recon["rejected_merges"]:
+        msg = (
+            f"Speaker reconciliation: restored {recon['restored_count']} VLM drift(s), "
+            f"accepted_merges={recon['accepted_merges']}, rejected_merges={recon['rejected_merges']}"
+        )
+        print(f"[qwen4_director] {msg}", flush=True)
+        if log_cb:
+            log_cb(msg)
+        for src_sp in recon["accepted_merges"]:
+            merged_layout.pop(src_sp, None)
+            merged_casting.pop(src_sp, None)
+            merged_visuals.pop(src_sp, None)
+            merged_voice_refs.pop(src_sp, None)
 
     # Deterministic MIT `syllables.py` verify-and-repair loop (batched <= 3 clauses/call, max_tokens=12288)
     audit = syl_mod.evaluate_segments_budget(raw_segments, target_lang, low_ratio=0.88, high_ratio=1.12)

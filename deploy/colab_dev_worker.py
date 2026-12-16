@@ -591,42 +591,53 @@ def create_app(
                 spk = str(spec["speaker_id"])
                 raw_txt = mw._clean_text_for_drama3(str(spec["text"]), is_ref_text=True)
                 style = str(spec.get("delivery_style") or "").strip()
-                tgt_gender = str(spec.get("target_gender") or "").strip().lower()
                 try:
                     tgt_f0 = float(spec.get("target_f0_hz") or 0.0)
                 except Exception:
                     tgt_f0 = 0.0
-                if not tgt_gender and tgt_f0 > 50.0:
-                    if tgt_f0 < 162.0:
-                        tgt_gender = "male"
-                    elif tgt_f0 >= 182.0:
-                        tgt_gender = "female"
+                tgt_gender = str(spec.get("target_gender") or "").strip().lower()
+                if tgt_f0 <= 50.0:
+                    tgt_f0 = 120.0 if tgt_gender == "male" else (215.0 if tgt_gender == "female" else 0.0)
 
-                gender_cues = (
-                    [
-                        style or "Calm, clear adult male baritone voice",
-                        "Deep, steady adult male baritone voice, calm neutral narration",
-                        "Natural adult male voice, warm clear baritone, studio reading",
-                        "Mature male speaker, low steady voice, neutral tone",
-                        "Adult male announcer, calm clear voice",
+                # Continuous vocal-register cues so distinct speakers (e.g. deep baritone vs higher tenor,
+                # or warm alto vs bright soprano) each get a naturally pitch-matched base anchor before OpenVoice v2!
+                if 50.0 < tgt_f0 < 128.0:
+                    register_cues = [
+                        style or "Deep, resonant adult baritone voice, calm neutral narration",
+                        "Low, steady mature male baritone voice, clear studio reading",
+                        "Deep authoritative adult male voice, warm low register",
+                        "Calm, deep bass-baritone narrator, measured studio tone",
                     ]
-                    if tgt_gender == "male"
-                    else [
-                        style or "Calm, clear adult female voice",
-                        "Clear, poised adult female mezzo-soprano voice, calm neutral narration",
-                        "Natural adult female voice, bright clear tone, studio reading",
-                        "Adult female speaker, warm clear alto voice, neutral tone",
-                        "Adult female broadcast host, calm clear voice",
+                elif 128.0 <= tgt_f0 < 168.0:
+                    register_cues = [
+                        style or "Mid-range adult tenor voice, clear neutral narration",
+                        "Natural conversational adult male tenor voice, studio reading",
+                        "Clear, brisk adult male reporter voice, mid pitch",
+                        "Steady mid-register male speaker, neutral tone",
                     ]
-                    if tgt_gender == "female"
-                    else [style, "Calm, clear neutral voice", ""]
-                )
-                max_tries = 5 if tgt_gender in ("male", "female") else 3
+                elif 168.0 <= tgt_f0 < 208.0:
+                    register_cues = [
+                        style or "Warm, clear adult alto voice, calm neutral narration",
+                        "Poised mid-low adult female alto voice, studio reading",
+                        "Natural grounded adult female voice, clear warm tone",
+                        "Steady adult female narrator, warm alto register",
+                    ]
+                elif tgt_f0 >= 208.0:
+                    register_cues = [
+                        style or "Bright, crisp adult mezzo-soprano voice, calm neutral narration",
+                        "Clear, articulate adult female voice, studio reading",
+                        "Poised higher-register adult female speaker, crisp broadcast tone",
+                        "Natural bright adult female voice, neutral tone",
+                    ]
+                else:
+                    register_cues = [style, "Calm, clear neutral voice", ""]
+
+                max_tries = 4 if tgt_f0 > 50.0 else 2
                 best_wav = b""
                 best_f0 = 0.0
                 best_dist = 1e9
                 for attempt in range(max_tries):
-                    cue = gender_cues[attempt % len(gender_cues)]
+                    cue = register_cues[attempt % len(register_cues)]
                     p_in = f"[{cue}] {raw_txt}" if cue else raw_txt
                     if p_in and p_in[-1] not in ".!?":
                         p_in = f"{p_in}."
@@ -642,20 +653,14 @@ def create_app(
                         timeout_s=180.0,
                     )
                     f0_hz = _median_f0_hz_yin(wav_b)
-                    # Track closest gender-compatible take even if all attempts drift slightly
-                    if tgt_gender == "male":
-                        ok = 65.0 <= f0_hz <= 165.0
-                        dist = abs(f0_hz - (tgt_f0 if tgt_f0 > 50.0 else 120.0)) if f0_hz > 0.0 else 500.0
-                    elif tgt_gender == "female":
-                        ok = 175.0 <= f0_hz <= 330.0
-                        dist = abs(f0_hz - (tgt_f0 if tgt_f0 > 50.0 else 215.0)) if f0_hz > 0.0 else 500.0
-                    else:
-                        ok = True
-                        dist = 0.0
-                    if ok:
+                    if tgt_f0 <= 50.0:
                         return spk, wav_b, f0_hz
+                    dist = abs(f0_hz - tgt_f0) if f0_hz > 50.0 else 500.0
                     if dist < best_dist or not best_wav:
                         best_wav, best_f0, best_dist = wav_b, f0_hz, dist
+                    # Accept immediately once base anchor is within ±28 Hz of the speaker's actual natural pitch
+                    if f0_hz > 50.0 and dist <= 28.0:
+                        break
                 return spk, best_wav, best_f0
 
             with recorder.span(stage="Stage 3 Voice", sub_stage=f"Fish Drama 3 stock anchors ({len(anchors)} spk)", engine=drama3_engine.name, phase="compute"):

@@ -217,26 +217,50 @@ def test_single_gpu_http_client_and_worker_routes(tmp_path: Path) -> None:
         assert 215.0 <= female_f0 <= 235.0, f"Unexpected female F0: {female_f0}"
 
 
-def test_qwen4_acoustic_f0_guard_blocks_cross_gender_flips() -> None:
-    """Verify Qwen4 cannot flip a male speaker (~120 Hz) onto a female speaker (~235 Hz) at a shared podium."""
-    from app.pipeline.qwen4_director import _enforce_acoustic_f0_speaker_guard
+def test_qwen4_speaker_reconciliation_is_gender_agnostic_and_ecapa_grounded() -> None:
+    """Verify Stage 1 ECAPA+Light-ASD speaker IDs stay authoritative across M/M, F/F, and M/F speakers."""
+    from app.pipeline.qwen4_director import _reconcile_speaker_identities
 
     asr_clauses = [
-        {"index": 0, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0, "prosody": {"f0_mean_hz": 236.8}},
-        {"index": 1, "speaker_id": "SPEAKER_02", "start": 32.0, "end": 42.9, "prosody": {"f0_mean_hz": 124.2}},
-        {"index": 2, "speaker_id": "SPEAKER_02", "start": 43.2, "end": 51.8, "prosody": {"f0_mean_hz": 113.4}},
-        # Same-gender shout split of SPEAKER_02 (valid merge candidate: 132 Hz -> 124 Hz)
-        {"index": 3, "speaker_id": "SPEAKER_05", "start": 52.0, "end": 56.0, "prosody": {"f0_mean_hz": 132.0}},
+        {"index": 0, "speaker_id": "SPEAKER_00", "start": 0.0, "end": 5.0},   # Female reporter
+        {"index": 1, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0},  # Female official
+        {"index": 2, "speaker_id": "SPEAKER_02", "start": 14.0, "end": 25.0}, # Male official A
+        {"index": 3, "speaker_id": "SPEAKER_03", "start": 26.0, "end": 34.0}, # Male reporter B (same gender as A!)
+        {"index": 4, "speaker_id": "SPEAKER_04", "start": 35.0, "end": 36.4}, # 1.4s shouted splinter of Male official A
     ]
+    # Simulate a silent VLM drifting per-clause across BOTH M/F AND same-gender M/M & F/F speakers:
     raw_segments = [
-        {"index": 0, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0},
-        {"index": 1, "speaker_id": "SPEAKER_01", "start": 32.0, "end": 42.9},  # cross-gender flip!
-        {"index": 2, "speaker_id": "SPEAKER_01", "start": 43.2, "end": 51.8},  # cross-gender flip!
-        {"index": 3, "speaker_id": "SPEAKER_02", "start": 52.0, "end": 56.0},  # valid same-register merge!
+        {"index": 0, "speaker_id": "SPEAKER_01", "start": 0.0, "end": 5.0},   # F->F drift!
+        {"index": 1, "speaker_id": "SPEAKER_01", "start": 6.0, "end": 13.0},
+        {"index": 2, "speaker_id": "SPEAKER_01", "start": 14.0, "end": 25.0}, # M->F drift!
+        {"index": 3, "speaker_id": "SPEAKER_02", "start": 26.0, "end": 34.0}, # M->M drift!
+        {"index": 4, "speaker_id": "SPEAKER_04", "start": 35.0, "end": 36.4},
     ]
-    reverted = _enforce_acoustic_f0_speaker_guard(raw_segments, asr_clauses)
-    assert reverted == 2
-    assert raw_segments[0]["speaker_id"] == "SPEAKER_01"
-    assert raw_segments[1]["speaker_id"] == "SPEAKER_02"
-    assert raw_segments[2]["speaker_id"] == "SPEAKER_02"
-    assert raw_segments[3]["speaker_id"] == "SPEAKER_02"
+    ecapa_sim = {
+        "SPEAKER_00": {"SPEAKER_01": 0.19, "SPEAKER_02": 0.08, "SPEAKER_03": 0.11, "SPEAKER_04": 0.07},
+        "SPEAKER_01": {"SPEAKER_00": 0.19, "SPEAKER_02": 0.09, "SPEAKER_03": 0.10, "SPEAKER_04": 0.08},
+        "SPEAKER_02": {"SPEAKER_00": 0.08, "SPEAKER_01": 0.09, "SPEAKER_03": 0.21, "SPEAKER_04": 0.34},
+        "SPEAKER_03": {"SPEAKER_00": 0.11, "SPEAKER_01": 0.10, "SPEAKER_02": 0.21, "SPEAKER_04": 0.14},
+        "SPEAKER_04": {"SPEAKER_00": 0.07, "SPEAKER_01": 0.08, "SPEAKER_02": 0.34, "SPEAKER_03": 0.14},
+    }
+    recon = _reconcile_speaker_identities(
+        raw_segments,
+        asr_clauses,
+        proposed_merges=[
+            ("SPEAKER_03", "SPEAKER_02"),  # same-gender M/M merge with low ECAPA sim (0.21) -> MUST REJECT
+            ("SPEAKER_01", "SPEAKER_02"),  # co-visible podium cannot-link -> MUST REJECT
+            ("SPEAKER_04", "SPEAKER_02"),  # 1.4s shouted splinter with ECAPA sim 0.34 >= 0.28 -> MUST ACCEPT
+        ],
+        speaker_ecapa_sim=ecapa_sim,
+        visual_cannot_link_pairs=[["SPEAKER_01", "SPEAKER_02"]],
+    )
+    assert recon["restored_count"] == 3
+    assert recon["accepted_merges"] == {"SPEAKER_04": "SPEAKER_02"}
+    assert len(recon["rejected_merges"]) == 2
+    assert [s["speaker_id"] for s in raw_segments] == [
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_02",
+        "SPEAKER_03",
+        "SPEAKER_02",
+    ]
