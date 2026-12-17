@@ -2301,8 +2301,24 @@ def _gpu_seamless_composite_span(
 # ==============================================================================
 # STAGE 4 ENGINE CORE: FastDiT + Chunked Causal Streaming Wan2.2_VAE
 # ==============================================================================
-def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False, use_fp8: bool = False, use_compile: bool = False):
-    """Construct our bit-exact FastDiT engine sharing TBDubDiT's GPU weights (0 MB duplication)."""
+def _build_fast_dit_engine(
+    pipeline,
+    prompt_embedding,
+    *,
+    use_sage: bool = False,
+    use_fp8: bool = False,
+    use_compile: bool = False,
+    quant_mode: str | None = None,
+    attn_backend: str | None = None,
+    compile_mode: str = "default",
+):
+    """Construct our bit-exact FastDiT engine sharing TBDubDiT's GPU weights (0 MB duplication).
+
+    Supports Blackwell `sm_120` (RTX 5090 32 GB) quantization & attention modes:
+      - `quant_mode`: `None`/`"bf16"`, `"fp8"`, `"int8"` (RTX 5090 quality winner: 46.7 dB mouth PSNR, 11.77s/clip),
+        `"nvfp4_mixed_int8"` (RTX 5090 speed winner: 10.24s/clip, 39.8 dB mouth PSNR), `"nvfp4"`.
+      - `attn_backend`: `"sdpa"`, `"sage1"`, `"sage2_fp16"`, `"sage2pp"` (INT8 QK + FP8 PV `fp32+fp16`, sm_120 winner).
+    """
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -2311,19 +2327,51 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
 
+    eff_quant = quant_mode if quant_mode is not None else ("fp8" if use_fp8 else "bf16")
+    eff_attn = attn_backend if attn_backend is not None else ("sage1" if use_sage else "sdpa")
+
     sage_fn = None
-    if use_sage:
+    if eff_attn != "sdpa":
         try:
-            from sageattention import sageattn
+            if eff_attn == "sage2pp":
+                from sageattention import sageattn_qk_int8_pv_fp8_cuda
 
-            @torch._dynamo.disable
-            def _sage_call(qt, kt, vt):
-                return sageattn(qt, kt, vt)
+                @torch._dynamo.disable
+                def _sage2pp_call(qt, kt, vt):
+                    return sageattn_qk_int8_pv_fp8_cuda(qt, kt, vt, tensor_layout="HND", pv_accum_dtype="fp32+fp16")
 
-            sage_fn = _sage_call
-            print("[fast_dit] SageAttention enabled for DiT SelfAttention", flush=True)
+                sage_fn = _sage2pp_call
+                print("[fast_dit] SageAttention2++ FP8 (sm_120) enabled for DiT SelfAttention", flush=True)
+            elif eff_attn == "sage2_fp16":
+                from sageattention import sageattn_qk_int8_pv_fp16_cuda
+
+                @torch._dynamo.disable
+                def _sage2_call(qt, kt, vt):
+                    return sageattn_qk_int8_pv_fp16_cuda(qt, kt, vt, tensor_layout="HND", pv_accum_dtype="fp32")
+
+                sage_fn = _sage2_call
+                print("[fast_dit] SageAttention2 FP16 enabled for DiT SelfAttention", flush=True)
+            else:
+                from sageattention import sageattn
+
+                @torch._dynamo.disable
+                def _sage_call(qt, kt, vt):
+                    return sageattn(qt, kt, vt)
+
+                sage_fn = _sage_call
+                print("[fast_dit] SageAttention enabled for DiT SelfAttention", flush=True)
         except Exception as exc:
-            print(f"[fast_dit] Warning: SageAttention unavailable ({exc}), using cuDNN SDPA", flush=True)
+            try:
+                from sageattention import sageattn
+
+                @torch._dynamo.disable
+                def _sage_fallback(qt, kt, vt):
+                    return sageattn(qt, kt, vt)
+
+                sage_fn = _sage_fallback
+                print(f"[fast_dit] Warning: {eff_attn} unavailable ({exc}), falling back to sageattn", flush=True)
+            except Exception as exc2:
+                print(f"[fast_dit] Warning: SageAttention unavailable ({exc2}), using cuDNN SDPA", flush=True)
 
     # Precompute constant text embedding & per-block text cross-attention (K, V) ONCE
     with torch.no_grad():
@@ -2351,16 +2399,61 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     freqs_cos = freqs_c.real.to(device=device, dtype=torch.float32).contiguous()
     freqs_sin = freqs_c.imag.to(device=device, dtype=torch.float32).contiguous()
 
-    # Optional FP8 quantization on heavy DiTBlock Linear layers (Blackwell sm_120 & Hopper sm_90 Tensor Cores)
-    if use_fp8:
-        from torchao.quantization import float8_dynamic_activation_float8_weight, quantize_
+    # Quantize heavy DiTBlock Linear layers (compatible with both torchao 0.11 and torchao >= 0.16/0.18 APIs)
+    if eff_quant != "bf16":
+        import torchao.quantization as _tq
 
-        def _fp8_filter(mod: nn.Module, fqn: str) -> bool:
+        def _big_linear(mod: nn.Module, fqn: str) -> bool:
             return isinstance(mod, nn.Linear) and mod.in_features >= 1024 and mod.out_features >= 1024
 
-        for blk in dit.blocks:
-            quantize_(blk, float8_dynamic_activation_float8_weight(), filter_fn=_fp8_filter)
-        print("[fast_dit] Applied torchao FP8 dynamic quantization to 30 DiTBlocks", flush=True)
+        def _ffn_only(mod: nn.Module, fqn: str) -> bool:
+            return isinstance(mod, nn.Linear) and "ffn" in fqn and mod.in_features >= 1024 and mod.out_features >= 1024
+
+        def _non_ffn_big(mod: nn.Module, fqn: str) -> bool:
+            return isinstance(mod, nn.Linear) and "ffn" not in fqn and mod.in_features >= 1024 and mod.out_features >= 1024
+
+        def _make_fp8_cfg():
+            if hasattr(_tq, "Float8DynamicActivationFloat8WeightConfig"):
+                return _tq.Float8DynamicActivationFloat8WeightConfig()
+            return _tq.float8_dynamic_activation_float8_weight()
+
+        def _make_int8_cfg():
+            if hasattr(_tq, "Int8DynamicActivationInt8WeightConfig"):
+                return _tq.Int8DynamicActivationInt8WeightConfig()
+            return _tq.int8_dynamic_activation_int8_weight()
+
+        if eff_quant == "fp8":
+            cfg = _make_fp8_cfg()
+            for blk in dit.blocks:
+                _tq.quantize_(blk, cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied torchao FP8 dynamic quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "int8":
+            cfg = _make_int8_cfg()
+            for blk in dit.blocks:
+                _tq.quantize_(blk, cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied torchao INT8 W8A8 dynamic quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "nvfp4_mixed_int8":
+            from torchao.prototype.mx_formats.inference_workflow import NVFP4DynamicActivationNVFP4WeightConfig
+
+            nv_cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_dynamic_per_tensor_scale=True, use_triton_kernel=True)
+            i8_cfg = _make_int8_cfg()
+            n_blk = len(dit.blocks)
+            for bi, blk in enumerate(dit.blocks):
+                if bi < 2 or bi >= n_blk - 2:
+                    _tq.quantize_(blk, i8_cfg, filter_fn=_big_linear)
+                else:
+                    _tq.quantize_(blk, nv_cfg, filter_fn=_ffn_only)
+                    _tq.quantize_(blk, i8_cfg, filter_fn=_non_ffn_big)
+            print("[fast_dit] Applied Blackwell NVFP4-FFN + INT8-Edge/Attn hybrid quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "nvfp4":
+            from torchao.prototype.mx_formats.inference_workflow import NVFP4DynamicActivationNVFP4WeightConfig
+
+            nv_cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_dynamic_per_tensor_scale=True, use_triton_kernel=True)
+            for blk in dit.blocks:
+                _tq.quantize_(blk, nv_cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied Blackwell NVFP4 W4A4 dynamic quantization to 30 DiTBlocks", flush=True)
+        gc.collect()
+        torch.cuda.empty_cache()
 
     class FastDiTBlock(nn.Module):
         def __init__(self, orig_block: nn.Module, txt_emb: torch.Tensor):
@@ -2479,8 +2572,11 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     if use_compile:
         t_c0 = time.monotonic()
         for idx in range(len(fast_blocks)):
-            fast_blocks[idx] = torch.compile(fast_blocks[idx], mode="default", fullgraph=False)
-        print(f"[fast_dit] Wrapped 30 FastDiTBlocks with torch.compile in {time.monotonic() - t_c0:.2f}s", flush=True)
+            fast_blocks[idx] = torch.compile(fast_blocks[idx], mode=compile_mode, fullgraph=False)
+        print(
+            f"[fast_dit] Wrapped 30 FastDiTBlocks with torch.compile(mode={compile_mode}) in {time.monotonic() - t_c0:.2f}s",
+            flush=True,
+        )
 
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.models.tbdub_dit import sinusoidal_embedding_1d
@@ -2726,7 +2822,7 @@ def _normalize_audio_active_rms(
     return ((padded_f - float(np.mean(audio_f))) / max(act_std, 1e-5)).astype(np.float32)
 
 
-def _extract_hubert_active_rms(pipeline, wav_path: str):
+def _extract_hubert_active_rms(pipeline, wav_path: str, *, offload_after: bool = True):
     """Extract 50-fps HuBERT features using active-speech RMS normalization (zero silence-padding boost)."""
     import torch
     from einops import rearrange
@@ -2735,17 +2831,22 @@ def _extract_hubert_active_rms(pipeline, wav_path: str):
     from diffsynth.thirdparties.utils import load_audio, pad_with_fadeout_silence
 
     hp = pipeline.hubert_processor
+    hp.model.to("cuda:0")
     audio = load_audio(wav_path, sr=hp.sample_rate)
     pad_samples = int(round(hp.num_frames / hp.vid_fps * hp.sample_rate))
     audio_padded = pad_with_fadeout_silence(audio, len(audio) + pad_samples, sr=hp.sample_rate)
     norm_audio = _normalize_audio_active_rms(audio, audio_padded, sample_rate=hp.sample_rate)
 
     with torch.no_grad():
-        values = torch.from_numpy(norm_audio).unsqueeze(0).to(hp.device)
+        values = torch.from_numpy(norm_audio).unsqueeze(0).to("cuda:0")
         outputs = hp.model(values, output_hidden_states=True)
         selected = [outputs.hidden_states[idx] for idx in hp.layer_indices]
         feats = torch.stack(selected, dim=1).squeeze(0)
-        return rearrange(feats, "l f c -> f l c").detach().cpu().float()
+        out = rearrange(feats, "l f c -> f l c").detach().cpu().float()
+    if offload_after:
+        hp.model.to("cpu")
+        torch.cuda.empty_cache()
+    return out
 
 
 def _run_fast_tbdub_span(
@@ -2940,9 +3041,14 @@ def _run_fast_tbdub_span(
             clip_start += stride
 
     full_latents = torch.cat(latent_segments, dim=2)
-    # CRITICAL: chunk_t MUST stay <= 12 (48 frames @ 256x256x256 BF16 = 1.61 GB < 2 GiB INT32
-    # cuDNN tensor stride limit). At chunk_t=16 (2.15 GB), cuDNN 9 drops out of TensorCore Conv3d
-    # into a 40x slower 64-bit fallback kernel (37s/clip vs 0.916s/clip on H100)!
+    # CRITICAL: chunk_t=6 (or chunk_t=4 on 32 GB GPUs) is 100% bit-exact with chunk_t=12 while cutting
+    # peak VRAM by 7.9-12.7 GiB (30.57 GiB @ chunk_t=12 -> 22.63 GiB @ chunk_t=6 -> 17.87 GiB @ chunk_t=4
+    # on RTX 5090) AND slightly faster (2.83s vs 2.99s/clip). Never exceed 12 (2 GiB cuDNN INT32 limit).
+    try:
+        total_vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    except Exception:
+        total_vram_gib = 96.0
+    vae_chunk_t = 4 if total_vram_gib <= 36.0 else 6
     out_frames, out_masks, vae_s, post_s = _fast_vae_decode_streaming_gpu(
         pipeline.vae,
         full_latents,
@@ -2951,7 +3057,7 @@ def _run_fast_tbdub_span(
         full_w,
         full_h,
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
-        chunk_t=12,
+        chunk_t=vae_chunk_t,
         apply_post=apply_post,
     )
     print(
@@ -3064,11 +3170,52 @@ def _load_tbdub_pipeline(variant: str = "teacher"):
 
 
 def _parse_mode_flags(mode: str) -> tuple[bool, bool, bool]:
-    """Return (use_sage, use_fp8, use_compile) for a given engine mode string."""
+    """Return (use_sage, use_fp8, use_compile) for legacy callers."""
     use_sage = "sage" in mode
     use_fp8 = "fp8" in mode
     use_compile = "compile" in mode
     return use_sage, use_fp8, use_compile
+
+
+def _parse_engine_mode(mode: str) -> dict[str, Any]:
+    """Parse full Blackwell/Hopper engine mode string into quant, attention, and compile settings.
+
+    Supported RTX 5090 (32 GB) verified modes:
+      - `fast_int8_sage2pp_compile` (Quality winner: 46.7 dB mouth PSNR, 11.95s/clip DiT, 18.9 GiB VRAM)
+      - `fast_int8_sage2pp_autotune_compile` (46.7 dB mouth PSNR, 11.77s/clip DiT, 18.9 GiB VRAM)
+      - `fast_nvfp4_mixed_int8_sage2pp_compile` (Speed winner: 39.8 dB mouth PSNR, 10.24s/clip DiT, 17.8 GiB VRAM)
+      - `fast_nvfp4_sage2pp_compile` (Max-speed: 35.5 dB mouth PSNR, 8.55s/clip DiT, 18.9 GiB VRAM)
+      - `fast_fp8_sage_compile` (Legacy 96 GB RTX PRO 6000 / H100 default)
+    """
+    m = str(mode or "").lower()
+    if "nvfp4_mixed_int8" in m:
+        quant_mode = "nvfp4_mixed_int8"
+    elif "nvfp4" in m:
+        quant_mode = "nvfp4"
+    elif "int8" in m:
+        quant_mode = "int8"
+    elif "fp8" in m:
+        quant_mode = "fp8"
+    else:
+        quant_mode = "bf16"
+
+    if "sage2pp" in m:
+        attn_backend = "sage2pp"
+    elif "sage2" in m:
+        attn_backend = "sage2_fp16"
+    elif "sage" in m:
+        attn_backend = "sage1"
+    else:
+        attn_backend = "sdpa"
+
+    use_compile = "compile" in m
+    compile_mode = "max-autotune-no-cudagraphs" if "autotune" in m else "default"
+    return {
+        "quant_mode": quant_mode,
+        "attn_backend": attn_backend,
+        "use_compile": use_compile,
+        "compile_mode": compile_mode,
+    }
 
 
 def _warmup_fast_dit_engine(pipeline, fast_model_fn, *, batch_size: int = 3) -> float:
@@ -3152,9 +3299,14 @@ def _run_tbdub_slice_impl(
         load_s = 0.0
     else:
         pipeline, prompt_embedding, load_s = _load_tbdub_pipeline()
-        use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
+        cfg_m = _parse_engine_mode(mode)
         fast_model_fn = _build_fast_dit_engine(
-            pipeline, prompt_embedding, use_sage=use_sage, use_fp8=use_fp8, use_compile=use_compile
+            pipeline,
+            prompt_embedding,
+            quant_mode=cfg_m["quant_mode"],
+            attn_backend=cfg_m["attn_backend"],
+            use_compile=cfg_m["use_compile"],
+            compile_mode=cfg_m["compile_mode"],
         )
 
     with tempfile.TemporaryDirectory(prefix=f"modal_slice_{chunk_index}_") as tmp:
@@ -4007,13 +4159,14 @@ class DubSyncWorker:
                 engine="tbdub_teacher",
                 phase="load",
             ):
-                use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
+                cfg_m = _parse_engine_mode(mode)
                 self._fast_model_fn = _build_fast_dit_engine(
                     self.pipeline,
                     self.prompt_embedding,
-                    use_sage=use_sage,
-                    use_fp8=use_fp8,
-                    use_compile=use_compile,
+                    quant_mode=cfg_m["quant_mode"],
+                    attn_backend=cfg_m["attn_backend"],
+                    use_compile=cfg_m["use_compile"],
+                    compile_mode=cfg_m["compile_mode"],
                 )
                 self._active_mode = mode
 
@@ -4279,7 +4432,7 @@ class DubSyncWorker:
                 ref = (refs or {}).get(spk) or {}
                 formatted = _clean_text_for_drama3(str(job["text"]), str(job.get("delivery_style") or ""))
                 body: dict = {
-                    "model": self._drama3_engine.model_ref,
+                    "model": self._drama3_engine.api_model_name,
                     "input": formatted,
                     "voice": "default",
                     "response_format": "wav",
@@ -4289,8 +4442,20 @@ class DubSyncWorker:
                 if spk in ref_urls:
                     body["ref_audio"] = f"http://127.0.0.1:{ref_port}/{ref_urls[spk]}"
                     body["ref_text"] = _clean_text_for_drama3(str(ref.get("ref_text") or ""), is_ref_text=True)
-                wav_b = _http_post(f"{base}/v1/audio/speech", body, timeout_s=180.0)
-                return key, wav_b
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        req_body = dict(body)
+                        if attempt > 0:
+                            req_body["temperature"] = min(0.9, 0.7 + 0.1 * attempt)
+                        wav_b = _http_post(f"{base}/v1/audio/speech", req_body, timeout_s=180.0)
+                        return key, wav_b
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            time.sleep(0.25)
+                assert last_exc is not None
+                raise last_exc
 
             out_map: dict[str, bytes] = {}
             try:

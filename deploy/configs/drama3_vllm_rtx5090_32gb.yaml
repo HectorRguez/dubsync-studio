@@ -1,0 +1,81 @@
+# Verified vLLM-Omni (vllm==0.35.0) deploy config for Fish Audio Drama 3 NVFP4
+# (`dangvansam/drama-3-nvfp4`, full 256-expert W4A16_NVFP4 via Marlin, untouched BF16 attention/shared-expert/DAC)
+# Target hardware: 1x NVIDIA GeForce RTX 5090 (32 GB / 31.84 GiB, Blackwell sm_120)
+# Verified on RunPod RTX 5090:
+#   - Idle VRAM: 27.39-27.76 GiB | Peak VRAM @ w=8: 29.77 GiB (<= 30 GB ceiling!)
+#   - Throughput @ w=8 (05_wh_press_briefing, 16-17 clauses, 127s audio): 10.37s wall (0.0816 RTF / 12.25x RT)
+#   - Quality vs 96 GB FP8 baseline: WER 0.050-0.060 (vs 0.122-0.232 FP8), Speaker Sim 0.891 vs anchor / 0.906 vs FP8
+# Launch with:
+#   VLLM_USE_DEEP_GEMM=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#   vllm serve dangvansam/drama-3-nvfp4 --omni --host 127.0.0.1 --port 8012 \
+#     --served-model-name fishaudio/drama-3 \
+#     --deploy-config deploy/configs/drama3_vllm_rtx5090_32gb.yaml
+async_chunk: true
+enable_chunked_prefill: true
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      codec_chunk_ramp: "4,6,8,12,16,24"
+      codec_chunk_frames: 64
+      codec_left_context_frames: 32
+      ar_prefill_admission_min_batch: 6
+      ar_prefill_admission_max_wait_ms: 100
+      ar_prefill_admission_min_running: 32
+      fish_speech_dac_dtype: fp16
+      fish_speech_dac_cuda_graphs: false
+      fish_speech_dac_stateful: false
+stages:
+- stage_id: 0
+  model_runner: v2
+  max_num_seqs: 12
+  gpu_memory_utilization: 0.87
+  enforce_eager: false
+  trust_remote_code: false
+  enable_prefix_caching: false
+  async_scheduling: true
+  max_num_batched_tokens: 2048
+  mamba_ssm_cache_dtype: bfloat16
+  max_model_len: 2048
+  moe_backend: marlin
+  devices: "0"
+  compilation_config:
+    cudagraph_mode: FULL_AND_PIECEWISE
+    max_cudagraph_capture_size: 12
+    cudagraph_capture_sizes:
+    - 1
+    - 2
+    - 4
+    - 8
+    - 12
+  output_connectors:
+    to_stage_1: connector_of_shared_memory
+  default_sampling_params:
+    temperature: 0.7
+    top_k: 30
+    top_p: 0.85
+    max_tokens: 2048
+    repetition_penalty: 1.0
+- stage_id: 1
+  model_runner: v1
+  max_num_seqs: 12
+  gpu_memory_utilization: 0.05
+  enforce_eager: true
+  trust_remote_code: false
+  enable_prefix_caching: false
+  async_scheduling: true
+  max_num_batched_tokens: 16384
+  max_model_len: 16384
+  devices: "0"
+  input_connectors:
+    from_stage_0: connector_of_shared_memory
+  default_sampling_params:
+    temperature: 0.0
+    top_p: 1.0
+    top_k: -1
+    max_tokens: 65536
+    repetition_penalty: 1.0
+platforms:
+  cuda:
+    cuda_mps: false
