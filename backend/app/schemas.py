@@ -9,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 FaceSlot = Literal["auto", "left", "right"]
+LipsyncPreset = Literal["quality", "balanced", "fast_crisp", "fast", "turbo"]
 
 
 class JobStatus(str, Enum):
@@ -113,6 +114,15 @@ class PipelineOptions(BaseModel):
         ge=0.1,
         le=0.7,
         description="OpenVoice v2 tone-color conversion temperature for anchor/clip adaptation (0.3 recommended).",
+    )
+    lipsync_preset: LipsyncPreset = Field(
+        default="quality",
+        description=(
+            "Stage 5 TBDub V1.1 speed/quality preset: 'quality' (12-step Teacher, 36 NFEs, Wan2.2_VAE, default), "
+            "'balanced' (8-step Teacher, 24 NFEs, 1.38x), 'fast_crisp' (8-step Teacher Scheduled 3->2->1 CFG, 17 NFEs, 1.80x), "
+            "'fast' (8-step Teacher Scheduled 3->2->1 CFG + LightTAE W2.2 v2 decode, 2.27x, <=16.5 GB VRAM), or "
+            "'turbo' (2-step V1.1 Student + LightTAE W2.2 v2 decode, ~11x faster / faster than real time, <=14.5 GB VRAM)."
+        ),
     )
     target_lufs: float = Field(default=-16.0, ge=-24.0, le=-10.0)
     enable_subtitles: bool = Field(default=True)

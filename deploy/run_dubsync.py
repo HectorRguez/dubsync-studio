@@ -185,6 +185,7 @@ def run_clip(
     multi_speaker: bool | None = None,
     out_root: Path = DEFAULT_OUT_ROOT,
     keep_temp: bool = False,
+    lipsync_preset: str = "quality",
 ) -> dict:
     spec = CLIP_SPECS.get(clip_id, {})
     src_mp4 = Path(input_path) if input_path else Path(spec["path"])
@@ -213,6 +214,7 @@ def run_clip(
         mix_room_tone=True,
         enable_subtitles=True,
         burn_subtitles=False,
+        lipsync_preset=lipsync_preset,
     )
 
     def _log(msg: str) -> None:
@@ -279,6 +281,12 @@ def main() -> int:
     parser.add_argument("--stop-after", action="store_true", help="Stop DubSync Modal containers immediately when done")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_ROOT)
     parser.add_argument("--keep-temp", action="store_true")
+    parser.add_argument(
+        "--lipsync-preset",
+        choices=("quality", "balanced", "fast_crisp", "fast", "turbo"),
+        default="quality",
+        help="Stage 5 TBDub speed/quality preset (default: quality).",
+    )
     args = parser.parse_args()
 
     if not args.input and not args.clip_ids:
@@ -298,6 +306,7 @@ def main() -> int:
                     multi_speaker=args.multi,
                     out_root=args.out_dir,
                     keep_temp=args.keep_temp,
+                    lipsync_preset=args.lipsync_preset,
                 )
             )
         else:
@@ -311,6 +320,7 @@ def main() -> int:
                         multi_speaker=args.multi,
                         out_root=args.out_dir,
                         keep_temp=args.keep_temp,
+                        lipsync_preset=args.lipsync_preset,
                     )
                 )
     finally:

@@ -1436,11 +1436,21 @@ def run_dubbing_pipeline(
             tr_gpu0 = time.monotonic()
             silent_mp4 = job_dir / "lipsync_silent.mp4"
             if render_jobs:
+                render_kwargs: dict[str, Any] = {
+                    "stage_job_id": run_id,
+                    "video_bytes": video_bytes,
+                }
+                if options.lipsync_preset != "quality":
+                    render_kwargs["lipsync_preset"] = options.lipsync_preset
+                else:
+                    import inspect
+
+                    if "lipsync_preset" in inspect.signature(gpu.render).parameters:
+                        render_kwargs["lipsync_preset"] = options.lipsync_preset
                 silent_mp4_bytes, render_stats = gpu.render(
                     render_jobs,
                     audio_flac_map,
-                    stage_job_id=run_id,
-                    video_bytes=video_bytes,
+                    **render_kwargs,
                 )
                 silent_mp4.write_bytes(silent_mp4_bytes)
                 video_for_remux = silent_mp4

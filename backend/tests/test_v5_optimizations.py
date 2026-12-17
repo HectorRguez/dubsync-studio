@@ -1520,3 +1520,74 @@ def test_vocal_snr_reference_gate_strips_bleed_and_preserves_clean_speech(tmp_pa
     assert fb_stats["applied"] is False
     assert float(np.sqrt(np.mean(fb_out**2))) > 0.12
 
+
+def test_tbdub_fast_presets_cfg_schedule_and_schema_plumbing(tmp_path: Path) -> None:
+    """Verify TBDub 5-tier preset registry, scheduled 3->2->1 CFG NFE counts, and PipelineOptions/GPUClient plumbing."""
+    from types import SimpleNamespace
+    from pydantic import ValidationError
+
+    from app.pipeline.gpu_client import GPUClient
+    from app.schemas import PipelineOptions
+
+    mw = _load_modal_worker_for_test(tmp_path)
+
+    # 1. Exact expected preset registry & NFE counts per clip
+    expected_nfes = {
+        "quality": 36,     # 12 steps * B=3
+        "balanced": 24,    # 8 steps * B=3
+        "fast_crisp": 17,  # 3*B3 + 3*B2 + 2*B1 (full Wan2.2_VAE)
+        "fast": 17,        # 3*B3 + 3*B2 + 2*B1 + LightTAE W2.2 v2 decode
+        "turbo": 2,        # 2 steps * B=1 (V1.1 Student) + LightTAE W2.2 v2 decode
+    }
+    for pname, exp_nfe in expected_nfes.items():
+        canon, cfg = mw._resolve_tbdub_preset(pname)
+        assert canon == pname
+        branches = [
+            mw._scheduled_cfg_branch(
+                s,
+                cfg["num_steps"],
+                is_teacher=(cfg["variant"] == "teacher"),
+                cfg_mode=cfg["cfg_mode"],
+                high_noise_dual_steps=cfg["high_noise_dual_steps"],
+                tail_uncond_steps=cfg["tail_uncond_steps"],
+            )
+            for s in range(cfg["num_steps"])
+        ]
+        assert sum(branches) == exp_nfe, f"{pname}: expected {exp_nfe} NFEs, got {sum(branches)} ({branches})"
+
+    # Verify quality default intact & fast/turbo VAE choices
+    assert mw._resolve_tbdub_preset(None)[0] == "quality"
+    assert mw.TBDUB_PRESETS["quality"]["num_steps"] == 12
+    assert mw.TBDUB_PRESETS["quality"]["vae_mode"] == "wan22"
+    assert mw.TBDUB_PRESETS["fast_crisp"]["vae_mode"] == "wan22"
+    assert mw.TBDUB_PRESETS["fast"]["vae_mode"] == "lighttae_dec"
+    assert mw.TBDUB_PRESETS["turbo"]["variant"] == "student"
+    assert mw.TBDUB_PRESETS["turbo"]["vae_mode"] == "lighttae_dec"
+
+    with pytest.raises(ValueError, match="Unknown TBDub lipsync preset"):
+        mw._resolve_tbdub_preset("nonexistent_preset")
+
+    # 2. Schema default & validation
+    assert PipelineOptions().lipsync_preset == "quality"
+    for pname in expected_nfes:
+        assert PipelineOptions(lipsync_preset=pname).lipsync_preset == pname
+    with pytest.raises(ValidationError):
+        PipelineOptions(lipsync_preset="invalid")  # type: ignore[arg-type]
+
+    # 3. GPUClient.render forwards lipsync_preset to Modal worker
+    captured: dict = {}
+
+    class _FakeRemote:
+        def remote(self, *args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return b"fake-mp4", {"spans_rendered": 1, "lipsync_preset": kwargs.get("lipsync_preset")}
+
+    fake_worker = SimpleNamespace(run_lipsync_slice=_FakeRemote())
+    client = GPUClient(_worker=fake_worker)
+    mp4, stats = client.render([], {}, stage_job_id="job_1", lipsync_preset="fast")
+    assert mp4 == b"fake-mp4"
+    assert captured["kwargs"]["lipsync_preset"] == "fast"
+    assert stats["lipsync_preset"] == "fast"
+
+

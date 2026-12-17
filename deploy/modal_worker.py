@@ -162,12 +162,107 @@ LIGHT_ASD_URL = (
 MUSIC_STEM_CKPT = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 CROWD_STEM_CKPT = "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt"
 
-# Verified Stage 4 TBDub V1.1 Teacher settings (41.9-46.5 dB mouth-ROI PSNR parity in FP8+Sage vs BF16!)
+# Verified Stage 4/5 TBDub V1.1 settings & Speed/Quality Pareto Presets (see reports/tbdub_fast_setups.md)
 TBDUB_TEACHER_CKPT = "tbdub_teacher.safetensors"
+TBDUB_STUDENT_CKPT = "tbdub_student.safetensors"
+TBDUB_LIGHTTAE_REPO = "lightx2v/Autoencoders"
+TBDUB_LIGHTTAE_CKPT = "lighttaew2_2_v2.safetensors"
 TBDUB_TEACHER_NUM_STEPS = 12
 TBDUB_TEACHER_REF_CFG_SCALE = 2.5
 TBDUB_TEACHER_AUDIO_CFG_SCALE = 5.0
 TBDUB_TEACHER_SIGMA_SHIFT = 5.0
+
+TBDUB_PRESETS: dict[str, dict] = {
+    "quality": {
+        "variant": "teacher",
+        "num_steps": TBDUB_TEACHER_NUM_STEPS,
+        "sigma_shift": TBDUB_TEACHER_SIGMA_SHIFT,
+        "cfg_mode": "dual_cfg",
+        "ref_cfg_scale": TBDUB_TEACHER_REF_CFG_SCALE,
+        "audio_cfg_scale": TBDUB_TEACHER_AUDIO_CFG_SCALE,
+        "high_noise_dual_steps": 0,
+        "tail_uncond_steps": 0,
+        "vae_mode": "wan22",
+    },
+    "balanced": {
+        # 1.38x speedup on RTX 5090, 44.3-48.1 dB PSNR / 0.993-0.997 SSIM (pixel-indistinguishable)
+        "variant": "teacher",
+        "num_steps": 8,
+        "sigma_shift": 5.0,
+        "cfg_mode": "dual_cfg",
+        "ref_cfg_scale": TBDUB_TEACHER_REF_CFG_SCALE,
+        "audio_cfg_scale": TBDUB_TEACHER_AUDIO_CFG_SCALE,
+        "high_noise_dual_steps": 0,
+        "tail_uncond_steps": 0,
+        "vae_mode": "wan22",
+    },
+    "fast_crisp": {
+        # 1.80x speedup (17 NFEs vs 36 NFEs), 38.6-43.8 dB PSNR / 0.985-0.995 SSIM, 0.99x sharpness, full Wan2.2_VAE
+        "variant": "teacher",
+        "num_steps": 8,
+        "sigma_shift": 5.0,
+        "cfg_mode": "sched_321",
+        "ref_cfg_scale": TBDUB_TEACHER_REF_CFG_SCALE,
+        "audio_cfg_scale": TBDUB_TEACHER_AUDIO_CFG_SCALE,
+        "high_noise_dual_steps": 3,
+        "tail_uncond_steps": 2,
+        "vae_mode": "wan22",
+    },
+    "fast": {
+        # 2.27x speedup (17 NFEs + LightTAE W2.2 v2 decode), 37.1-41.6 dB PSNR / 0.977-0.992 SSIM, <=16.5 GB VRAM
+        "variant": "teacher",
+        "num_steps": 8,
+        "sigma_shift": 5.0,
+        "cfg_mode": "sched_321",
+        "ref_cfg_scale": TBDUB_TEACHER_REF_CFG_SCALE,
+        "audio_cfg_scale": TBDUB_TEACHER_AUDIO_CFG_SCALE,
+        "high_noise_dual_steps": 3,
+        "tail_uncond_steps": 2,
+        "vae_mode": "lighttae_dec",
+    },
+    "turbo": {
+        # 11.0-11.4x speedup (faster than real time: ~2.1s/clip), V1.1 Student 2-step + LightTAE W2.2 v2, <=14.5 GB VRAM
+        "variant": "student",
+        "num_steps": 2,
+        "sigma_shift": 1.0,
+        "cfg_mode": "none",
+        "ref_cfg_scale": 1.0,
+        "audio_cfg_scale": 1.0,
+        "high_noise_dual_steps": 0,
+        "tail_uncond_steps": 0,
+        "vae_mode": "lighttae_dec",
+    },
+}
+
+
+def _resolve_tbdub_preset(preset: str | None) -> tuple[str, dict]:
+    """Resolve a lip-sync preset name into `(canonical_name, config_dict)`."""
+    key = (preset or "quality").strip().lower()
+    if key not in TBDUB_PRESETS:
+        valid = ", ".join(sorted(TBDUB_PRESETS))
+        raise ValueError(f"Unknown TBDub lipsync preset '{preset}'. Expected one of: {valid}")
+    return key, dict(TBDUB_PRESETS[key])
+
+
+def _scheduled_cfg_branch(
+    step_i: int,
+    num_steps: int,
+    *,
+    is_teacher: bool = True,
+    cfg_mode: str = "dual_cfg",
+    high_noise_dual_steps: int = 0,
+    tail_uncond_steps: int = 0,
+) -> int:
+    """Return active CFG batch branch count (`3`, `2`, or `1`) for denoising step `step_i`."""
+    if not is_teacher or cfg_mode == "none":
+        return 1
+    if tail_uncond_steps > 0 and step_i >= max(0, num_steps - tail_uncond_steps):
+        return 1
+    if cfg_mode == "sched_321":
+        return 3 if step_i < high_noise_dual_steps else 2
+    if cfg_mode == "audio_only":
+        return 2
+    return 3
 
 
 def _ensure_vision_asd_weights(tbdub_dir: Path) -> tuple[Path, Path, Path]:
@@ -284,7 +379,9 @@ def ensure_weights() -> dict:
         ("TaoLiveAIGC/TBDub", "config.json", tbdub_dir),
         ("TaoLiveAIGC/TBDub", "null_prompt_emb.pt", tbdub_dir),
         ("TaoLiveAIGC/TBDub", TBDUB_TEACHER_CKPT, tbdub_dir),
+        ("TaoLiveAIGC/TBDub", TBDUB_STUDENT_CKPT, tbdub_dir),
         ("Wan-AI/Wan2.2-TI2V-5B", "Wan2.2_VAE.pth", tbdub_dir),
+        (TBDUB_LIGHTTAE_REPO, TBDUB_LIGHTTAE_CKPT, tbdub_dir),
         ("facebook/hubert-large-ll60k", "config.json", hubert_dir),
         ("facebook/hubert-large-ll60k", "preprocessor_config.json", hubert_dir),
         ("facebook/hubert-large-ll60k", "pytorch_model.bin", hubert_dir),
@@ -2576,6 +2673,161 @@ def _fast_vae_encode_gpu(vae, video_bcthw, *, chunk_frames: int = 32):
     return mu
 
 
+def _load_lighttae_wan22_decoder(models_dir: Path | None = None, *, device: str = "cuda:0"):
+    """Load Apache-2.0 `lighttaew2_2_v2.safetensors` Conv2D causal decoder (60x faster decode, <=16.5 GB VRAM)."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from safetensors.torch import load_file
+
+    mdir = models_dir if models_dir is not None else (Path(MODELS_MOUNT) / "tbdub_student")
+    ckpt_path = mdir / TBDUB_LIGHTTAE_CKPT
+    if not ckpt_path.exists():
+        from huggingface_hub import hf_hub_download
+
+        print(f"[TBDub/LightTAE] Downloading {TBDUB_LIGHTTAE_CKPT} into {mdir}...", flush=True)
+        hf_hub_download(repo_id=TBDUB_LIGHTTAE_REPO, filename=TBDUB_LIGHTTAE_CKPT, local_dir=str(mdir))
+        try:
+            models_vol.commit()
+        except Exception:
+            pass
+
+    def _conv(n_in: int, n_out: int, **kw):
+        return nn.Conv2d(n_in, n_out, 3, padding=1, **kw)
+
+    class _Clamp(nn.Module):
+        def forward(self, x):
+            return torch.tanh(x / 3.0) * 3.0
+
+    class _MemBlock(nn.Module):
+        def __init__(self, n_in: int, n_out: int, act):
+            super().__init__()
+            self.conv = nn.Sequential(_conv(n_in * 2, n_out), act, _conv(n_out, n_out), act, _conv(n_out, n_out))
+            self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
+            self.act = act
+
+        def forward(self, x, past):
+            return self.act(self.conv(torch.cat([x, past], 1)) + self.skip(x))
+
+    class _TGrow(nn.Module):
+        def __init__(self, n_f: int, stride: int):
+            super().__init__()
+            self.stride = stride
+            self.conv = nn.Conv2d(n_f, n_f * stride, 1, bias=False)
+
+        def forward(self, x):
+            _nt, c, h, w = x.shape
+            return self.conv(x).reshape(-1, c, h, w)
+
+    class _LightTAEWan22Decoder(nn.Module):
+        LATENTS_MEAN = [
+            -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
+            -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
+            -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+            -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
+            -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
+            0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+        ]
+        LATENTS_STD = [
+            0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
+            0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
+            0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+            0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
+            0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
+            0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+        ]
+
+        def __init__(self, weights_path: Path, dtype=torch.bfloat16):
+            super().__init__()
+            act = nn.ReLU(inplace=True)
+            nf = [256, 128, 64, 64]
+            self.decoder = nn.Sequential(
+                _Clamp(),
+                _conv(48, nf[0]), act,
+                _MemBlock(nf[0], nf[0], act), _MemBlock(nf[0], nf[0], act), _MemBlock(nf[0], nf[0], act),
+                nn.Upsample(scale_factor=2), _TGrow(nf[0], 1), _conv(nf[0], nf[1], bias=False),
+                _MemBlock(nf[1], nf[1], act), _MemBlock(nf[1], nf[1], act), _MemBlock(nf[1], nf[1], act),
+                nn.Upsample(scale_factor=2), _TGrow(nf[1], 2), _conv(nf[1], nf[2], bias=False),
+                _MemBlock(nf[2], nf[2], act), _MemBlock(nf[2], nf[2], act), _MemBlock(nf[2], nf[2], act),
+                nn.Upsample(scale_factor=2), _TGrow(nf[2], 2), _conv(nf[2], nf[3], bias=False),
+                act, _conv(nf[3], 12),
+            )
+            full_sd = load_file(str(weights_path), device="cpu")
+            dec_sd = {k[len("decoder."):]: v for k, v in full_sd.items() if k.startswith("decoder.")}
+            cur_sd = self.decoder.state_dict()
+            for i, layer in enumerate(self.decoder):
+                if isinstance(layer, _TGrow):
+                    k = f"{i}.conv.weight"
+                    if k in dec_sd and dec_sd[k].shape[0] > cur_sd[k].shape[0]:
+                        dec_sd[k] = dec_sd[k][-cur_sd[k].shape[0]:]
+            self.decoder.load_state_dict(dec_sd, strict=True)
+            self.register_buffer("_mean", torch.tensor(self.LATENTS_MEAN, dtype=dtype).view(1, 1, 48, 1, 1), persistent=False)
+            self.register_buffer("_std", torch.tensor(self.LATENTS_STD, dtype=dtype).view(1, 1, 48, 1, 1), persistent=False)
+
+        def _apply_parallel(self, x: torch.Tensor) -> torch.Tensor:
+            n, t, c, h, w = x.shape
+            x = x.reshape(n * t, c, h, w)
+            for b in self.decoder:
+                if isinstance(b, _MemBlock):
+                    nt, bc, bh, bw = x.shape
+                    bt = nt // n
+                    _x = x.reshape(n, bt, bc, bh, bw)
+                    mem = F.pad(_x, (0, 0, 0, 0, 0, 0, 1, 0), value=0)[:, :bt].reshape(x.shape)
+                    x = b(x, mem)
+                else:
+                    x = b(x)
+            nt, bc, bh, bw = x.shape
+            bt = nt // n
+            return x.view(n, bt, bc, bh, bw)
+
+        @torch.no_grad()
+        def decode_chunked_u8(
+            self,
+            z_bcthw: torch.Tensor,
+            *,
+            motion_drop_frames: int = 5,
+            span_len: int = 0,
+            chunk_latents: int = 24,
+            overlap_latents: int = 2,
+        ) -> list:
+            """Chunked overlapping LightTAE decode keeping peak VRAM <= 16.5 GB on arbitrarily long shots."""
+            t_lat = int(z_bcthw.shape[2])
+            if t_lat == 0:
+                return []
+            x_all = z_bcthw.transpose(1, 2).to(dtype=self._mean.dtype) * self._std + self._mean
+            out_u8: list = []
+            frames_seen = 0
+            pos = 0
+            while pos < t_lat and (span_len <= 0 or len(out_u8) < span_len):
+                ctx_l = min(pos, overlap_latents)
+                end = min(t_lat, pos + chunk_latents)
+                sub = self._apply_parallel(x_all[:, pos - ctx_l : end]).clamp_(0.0, 1.0)
+                n, bt, c, h, w = sub.shape
+                pix = F.pixel_shuffle(sub.reshape(n * bt, c, h, w), 2).reshape(n, bt, 3, h * 2, w * 2)
+                # First chunk trims 3 warmup frames (yielding 4*T-3 frames); subsequent chunks drop 4*ctx_l overlap frames
+                drop_prefix = 3 if pos == 0 else (4 * ctx_l)
+                pix = pix[:, drop_prefix:]
+                n_c = int(pix.shape[1])
+                skip = max(0, motion_drop_frames - frames_seen)
+                frames_seen += n_c
+                if skip < n_c:
+                    keep_end = n_c if span_len <= 0 else min(n_c, skip + (span_len - len(out_u8)))
+                    u8_batch = (
+                        (pix[0, skip:keep_end].float().permute(0, 2, 3, 1) * 255.0)
+                        .round()
+                        .to(torch.uint8)
+                        .cpu()
+                        .numpy()
+                    )
+                    for j in range(u8_batch.shape[0]):
+                        out_u8.append(u8_batch[j])
+                del sub, pix
+                pos = end
+            return out_u8
+
+    return _LightTAEWan22Decoder(ckpt_path, dtype=torch.bfloat16).to(device=device, dtype=torch.bfloat16).eval()
+
+
 def _fast_vae_decode_streaming_gpu(
     vae,
     latents_bcthw,
@@ -2587,10 +2839,11 @@ def _fast_vae_decode_streaming_gpu(
     motion_drop_frames: int = 5,
     chunk_t: int = 12,
     apply_post: bool = True,
-) -> tuple[list, float, float]:
-    """Bit-exact continuous `feat_cache` streaming Wan2.2_VAE decode + v3 seamless GPU compositing.
+    lighttae_decoder=None,
+) -> tuple[list, list | None, float, float]:
+    """Bit-exact continuous `feat_cache` streaming Wan2.2_VAE (or chunked LightTAE W2.2 v2) decode + V3_CRISP.
 
-    Returns (rgb_u8_frames_list, vae_s, post_s).
+    Returns (rgb_u8_frames_list, masks_list, vae_s, post_s).
     """
     import numpy as np
     import torch
@@ -2598,70 +2851,84 @@ def _fast_vae_decode_streaming_gpu(
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.models.wan_video_vae import unpatchify
 
-    m = vae.model
-    m.clear_cache()
-    z = latents_bcthw
-    mean = vae.scale[0].to(dtype=z.dtype, device=z.device).view(1, m.z_dim, 1, 1, 1)
-    inv_std = vae.scale[1].to(dtype=z.dtype, device=z.device).view(1, m.z_dim, 1, 1, 1)
-
     t_vae = 0.0
     t_post = 0.0
     raw_gen_frames: list[np.ndarray] = []
     span_len = len(span_ref_np)
-    frames_seen = 0
 
-    with torch.no_grad():
-        torch.cuda.synchronize()
-        tv0 = time.monotonic()
-        z_denorm = z / inv_std + mean
-        x = m.conv2(z_denorm)
-        t_lat = int(x.shape[2])
-
-        # Frame 0 (first_chunk=True -> 1 output frame, always dropped if motion_drop_frames >= 1)
-        m._conv_idx = [0]
-        dec0, m._feat_map, m._conv_idx = m.decoder(
-            x[:, :, 0:1], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=True
-        )
-        pix0 = unpatchify(dec0, patch_size=2).clamp_(-1.0, 1.0)
-        torch.cuda.synchronize()
-        t_vae += time.monotonic() - tv0
-
-        if motion_drop_frames == 0 and span_len > 0:
-            gen_01 = ((pix0[0].float() + 1.0) * 0.5).permute(1, 0, 2, 3)  # [1, 3, 512, 512]
-            u8 = (gen_01 * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-            raw_gen_frames.append(u8[0])
-        frames_seen += 1
-        del dec0, pix0
-
-        # Stream remaining latent frames in `chunk_t` batches carrying causal `feat_cache`
-        pos = 1
-        while pos < t_lat and len(raw_gen_frames) < span_len:
-            end = min(t_lat, pos + chunk_t)
+    if lighttae_decoder is not None:
+        with torch.no_grad():
             torch.cuda.synchronize()
             tv0 = time.monotonic()
-            m._conv_idx = [0]
-            dec_c, m._feat_map, m._conv_idx = m.decoder(
-                x[:, :, pos:end], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=False
+            raw_gen_frames = lighttae_decoder.decode_chunked_u8(
+                latents_bcthw,
+                motion_drop_frames=motion_drop_frames,
+                span_len=span_len,
+                chunk_latents=24,
+                overlap_latents=2,
             )
-            pix_c = unpatchify(dec_c, patch_size=2).clamp_(-1.0, 1.0)  # [1, 3, 4*chunk, 512, 512]
+            torch.cuda.synchronize()
+            t_vae = time.monotonic() - tv0
+    else:
+        m = vae.model
+        m.clear_cache()
+        z = latents_bcthw
+        mean = vae.scale[0].to(dtype=z.dtype, device=z.device).view(1, m.z_dim, 1, 1, 1)
+        inv_std = vae.scale[1].to(dtype=z.dtype, device=z.device).view(1, m.z_dim, 1, 1, 1)
+        frames_seen = 0
+
+        with torch.no_grad():
+            torch.cuda.synchronize()
+            tv0 = time.monotonic()
+            z_denorm = z / inv_std + mean
+            x = m.conv2(z_denorm)
+            t_lat = int(x.shape[2])
+
+            # Frame 0 (first_chunk=True -> 1 output frame, always dropped if motion_drop_frames >= 1)
+            m._conv_idx = [0]
+            dec0, m._feat_map, m._conv_idx = m.decoder(
+                x[:, :, 0:1], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=True
+            )
+            pix0 = unpatchify(dec0, patch_size=2).clamp_(-1.0, 1.0)
             torch.cuda.synchronize()
             t_vae += time.monotonic() - tv0
 
-            n_c = int(pix_c.shape[2])
-            skip = max(0, motion_drop_frames - frames_seen)
-            frames_seen += n_c
-            if skip < n_c:
-                keep_start = skip
-                rem_need = span_len - len(raw_gen_frames)
-                keep_end = min(n_c, keep_start + rem_need)
-                gen_01 = ((pix_c[0, :, keep_start:keep_end].float() + 1.0) * 0.5).permute(1, 0, 2, 3)
-                u8_batch = (gen_01 * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                for j in range(u8_batch.shape[0]):
-                    raw_gen_frames.append(u8_batch[j])
-            del dec_c, pix_c
-            pos = end
+            if motion_drop_frames == 0 and span_len > 0:
+                gen_01 = ((pix0[0].float() + 1.0) * 0.5).permute(1, 0, 2, 3)  # [1, 3, 512, 512]
+                u8 = (gen_01 * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                raw_gen_frames.append(u8[0])
+            frames_seen += 1
+            del dec0, pix0
 
-    m.clear_cache()
+            # Stream remaining latent frames in `chunk_t` batches carrying causal `feat_cache`
+            pos = 1
+            while pos < t_lat and len(raw_gen_frames) < span_len:
+                end = min(t_lat, pos + chunk_t)
+                torch.cuda.synchronize()
+                tv0 = time.monotonic()
+                m._conv_idx = [0]
+                dec_c, m._feat_map, m._conv_idx = m.decoder(
+                    x[:, :, pos:end], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=False
+                )
+                pix_c = unpatchify(dec_c, patch_size=2).clamp_(-1.0, 1.0)  # [1, 3, 4*chunk, 512, 512]
+                torch.cuda.synchronize()
+                t_vae += time.monotonic() - tv0
+
+                n_c = int(pix_c.shape[2])
+                skip = max(0, motion_drop_frames - frames_seen)
+                frames_seen += n_c
+                if skip < n_c:
+                    keep_start = skip
+                    rem_need = span_len - len(raw_gen_frames)
+                    keep_end = min(n_c, keep_start + rem_need)
+                    gen_01 = ((pix_c[0, :, keep_start:keep_end].float() + 1.0) * 0.5).permute(1, 0, 2, 3)
+                    u8_batch = (gen_01 * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                    for j in range(u8_batch.shape[0]):
+                        raw_gen_frames.append(u8_batch[j])
+                del dec_c, pix_c
+                pos = end
+
+        m.clear_cache()
     while len(raw_gen_frames) < span_len:
         raw_gen_frames.append(span_ref_np[len(raw_gen_frames)])
 
@@ -2766,8 +3033,12 @@ def _run_fast_tbdub_span(
     ref_cfg_scale: float = TBDUB_TEACHER_REF_CFG_SCALE,
     audio_cfg_scale: float = TBDUB_TEACHER_AUDIO_CFG_SCALE,
     sigma_shift: float = TBDUB_TEACHER_SIGMA_SHIFT,
+    cfg_mode: str = "dual_cfg",
+    high_noise_dual_steps: int = 0,
+    tail_uncond_steps: int = 0,
+    lighttae_decoder=None,
 ) -> tuple[list, list, list[float], float, float]:
-    """Run one shot-clean lip-sync span using Batch-3 FastDiT Teacher (12-step FP8+Sage+compile) + Chunked GPU VAE + V3_CRISP."""
+    """Run one shot-clean lip-sync span using FastDiT (quality/balanced/fast_crisp/fast/turbo) + VAE + V3_CRISP."""
     import numpy as np
     import torch
 
@@ -2876,6 +3147,8 @@ def _run_fast_tbdub_span(
             if is_teacher:
                 ref_3 = torch.cat([torch.zeros_like(ref_latents), ref_latents, ref_latents], dim=0)
                 aud_3 = torch.cat([torch.zeros_like(audio_feats), torch.zeros_like(audio_feats), audio_feats], dim=0)
+                ref_2 = torch.cat([ref_latents, ref_latents], dim=0)
+                aud_2 = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)
 
             for step_i, ts in enumerate(timesteps):
                 ts_gpu = ts.unsqueeze(0).to(device="cuda:0", dtype=torch.bfloat16)
@@ -2888,22 +3161,55 @@ def _run_fast_tbdub_span(
                     latents = replace_latent_borders(
                         latents, ref_noised, start_frame=MOTION_LATENT_NUM_FRAMES, border_width=1
                     )
-                    np_3 = fast_model_fn(
-                        pipeline.dit,
-                        latents=latents,
-                        timestep=ts_gpu,
-                        ref_latents=ref_3,
-                        audio_feats=aud_3,
-                        use_motion_latents=True,
-                        motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                    step_branch = _scheduled_cfg_branch(
+                        step_i,
+                        eff_steps,
+                        is_teacher=True,
+                        cfg_mode=cfg_mode,
+                        high_noise_dual_steps=high_noise_dual_steps,
+                        tail_uncond_steps=tail_uncond_steps,
                     )
-                    np_nega, np_r, np_ra = np_3.chunk(3, dim=0)
-                    t_norm = ts_gpu / pipeline.scheduler.num_train_timesteps
-                    a_s = float(audio_cfg_scale) * max(float(t_norm.item() ** 1.5), 0.5)
-                    r_s = get_ref_guidance_scale_schedule(
-                        t_norm, float(ref_cfg_scale), trans_p1=0.8, trans_p2=0.4, trans_width=0.1
-                    )
-                    noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
+                    if step_branch == 3:
+                        np_3 = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_3,
+                            audio_feats=aud_3,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                        )
+                        np_nega, np_r, np_ra = np_3.chunk(3, dim=0)
+                        t_norm = ts_gpu / pipeline.scheduler.num_train_timesteps
+                        a_s = float(audio_cfg_scale) * max(float(t_norm.item() ** 1.5), 0.5)
+                        r_s = get_ref_guidance_scale_schedule(
+                            t_norm, float(ref_cfg_scale), trans_p1=0.8, trans_p2=0.4, trans_width=0.1
+                        )
+                        noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
+                    elif step_branch == 2:
+                        np_2 = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_2,
+                            audio_feats=aud_2,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                        )
+                        np_r, np_ra = np_2.chunk(2, dim=0)
+                        t_norm = ts_gpu / pipeline.scheduler.num_train_timesteps
+                        a_s = float(audio_cfg_scale) * max(float(t_norm.item() ** 1.5), 0.5)
+                        noise_pred = np_r + a_s * (np_ra - np_r)
+                    else:
+                        noise_pred = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_latents,
+                            audio_feats=audio_feats,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                        )
                 else:
                     noise_pred = fast_model_fn(
                         pipeline.dit,
@@ -2953,9 +3259,11 @@ def _run_fast_tbdub_span(
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
         chunk_t=12,
         apply_post=apply_post,
+        lighttae_decoder=lighttae_decoder,
     )
+    vae_tag = "LightTAE_W2.2_v2" if lighttae_decoder is not None else "Wan2.2_VAE"
     print(
-        f"  [modal_tbdub/{mode}] Streaming Wan2.2_VAE decode ({int(full_latents.shape[2])} latents): "
+        f"  [modal_tbdub/{mode}] Streaming {vae_tag} decode ({int(full_latents.shape[2])} latents): "
         f"vae={vae_s:.2f}s, gpu_post={post_s:.2f}s",
         flush=True,
     )
@@ -3132,6 +3440,7 @@ def _run_tbdub_slice_impl(
     preloaded: tuple | None = None,
     local_v25_path: str | None = None,
     audio_offset_frames: int = 0,
+    lipsync_preset: str = "quality",
 ) -> tuple[bytes, dict]:
     """Render ONE shot-aligned `[c0, c1)` slice (or full video when `K=1`) on a warm GPU container.
 
@@ -3146,16 +3455,24 @@ def _run_tbdub_slice_impl(
     t_start_epoch = round(time.time(), 3)
     FPS = 25
     gpu_name = torch.cuda.get_device_name(0)
+    preset_name, pcfg = _resolve_tbdub_preset(lipsync_preset)
+    is_teacher = pcfg["variant"] == "teacher"
+    use_lighttae = pcfg["vae_mode"] == "lighttae_dec"
 
+    lighttae_decoder = None
     if preloaded is not None:
         pipeline, _prompt_embedding, fast_model_fn = preloaded[:3]
+        if len(preloaded) >= 4:
+            lighttae_decoder = preloaded[3]
         load_s = 0.0
     else:
-        pipeline, prompt_embedding, load_s = _load_tbdub_pipeline()
+        pipeline, prompt_embedding, load_s = _load_tbdub_pipeline(variant=pcfg["variant"])
         use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
         fast_model_fn = _build_fast_dit_engine(
             pipeline, prompt_embedding, use_sage=use_sage, use_fp8=use_fp8, use_compile=use_compile
         )
+    if use_lighttae and lighttae_decoder is None:
+        lighttae_decoder = _load_lighttae_wan22_decoder()
 
     with tempfile.TemporaryDirectory(prefix=f"modal_slice_{chunk_index}_") as tmp:
         work = Path(tmp)
@@ -3290,11 +3607,15 @@ def _run_tbdub_slice_impl(
                 preroll_frames=preroll_f,
                 preroll_rgb=pre_rgb,
                 preroll_bboxes=pre_bb,
-                is_teacher=True,
-                num_steps=TBDUB_TEACHER_NUM_STEPS,
-                ref_cfg_scale=TBDUB_TEACHER_REF_CFG_SCALE,
-                audio_cfg_scale=TBDUB_TEACHER_AUDIO_CFG_SCALE,
-                sigma_shift=TBDUB_TEACHER_SIGMA_SHIFT,
+                is_teacher=is_teacher,
+                num_steps=int(pcfg["num_steps"]),
+                ref_cfg_scale=float(pcfg["ref_cfg_scale"]),
+                audio_cfg_scale=float(pcfg["audio_cfg_scale"]),
+                sigma_shift=float(pcfg["sigma_shift"]),
+                cfg_mode=str(pcfg["cfg_mode"]),
+                high_noise_dual_steps=int(pcfg["high_noise_dual_steps"]),
+                tail_uncond_steps=int(pcfg["tail_uncond_steps"]),
+                lighttae_decoder=lighttae_decoder if use_lighttae else None,
             )
             clip_times.extend(ctimes)
             vae_total_s += vs
@@ -3338,7 +3659,12 @@ def _run_tbdub_slice_impl(
         "gpu_key": gpu_key,
         "gpu_name": gpu_name,
         "mode": mode,
-        "tbdub_variant": f"teacher_{TBDUB_TEACHER_NUM_STEPS}s_a{TBDUB_TEACHER_AUDIO_CFG_SCALE:g}_r{TBDUB_TEACHER_REF_CFG_SCALE:g}",
+        "lipsync_preset": preset_name,
+        "tbdub_variant": (
+            f"{pcfg['variant']}_{pcfg['num_steps']}s_{pcfg['cfg_mode']}_{pcfg['vae_mode']}"
+            if preset_name != "quality"
+            else f"teacher_{TBDUB_TEACHER_NUM_STEPS}s_a{TBDUB_TEACHER_AUDIO_CFG_SCALE:g}_r{TBDUB_TEACHER_REF_CFG_SCALE:g}"
+        ),
         "encoder": enc_name,
         "frames": total_frames,
         "spans_rendered": spans_rendered,
@@ -3913,7 +4239,9 @@ class DubSyncWorker:
         self.pipeline = None
         self.prompt_embedding = None
         self._active_mode: str | None = None
+        self._active_variant: str | None = None
         self._fast_model_fn = None
+        self._lighttae_decoder = None
 
         # Import modular single-GPU engine manager bundled in image
         for cand in ("/root", str(Path(__file__).resolve().parent)):
@@ -3970,7 +4298,9 @@ class DubSyncWorker:
         self.pipeline = None
         self.prompt_embedding = None
         self._active_mode = None
+        self._active_variant = None
         self._fast_model_fn = None
+        self._lighttae_decoder = None
         gc.collect()
         try:
             import torch
@@ -3991,20 +4321,30 @@ class DubSyncWorker:
             self._free_local_torch()
         self._active_engine = target
 
-    def _ensure_tbdub_mode(self, mode: str = "fast_fp8_sage_compile") -> None:
+    def _ensure_tbdub_mode(
+        self,
+        mode: str = "fast_fp8_sage_compile",
+        *,
+        variant: str = "teacher",
+        need_lighttae: bool = False,
+    ) -> None:
+        if self.pipeline is not None and self._active_variant != variant:
+            self._free_local_torch()
         if self.pipeline is None:
             with self._recorder.span(
                 stage="Stage 5 Render",
-                sub_stage="Load TBDub V1.1 Teacher + Wan2.2 VAE + HuBERT",
-                engine="tbdub_teacher",
+                sub_stage=f"Load TBDub V1.1 {variant.capitalize()} + Wan2.2 VAE + HuBERT",
+                engine=f"tbdub_{variant}",
                 phase="load",
             ):
-                self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline()
+                self.pipeline, self.prompt_embedding, self.load_s = _load_tbdub_pipeline(variant=variant)
+                self._active_variant = variant
+                self._active_mode = None
         if self._active_mode != mode:
             with self._recorder.span(
                 stage="Stage 5 Render",
                 sub_stage=f"Build FastDiT ({mode})",
-                engine="tbdub_teacher",
+                engine=f"tbdub_{variant}",
                 phase="load",
             ):
                 use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
@@ -4016,6 +4356,14 @@ class DubSyncWorker:
                     use_compile=use_compile,
                 )
                 self._active_mode = mode
+        if need_lighttae and self._lighttae_decoder is None:
+            with self._recorder.span(
+                stage="Stage 5 Render",
+                sub_stage="Load LightTAE Wan2.2 v2 Decoder",
+                engine="lighttae_w22",
+                phase="load",
+            ):
+                self._lighttae_decoder = _load_lighttae_wan22_decoder()
 
     def _commit_persistent_caches_once(self) -> None:
         if self._caches_committed:
@@ -4334,11 +4682,17 @@ class DubSyncWorker:
         stage_job_id: str | None = None,
         frame_range: tuple[int, int] | None = None,
         audio_offset_frames: int = 0,
+        lipsync_preset: str = "quality",
     ) -> tuple[bytes, dict]:
-        """Stage 5 Render: unloads Drama 3 -> loads TBDub V1.1 Teacher -> renders & commits persistent sm_120 caches."""
+        """Stage 5 Render: unloads Drama 3 -> loads TBDub V1.1 preset -> renders & commits persistent sm_120 caches."""
+        preset_name, pcfg = _resolve_tbdub_preset(lipsync_preset)
         with self._gpu_lock:
             self._prepare_for_engine("tbdub")
-            self._ensure_tbdub_mode(mode)
+            self._ensure_tbdub_mode(
+                mode,
+                variant=str(pcfg["variant"]),
+                need_lighttae=(pcfg["vae_mode"] == "lighttae_dec"),
+            )
             local_v25 = (
                 str(self._local_jobs_dir / stage_job_id / "source_25fps.mp4")
                 if stage_job_id
@@ -4346,8 +4700,8 @@ class DubSyncWorker:
             )
             with self._recorder.span(
                 stage="Stage 5 Render",
-                sub_stage=f"TBDub V1.1 12-step render ({len(local_render_jobs)} spans)",
-                engine="tbdub_teacher",
+                sub_stage=f"TBDub V1.1 [{preset_name}] {pcfg['num_steps']}-step render ({len(local_render_jobs)} spans)",
+                engine=f"tbdub_{pcfg['variant']}",
                 phase="compute",
             ):
                 mp4_bytes, stats = _run_tbdub_slice_impl(
@@ -4360,9 +4714,15 @@ class DubSyncWorker:
                     chunk_index=chunk_index,
                     stage_job_id=stage_job_id,
                     frame_range=frame_range,
-                    preloaded=(self.pipeline, self.prompt_embedding, self._fast_model_fn),
+                    preloaded=(
+                        self.pipeline,
+                        self.prompt_embedding,
+                        self._fast_model_fn,
+                        self._lighttae_decoder,
+                    ),
                     local_v25_path=local_v25,
                     audio_offset_frames=audio_offset_frames,
+                    lipsync_preset=preset_name,
                 )
             self._commit_persistent_caches_once()
         return mp4_bytes, stats
