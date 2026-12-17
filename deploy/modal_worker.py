@@ -235,9 +235,12 @@ TBDUB_PRESETS: dict[str, dict] = {
 }
 
 
+TBDUB_DEFAULT_PRESET = "fast"
+
+
 def _resolve_tbdub_preset(preset: str | None) -> tuple[str, dict]:
     """Resolve a lip-sync preset name into `(canonical_name, config_dict)`."""
-    key = (preset or "quality").strip().lower()
+    key = (preset or TBDUB_DEFAULT_PRESET).strip().lower()
     if key not in TBDUB_PRESETS:
         valid = ", ".join(sorted(TBDUB_PRESETS))
         raise ValueError(f"Unknown TBDub lipsync preset '{preset}'. Expected one of: {valid}")
@@ -3440,7 +3443,7 @@ def _run_tbdub_slice_impl(
     preloaded: tuple | None = None,
     local_v25_path: str | None = None,
     audio_offset_frames: int = 0,
-    lipsync_preset: str = "quality",
+    lipsync_preset: str = TBDUB_DEFAULT_PRESET,
 ) -> tuple[bytes, dict]:
     """Render ONE shot-aligned `[c0, c1)` slice (or full video when `K=1`) on a warm GPU container.
 
@@ -4682,7 +4685,7 @@ class DubSyncWorker:
         stage_job_id: str | None = None,
         frame_range: tuple[int, int] | None = None,
         audio_offset_frames: int = 0,
-        lipsync_preset: str = "quality",
+        lipsync_preset: str = TBDUB_DEFAULT_PRESET,
     ) -> tuple[bytes, dict]:
         """Stage 5 Render: unloads Drama 3 -> loads TBDub V1.1 preset -> renders & commits persistent sm_120 caches."""
         preset_name, pcfg = _resolve_tbdub_preset(lipsync_preset)

@@ -1555,8 +1555,8 @@ def test_tbdub_fast_presets_cfg_schedule_and_schema_plumbing(tmp_path: Path) -> 
         ]
         assert sum(branches) == exp_nfe, f"{pname}: expected {exp_nfe} NFEs, got {sum(branches)} ({branches})"
 
-    # Verify quality default intact & fast/turbo VAE choices
-    assert mw._resolve_tbdub_preset(None)[0] == "quality"
+    # Verify fast default & all selectable preset VAE/variant choices intact
+    assert mw._resolve_tbdub_preset(None)[0] == "fast"
     assert mw.TBDUB_PRESETS["quality"]["num_steps"] == 12
     assert mw.TBDUB_PRESETS["quality"]["vae_mode"] == "wan22"
     assert mw.TBDUB_PRESETS["fast_crisp"]["vae_mode"] == "wan22"
@@ -1568,13 +1568,13 @@ def test_tbdub_fast_presets_cfg_schedule_and_schema_plumbing(tmp_path: Path) -> 
         mw._resolve_tbdub_preset("nonexistent_preset")
 
     # 2. Schema default & validation
-    assert PipelineOptions().lipsync_preset == "quality"
+    assert PipelineOptions().lipsync_preset == "fast"
     for pname in expected_nfes:
         assert PipelineOptions(lipsync_preset=pname).lipsync_preset == pname
     with pytest.raises(ValidationError):
         PipelineOptions(lipsync_preset="invalid")  # type: ignore[arg-type]
 
-    # 3. GPUClient.render forwards lipsync_preset to Modal worker
+    # 3. GPUClient.render defaults to 'fast' and forwards explicit presets to Modal worker
     captured: dict = {}
 
     class _FakeRemote:
@@ -1585,9 +1585,14 @@ def test_tbdub_fast_presets_cfg_schedule_and_schema_plumbing(tmp_path: Path) -> 
 
     fake_worker = SimpleNamespace(run_lipsync_slice=_FakeRemote())
     client = GPUClient(_worker=fake_worker)
-    mp4, stats = client.render([], {}, stage_job_id="job_1", lipsync_preset="fast")
+    mp4, stats = client.render([], {}, stage_job_id="job_1")
     assert mp4 == b"fake-mp4"
     assert captured["kwargs"]["lipsync_preset"] == "fast"
     assert stats["lipsync_preset"] == "fast"
+
+    mp4_q, stats_q = client.render([], {}, stage_job_id="job_2", lipsync_preset="quality")
+    assert mp4_q == b"fake-mp4"
+    assert captured["kwargs"]["lipsync_preset"] == "quality"
+    assert stats_q["lipsync_preset"] == "quality"
 
 

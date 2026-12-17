@@ -116,11 +116,12 @@ class PipelineOptions(BaseModel):
         description="OpenVoice v2 tone-color conversion temperature for anchor/clip adaptation (0.3 recommended).",
     )
     lipsync_preset: LipsyncPreset = Field(
-        default="quality",
+        default="fast",
         description=(
-            "Stage 5 TBDub V1.1 speed/quality preset: 'quality' (12-step Teacher, 36 NFEs, Wan2.2_VAE, default), "
-            "'balanced' (8-step Teacher, 24 NFEs, 1.38x), 'fast_crisp' (8-step Teacher Scheduled 3->2->1 CFG, 17 NFEs, 1.80x), "
-            "'fast' (8-step Teacher Scheduled 3->2->1 CFG + LightTAE W2.2 v2 decode, 2.27x, <=16.5 GB VRAM), or "
+            "Stage 5 TBDub V1.1 speed/quality preset: 'fast' (default; 8-step Teacher Scheduled 3->2->1 CFG + "
+            "LightTAE W2.2 v2 decode, 2.27x, <=16.5 GB VRAM), 'fast_crisp' (8-step Teacher Scheduled 3->2->1 CFG, "
+            "17 NFEs, full Wan2.2_VAE, 1.80x), 'balanced' (8-step Teacher, 24 NFEs, 1.38x), "
+            "'quality' (12-step Teacher, 36 NFEs, full Wan2.2_VAE), or "
             "'turbo' (2-step V1.1 Student + LightTAE W2.2 v2 decode, ~11x faster / faster than real time, <=14.5 GB VRAM)."
         ),
     )

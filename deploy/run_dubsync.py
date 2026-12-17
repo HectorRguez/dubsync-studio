@@ -185,7 +185,7 @@ def run_clip(
     multi_speaker: bool | None = None,
     out_root: Path = DEFAULT_OUT_ROOT,
     keep_temp: bool = False,
-    lipsync_preset: str = "quality",
+    lipsync_preset: str = "fast",
 ) -> dict:
     spec = CLIP_SPECS.get(clip_id, {})
     src_mp4 = Path(input_path) if input_path else Path(spec["path"])
@@ -284,8 +284,8 @@ def main() -> int:
     parser.add_argument(
         "--lipsync-preset",
         choices=("quality", "balanced", "fast_crisp", "fast", "turbo"),
-        default="quality",
-        help="Stage 5 TBDub speed/quality preset (default: quality).",
+        default="fast",
+        help="Stage 5 TBDub speed/quality preset (default: fast).",
     )
     args = parser.parse_args()
 
