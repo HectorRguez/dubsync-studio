@@ -599,14 +599,16 @@ def test_single_gpu_serverless_worker_and_engines_contract(tmp_path: Path) -> No
     assert mw.MODAL_SCALEDOWN_S == 60
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
-    from drama3_engine import GanttRecorder, VLLMOmniDrama3Engine
+    from drama3_engine import AudioCppDrama3Engine, GanttRecorder
 
-    d3 = VLLMOmniDrama3Engine(model_ref="/models_llm/drama-3")
-    cmd = d3.build_command()
-    assert "--omni" in cmd and "--stage-configs-path" not in cmd
+    d3 = AudioCppDrama3Engine.for_vram_gb(32.0, model_path="/models_llm/jmica_gguf/drama3.gguf")
+    scfg = d3.build_server_config()
+    assert scfg["backend"] == "cuda"
+    assert scfg["models"][0]["family"] == "fish_drama3"
+    assert scfg["models"][0]["session_options"]["moe_cpu_expert_layers"] == 0
 
     rec = GanttRecorder()
-    with rec.span(stage="Stage 3 Voice", sub_stage="Drama 3 batch", engine="vllm_omni_drama3", phase="compute"):
+    with rec.span(stage="Stage 3 Voice", sub_stage="Drama 3 batch", engine="audiocpp_drama3", phase="compute"):
         pass
     assert len(rec.snapshot()) == 1
 
@@ -1093,14 +1095,14 @@ def test_extract_vocal_windows_and_director_acoustic_ruler_prompt() -> None:
     assert "0.72s – 2.60s" not in chunk_prompt
 
 
-def test_tbdub_teacher_12step_config_and_wiring(tmp_path: Path) -> None:
-    """Verify Stage 4 defaults to TBDub V1.1 Teacher 12-step (audio_cfg=5.0, ref_cfg=2.5) + Active-RMS HuBERT."""
+def test_tbdub_teacher_fast_config_and_wiring(tmp_path: Path) -> None:
+    """Verify Stage 5 uses TBDub V1.1 Teacher 8-step fast stack (audio_cfg=5.0, ref_cfg=2.5) + Active-RMS HuBERT."""
     mw = _load_modal_worker_for_test(tmp_path)
     assert mw.TBDUB_TEACHER_CKPT == "tbdub_teacher.safetensors"
-    assert mw.TBDUB_TEACHER_NUM_STEPS == 12
-    assert abs(mw.TBDUB_TEACHER_REF_CFG_SCALE - 2.5) < 1e-6
-    assert abs(mw.TBDUB_TEACHER_AUDIO_CFG_SCALE - 5.0) < 1e-6
-    assert abs(mw.TBDUB_TEACHER_SIGMA_SHIFT - 5.0) < 1e-6
+    assert mw.TBDUB_NUM_STEPS == 8
+    assert abs(mw.TBDUB_REF_CFG_SCALE - 2.5) < 1e-6
+    assert abs(mw.TBDUB_AUDIO_CFG_SCALE - 5.0) < 1e-6
+    assert abs(mw.TBDUB_SIGMA_SHIFT - 5.0) < 1e-6
     assert hasattr(mw, "_normalize_audio_active_rms")
     assert hasattr(mw, "_extract_hubert_active_rms")
 
@@ -1199,12 +1201,8 @@ def test_hydrogen_voice_clone_refs_and_setup_b_fish_drama3_wiring(tmp_path: Path
     assert hasattr(mw, "DubSyncWorker")
     assert not hasattr(mw, "FishDrama3Worker")
     assert hasattr(mw.DubSyncWorker, "synthesize_drama3_batch")
-    patched = mw._patch_fish_omni_fastboot_yaml(
-        "fish_speech_dac_cuda_graphs: true\nmax_num_seqs: 128\ncudagraph_capture_sizes: [1, 2, 4096]\n"
-    )
-    assert "fish_speech_dac_cuda_graphs: false" in patched
-    assert "max_num_seqs: 32" in patched
-    assert "cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32]" in patched
+    assert mw.DRAMA3_GGUF_REPO == "Jmica/Drama-3-GGUF"
+    assert mw.AUDIOCPP_SERVER_BIN.endswith("audiocpp_server")
 
 
 def test_setup_b_hybrid_voice_synthesis_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1521,78 +1519,44 @@ def test_vocal_snr_reference_gate_strips_bleed_and_preserves_clean_speech(tmp_pa
     assert float(np.sqrt(np.mean(fb_out**2))) > 0.12
 
 
-def test_tbdub_fast_presets_cfg_schedule_and_schema_plumbing(tmp_path: Path) -> None:
-    """Verify TBDub 5-tier preset registry, scheduled 3->2->1 CFG NFE counts, and PipelineOptions/GPUClient plumbing."""
+def test_tbdub_fast_stack_cfg_schedule_and_gpu_client(tmp_path: Path) -> None:
+    """Verify the single 'fast' TBDub V1.1 stack (8-step 3->2->1 CFG = 17 NFEs, INT8+Sage2++, LightTAE)."""
     from types import SimpleNamespace
-    from pydantic import ValidationError
 
     from app.pipeline.gpu_client import GPUClient
     from app.schemas import PipelineOptions
 
     mw = _load_modal_worker_for_test(tmp_path)
 
-    # 1. Exact expected preset registry & NFE counts per clip
-    expected_nfes = {
-        "quality": 36,     # 12 steps * B=3
-        "balanced": 24,    # 8 steps * B=3
-        "fast_crisp": 17,  # 3*B3 + 3*B2 + 2*B1 (full Wan2.2_VAE)
-        "fast": 17,        # 3*B3 + 3*B2 + 2*B1 + LightTAE W2.2 v2 decode
-        "turbo": 2,        # 2 steps * B=1 (V1.1 Student) + LightTAE W2.2 v2 decode
-    }
-    for pname, exp_nfe in expected_nfes.items():
-        canon, cfg = mw._resolve_tbdub_preset(pname)
-        assert canon == pname
-        branches = [
-            mw._scheduled_cfg_branch(
-                s,
-                cfg["num_steps"],
-                is_teacher=(cfg["variant"] == "teacher"),
-                cfg_mode=cfg["cfg_mode"],
-                high_noise_dual_steps=cfg["high_noise_dual_steps"],
-                tail_uncond_steps=cfg["tail_uncond_steps"],
-            )
-            for s in range(cfg["num_steps"])
-        ]
-        assert sum(branches) == exp_nfe, f"{pname}: expected {exp_nfe} NFEs, got {sum(branches)} ({branches})"
+    # 1. Single fast stack constants & exact 17-NFE scheduled 3->2->1 CFG profile
+    assert mw.TBDUB_NUM_STEPS == 8
+    assert mw.TBDUB_SIGMA_SHIFT == 5.0
+    assert mw.TBDUB_LIGHTTAE_CKPT == "lighttaew2_2_v2.safetensors"
+    assert mw.TBDUB_DEFAULT_MODE == "fast_int8_sage2pp_autotune_compile"
+    assert not hasattr(mw, "TBDUB_PRESETS")
+    assert not hasattr(mw, "TBDUB_STUDENT_CKPT")
 
-    # Verify fast default & all selectable preset VAE/variant choices intact
-    assert mw._resolve_tbdub_preset(None)[0] == "fast"
-    assert mw.TBDUB_PRESETS["quality"]["num_steps"] == 12
-    assert mw.TBDUB_PRESETS["quality"]["vae_mode"] == "wan22"
-    assert mw.TBDUB_PRESETS["fast_crisp"]["vae_mode"] == "wan22"
-    assert mw.TBDUB_PRESETS["fast"]["vae_mode"] == "lighttae_dec"
-    assert mw.TBDUB_PRESETS["turbo"]["variant"] == "student"
-    assert mw.TBDUB_PRESETS["turbo"]["vae_mode"] == "lighttae_dec"
+    branches = [mw._scheduled_cfg_branch(s) for s in range(mw.TBDUB_NUM_STEPS)]
+    assert branches == [3, 3, 3, 2, 2, 2, 1, 1]
+    assert sum(branches) == 17
 
-    with pytest.raises(ValueError, match="Unknown TBDub lipsync preset"):
-        mw._resolve_tbdub_preset("nonexistent_preset")
+    # 2. Schema stays clean (no multi-preset selector)
+    assert not hasattr(PipelineOptions(), "lipsync_preset")
 
-    # 2. Schema default & validation
-    assert PipelineOptions().lipsync_preset == "fast"
-    for pname in expected_nfes:
-        assert PipelineOptions(lipsync_preset=pname).lipsync_preset == pname
-    with pytest.raises(ValidationError):
-        PipelineOptions(lipsync_preset="invalid")  # type: ignore[arg-type]
-
-    # 3. GPUClient.render defaults to 'fast' and forwards explicit presets to Modal worker
+    # 3. GPUClient.render delegates cleanly to run_lipsync_slice without preset clutter
     captured: dict = {}
 
     class _FakeRemote:
         def remote(self, *args, **kwargs):
             captured["args"] = args
             captured["kwargs"] = kwargs
-            return b"fake-mp4", {"spans_rendered": 1, "lipsync_preset": kwargs.get("lipsync_preset")}
+            return b"fake-mp4", {"spans_rendered": 1}
 
     fake_worker = SimpleNamespace(run_lipsync_slice=_FakeRemote())
     client = GPUClient(_worker=fake_worker)
     mp4, stats = client.render([], {}, stage_job_id="job_1")
     assert mp4 == b"fake-mp4"
-    assert captured["kwargs"]["lipsync_preset"] == "fast"
-    assert stats["lipsync_preset"] == "fast"
-
-    mp4_q, stats_q = client.render([], {}, stage_job_id="job_2", lipsync_preset="quality")
-    assert mp4_q == b"fake-mp4"
-    assert captured["kwargs"]["lipsync_preset"] == "quality"
-    assert stats_q["lipsync_preset"] == "quality"
+    assert "lipsync_preset" not in captured["kwargs"]
+    assert stats["spans_rendered"] == 1
 
 

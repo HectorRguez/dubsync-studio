@@ -63,7 +63,6 @@ class GPUWorkerClient(Protocol):
         stage_job_id: str,
         video_bytes: bytes = b"",
         mode: str | None = None,
-        lipsync_preset: str = "fast",
     ) -> tuple[bytes, dict[str, Any]]: ...
 
     def reset_timeline(self) -> None: ...
@@ -167,7 +166,6 @@ class GPUClient:
         stage_job_id: str,
         video_bytes: bytes = b"",
         mode: str | None = None,
-        lipsync_preset: str = "fast",
     ) -> tuple[bytes, dict[str, Any]]:
         use_mode = mode or self.default_mode
         worker = self._get_worker()
@@ -182,7 +180,6 @@ class GPUClient:
                 stage_job_id=stage_job_id,
                 frame_range=None,
                 audio_offset_frames=0,
-                lipsync_preset=lipsync_preset,
             )
             return bytes(mp4_bytes), dict(stats)
         except FileNotFoundError:
@@ -198,7 +195,6 @@ class GPUClient:
                 stage_job_id=None,
                 frame_range=None,
                 audio_offset_frames=0,
-                lipsync_preset=lipsync_preset,
             )
             return bytes(mp4_bytes), dict(stats)
 

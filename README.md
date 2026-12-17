@@ -1,139 +1,100 @@
 # DubSync Studio
 
-**[Live Multi-Language Showcase (Hugging Face Space) →](https://huggingface.co/spaces/HectorRguez/dubsync-studio)** — click between **Original**, **Spanish**, and **French** (or **Original ES**, **English**, and **French**) **while any video keeps playing** across 5 legally clear clips, including two ~2-minute multi-speaker U.S. government press briefings.
+**[Live Multi-Language Showcase (Hugging Face Space) →](https://huggingface.co/spaces/HectorRguez/dubsync-studio)** — switch between **Original**, **Spanish**, and **French** (or **Original ES**, **English**, and **French**) **while any video keeps playing** across 5 legally clear clips, including two ~2-minute multi-speaker U.S. government press briefings.
 
-Commercial AI video dubbing APIs charge $1.50–$5.20/min once visual lip-sync is enabled, and zero-shot cross-lingual voice cloning routinely bleeds source-language accents into the dubbed target language. Open-source stacks avoid the API bill, but usually fail on moving cameras, silent bystanders next to the speaker, press-room noise/laughter, camera-cut lip lag, and multi-speaker identity swaps.
+DubSync Studio is an open-source, end-to-end video dubbing and visual lip-sync pipeline tailored for a **single 24–32 GB+ NVIDIA GPU** (scale-to-zero Modal, RunPod, or local Docker/Linux) paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI run the exact same universal 5-step pipeline (`Prepare ∥ Direct` → `Voice ∥ Route` → `Render`).
 
-DubSync Studio is an end-to-end video dubbing and visual lip-sync pipeline built around **one universal 5-step DAG** tailored for a **single-GPU scale-to-zero Modal worker (`DubSyncWorker` on 1× NVIDIA RTX PRO 6000 Blackwell 96 GB, `scaledown_window=60`, `max_containers=1`)** paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI execute the exact same pipeline.
+## Why this `"fast"` single-GPU stack
 
-Across 10 multi-language renders of 5 legally clear CC-BY and U.S. Government Public Domain clips — including two 2-minute 4–5 speaker press briefings (*White House Press Briefing* and *NASA Artemis II Post-Launch News Conference*) — warm steady-state runs deliver frame-exact BT.709 dubbed video with **12-step TBDub V1.1 Teacher lip-sync**, **44.1 kHz expressive voice cloning**, and **original-vocal 10 Hz envelope loudness matching** at **`$0.32–$0.41/min`** all-in (**`$0.362/min`** warm average on v2 2-minute briefings, down to **`$0.322/min`** on the 5-speaker Artemis II briefing — **4.1–4.7× lower** than HeyGen Precision `$1.50/min` and **14–16× lower** than ElevenLabs + Sync Labs `$5.20/min`).
+Everything in this repository is streamlined around **one verified `"fast"` setup** that fits inside **`<= 24.98 GiB` peak VRAM** (runs 100% GPU-resident on a 32 GB RTX 5090 / RTX PRO 6000, or on a 24 GB RTX 3090 / 4090 with `moe_cpu_expert_layers=5`) with zero multi-GPU orchestration or `vllm-omni` overhead:
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/cost-breakdown-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/cost-breakdown-light.svg" />
-    <img alt="All-in cost per minute of lip-synced dubbed video: ElevenLabs v2 plus Sync Labs v2 $5.20/min (off scale); HeyGen Video Translate Precision API $1.50/min; DubSync Studio Setup B warm 30s clips $0.394/min ($0.372 to $0.412/min); DubSync Studio Setup B v2 warm 2-minute US government briefings $0.362/min ($0.322 to $0.398/min, 4.1x lower than HeyGen Precision)." src="assets/cost-breakdown-light.svg" width="100%" />
-  </picture>
-</p>
-
-<sub>Published API pricing for commercial platforms vs. measured Modal H100 + Vertex AI billing for DubSync Studio Setup B v2 (`OpenVoice v2 → Fish Audio Drama 3` + 10 Hz original-vocal envelope loudness matching + 12-step `TBDub V1.1 Teacher`). Warm 2-minute v2 briefings average `$0.362/min` (`$0.682–$0.917` total for 2m 07s–2m 18s across 4–5 speakers; down to `$0.322/min` on NASA Artemis II FR).</sub>
-
-## Contents
-
-- [1. Architecture (Setup B)](#1-architecture-setup-b)
-- [2. ASD-first & vision-anchored shot routing](#2-asd-first--vision-anchored-shot-routing)
-- [3. Setup B voice cloning & Hydrogen-directed acting](#3-setup-b-voice-cloning--hydrogen-directed-acting)
-- [4. TBDub V1.1 Teacher (12-step), streaming VAE, and real-frame pre-roll](#4-tbdub-v11-teacher-12-step-streaming-vae-and-real-frame-pre-roll)
-- [5. Benchmarks & licensing](#5-benchmarks--licensing)
-- [Quickstart](#quickstart) · [Samples](#samples)
-
-## 1. Architecture (Setup B)
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="DubSync Studio universal 5-step Setup B pipeline: Prepare on 1x H100 DubSyncWorker (3-pass RoFormer plus Resemble-Enhance denoiser and 25 fps GPU RetinaFace-R34, OC-SORT, and Light-ASD cached on local NVMe) runs concurrently with Direct on Vertex AI (gemini-4-hydrogen with clean-vocal timeline ruler, delivery_style, and vocal tags) and FishDrama3Worker warmup; then Voice (1-per-speaker Gemini TTS anchor adapted by OpenVoice v2 MIT into Fish Audio Drama 3 44.1 kHz target-to-target cloning with closed-loop feedback and -16 LUFS mastering) runs concurrently with ASD-First Routing plus Hydrogen Vision tiebreak; finally Render runs TBDub V1.1 Teacher 12-step FP8+Sage with Active-RMS HuBERT, 1.26x mouth-centered framing, 5-frame real-frame pre-roll, and V3_CRISP on DubSyncWorker reading local NVMe directly and remuxes a frame-exact BT.709 MP4 with 192k AAC and mov_text subtitles." src="assets/architecture-light.svg" width="100%" />
-  </picture>
-</p>
-
-Every video — whether 28 seconds or 20 minutes, single host or 5-speaker press briefing, web UI or CLI — executes the same five steps in [`backend/app/pipeline/runner.py`](backend/app/pipeline/runner.py) (`Prepare ∥ Direct` → `Voice ∥ Route` → `Render`) on **one serverless GPU**:
-
-1. **Prepare (`DubSyncWorker.prepare_media_and_stems`, 1× RTX PRO 6000):** Runs a 3-pass MIT audio cascade (`BS-RoFormer ep_317` → `Mel-Band RoFormer Crowd` → `Resemble-Enhance Denoise`), extracts a **10 Hz (`100 ms`) clean-vocal RMS envelope** for Stage 3 loudness matching, normalizes video to 25 fps BT.709 on local NVMe (`norm_s = 0.0 s` on Render), runs 25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` (all MIT) directly against the studio-clean Pass-3 vocals, and immediately releases Stage 1 VRAM.
-2. **Direct (`gemini-4-hydrogen`, Vertex AI, 0 MB local VRAM):** Runs concurrently with Stage 1, ingesting a compact proxy video+audio stream and emitting `speaker_casting`, `speaker_visuals`, clean baseline `speaker_voice_refs` (`[start_s, end_s]` per speaker), and syllable-budgeted `segments` annotated with plain-language `delivery_style` stage directions and inline/scoped vocal cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`). Clips `<= 60 s` run in one call; longer videos extract a global speaker registry followed by parallel silence-aligned chunks.
-3. **Voice — Setup B (`OpenVoice v2 → Fish Audio Drama 3`, default) or pure `OpenVoice v2`:**
-   - **Step 3a (Target-Language Anchor):** `gemini-3.8-flash-lite-tts` synthesizes **only 1 clean target-language anchor sentence per speaker**, and `DubSyncWorker`'s `OpenVoice v2` (MIT, 131 MB) adapts each anchor to the speaker's Stage 1 denoised voice.
-   - **Step 3b (Same-Language Expressive Synthesis):** `DubSyncWorker.synthesize_drama3_batch` launches isolated `/opt/venvs/drama3` (`vllm-omni`, `fishaudio/drama-3`, high-batch `max_num_seqs=32`, `max_workers=16`, persistent `/models_llm/vllm_cache`) and synthesizes all dialogue batches via **same-language cloning** (`ES→ES`, `FR→FR`, `EN→EN`) at **`10–15× real-time`** (`~9.4 s` for 18 clauses). Because Pass-2 closed-loop Hydrogen feedback runs in Vertex AI (`~6 s`), Drama 3 stays **hot in VRAM** across Pass-1 and Pass-2 with zero second reboot.
-   - **Original-Vocal 10 Hz Envelope Loudness Matching & Broadcast Mix:** Matches each dubbed clip's 75th-percentile active RMS against the original Pass-3 vocal 10 Hz RMS envelope over its exact `[start_s, end_s]` window (clamped `[-12, +10] dB` with `0.85×` downward damping and `-1.0 dBFS` peak protection), sums matched vocals + `bg_stem.wav` at `0.0 dB` to preserve the original vocal-to-background ratio, and applies one gentle master EBU R128 pass (`-16.0 LUFS`, `alimiter=0.95`). Exports isolated `speaker_<speaker_id>_dry.wav` tracks for HuBERT and writes four clean `.srt`/`.vtt` files (all vocal tags stripped).
-4. **Route (`shot_router.py` + `Light-ASD` + `gemini-4-hydrogen` Vision Tiebreak):** Runs concurrently with Step 3 (`0 s` added critical-path latency). `Light-ASD` resolves clear speaking shots directly at `$0` Vision cost; only genuinely ambiguous multi-face shots invoke an unbiased max-separation contact sheet mapped by Hydrogen Vision (`~$0.007–$0.009`), emitting `union(raw, placed)` spans clipped strictly to `obs_range`.
-5. **Render (`DubSyncWorker.run_lipsync_slice`, 1× RTX PRO 6000):** Cleanly unloads Drama 3, loads Alibaba **`TBDub V1.1` Teacher (12-step)** (`audio_cfg=5.0, ref_cfg=2.5`) in `fast_fp8_sage_compile` mode with persistent `/models/inductor_cache_sm120`, Active-RMS HuBERT, `1.26×` mouth-centered framing, 5-frame real-frame camera-cut pre-roll, chunked causal `Wan2.2_VAE`, and `V3_CRISP` GPU compositing, then remuxes lossless 192k AAC + soft `mov_text` subtitles and scales back to zero (`scaledown_window=60`).
-
-## 2. ASD-first & vision-anchored shot routing
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/routing-before-after-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/routing-before-after-light.svg" />
-    <img alt="Shot routing before and after. Before: greedy centroid tracking, spatial seat_x heuristics, midpoint keyframes, and reactive gate override patches caused crossing hijacks and cutaway misfires. After: 25 fps GPU RetinaFace-R34 plus OC-SORT tracking, Light-ASD audiovisual scoring on Pass-3 Resemble-Enhance denoised vocals, ASD-first routing with Hydrogen Vision contact-sheet tiebreak only for ambiguous shots, and union(raw, placed) render spans clipped to obs_range." src="assets/routing-before-after-light.svg" width="100%" />
-  </picture>
-</p>
-
-- **25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` (`deploy/modal_worker.py`):** Replaces stride-3 CPU detection with full 25 fps GPU face detection, observation-centric tracking, and audiovisual active-speaker scoring directly against Pass-3 Resemble-Enhance denoised vocals. Across all 3 short clips (*Tears of Steel*, *NASA Mars Report*, *NASA ISS Live Chat*), Light-ASD resolved **100% of shots at `$0.00` Vision cost**.
-- **Unbiased Hydrogen Vision tiebreak (`shot_router.py`):** On dense multi-speaker scenes with silent people standing next to the active speaker (e.g., 3 officials at the White House podium or 5 seated NASA directors behind desk mics), only ambiguous shots render an unbiased max-separation contact sheet mapped by Hydrogen Vision (`$0.0067–$0.0089`, `0 s` added wall time).
-- **Strict `obs_range` & `union(raw, placed)` spans:** Render spans clip strictly to each track's observed frames and cover the union of original source speech and placed dubbed audio so shorter translations close the speaker's mouth cleanly without stray source lip motion.
-
-<p>
-  <img alt="Unbiased 4-column contact sheet for Tears of Steel (28 s, CC-BY 3.0 Blender Foundation) showing raw T0/T1/T2 bounding boxes and neutral Speaking headers across candidate shots." src="assets/contact-sheet-tears-of-steel.jpg" width="100%" />
-</p>
-
-## 3. Setup B voice cloning & Hydrogen-directed acting
-
-Standard zero-shot cross-lingual TTS (cloning an English speaker's WAV directly into Spanish or French) bleeds English phonology into the dubbed audio. Setup B eliminates cross-lingual accent bleed in two fast hops:
-
-1. **Native target-language anchor (`OpenVoice v2`, MIT):** Gemini Native TTS speaks one complete, unstrained target-language anchor sentence per speaker; `OpenVoice v2` (`tau=0.30`) transfers the original speaker's Stage 1 denoised timbre onto that native anchor (`0.43–0.74 s` on H100).
-2. **Same-language expressive cloning (`Fish Audio Drama 3`, 44.1 kHz):** Because the anchor is *already* spoken in native target Spanish/French/English with the original speaker's timbre, Fish Audio Drama 3 clones **same-language (`ES→ES`, `FR→FR`, `EN→EN`)** at **`7–11× real-time` (`0.09–0.14 RTF`)** with zero cross-lingual accent bleed and studio 44.1 kHz clarity.
-3. **Hydrogen-directed emotional acting & paralinguistics (`director.py` → `modal_worker.py`):** Stage 2 `gemini-4-hydrogen` emits per-segment `delivery_style` stage directions (e.g., `[Intense, hyped-up shouting]`, `[Warm, welcoming broadcast host]`, `[Calm, focused tactical report]`) plus inline/scoped cues (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`), translated cleanly into Fish Audio Drama 3's native control syntax (`[delivery_style]`, `[chuckle]`, `[short pause]`, `<whisper>...</whisper>`, `<emphasis>...</emphasis>`) while stripping tags cleanly for subtitles and `ref_text`.
-4. **1-pass closed-loop timing feedback & original-vocal envelope loudness matching:** Outliers outside `[0.82×, 1.18×]` of their slot undergo one text-only Hydrogen rewrite pass and re-synthesize on the exact same Drama 3 speaker anchor. A C-speed PCM16 mixer matches each clip's 75th-percentile active RMS against the original Pass-3 clean-vocal 10 Hz envelope (keeping cinema shouting roaring loud, distant seated press-room reporters naturally subtle, and trailing consonants smoothly padded/faded), sums vocals + preserved RoFormer Music+SFX+Crowd at `0.0 dB` to retain the original vocal-to-background ratio, and applies one master `-16.0 LUFS` EBU R128 pass.
+| Stage | Engine / Model | Verified Speed & VRAM (Blackwell `sm_120`) |
+|---|---|---|
+| **Stage 1 · Prepare** | 3-pass MIT audio cascade (`BS-RoFormer ep_317` → `Mel-Band RoFormer Crowd` → `Resemble-Enhance` + 50 ms `+6 dB` SNR reference gate) + 25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` | `~55 s` on 2m20s video · `<= 4.4 GiB` VRAM (immediately freed) |
+| **Stage 2 · Direct** | `gemini-4-hydrogen` (Vertex AI native audio+video Director, runs concurrently with Stage 1) | `0 MB` local VRAM · speaker casting, syllable-budgeted translation, `[delivery_style]` & vocal tags |
+| **Stage 3 · Voice (Setup B)** | 1-line `OpenVoice v2` (MIT) native target-language anchor → native C++/CUDA **`0xShug0/audio.cpp`** (`audiocpp_server`, `cuda_perf`) running **`Jmica/Drama-3-GGUF` V2** (`Q4_K` experts + `FP32` routers + `BF16` embed/head) + 10 Hz original-vocal envelope loudness matching | **`24.98 GiB`** peak VRAM (32 GB) · **`15.7 s` cold / `1.4 s` warm** boot · **`4.5–4.8× RT`** (`16.4 s` warm Pass-2 batch, stays hot across Hydrogen feedback) |
+| **Stage 4 · Route** | `Light-ASD` first + unbiased `gemini-4-hydrogen` Vision contact-sheet tiebreak only for ambiguous multi-face shots (runs concurrently with Stage 3) | `0 s` added critical-path latency · `$0.00–$0.009` per clip |
+| **Stage 5 · Lip-Sync Render** | **`TBDub V1.1` Teacher** (`8` steps, `sigma_shift=5.0`, **Scheduled `3→2→1` CFG = `17` NFEs/clip**) + chunked **`lighttaew2_2_v2`** decode + **`INT8 W8A8` (`torchao 0.18`) + `SageAttention 2++` + `torch.compile(max-autotune-no-cudagraphs)`** + 5-frame real-frame pre-roll + `V3_CRISP` | **`5.40 s/clip`** steady DiT + **`0.027 s/clip`** LightTAE decode (`1.56 s` total for 57 clips) + `0.13 s/clip` post · **`<= 18.9 GiB`** VRAM · **`~1.9–2.1 min` warm per min of video** |
 
 > **100% MIT/Apache Commercial Mode:** Set `PipelineOptions(voice_cloning_engine="openvoice_v2")` to bypass Fish Audio Drama 3 and run strictly on MIT / Apache 2.0 weights + Google Cloud Vertex AI Commercial ToS (see [LICENSES.md](LICENSES.md)).
 
-## 4. TBDub V1.1 Teacher (12-step), streaming VAE, and real-frame pre-roll
+---
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/render-pipeline-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/render-pipeline-light.svg" />
-    <img alt="Camera-cut real-frame pre-roll and 77-frame clip latency on H100. Feeding 5 frames (200 ms) of real preceding frames and lossless 16 kHz mono FLAC Active-RMS HuBERT audio before frame f0 eliminates frozen ref[0] lip lag at mid-speech camera cuts. Keeping Wan2.2_VAE streaming decode at chunk_t=12 (1.61 GiB) avoids cuDNN's 2 GiB INT32 64-bit Conv3d cliff (37.0 s at chunk_t=16 vs 1.06 s at chunk_t=12), bringing steady TBDub V1.1 Teacher 12-step per-clip inference to 7.90 s FastDiT plus 1.06 s VAE plus 0.15 s V3_CRISP (9.11 s/clip)." src="assets/render-pipeline-light.svg" width="100%" />
-  </picture>
-</p>
+## Quick Start (Modal, RunPod, or Local 24–32 GB GPU)
 
-- **12-step `TBDub V1.1` Teacher (`fast_fp8_sage_compile`):** Upgraded from the 2-step student to the full 12-step Teacher (`audio_cfg=5.0, ref_cfg=2.5`) with precomputed null text K/V, FP8 + SageAttention (self-attention only) + `torch.compile`, reaching **`7.90 s` steady DiT per 77-frame clip** on H100 (`41.9–46.5 dB` mouth-ROI PSNR vs. BF16 eager).
-- **cuDNN INT32 VAE cliff fix:** Streaming `Wan2.2_VAE` decode at `chunk_t <= 12` (`1.61 GiB`) stays under cuDNN 9's 2 GiB INT32 stride bound (`1.06 s/clip` vs. `37.0 s/clip` 64-bit Conv3d fallback), bringing steady total clip time to **`9.11 s / 77-frame clip`**.
-- **5-frame (`200 ms`) real-frame pre-roll & Active-RMS HuBERT:** Feeds real preceding frames + Active-RMS normalized lossless 16 kHz mono FLAC audio before mid-speech camera cuts so lip co-articulation starts cleanly on frame `f0` (`0.0`-frame A/V sync offset).
-- **`1.26×` mouth-centered framing + `V3_CRISP` GPU compositing:** Tighter mouth-centered square crops maximize effective lip/teeth resolution, paired with local OKLab illumination matching (excluding moving mouth pixels so beards, glasses, and gooseneck mics stay clean) and 2-band frequency blending before BT.709 `libx264` + 192k AAC + `mov_text` remuxing.
+All model weights are **100% ungated** (no Hugging Face token required). You only need `GOOGLE_CLOUD_PROJECT` (Vertex AI credentials for Stage 2/3a/4) and a single 24–32 GB+ NVIDIA GPU.
 
-## 5. Benchmarks & licensing
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/multilang-benchmarks-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/multilang-benchmarks-light.svg" />
-    <img alt="Measured Setup B v2 all-in cost per minute across 5 legally clear showcase clips (EN/ES/FR): Tears of Steel FR $0.372/min warm (ES $0.561/min v2 1st compile); White House Press Briefing (2m 18s, 4 speakers) v2 ES $0.385/min, FR $0.398/min; NASA Artemis II Briefing (2m 07s, 5 speakers) v2 FR $0.322/min, ES $0.341/min; NASA Mars Report v2 ES $0.394/min warm; NASA ISS Live Chat (ES to EN/FR) EN $0.412/min, FR $0.402/min." src="assets/multilang-benchmarks-light.svg" width="100%" />
-  </picture>
-</p>
-
-<sub>Measured Modal H100 + Vertex AI billing across all 5 showcase clips (`10` EN/ES/FR Setup B v2 renders, `32–47` TBDub Teacher clips per 2-minute briefing). Warm steady-state 2-minute v2 briefings average **`$0.362/min`** (`$0.322–$0.398/min`; `$0.682–$0.917` total) with `norm_s = 0.0 s` and Drama 3 synthesis at **`7.4–12.8× real-time`**.</sub>
-
-All core pipeline models are MIT (`BS-RoFormer`, `Mel-Band RoFormer Crowd`, `Resemble-Enhance`, `RetinaFace-R34`, `OC-SORT`, `Light-ASD`, `OpenVoice v2`, `HuBERT-large`), Apache 2.0 (`TBDub V1.1`, `Wan2.2_VAE`, `vllm-omni`), and Google Cloud Vertex AI Commercial ToS (`gemini-4-hydrogen`, `gemini-3.8-flash-lite-tts`). Default Setup B adds `fishaudio/drama-3` under the **Fish Audio Community License v1.0** (free for research, non-commercial, and commercial use `< $500K`/yr revenue); switch `voice_cloning_engine="openvoice_v2"` for a 100% MIT/Apache + Vertex AI commercial stack with zero revenue cap. See [LICENSES.md](LICENSES.md) for the complete inventory.
-
-## Quickstart
-
-### 1. Deploy the single-GPU serverless Modal worker (`DubSyncWorker` on 1× RTX PRO 6000)
+### Option A — Modal Serverless (1× Blackwell GPU, scales to zero in 60 s)
 
 ```bash
-modal deploy deploy/modal_worker.py
-```
+# 1. Initialize local virtualenv & backend/.env
+./scripts/init.sh --target modal
 
-### 2. Run the unified CLI
+# 2. Authenticate Modal (once), deploy the single-GPU worker, and cache all weights on CPU
+backend/.venv/bin/modal token new
+backend/.venv/bin/modal deploy deploy/modal_worker.py
+backend/.venv/bin/modal run deploy/modal_worker.py::ensure_weights
 
-Requires Python 3.11+, `ffmpeg`/`ffprobe`, and Google Cloud Vertex AI credentials (`GOOGLE_CLOUD_PROJECT`):
-
-```bash
-python -m venv backend/.venv
-backend/.venv/bin/pip install -e "backend[dev]"
-
-# Run the universal 5-step Setup B pipeline on any video (scales to zero automatically; --stop-after skips the 60s window)
+# 3. Dub any video clip end-to-end
+GOOGLE_CLOUD_PROJECT=<your-gcp-project> \
 backend/.venv/bin/python deploy/run_dubsync.py \
   --input /path/to/clip.mp4 \
-  --src en --tgt es --accent "Spain (Castilian Madrid)" \
+  --src es --tgt en --accent "US (General American)" \
   --multi --stop-after
 ```
 
-### 3. Local web studio & test suite (CPU mock mode)
+### Option B — Reproducible Docker Image (RunPod or Local `--gpus all`)
+
+Build once for your GPU's CUDA architecture (`120` = RTX 5090 / RTX PRO 6000, `89` = RTX 4090 / L40S, `86` = RTX 3090 / A10G):
 
 ```bash
-# Backend tests (81 tests covering single-GPU serverless wiring, Setup B, envelope loudness & license hygiene)
-backend/.venv/bin/pytest backend/tests -q
+# RTX 5090 (32 GB) / RTX PRO 6000 (96 GB) — default sm_120
+docker build -t dubsync-studio:sm120 .
+
+# RTX 4090 (24 GB) / L40S (48 GB) — sm_89
+docker build --build-arg CUDA_ARCH=89 --build-arg TORCH_CUDA_ARCH_LIST=8.9 -t dubsync-studio:sm89 .
+
+# RTX 3090 (24 GB) / A10G (24 GB) — sm_86
+docker build --build-arg CUDA_ARCH=86 --build-arg TORCH_CUDA_ARCH_LIST=8.6 -t dubsync-studio:sm86 .
+```
+
+Run the container with a persistent `/models` volume and initialize weights on first boot:
+
+```bash
+docker run --gpus all --rm -it \
+  -p 8000:8000 \
+  -v dubsync_models:/models \
+  -v "$(pwd)/outputs:/app/outputs" \
+  -e GOOGLE_CLOUD_PROJECT=<your-gcp-project> \
+  dubsync-studio:sm120 \
+  bash -c "./scripts/init.sh --target local --skip-native-build --weights-dir /models && exec bash"
+```
+
+### Option C — Bare-Metal Linux / RunPod Pod (One-Command Init)
+
+```bash
+# Auto-detects GPU VRAM (24 GB vs 32 GB+) and SM arch via nvidia-smi,
+# builds SageAttention 2++ and 0xShug0/audio.cpp, and downloads all ungated weights:
+./scripts/init.sh --target runpod --weights-dir /workspace/models
+
+# Or specify explicitly for a 24 GB RTX 4090:
+./scripts/init.sh --target local --vram 24 --cuda-arch 89 --weights-dir ./models
+```
+
+#### 24 GB vs. 32 GB+ VRAM Knobs
+
+`AudioCppDrama3Engine.for_vram_gb(...)` automatically selects the right `audio.cpp` Drama 3 profile (standalone JSON templates are in `deploy/configs/`):
+
+- **32 GB+ GPUs (`deploy/configs/drama3_audiocpp_rtx5090_32gb.json`):** `moe_cpu_expert_layers: 0`, `fish_drama3.context_length: 4096` (`24.98 GiB` peak VRAM, 100% GPU-resident).
+- **24 GB GPUs (`deploy/configs/drama3_audiocpp_24gb.json`):** `moe_cpu_expert_layers: 5`, `fish_drama3.context_length: 2048` (offloads 5 MoE expert layers to host RAM so Drama 3 stays safely under 24 GB VRAM; Stage 5 TBDub `"fast"` peaks at `<= 18.9 GiB` and fits natively on 24 GB).
+
+---
+
+## Local Web Studio & Test Suite (CPU Mock Mode)
+
+```bash
+# Backend unit tests (no GPU or Vertex credentials required)
+PYTHONPATH=backend backend/.venv/bin/pytest backend/tests -q
 
 # FastAPI backend (defaults to DUBSYNC_MOCK_PIPELINE=true for CPU-only UI dev)
 cp backend/.env.example backend/.env
@@ -143,20 +104,32 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --reload --port 8000
 cd frontend && cp .env.example .env && npm install && npm run dev
 ```
 
+---
+
+## Architecture Highlights
+
+1. **Audio & Voice Quality (`Stage 1` + `Stage 3`):**
+   - **3-Pass RoFormer + Resemble-Enhance:** Separates Music/SFX (`BS-RoFormer ep_317`), rescues crowd/room chatter (`Mel-Band RoFormer Crowd`), and denoises dialogue cleanly (`Resemble-Enhance`).
+   - **50 ms `+6 dB` Vocal-vs-BG SNR Reference Gate:** Strips background bleed bursts from speaker reference samples before voice cloning so `OpenVoice v2` and `Fish Audio Drama 3` never clone room noise.
+   - **Zero-Accent-Bleed Setup B Cloning:** `gemini-3.8-flash-lite-tts` speaks one native target-language anchor per speaker → `OpenVoice v2` adapts it to the original speaker's timbre → `audio.cpp` Drama 3 synthesizes all lines **same-language (`EN→EN`, `ES→ES`, `FR→FR`)** with Hydrogen `[delivery_style]` and vocal tags (`[laugh]`, `[chuckle]`, `[sigh]`, `[short pause]`, `<whisper>`, `<emphasis>`).
+   - **10 Hz Original-Vocal Envelope Loudness Matching:** Matches each dubbed utterance's 75th-percentile active RMS to the original Pass-3 vocal envelope, sums with preserved Music+SFX+Crowd at `0.0 dB`, and masters to `-16.0 LUFS` EBU R128.
+2. **Shot Routing & Multi-Speaker Stability (`Stage 1` + `Stage 4`):**
+   - Full 25 fps GPU `RetinaFace-R34` + `OC-SORT` + `Light-ASD` directly on Pass-3 denoised vocals.
+   - Unbiased max-separation `gemini-4-hydrogen` Vision contact-sheet tiebreak only for genuinely ambiguous multi-face shots, clipping render spans strictly to `obs_range` across `union(raw, placed)`.
+3. **Fast Lip-Sync Rendering (`Stage 5`):**
+   - `TBDub V1.1` Teacher at **8 steps** with `sigma_shift=5.0` and **Scheduled `3→2→1` CFG (`[3,3,3,2,2,2,1,1]` = 17 NFEs vs. 36)**, `INT8 W8A8` (`torchao 0.18`), `SageAttention 2++`, `torch.compile(max-autotune-no-cudagraphs)` with persistent Inductor disk cache, and chunked **`lighttaew2_2_v2`** decode (`0.027 s/clip`).
+   - 5-frame (`200 ms`) real-frame camera-cut pre-roll + Active-RMS lossless 16 kHz HuBERT + `1.26×` mouth-centered framing + `V3_CRISP` OKLab illumination-matched compositing.
+
+For detailed RunPod RTX 5090 (32 GB) ablation benchmarks behind this stack, see [`reports/rtx5090_32gb_quant_engines.md`](reports/rtx5090_32gb_quant_engines.md) and [`reports/tbdub_fast_setups.md`](reports/tbdub_fast_setups.md).
+
+---
+
 ## Samples
 
-**[Watch all 5 clips with instant live language switching on Hugging Face Spaces →](https://huggingface.co/spaces/HectorRguez/dubsync-studio)**
+**[Watch all 5 legally clear clips with instant live language switching on Hugging Face Spaces →](https://huggingface.co/spaces/HectorRguez/dubsync-studio)**
 
-Built with [`hf_space/index.html`](hf_space/index.html) and [`deploy/build_hf_space_bundle.py`](deploy/build_hf_space_bundle.py) (`25 fps`, BT.709, `1 s` aligned GOP keyframes, `+faststart`). Every clip is legally clear **CC-BY 3.0** or **U.S. Government Public Domain (17 U.S.C. § 105)**:
-
-| # | Clip & Source License | Duration | Speakers & Challenges | Languages | Warm Cost (Setup B + 12s Teacher) |
-|---:|---|---:|---|---|---|
-| **1** | **Tears of Steel** · CC-BY 3.0 ([Blender Foundation](https://mango.blender.org)) | `0:28` | 2 actors · camera motion, crossing & `+8 dB` whisper-to-shout dynamics | `EN → ES / FR` | `$0.174` FR (`$0.372/min`) · `$0.262` ES *(v2)* |
-| **2** | **White House Press Briefing Q&A** · Public Domain (17 U.S.C. § 105, The White House) | `2:18` | 4 speakers · close podium mics vs. distant seated press corps, shutters & laughter | `EN → ES / FR` | `$0.886` ES (`$0.385/min`) · `$0.917` FR (`$0.398/min`) |
-| **3** | **NASA Artemis II Post-Launch Briefing** · Public Domain (17 U.S.C. § 105, NASA KSC) | `2:07` | 5 speakers · seated gooseneck desk mics, quiet moderator & close handheld Q&A | `EN → ES / FR` | **`$0.682` FR (`$0.322/min`)** · `$0.722` ES (`$0.341/min`) |
-| **4** | **NASA Mars Report** · Public Domain (17 U.S.C. § 105, NASA/JPL-Caltech) | `0:34` | 2 hosts · continuous `14.8 s` camera pan & studio/field cutaways | `EN → ES / FR` | `$0.226` ES (`$0.394/min`, v2 warm) |
-| **5** | **NASA ISS Live Chat** · Public Domain (17 U.S.C. § 105, NASA) | `0:36` | 2 speakers · **bidirectional `ES → EN / FR`** (studio → zero-gravity ISS) | `ES → EN / FR` | `$0.247` EN (`$0.412/min`) · `$0.241` FR (`$0.402/min`) |
+Every showcase clip is CC-BY 3.0 (*Tears of Steel*, Blender Foundation) or U.S. Government Public Domain (17 U.S.C. § 105: *White House Press Briefing Q&A*, *NASA Artemis II Post-Launch Briefing*, *NASA Mars Report*, *NASA ISS Live Chat*).
 
 ## License
 
-DubSync Studio application source code is licensed under the **MIT License** ([LICENSE](LICENSE)). See [LICENSES.md](LICENSES.md) for the complete model, runtime, and service license audit.
+DubSync Studio application source code is licensed under the **MIT License** ([LICENSE](LICENSE)). See [LICENSES.md](LICENSES.md) for the complete model, runtime, and service license inventory.

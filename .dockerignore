@@ -1,0 +1,15 @@
+.git
+.github
+.pytest_cache
+__pycache__
+*.pyc
+backend/.venv
+backend/.env
+frontend/node_modules
+frontend/dist
+docs/
+hf_space/
+data/
+outputs/
+scratch/
+cpp_engines/
