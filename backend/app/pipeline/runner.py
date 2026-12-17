@@ -1279,6 +1279,7 @@ def run_dubbing_pipeline(
                 segments,
                 bg_wav if bg_wav.exists() else None,
                 job_dir,
+                source_lang=options.source_lang,
                 target_lang=options.target_lang,
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,

@@ -65,7 +65,7 @@ class Settings(BaseSettings):
 
     # Stage 3: Studio Audio Mastering
     audio_target_lufs: float = Field(default=-16.0, alias="AUDIO_TARGET_LUFS")
-    audio_atempo_min: float = Field(default=0.88, alias="AUDIO_ATEMPO_MIN")
+    audio_atempo_min: float = Field(default=0.95, alias="AUDIO_ATEMPO_MIN")
     audio_atempo_max: float = Field(default=1.18, alias="AUDIO_ATEMPO_MAX")
     audio_bg_gain_db: float = Field(default=-2.0, alias="AUDIO_BG_GAIN_DB")
 

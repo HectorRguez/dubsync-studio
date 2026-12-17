@@ -71,14 +71,14 @@ def _measure_lufs(video_path: Path) -> float | None:
 def _stop_dubsync_modal_containers() -> None:
     """Stop any lingering `dubsync-modal-engine` containers immediately when done."""
     try:
-        out = subprocess.check_output(["modal", "container", "list", "--json"], text=True, timeout=20)
+        out = subprocess.check_output([sys.executable, "-m", "modal", "container", "list", "--json"], text=True, timeout=20)
         containers = json.loads(out or "[]")
         stopped = 0
         for c in containers:
             app_name = str(c.get("App Name") or c.get("app_name") or "")
             cid = str(c.get("Container ID") or c.get("container_id") or "")
             if app_name == MODAL_APP_NAME and cid:
-                subprocess.run(["modal", "container", "stop", cid], capture_output=True, timeout=20)
+                subprocess.run([sys.executable, "-m", "modal", "container", "stop", "--yes", cid], capture_output=True, timeout=20)
                 stopped += 1
         if stopped:
             print(f"[CLEANUP] Stopped {stopped} idle {MODAL_APP_NAME} container(s) (0s idle burn).", flush=True)
@@ -105,16 +105,13 @@ def run_clip(
     out_dir = out_root / cid
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    os.environ["DUBSYNC_ENABLE_GPU_WORKER"] = "true"
     settings = Settings()
-    settings.enable_gpu_worker = True
 
     options = PipelineOptions(
-        source_language=source_lang,
-        target_language=target_lang,
-        target_accent=accent,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        accent=accent,
         multi_speaker=multi_speaker,
-        enable_lipsync=True,
         mix_room_tone=True,
         enable_subtitles=True,
         burn_subtitles=False,

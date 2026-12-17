@@ -11,8 +11,8 @@ Gemini 4 Hydrogen handles Stage 2 (native audio+video Director), Pass-2 feedback
      `moe_cpu_expert_layers=5, context_length=2048` on 24 GB GPUs). Stays HOT in VRAM across
      Hydrogen Pass-2 feedback (~6s) for zero second reboot.
   3. Render: `TBDub V1.1` Teacher `"fast"` setup (`8` steps, `sigma_shift=5.0`, Scheduled 3->2->1 CFG
-     = `17 NFEs`, chunked `lighttaew2_2_v2` decode, `INT8 W8A8` + `SageAttention 2++` +
-     `torch.compile(max-autotune-no-cudagraphs)`, `<= 18.9 GiB` peak VRAM) + `V3_CRISP`.
+     = `17 NFEs`, chunked full `Wan2.2_VAE` decode, `INT8 W8A8` + `SageAttention 2++` +
+     `torch.compile(max-autotune-no-cudagraphs)`, `<= 18.9 GiB` peak VRAM) + `V3_CRISP` (eye-protected).
 
 Also provides `GanttRecorder` for exact millisecond `(stage, sub_stage, engine, phase, start_s, end_s, vram_gb)`
 timeline telemetry.

@@ -1520,7 +1520,7 @@ def test_vocal_snr_reference_gate_strips_bleed_and_preserves_clean_speech(tmp_pa
 
 
 def test_tbdub_fast_stack_cfg_schedule_and_gpu_client(tmp_path: Path) -> None:
-    """Verify the single 'fast' TBDub V1.1 stack (8-step 3->2->1 CFG = 17 NFEs, INT8+Sage2++, LightTAE)."""
+    """Verify the single 'fast' TBDub V1.1 stack (8-step 3->2->1 CFG = 17 NFEs, INT8+Sage2++, full Wan2.2_VAE)."""
     from types import SimpleNamespace
 
     from app.pipeline.gpu_client import GPUClient
@@ -1531,10 +1531,10 @@ def test_tbdub_fast_stack_cfg_schedule_and_gpu_client(tmp_path: Path) -> None:
     # 1. Single fast stack constants & exact 17-NFE scheduled 3->2->1 CFG profile
     assert mw.TBDUB_NUM_STEPS == 8
     assert mw.TBDUB_SIGMA_SHIFT == 5.0
-    assert mw.TBDUB_LIGHTTAE_CKPT == "lighttaew2_2_v2.safetensors"
     assert mw.TBDUB_DEFAULT_MODE == "fast_int8_sage2pp_autotune_compile"
     assert not hasattr(mw, "TBDUB_PRESETS")
     assert not hasattr(mw, "TBDUB_STUDENT_CKPT")
+    assert not hasattr(mw, "TBDUB_LIGHTTAE_CKPT")
 
     branches = [mw._scheduled_cfg_branch(s) for s in range(mw.TBDUB_NUM_STEPS)]
     assert branches == [3, 3, 3, 2, 2, 2, 1, 1]
@@ -1558,5 +1558,53 @@ def test_tbdub_fast_stack_cfg_schedule_and_gpu_client(tmp_path: Path) -> None:
     assert mp4 == b"fake-mp4"
     assert "lipsync_preset" not in captured["kwargs"]
     assert stats["spans_rendered"] == 1
+
+
+def test_anchor_pace_calibration_and_complete_sentence_selection(tmp_path: Path) -> None:
+    """Verify anchor selection prefers complete sentences, avoids function-word commas, and calibrates slow anchors."""
+    import array, math, wave
+    from app.pipeline.audio_utils import calibrate_anchor_pace
+    from app.pipeline.voice import TTSBatch, _join_batch_texts, select_speaker_anchor_text
+    from app.schemas import SpeechSegment
+
+    # 1. Prefer complete sentence over trailing mid-sentence fragment of closer length
+    b_frag = TTSBatch(
+        index=0, speaker_id="SPEAKER_00", speaker_slot="auto", start=0.0, end=5.5,
+        text="Because it's not the same how I do it with sixteen years of dev experience, compared to someone more junior where I'd say, well",
+        delivery_style="warm", energy_offset_db=0.0, segments=(),
+    )
+    b_complete = TTSBatch(
+        index=1, speaker_id="SPEAKER_00", speaker_slot="auto", start=6.0, end=12.0,
+        text="Just me. So right there you can at least see a bit of the benchmark for how things have changed, of course.",
+        delivery_style="warm", energy_offset_db=0.0, segments=(),
+    )
+    chosen = select_speaker_anchor_text([b_frag, b_complete], "en")
+    assert chosen.endswith("of course.")
+
+    # 2. _join_batch_texts must NOT inject a comma after a function word like "a" or "that"
+    segs = [
+        SpeechSegment(index=0, start=0.0, end=1.0, text="con una", translated_text="always with a", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=1.35, end=2.5, text="pata de IA", translated_text="strong AI focus.", speaker_id="SPEAKER_00"),
+    ]
+    joined = _join_batch_texts(segs)
+    assert "with a," not in joined
+    assert "always with a strong AI focus." == joined
+
+    # 3. calibrate_anchor_pace speeds up a sluggish 9.0s anchor (2.7 w/s -> ~4.8 units/s) via pause squeeze + atempo
+    sr = 44100
+    tone = [int(12000 * math.sin(2.0 * math.pi * 220.0 * i / sr)) for i in range(int(sr * 1.5))]
+    sil = [0] * int(sr * 0.70)  # 700 ms sluggish internal pause
+    samps = array.array("h", tone + sil + tone + sil + tone)  # 5.9s total (1.4s dead pauses)
+    anc_wav = tmp_path / "slow_anchor.wav"
+    with wave.open(str(anc_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(samps.tobytes())
+
+    d0, d1, at = calibrate_anchor_pace(anc_wav, speech_units=22.0, target_units_per_s=4.8)
+    assert d0 > 5.5
+    assert d1 < d0 - 1.0  # pauses squeezed + calibrated briskly toward ~4.6s
+    assert 0.92 <= at <= 1.32
 
 

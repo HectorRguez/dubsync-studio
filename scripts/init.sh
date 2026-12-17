@@ -267,7 +267,6 @@ hf_files = [
     ("TaoLiveAIGC/TBDub", "null_prompt_emb.pt", tbdub_dir),
     ("TaoLiveAIGC/TBDub", "tbdub_teacher.safetensors", tbdub_dir),
     ("Wan-AI/Wan2.2-TI2V-5B", "Wan2.2_VAE.pth", tbdub_dir),
-    ("lightx2v/Autoencoders", "lighttaew2_2_v2.safetensors", tbdub_dir),
     ("facebook/hubert-large-ll60k", "config.json", hubert_dir),
     ("facebook/hubert-large-ll60k", "preprocessor_config.json", hubert_dir),
     ("facebook/hubert-large-ll60k", "pytorch_model.bin", hubert_dir),

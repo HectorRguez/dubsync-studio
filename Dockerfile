@@ -6,7 +6,7 @@
 #   - Stage 3: OpenVoice v2 (MIT) + native C++/CUDA 0xShug0/audio.cpp (audiocpp_server, fish_drama3)
 #              running Jmica/Drama-3-GGUF V2 (Q4_K experts + FP32 routers + BF16 embed/head)
 #   - Stage 5: TBDub V1.1 Teacher (8-step, Scheduled 3->2->1 CFG = 17 NFEs) +
-#              chunked LightTAE W2.2 v2 decode + INT8 W8A8 (torchao 0.18) + SageAttention 2++
+#              chunked Wan2.2_VAE decode + INT8 W8A8 (torchao 0.18) + SageAttention 2++
 #
 # Build examples:
 #   # RTX 5090 (32 GB) / RTX PRO 6000 (96 GB) — Blackwell sm_120 (default)

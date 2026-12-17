@@ -526,12 +526,87 @@ def trim_tts_silence(
     return output_wav
 
 
+def calibrate_anchor_pace(
+    anchor_wav: Path,
+    *,
+    speech_units: float,
+    target_units_per_s: float,
+    min_ratio_before_fix: float = 0.90,
+    max_ratio_before_fix: float = 1.22,
+    min_atempo: float = 0.92,
+    max_atempo: float = 1.32,
+    max_pause_s: float = 0.18,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> tuple[float, float, float]:
+    """Calibrate a Setup-B target-language speaker anchor WAV to match the speaker's natural pace.
+
+    Because Fish Audio Drama 3 clones cadence/speaking speed directly from its reference anchor WAV,
+    an artificially slow anchor (e.g. 2.6 w/s 'gravitas' narration with 2s of pauses) poisons every
+    subsequent batch for that speaker. Squeezing long pauses and applying light pitch-preserving
+    `atempo` to the short 4-8s anchor fixes Drama 3's native cadence at the source.
+
+    Returns `(old_dur_s, new_dur_s, applied_atempo)`.
+    """
+    dur0 = fast_wav_duration(anchor_wav)
+    if dur0 is None:
+        dur0 = probe_media_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
+    if dur0 <= 0.35 or speech_units <= 2.0 or target_units_per_s <= 0.5:
+        return round(float(dur0), 3), round(float(dur0), 3), 1.0
+
+    actual_rate = speech_units / dur0
+    rel = actual_rate / target_units_per_s
+    if min_ratio_before_fix <= rel <= max_ratio_before_fix:
+        return round(dur0, 3), round(dur0, 3), 1.0
+
+    cur_dur = dur0
+    # 1. If the anchor is sluggish, squeeze unnatural long internal pauses (> 180 ms) first
+    if rel < min_ratio_before_fix:
+        if _compress_internal_pauses_wav(anchor_wav, max_pause_s=max_pause_s, silence_db=-44.0):
+            d_after = fast_wav_duration(anchor_wav)
+            if d_after is not None and d_after >= 0.35:
+                cur_dur = d_after
+
+    actual_rate = speech_units / cur_dur
+    rel = actual_rate / target_units_per_s
+    if min_ratio_before_fix <= rel <= max_ratio_before_fix:
+        return round(dur0, 3), round(cur_dur, 3), 1.0
+
+    # 2. Apply bounded pitch-preserving atempo so the anchor sits cleanly at target_units_per_s
+    desired_dur = speech_units / target_units_per_s
+    ratio = compute_bounded_atempo(cur_dur, desired_dur, min_ratio=min_atempo, max_ratio=max_atempo)
+    if abs(ratio - 1.0) < 0.03:
+        return round(dur0, 3), round(cur_dur, 3), 1.0
+
+    tmp_wav = anchor_wav.with_name(f"{anchor_wav.stem}_pace.wav")
+    atempo_chain = build_atempo_filter_chain(ratio)
+    run_ffmpeg(
+        [
+            "-i",
+            str(anchor_wav),
+            "-af",
+            f"{atempo_chain},afade=t=in:d=0.006,areverse,afade=t=in:d=0.015,areverse",
+            "-ar",
+            "44100",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_wav),
+        ],
+        ffmpeg_bin=ffmpeg_bin,
+    )
+    tmp_wav.replace(anchor_wav)
+    dur_final = fast_wav_duration(anchor_wav) or probe_media_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
+    return round(dur0, 3), round(float(dur_final), 3), round(float(ratio), 3)
+
+
 def fit_segment_to_window(
     input_wav: Path,
     output_wav: Path,
     *,
     target_duration_s: float,
-    min_atempo: float = 0.88,
+    min_atempo: float = 0.95,
     max_atempo: float = 1.18,
     max_duration_s: float | None = None,
     emergency_max_atempo: float = 1.38,

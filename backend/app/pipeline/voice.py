@@ -34,6 +34,7 @@ from app.config import Settings
 from app.pipeline.audio_utils import (
     AlignedClip,
     assemble_timeline_and_mix,
+    calibrate_anchor_pace,
     fast_wav_duration,
     fit_segment_to_window,
     probe_media_duration,
@@ -291,6 +292,14 @@ def _ends_sentence(text: str) -> bool:
     return plain.endswith((".", "!", "?", "…"))
 
 
+_NO_COMMA_AFTER_WORDS: frozenset[str] = frozenset({
+    "a", "an", "the", "of", "to", "in", "with", "for", "on", "at", "by", "from",
+    "that", "which", "who", "and", "or", "but", "as", "into", "about", "our", "your", "their", "my", "his", "her",
+    "de", "del", "el", "la", "los", "las", "un", "una", "unos", "unas", "que", "y", "o", "con", "en", "por", "para", "al",
+    "le", "les", "du", "des", "un", "une", "et", "ou", "dans", "pour", "avec", "sur", "au", "aux", "qui",
+})
+
+
 def _join_batch_texts(segs: Sequence[SpeechSegment]) -> str:
     pieces: list[str] = []
     for i, seg in enumerate(segs):
@@ -302,11 +311,17 @@ def _join_batch_texts(segs: Sequence[SpeechSegment]) -> str:
             gap = seg.start - prev_seg.end
             prev_txt = pieces[-1]
             prev_plain = _TAG_STRIP_RE.sub("", prev_txt).rstrip()
+            last_word = (prev_plain.split()[-1].strip(".,;:!?\"'”’()[]").lower()) if prev_plain.split() else ""
             # Real mid-sentence speaker pause (>= 0.55s) -> preserve as `<short pause>` inside one unbroken TTS take
             if gap >= 0.55 and not _ends_sentence(prev_txt):
                 pieces[-1] = f"{prev_txt} <short pause>"
-            # Brief breath (>= 0.22s) without punctuation -> add a light comma so TTS breathes cleanly
-            elif gap >= 0.22 and prev_plain and prev_plain[-1] not in ",.;:!?—-":
+            # Brief breath (>= 0.28s) without punctuation -> add a light comma ONLY after content words (never "a," / "that,")
+            elif (
+                gap >= 0.28
+                and prev_plain
+                and prev_plain[-1] not in ",.;:!?—-"
+                and last_word not in _NO_COMMA_AFTER_WORDS
+            ):
                 pieces[-1] = f"{prev_txt},"
         pieces.append(txt)
     return " ".join(pieces).strip()
@@ -505,10 +520,13 @@ def select_speaker_anchor_text(spk_batches: Sequence[TTSBatch], target_lang: str
         if txt:
             cleaned.append(txt)
 
-    # 1. Prefer a single complete batch already in the sweet spot [min_chars, max_chars]
+    # 1. Prefer a single COMPLETE sentence/batch already in the sweet spot [min_chars, max_chars]
+    #    (avoiding trailing mid-sentence fragments like "... where I'd say, well" which trigger slow hesitant pacing)
     in_band = [t for t in cleaned if min_chars <= len(t) <= max_chars]
     if in_band:
-        return min(in_band, key=lambda t: abs(len(t) - ideal_chars))
+        complete_in_band = [t for t in in_band if _ends_sentence(t)]
+        pool = complete_in_band if complete_in_band else in_band
+        return min(pool, key=lambda t: abs(len(t) - ideal_chars))
 
     # 2. If a single batch is longer than max_chars, cleanly take its first 1-2 complete sentences
     long_ones = [t for t in cleaned if len(t) > max_chars]
@@ -552,6 +570,7 @@ def run_voice_synthesis(
     bg_stem_wav: Path | None,
     job_dir: Path,
     *,
+    source_lang: str = "",
     target_lang: str,
     accent: str,
     accent_style_prompt: str = "",
@@ -920,25 +939,72 @@ def run_voice_synthesis(
                 batches_by_spk.setdefault(b.speaker_id, []).append(b)
 
             # Setup B Step 1: Synthesize ONLY 1 clean target-language anchor per speaker via Gemini Native TTS
+            # Compute each speaker's natural target speaking rate from their actual source speech pace so a
+            # brisk podcaster never gets poisoned by an artificially slow 'gravitas' reference anchor.
+            tgt_base_rate = get_speech_pace(target_lang).units_per_s
+            src_lang_eff = (source_lang or "").strip().lower()
+            src_base_rate = get_speech_pace(src_lang_eff).units_per_s if src_lang_eff else 0.0
+            target_anchor_rate_by_spk: dict[str, float] = {}
+            for spk_id, spk_bs in batches_by_spk.items():
+                pace_mult = 1.05  # slightly crisp conversational baseline for natural dubbing
+                if src_base_rate > 0.5:
+                    src_u = 0.0
+                    src_d = 0.0
+                    for b in spk_bs:
+                        for s in b.segments:
+                            if s.duration >= 0.40 and (s.text or "").strip():
+                                src_u += estimate_speech_units(s.text, src_lang_eff)
+                                src_d += float(s.duration)
+                    if src_d >= 2.0 and src_u >= 5.0:
+                        measured_src_rate = src_u / src_d
+                        pace_mult = max(0.95, min(1.25, measured_src_rate / src_base_rate))
+                target_anchor_rate_by_spk[spk_id] = round(tgt_base_rate * pace_mult, 2)
+
             anchor_dir = voice_dir / "anchors"
             anchor_dir.mkdir(parents=True, exist_ok=True)
             anchor_batches: list[TTSBatch] = []
             for a_idx, (spk_id, spk_bs) in enumerate(sorted(batches_by_spk.items())):
                 anchor_txt = select_speaker_anchor_text(spk_bs, target_lang)
                 first_b = spk_bs[0]
+                t_rate = target_anchor_rate_by_spk.get(spk_id, tgt_base_rate)
+                # Keep the reference anchor crisp & well-paced so Drama 3 clones natural tempo (never slow narration)
+                anchor_style = (
+                    "Brisk, energetic natural conversational pace, crisp articulation, no slow drags or long pauses"
+                    if t_rate >= tgt_base_rate * 1.05
+                    else "Natural, steady conversational pace, crisp articulation, no slow drags or long pauses"
+                )
                 anchor_batches.append(
                     TTSBatch(
                         index=9000 + a_idx,
                         speaker_id=spk_id,
                         speaker_slot=first_b.speaker_slot,
                         start=0.0,
-                        end=max(3.0, min(10.0, len(anchor_txt) / 14.0)),
+                        end=max(3.0, min(9.0, estimate_speech_units(anchor_txt, target_lang) / max(1.0, t_rate))),
                         text=anchor_txt,
-                        delivery_style=first_b.delivery_style,
+                        delivery_style=anchor_style,
                         energy_offset_db=0.0,
                         segments=first_b.segments[:1],
                     )
                 )
+
+            def _finalize_anchor(ab: TTSBatch, r_wav: Path) -> Path:
+                t_anc = anchor_dir / f"native_anchor_{_safe_speaker_key(ab.speaker_id)}.wav"
+                trim_tts_silence(r_wav, t_anc, ffmpeg_bin=settings.ffmpeg_bin)
+                t_rate = target_anchor_rate_by_spk.get(ab.speaker_id, tgt_base_rate)
+                anc_units = estimate_speech_units(ab.text, target_lang)
+                d0, d1, applied_at = calibrate_anchor_pace(
+                    t_anc,
+                    speech_units=anc_units,
+                    target_units_per_s=t_rate,
+                    ffmpeg_bin=settings.ffmpeg_bin,
+                    ffprobe_bin=settings.ffprobe_bin,
+                )
+                if log_cb and (abs(d1 - d0) >= 0.08 or abs(applied_at - 1.0) >= 0.03):
+                    log_cb(
+                        f"[{ab.speaker_id}] Calibrated anchor pace: {d0:.2f}s -> {d1:.2f}s "
+                        f"(atempo={applied_at:.2f}x, target={t_rate:.2f} units/s)"
+                    )
+                return t_anc
 
             t_anc_tts0 = time.monotonic()
             native_anchors: dict[str, tuple[Path, str]] = {}
@@ -946,16 +1012,14 @@ def run_voice_synthesis(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(anchor_batches)) as apool:
                     for b_idx, r_wav, pt, ct in apool.map(lambda ab: _synth_one(ab, "_anchor"), anchor_batches):
                         ab = next(x for x in anchor_batches if x.index == b_idx)
-                        t_anc = anchor_dir / f"native_anchor_{_safe_speaker_key(ab.speaker_id)}.wav"
-                        trim_tts_silence(r_wav, t_anc, ffmpeg_bin=settings.ffmpeg_bin)
+                        t_anc = _finalize_anchor(ab, r_wav)
                         native_anchors[ab.speaker_id] = (t_anc, ab.text)
                         total_text_tokens += pt
                         total_audio_tokens += ct
             elif len(anchor_batches) == 1:
                 ab = anchor_batches[0]
                 _, r_wav, pt, ct = _synth_one(ab, "_anchor")
-                t_anc = anchor_dir / f"native_anchor_{_safe_speaker_key(ab.speaker_id)}.wav"
-                trim_tts_silence(r_wav, t_anc, ffmpeg_bin=settings.ffmpeg_bin)
+                t_anc = _finalize_anchor(ab, r_wav)
                 native_anchors[ab.speaker_id] = (t_anc, ab.text)
                 total_text_tokens += pt
                 total_audio_tokens += ct
