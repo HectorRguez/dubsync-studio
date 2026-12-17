@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,19 +55,49 @@ def _nvidia_smi_used_gb() -> float:
     return 0.0
 
 
-def _stop_proc(proc: subprocess.Popen[Any] | None) -> None:
+def _stop_proc(proc: subprocess.Popen[Any] | None, *, reap_gpu_children: bool = False) -> None:
     if proc is None:
         return
     try:
         if proc.poll() is None:
-            proc.terminate()
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except Exception:
+                proc.terminate()
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
                 proc.wait(timeout=5)
     except Exception:
         pass
+    if reap_gpu_children:
+        # vLLM-Omni spawns StageEngineCoreProc workers that can outlive the parent API process
+        # and retain ~27-30 GiB VRAM across Stage 3 -> Stage 5 swap on 32 GB GPUs.
+        my_pid = os.getpid()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                out = subprocess.check_output(
+                    ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                    text=True,
+                    timeout=3.0,
+                )
+                pids = [int(p.strip()) for p in out.splitlines() if p.strip().isdigit() and int(p.strip()) != my_pid]
+                if not pids:
+                    break
+                for pid in pids:
+                    try:
+                        os.kill(pid, sig)
+                    except Exception:
+                        pass
+                time.sleep(1.5)
+            except Exception:
+                break
 
 
 def _wait_http_ready(
@@ -203,13 +234,16 @@ def find_and_patch_fish_omni_fastboot_yaml(vllm_bin: str, out_path: Path, patch_
 
 @dataclass
 class VLLMOmniDrama3Engine:
-    """Isolated vLLM-Omni process for Fish Audio Drama 3 with in-place patched `fish_omni.yaml`."""
+    """Isolated vLLM-Omni process for Fish Audio Drama 3 (96 GB FP8 or 32 GB RTX 5090 NVFP4)."""
 
     model_ref: str = "fishaudio/drama-3"
     vllm_bin: str = "vllm"
     port: int = 8012
     external_url: str = ""
     stage_configs_path: Path | None = None
+    deploy_config_path: Path | None = None
+    served_model_name: str = ""
+    extra_env: dict[str, str] = field(default_factory=dict)
     cache_dir: Path | None = None
     name: str = "vllm_omni_drama3"
     state: str = "unloaded"
@@ -222,10 +256,14 @@ class VLLMOmniDrama3Engine:
             return self.external_url.rstrip("/")
         return f"http://127.0.0.1:{self.port}"
 
+    @property
+    def api_model_name(self) -> str:
+        return self.served_model_name.strip() or self.model_ref
+
     def build_command(self) -> list[str]:
-        # `find_and_patch_fish_omni_fastboot_yaml()` already patches `vllm_omni/deploy/fish_omni.yaml`
-        # in-place (auto-loaded by `vllm serve ... --omni`); never pass it to `--stage-configs-path`.
-        return [
+        # When `deploy_config_path` is provided (e.g. `drama3_vllm_rtx5090_32gb.yaml` for NVFP4 on 32 GB GPUs),
+        # pass `--deploy-config` directly; otherwise rely on in-place patched `vllm_omni/deploy/fish_omni.yaml`.
+        cmd = [
             self.vllm_bin,
             "serve",
             self.model_ref,
@@ -235,6 +273,11 @@ class VLLMOmniDrama3Engine:
             "--port",
             str(self.port),
         ]
+        if self.served_model_name.strip():
+            cmd.extend(["--served-model-name", self.served_model_name.strip()])
+        if self.deploy_config_path is not None:
+            cmd.extend(["--deploy-config", str(self.deploy_config_path)])
+        return cmd
 
     def ensure_awake(self, recorder: GanttRecorder, *, stage: str = "Stage 3 Voice") -> None:
         if self.external_url.strip():
@@ -244,6 +287,10 @@ class VLLMOmniDrama3Engine:
             return
         self.unload(recorder)
         env = dict(os.environ)
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if self.deploy_config_path is not None:
+            env.setdefault("VLLM_USE_DEEP_GEMM", "0")
+        env.update(self.extra_env)
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             env["VLLM_CACHE_ROOT"] = str(self.cache_dir)
@@ -251,9 +298,19 @@ class VLLMOmniDrama3Engine:
             env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
         self._log_path = Path(tempfile.gettempdir()) / f"dubsync_{self.name}_{self.port}.log"
         log_f = open(self._log_path, "wb")
-        label = "Fish Drama 3 fastboot (patched YAML)" if self.stage_configs_path else "Fish Drama 3 vllm-omni boot"
+        label = (
+            "Fish Drama 3 NVFP4 32GB deploy"
+            if self.deploy_config_path
+            else ("Fish Drama 3 fastboot (patched YAML)" if self.stage_configs_path else "Fish Drama 3 vllm-omni boot")
+        )
         with recorder.span(stage=stage, sub_stage=label, engine=self.name, phase="load"):
-            self._proc = subprocess.Popen(self.build_command(), env=env, stdout=log_f, stderr=subprocess.STDOUT)
+            self._proc = subprocess.Popen(
+                self.build_command(),
+                env=env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             _wait_http_ready(
                 f"http://127.0.0.1:{self.port}/health",
                 proc=self._proc,
@@ -267,6 +324,113 @@ class VLLMOmniDrama3Engine:
             return
         if self._proc is not None:
             with recorder.span(stage="Swap", sub_stage="Fish Drama 3 unload", engine=self.name, phase="unload"):
-                _stop_proc(self._proc)
+                _stop_proc(self._proc, reap_gpu_children=True)
+                self._proc = None
+                self.state = "unloaded"
+
+
+@dataclass
+class AudioCppDrama3Engine:
+    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 on 32 GB RTX 5090.
+
+    Runs `Jmica/Drama-3-GGUF` V2 (`78e5ab7`) `Q4_K` experts + `FP32` routers + `BF16` embed/head +
+    `Q8_0` backbone + `FP16` audio tower/DAC 100% GPU-resident (`24.98 GiB` peak VRAM, `15.7s` cold /
+    `1.4s` warm load, `4.53x-4.76x RT` single-stream) with FP8-parity prosody and intonation.
+    """
+
+    model_path: str
+    server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server"
+    port: int = 8012
+    served_model_name: str = "fishaudio/drama-3"
+    voice_dir: Path | None = None
+    perf_mode: str = "cuda_perf"
+    moe_cpu_expert_layers: int = 0
+    context_length: int = 4096
+    threads: int = 8
+    temperature: float = 0.75
+    top_p: float = 0.85
+    top_k: int = 4097
+    name: str = "audiocpp_drama3"
+    state: str = "unloaded"
+    _proc: subprocess.Popen[Any] | None = field(default=None, init=False, repr=False)
+    _cfg_path: Path | None = field(default=None, init=False, repr=False)
+    _log_path: Path | None = field(default=None, init=False, repr=False)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def api_model_name(self) -> str:
+        return self.served_model_name.strip() or "fishaudio/drama-3"
+
+    def build_server_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "host": "127.0.0.1",
+            "port": self.port,
+            "backend": "cuda",
+            "threads": self.threads,
+            "models": [
+                {
+                    "id": self.api_model_name,
+                    "family": "fish_drama3",
+                    "path": str(Path(self.model_path)),
+                    "task": "clon",
+                    "mode": "offline",
+                    "session_options": {
+                        "moe_cpu_expert_layers": self.moe_cpu_expert_layers,
+                        "fish_drama3.context_length": self.context_length,
+                        "fish_drama3.perf_mode": self.perf_mode,
+                    },
+                    "default_request_options": {
+                        "max_tokens": 1024,
+                        "temperature": self.temperature,
+                        "top_p": self.top_p,
+                        "top_k": self.top_k,
+                    },
+                }
+            ],
+        }
+        if self.voice_dir is not None:
+            cfg["voice_dir"] = str(self.voice_dir)
+        return cfg
+
+    def build_command(self, config_path: Path, log_path: Path) -> list[str]:
+        return [
+            self.server_bin,
+            "--config",
+            str(config_path),
+            "--log",
+            "--log-file",
+            str(log_path),
+        ]
+
+    def ensure_awake(self, recorder: GanttRecorder, *, stage: str = "Stage 3 Voice") -> None:
+        if self.state == "awake" and self._proc is not None and self._proc.poll() is None:
+            return
+        self.unload(recorder)
+        tmp = Path(tempfile.gettempdir())
+        self._cfg_path = tmp / f"dubsync_{self.name}_{self.port}.json"
+        self._log_path = tmp / f"dubsync_{self.name}_{self.port}.log"
+        self._cfg_path.write_text(json.dumps(self.build_server_config(), indent=2), encoding="utf-8")
+        with recorder.span(stage=stage, sub_stage="Fish Drama 3 audio.cpp CUDA boot", engine=self.name, phase="load"):
+            self._proc = subprocess.Popen(
+                self.build_command(self._cfg_path, self._log_path),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            _wait_http_ready(
+                f"http://127.0.0.1:{self.port}/health",
+                proc=self._proc,
+                timeout_s=120.0,
+                log_path=self._log_path,
+            )
+            self.state = "awake"
+
+    def unload(self, recorder: GanttRecorder) -> None:
+        if self._proc is not None:
+            with recorder.span(stage="Swap", sub_stage="Fish Drama 3 audio.cpp unload", engine=self.name, phase="unload"):
+                _stop_proc(self._proc, reap_gpu_children=True)
                 self._proc = None
                 self.state = "unloaded"

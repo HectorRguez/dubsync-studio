@@ -1,19 +1,21 @@
-"""DubSync Studio — Single-GPU Serverless Engine on 1x NVIDIA RTX PRO 6000 Blackwell (96 GB).
+"""DubSync Studio — Single-GPU Serverless Engine (32 GB RTX 5090 / 96 GB RTX PRO 6000 Blackwell sm_120).
 
 Tailored exclusively for a single-GPU serverless setup (scale-to-zero `scaledown_window=60`,
-`max_containers=1`) paired with Gemini 4 Hydrogen (Vertex AI native audio+video Director,
-Pass-2 feedback, & Stage 4 Vision Tiebreak):
+`max_containers=1`, global peak `<= 24.98 GiB` VRAM) paired with Gemini 4 Hydrogen (Vertex AI
+native audio+video Director, Pass-2 feedback, & Stage 4 Vision Tiebreak):
 
-  - Stage 1 Prepare (core env): parallel 25 fps BT.709 normalize || 3-pass RoFormer +
-    Resemble-Enhance stems (with 10 Hz vocal RMS envelope) -> 25 fps GPU RetinaFace-R34 +
-    OC-SORT + Light-ASD -> explicit VRAM release.
-  - Stage 3 Voice (Setup B): OpenVoice v2 (MIT, 131 MB) timbre adaptation + isolated
-    `/opt/venvs/drama3` (`vllm-omni`, `fishaudio/drama-3`, high-batch `max_num_seqs=32`,
-    `max_workers=16`, persistent `/models_llm/vllm_cache`). Drama 3 stays HOT in VRAM while
-    Gemini 4 Hydrogen runs Pass-2 feedback in the cloud (~6s) — zero second reboot!
-  - Stage 5 Lip-Sync (core env): cleanly unloads Drama 3 -> TBDub V1.1 Teacher 12-step
-    (`fast_fp8_sage_compile`, `audio_cfg=5.0 / ref_cfg=2.5`, persistent `/models/inductor_cache_sm120`)
-    + streaming `Wan2.2_VAE` + `V3_CRISP`.
+  - Stage 1 Prepare: parallel 25 fps BT.709 normalize || 3-pass RoFormer + Resemble-Enhance stems
+    (with 50 ms +6 dB SNR reference gate & 10 Hz vocal RMS envelope) -> 25 fps GPU RetinaFace-R34 +
+    OC-SORT + Light-ASD -> explicit VRAM release (`4.4 GiB` -> `0.0 GiB`).
+  - Stage 3 Voice (Setup B): OpenVoice v2 (MIT, 131 MB) timbre adaptation + native C++/CUDA
+    `0xShug0/audio.cpp` (`audiocpp_server`, `sm_120`, `cuda_perf`) running `Jmica/Drama-3-GGUF` V2
+    (`Q4_K` experts + `FP32` routers + `BF16` embed/head, `24.98 GiB` peak, `15.7s` cold / `1.4s` warm,
+    `4.53x-4.76x RT`, FP8-parity prosody). Stays HOT in VRAM while Hydrogen runs Pass-2 in the cloud (~6s).
+  - Stage 5 Lip-Sync: cleanly unloads Drama 3 -> TBDub V1.1 `"fast"` preset (`T8_sh5_s321_ltae`:
+    8-step Teacher, Scheduled 3->2->1 CFG = 17 NFEs, chunked `lighttaew2_2_v2` decode) on Blackwell
+    `fast_int8_sage2pp_autotune_compile` (`torchao 0.18` INT8 W8A8 + `SageAttention 2++` +
+    `torch.compile(max-autotune-no-cudagraphs)`, persistent `/models/inductor_cache_sm120_pt211`)
+    + `V3_CRISP` (`<= 18.9 GiB` VRAM).
   - Telemetry: millisecond `GanttRecorder` spans & VRAM trace via `get_timeline()` / `reset_timeline()`.
 
 Deploy:
@@ -43,6 +45,13 @@ DRAMA3_VOLUME_NAME = "dubsync-models"
 LLM_MODELS_MOUNT = "/models_llm"
 DRAMA3_DIR = f"{LLM_MODELS_MOUNT}/drama-3"
 DRAMA3_VLLM_BIN = "/opt/venvs/drama3/bin/vllm"
+AUDIOCPP_SERVER_BIN = "/opt/audio.cpp/build/bin/audiocpp_server"
+DRAMA3_GGUF_REPO = "Jmica/Drama-3-GGUF"
+DRAMA3_GGUF_FILENAME = "drama-3-backbone-8bit-F32-routers-BF16-embed-head-experts-Q4_K_S.gguf"
+DRAMA3_GGUF_DIR = f"{LLM_MODELS_MOUNT}/jmica_gguf"
+DRAMA3_GGUF_PATH = f"{DRAMA3_GGUF_DIR}/{DRAMA3_GGUF_FILENAME}"
+TBDUB_DEFAULT_MODE = "fast_int8_sage2pp_autotune_compile"
+INDUCTOR_CACHE_SUBDIR = "inductor_cache_sm120_pt211"
 
 app = modal.App(APP_NAME)
 models_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -54,7 +63,7 @@ SHARED_VOLUMES = {MODELS_MOUNT: models_vol, LLM_MODELS_MOUNT: drama3_vol}
 gpu_image = (
     modal.Image.from_registry(
         "nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04",
-        add_python="3.11",
+        add_python="3.12",
     )
     .apt_install(
         "git",
@@ -66,18 +75,20 @@ gpu_image = (
         "libxrender1",
         "libsndfile1",
         "build-essential",
+        "cmake",
+        "ninja-build",
     )
     .pip_install("uv")
-    # Layer 1: Core Stage 1 (Stems + RetinaFace/Light-ASD) + OpenVoice v2 + Stage 5 (TBDub V1.1 Teacher)
+    # Layer 1: Core Stage 1 (Stems + RetinaFace/Light-ASD) + OpenVoice v2 + Stage 5 (TBDub V1.1 INT8 + Sage2++)
     .pip_install(
-        "torch==2.7.1",
-        "torchvision==0.22.1",
-        "torchaudio==2.7.1",
+        "torch==2.11.0",
+        "torchvision==0.26.0",
+        "torchaudio==2.11.0",
         extra_index_url="https://download.pytorch.org/whl/cu128",
     )
     .env({"CC": "gcc", "CXX": "g++"})
     .pip_install(
-        "torchao==0.11.0",
+        "torchao==0.18.0",
         "diffusers==0.36.0",
         "transformers>=4.50.0,<6.0.0",
         "safetensors==0.7.0",
@@ -87,7 +98,7 @@ gpu_image = (
         "huggingface_hub>=0.30.0",
         "hf_transfer",
         "einops==0.8.2",
-        "numpy==1.26.4",
+        "numpy>=1.26.4,<2.3",
         "scipy==1.15.3",
         "pillow>=11.0.0",
         "tqdm>=4.67.0",
@@ -110,28 +121,36 @@ gpu_image = (
     )
     .run_commands(
         "git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub",
-        "pip install --no-deps --force-reinstall numpy==1.26.4 torchao==0.11.0",
-        "pip install --no-deps sageattention==1.0.6",
-        "PYTHONPATH=/opt/TBDub python -c 'import torch, torchao, transformers, sageattention; "
+        "git clone --depth 1 https://github.com/thu-ml/SageAttention.git /opt/SageAttention",
+        "cd /opt/SageAttention && TORCH_CUDA_ARCH_LIST='12.0' EXT_PARALLEL=4 "
+        "NVCC_APPEND_FLAGS='--threads 4' MAX_JOBS=8 pip install --no-build-isolation --no-deps .",
+        "PYTHONPATH=/opt/TBDub python -c 'import torch, torchao, transformers, sageattention, onnxruntime; "
+        "from audio_separator.separator import Separator; "
         "from diffsynth.pipelines.tbdub import TBDubPipeline; "
-        "print(\"Core OK:\", torch.__version__, torchao.__version__)'",
+        "assert hasattr(sageattention, \"sageattn_qk_int8_pv_fp8_cuda\"); "
+        "print(\"Core Blackwell sm_120 OK:\", torch.__version__, torchao.__version__)'",
     )
-    # Layer 2: Isolated Fish Audio Drama 3 venv (`vllm==0.35.0` + `vllm-omni`) — independently iterable!
+    # Layer 2: Native C++/CUDA `0xShug0/audio.cpp` (`audiocpp_server`, sm_120, fish_drama3 only — zero vLLM bloat!)
     .run_commands(
-        "uv venv /opt/venvs/drama3 --python 3.12",
-        "uv pip install --python /opt/venvs/drama3/bin/python -q vllm==0.35.0",
-        "uv pip install --python /opt/venvs/drama3/bin/python -q git+https://github.com/vllm-project/vllm-omni.git hf-transfer soundfile scipy",
-        "/opt/venvs/drama3/bin/python -c \"import vllm, vllm_omni, pathlib; "
-        "from vllm_omni.entrypoints.cli.main import main; "
-        "p = list(pathlib.Path(vllm_omni.__file__).parent.rglob('fish_omni.yaml')); assert p; "
-        "print('Drama3 venv OK:', vllm.__version__, vllm_omni.__version__, p[0])\"",
+        "git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /opt/audio.cpp",
+        "cd /opt/audio.cpp && "
+        "git -c submodule.external/audio.cpp-server-frontends.url="
+        "https://github.com/0xShug0/audio.cpp-server-frontends.git "
+        "submodule update --init --recursive --depth 1 || true",
+        "cd /opt/audio.cpp && LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-} "
+        "bash scripts/build_linux.sh --build-dir /opt/audio.cpp/build --build-type Release "
+        "--backend cuda --cuda-arch 120 --native-cpu OFF --model-set custom "
+        "--models fish_drama3 --target audiocpp_server -j 8",
+        "test -x /opt/audio.cpp/build/bin/audiocpp_server && "
+        "LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-} "
+        "/opt/audio.cpp/build/bin/audiocpp_server --help | head -n 5",
     )
     .env(
         {
             "HF_HUB_ENABLE_HF_TRANSFER": "1",
             "PYTHONUNBUFFERED": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "TORCHINDUCTOR_CACHE_DIR": "/models/inductor_cache_sm120",
+            "TORCHINDUCTOR_CACHE_DIR": f"/models/{INDUCTOR_CACHE_SUBDIR}",
             "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
             "OMP_NUM_THREADS": "8",
         }
@@ -371,7 +390,7 @@ def ensure_weights() -> dict:
     hubert_dir = tbdub_dir / "hubert-large-ll60k"
     stems_dir.mkdir(parents=True, exist_ok=True)
     hubert_dir.mkdir(parents=True, exist_ok=True)
-    (Path(MODELS_MOUNT) / "inductor_cache").mkdir(parents=True, exist_ok=True)
+    (Path(MODELS_MOUNT) / INDUCTOR_CACHE_SUBDIR).mkdir(parents=True, exist_ok=True)
 
     for ckpt in (MUSIC_STEM_CKPT, CROWD_STEM_CKPT):
         if not (stems_dir / ckpt).exists():
@@ -2401,8 +2420,24 @@ def _gpu_seamless_composite_span(
 # ==============================================================================
 # STAGE 4 ENGINE CORE: FastDiT + Chunked Causal Streaming Wan2.2_VAE
 # ==============================================================================
-def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False, use_fp8: bool = False, use_compile: bool = False):
-    """Construct our bit-exact FastDiT engine sharing TBDubDiT's GPU weights (0 MB duplication)."""
+def _build_fast_dit_engine(
+    pipeline,
+    prompt_embedding,
+    *,
+    use_sage: bool = False,
+    use_fp8: bool = False,
+    use_compile: bool = False,
+    quant_mode: str | None = None,
+    attn_backend: str | None = None,
+    compile_mode: str = "default",
+):
+    """Construct our bit-exact FastDiT engine sharing TBDubDiT's GPU weights (0 MB duplication).
+
+    Supports Blackwell `sm_120` (RTX 5090 32 GB) quantization & attention modes:
+      - `quant_mode`: `None`/`"bf16"`, `"fp8"`, `"int8"` (RTX 5090 quality winner: 46.7 dB mouth PSNR, 11.77s/clip),
+        `"nvfp4_mixed_int8"` (RTX 5090 speed winner: 10.24s/clip, 39.8 dB mouth PSNR), `"nvfp4"`.
+      - `attn_backend`: `"sdpa"`, `"sage1"`, `"sage2_fp16"`, `"sage2pp"` (INT8 QK + FP8 PV `fp32+fp16`, sm_120 winner).
+    """
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -2411,19 +2446,51 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
 
+    eff_quant = quant_mode if quant_mode is not None else ("fp8" if use_fp8 else "bf16")
+    eff_attn = attn_backend if attn_backend is not None else ("sage1" if use_sage else "sdpa")
+
     sage_fn = None
-    if use_sage:
+    if eff_attn != "sdpa":
         try:
-            from sageattention import sageattn
+            if eff_attn == "sage2pp":
+                from sageattention import sageattn_qk_int8_pv_fp8_cuda
 
-            @torch._dynamo.disable
-            def _sage_call(qt, kt, vt):
-                return sageattn(qt, kt, vt)
+                @torch._dynamo.disable
+                def _sage2pp_call(qt, kt, vt):
+                    return sageattn_qk_int8_pv_fp8_cuda(qt, kt, vt, tensor_layout="HND", pv_accum_dtype="fp32+fp16")
 
-            sage_fn = _sage_call
-            print("[fast_dit] SageAttention enabled for DiT SelfAttention", flush=True)
+                sage_fn = _sage2pp_call
+                print("[fast_dit] SageAttention2++ FP8 (sm_120) enabled for DiT SelfAttention", flush=True)
+            elif eff_attn == "sage2_fp16":
+                from sageattention import sageattn_qk_int8_pv_fp16_cuda
+
+                @torch._dynamo.disable
+                def _sage2_call(qt, kt, vt):
+                    return sageattn_qk_int8_pv_fp16_cuda(qt, kt, vt, tensor_layout="HND", pv_accum_dtype="fp32")
+
+                sage_fn = _sage2_call
+                print("[fast_dit] SageAttention2 FP16 enabled for DiT SelfAttention", flush=True)
+            else:
+                from sageattention import sageattn
+
+                @torch._dynamo.disable
+                def _sage_call(qt, kt, vt):
+                    return sageattn(qt, kt, vt)
+
+                sage_fn = _sage_call
+                print("[fast_dit] SageAttention enabled for DiT SelfAttention", flush=True)
         except Exception as exc:
-            print(f"[fast_dit] Warning: SageAttention unavailable ({exc}), using cuDNN SDPA", flush=True)
+            try:
+                from sageattention import sageattn
+
+                @torch._dynamo.disable
+                def _sage_fallback(qt, kt, vt):
+                    return sageattn(qt, kt, vt)
+
+                sage_fn = _sage_fallback
+                print(f"[fast_dit] Warning: {eff_attn} unavailable ({exc}), falling back to sageattn", flush=True)
+            except Exception as exc2:
+                print(f"[fast_dit] Warning: SageAttention unavailable ({exc2}), using cuDNN SDPA", flush=True)
 
     # Precompute constant text embedding & per-block text cross-attention (K, V) ONCE
     with torch.no_grad():
@@ -2451,16 +2518,61 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     freqs_cos = freqs_c.real.to(device=device, dtype=torch.float32).contiguous()
     freqs_sin = freqs_c.imag.to(device=device, dtype=torch.float32).contiguous()
 
-    # Optional FP8 quantization on heavy DiTBlock Linear layers (Blackwell sm_120 & Hopper sm_90 Tensor Cores)
-    if use_fp8:
-        from torchao.quantization import float8_dynamic_activation_float8_weight, quantize_
+    # Quantize heavy DiTBlock Linear layers (compatible with both torchao 0.11 and torchao >= 0.16/0.18 APIs)
+    if eff_quant != "bf16":
+        import torchao.quantization as _tq
 
-        def _fp8_filter(mod: nn.Module, fqn: str) -> bool:
+        def _big_linear(mod: nn.Module, fqn: str) -> bool:
             return isinstance(mod, nn.Linear) and mod.in_features >= 1024 and mod.out_features >= 1024
 
-        for blk in dit.blocks:
-            quantize_(blk, float8_dynamic_activation_float8_weight(), filter_fn=_fp8_filter)
-        print("[fast_dit] Applied torchao FP8 dynamic quantization to 30 DiTBlocks", flush=True)
+        def _ffn_only(mod: nn.Module, fqn: str) -> bool:
+            return isinstance(mod, nn.Linear) and "ffn" in fqn and mod.in_features >= 1024 and mod.out_features >= 1024
+
+        def _non_ffn_big(mod: nn.Module, fqn: str) -> bool:
+            return isinstance(mod, nn.Linear) and "ffn" not in fqn and mod.in_features >= 1024 and mod.out_features >= 1024
+
+        def _make_fp8_cfg():
+            if hasattr(_tq, "Float8DynamicActivationFloat8WeightConfig"):
+                return _tq.Float8DynamicActivationFloat8WeightConfig()
+            return _tq.float8_dynamic_activation_float8_weight()
+
+        def _make_int8_cfg():
+            if hasattr(_tq, "Int8DynamicActivationInt8WeightConfig"):
+                return _tq.Int8DynamicActivationInt8WeightConfig()
+            return _tq.int8_dynamic_activation_int8_weight()
+
+        if eff_quant == "fp8":
+            cfg = _make_fp8_cfg()
+            for blk in dit.blocks:
+                _tq.quantize_(blk, cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied torchao FP8 dynamic quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "int8":
+            cfg = _make_int8_cfg()
+            for blk in dit.blocks:
+                _tq.quantize_(blk, cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied torchao INT8 W8A8 dynamic quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "nvfp4_mixed_int8":
+            from torchao.prototype.mx_formats.inference_workflow import NVFP4DynamicActivationNVFP4WeightConfig
+
+            nv_cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_dynamic_per_tensor_scale=True, use_triton_kernel=True)
+            i8_cfg = _make_int8_cfg()
+            n_blk = len(dit.blocks)
+            for bi, blk in enumerate(dit.blocks):
+                if bi < 2 or bi >= n_blk - 2:
+                    _tq.quantize_(blk, i8_cfg, filter_fn=_big_linear)
+                else:
+                    _tq.quantize_(blk, nv_cfg, filter_fn=_ffn_only)
+                    _tq.quantize_(blk, i8_cfg, filter_fn=_non_ffn_big)
+            print("[fast_dit] Applied Blackwell NVFP4-FFN + INT8-Edge/Attn hybrid quantization to 30 DiTBlocks", flush=True)
+        elif eff_quant == "nvfp4":
+            from torchao.prototype.mx_formats.inference_workflow import NVFP4DynamicActivationNVFP4WeightConfig
+
+            nv_cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_dynamic_per_tensor_scale=True, use_triton_kernel=True)
+            for blk in dit.blocks:
+                _tq.quantize_(blk, nv_cfg, filter_fn=_big_linear)
+            print("[fast_dit] Applied Blackwell NVFP4 W4A4 dynamic quantization to 30 DiTBlocks", flush=True)
+        gc.collect()
+        torch.cuda.empty_cache()
 
     class FastDiTBlock(nn.Module):
         def __init__(self, orig_block: nn.Module, txt_emb: torch.Tensor):
@@ -2579,8 +2691,11 @@ def _build_fast_dit_engine(pipeline, prompt_embedding, *, use_sage: bool = False
     if use_compile:
         t_c0 = time.monotonic()
         for idx in range(len(fast_blocks)):
-            fast_blocks[idx] = torch.compile(fast_blocks[idx], mode="default", fullgraph=False)
-        print(f"[fast_dit] Wrapped 30 FastDiTBlocks with torch.compile in {time.monotonic() - t_c0:.2f}s", flush=True)
+            fast_blocks[idx] = torch.compile(fast_blocks[idx], mode=compile_mode, fullgraph=False)
+        print(
+            f"[fast_dit] Wrapped 30 FastDiTBlocks with torch.compile(mode={compile_mode}) in {time.monotonic() - t_c0:.2f}s",
+            flush=True,
+        )
 
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.models.tbdub_dit import sinusoidal_embedding_1d
@@ -2996,7 +3111,7 @@ def _normalize_audio_active_rms(
     return ((padded_f - float(np.mean(audio_f))) / max(act_std, 1e-5)).astype(np.float32)
 
 
-def _extract_hubert_active_rms(pipeline, wav_path: str):
+def _extract_hubert_active_rms(pipeline, wav_path: str, *, offload_after: bool = True):
     """Extract 50-fps HuBERT features using active-speech RMS normalization (zero silence-padding boost)."""
     import torch
     from einops import rearrange
@@ -3005,17 +3120,22 @@ def _extract_hubert_active_rms(pipeline, wav_path: str):
     from diffsynth.thirdparties.utils import load_audio, pad_with_fadeout_silence
 
     hp = pipeline.hubert_processor
+    hp.model.to("cuda:0")
     audio = load_audio(wav_path, sr=hp.sample_rate)
     pad_samples = int(round(hp.num_frames / hp.vid_fps * hp.sample_rate))
     audio_padded = pad_with_fadeout_silence(audio, len(audio) + pad_samples, sr=hp.sample_rate)
     norm_audio = _normalize_audio_active_rms(audio, audio_padded, sample_rate=hp.sample_rate)
 
     with torch.no_grad():
-        values = torch.from_numpy(norm_audio).unsqueeze(0).to(hp.device)
+        values = torch.from_numpy(norm_audio).unsqueeze(0).to("cuda:0")
         outputs = hp.model(values, output_hidden_states=True)
         selected = [outputs.hidden_states[idx] for idx in hp.layer_indices]
         feats = torch.stack(selected, dim=1).squeeze(0)
-        return rearrange(feats, "l f c -> f l c").detach().cpu().float()
+        out = rearrange(feats, "l f c -> f l c").detach().cpu().float()
+    if offload_after:
+        hp.model.to("cpu")
+        torch.cuda.empty_cache()
+    return out
 
 
 def _run_fast_tbdub_span(
@@ -3025,7 +3145,7 @@ def _run_fast_tbdub_span(
     span_bboxes: list[list[int]],
     span_wav: str,
     *,
-    mode: str = "fast_fp8_sage_compile",
+    mode: str = TBDUB_DEFAULT_MODE,
     seed: int = 42,
     apply_post: bool = True,
     preroll_frames: int = 0,
@@ -3249,9 +3369,14 @@ def _run_fast_tbdub_span(
             clip_start += stride
 
     full_latents = torch.cat(latent_segments, dim=2)
-    # CRITICAL: chunk_t MUST stay <= 12 (48 frames @ 256x256x256 BF16 = 1.61 GB < 2 GiB INT32
-    # cuDNN tensor stride limit). At chunk_t=16 (2.15 GB), cuDNN 9 drops out of TensorCore Conv3d
-    # into a 40x slower 64-bit fallback kernel (37s/clip vs 0.916s/clip on H100)!
+    # CRITICAL: chunk_t=6 (or chunk_t=4 on 32 GB GPUs) is 100% bit-exact with chunk_t=12 while cutting
+    # peak VRAM by 7.9-12.7 GiB (30.57 GiB @ chunk_t=12 -> 22.63 GiB @ chunk_t=6 -> 17.87 GiB @ chunk_t=4
+    # on RTX 5090) AND slightly faster (2.83s vs 2.99s/clip). Never exceed 12 (2 GiB cuDNN INT32 limit).
+    try:
+        total_vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    except Exception:
+        total_vram_gib = 96.0
+    vae_chunk_t = 4 if total_vram_gib <= 36.0 else 6
     out_frames, out_masks, vae_s, post_s = _fast_vae_decode_streaming_gpu(
         pipeline.vae,
         full_latents,
@@ -3260,7 +3385,7 @@ def _run_fast_tbdub_span(
         full_w,
         full_h,
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
-        chunk_t=12,
+        chunk_t=vae_chunk_t,
         apply_post=apply_post,
         lighttae_decoder=lighttae_decoder,
     )
@@ -3375,11 +3500,52 @@ def _load_tbdub_pipeline(variant: str = "teacher"):
 
 
 def _parse_mode_flags(mode: str) -> tuple[bool, bool, bool]:
-    """Return (use_sage, use_fp8, use_compile) for a given engine mode string."""
+    """Return (use_sage, use_fp8, use_compile) for legacy callers."""
     use_sage = "sage" in mode
     use_fp8 = "fp8" in mode
     use_compile = "compile" in mode
     return use_sage, use_fp8, use_compile
+
+
+def _parse_engine_mode(mode: str) -> dict[str, Any]:
+    """Parse full Blackwell/Hopper engine mode string into quant, attention, and compile settings.
+
+    Supported RTX 5090 (32 GB) verified modes:
+      - `fast_int8_sage2pp_compile` (Quality winner: 46.7 dB mouth PSNR, 11.95s/clip DiT, 18.9 GiB VRAM)
+      - `fast_int8_sage2pp_autotune_compile` (46.7 dB mouth PSNR, 11.77s/clip DiT, 18.9 GiB VRAM)
+      - `fast_nvfp4_mixed_int8_sage2pp_compile` (Speed winner: 39.8 dB mouth PSNR, 10.24s/clip DiT, 17.8 GiB VRAM)
+      - `fast_nvfp4_sage2pp_compile` (Max-speed: 35.5 dB mouth PSNR, 8.55s/clip DiT, 18.9 GiB VRAM)
+      - `fast_fp8_sage_compile` (Legacy 96 GB RTX PRO 6000 / H100 default)
+    """
+    m = str(mode or "").lower()
+    if "nvfp4_mixed_int8" in m:
+        quant_mode = "nvfp4_mixed_int8"
+    elif "nvfp4" in m:
+        quant_mode = "nvfp4"
+    elif "int8" in m:
+        quant_mode = "int8"
+    elif "fp8" in m:
+        quant_mode = "fp8"
+    else:
+        quant_mode = "bf16"
+
+    if "sage2pp" in m:
+        attn_backend = "sage2pp"
+    elif "sage2" in m:
+        attn_backend = "sage2_fp16"
+    elif "sage" in m:
+        attn_backend = "sage1"
+    else:
+        attn_backend = "sdpa"
+
+    use_compile = "compile" in m
+    compile_mode = "max-autotune-no-cudagraphs" if "autotune" in m else "default"
+    return {
+        "quant_mode": quant_mode,
+        "attn_backend": attn_backend,
+        "use_compile": use_compile,
+        "compile_mode": compile_mode,
+    }
 
 
 def _warmup_fast_dit_engine(pipeline, fast_model_fn, *, batch_size: int = 3) -> float:
@@ -3404,15 +3570,14 @@ def _warmup_fast_dit_engine(pipeline, fast_model_fn, *, batch_size: int = 3) -> 
             )
             del lat, ref, af, ts
 
-        # Warm Wan2.2 3D VAE encoder (chunk=32) + decoder (chunk_t=12 <= 12 limit!) so
-        # cuDNN Conv3D benchmark finishes during prewarm instead of adding ~12s to Wave 1!
+        # Warm Wan2.2 3D VAE encoder (chunk=32) + decoder (chunk_t=4 for 32 GB VRAM safety)
         dummy_vid = torch.zeros((1, 3, 33, 512, 512), device="cuda:0", dtype=torch.bfloat16)
         _ = _fast_vae_encode_gpu(pipeline.vae, dummy_vid, chunk_frames=32)
         del dummy_vid
 
         m = pipeline.vae.model
         m.clear_cache()
-        dummy_z = torch.zeros((1, m.z_dim, 13, 32, 32), device="cuda:0", dtype=torch.bfloat16)
+        dummy_z = torch.zeros((1, m.z_dim, 5, 32, 32), device="cuda:0", dtype=torch.bfloat16)
         x = m.conv2(dummy_z)
         m._conv_idx = [0]
         _, m._feat_map, m._conv_idx = m.decoder(
@@ -3420,7 +3585,7 @@ def _warmup_fast_dit_engine(pipeline, fast_model_fn, *, batch_size: int = 3) -> 
         )
         m._conv_idx = [0]
         _, m._feat_map, m._conv_idx = m.decoder(
-            x[:, :, 1:13], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=False
+            x[:, :, 1:5], feat_cache=m._feat_map, feat_idx=m._conv_idx, first_chunk=False
         )
         m.clear_cache()
         del dummy_z, x
@@ -3433,7 +3598,7 @@ def _run_tbdub_slice_impl(
     local_render_jobs: list[dict],
     audio_slice_bytes_map: dict[str, bytes],
     *,
-    mode: str = "fast_fp8_sage_compile",
+    mode: str = TBDUB_DEFAULT_MODE,
     gpu_key: str = "H100",
     seed: int = 42,
     already_25fps: bool = True,
@@ -3470,9 +3635,14 @@ def _run_tbdub_slice_impl(
         load_s = 0.0
     else:
         pipeline, prompt_embedding, load_s = _load_tbdub_pipeline(variant=pcfg["variant"])
-        use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
+        cfg_m = _parse_engine_mode(mode)
         fast_model_fn = _build_fast_dit_engine(
-            pipeline, prompt_embedding, use_sage=use_sage, use_fp8=use_fp8, use_compile=use_compile
+            pipeline,
+            prompt_embedding,
+            quant_mode=cfg_m["quant_mode"],
+            attn_backend=cfg_m["attn_backend"],
+            use_compile=cfg_m["use_compile"],
+            compile_mode=cfg_m["compile_mode"],
         )
     if use_lighttae and lighttae_decoder is None:
         lighttae_decoder = _load_lighttae_wan22_decoder()
@@ -4250,38 +4420,33 @@ class DubSyncWorker:
         for cand in ("/root", str(Path(__file__).resolve().parent)):
             if cand not in sys.path:
                 sys.path.insert(0, cand)
-        from drama3_engine import (
-            GanttRecorder,
-            VLLMOmniDrama3Engine,
-            find_and_patch_fish_omni_fastboot_yaml,
-        )
+        from drama3_engine import AudioCppDrama3Engine, GanttRecorder
 
         self._recorder = GanttRecorder()
 
         # Ensure persistent sm_120 cache directories exist on the mounted Modal volumes
-        inductor_dir = Path(MODELS_MOUNT) / "inductor_cache_sm120"
+        inductor_dir = Path(MODELS_MOUNT) / INDUCTOR_CACHE_SUBDIR
         inductor_dir.mkdir(parents=True, exist_ok=True)
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_dir)
         os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
 
-        drama3_cache = Path(LLM_MODELS_MOUNT) / "vllm_cache"
-        drama3_cache.mkdir(parents=True, exist_ok=True)
-        fastboot_yaml = find_and_patch_fish_omni_fastboot_yaml(
-            DRAMA3_VLLM_BIN,
-            self._base_tmp / "fish_omni_fastboot.yaml",
-            _patch_fish_omni_fastboot_yaml,
-        )
-        drama3_local = Path(DRAMA3_DIR)
-        self._drama3_engine = VLLMOmniDrama3Engine(
-            model_ref=str(drama3_local) if (drama3_local / "config.json").exists() else "fishaudio/drama-3",
-            vllm_bin=DRAMA3_VLLM_BIN,
+        self._drama3_engine = AudioCppDrama3Engine(
+            model_path=DRAMA3_GGUF_PATH,
+            server_bin=AUDIOCPP_SERVER_BIN,
             port=8012,
-            stage_configs_path=fastboot_yaml,
-            cache_dir=drama3_cache,
+            served_model_name="fishaudio/drama-3",
+            perf_mode="cuda_perf",
+            moe_cpu_expert_layers=0,
+            context_length=4096,
+            threads=8,
+            temperature=0.75,
+            top_p=0.85,
+            top_k=4097,
         )
         print(
-            f"[DubSyncWorker/RTX-PRO-6000] Serverless single-GPU container ready in {time.monotonic() - t0:.2f}s "
-            f"(drama3_local={(drama3_local / 'config.json').exists()}, fastboot_yaml={bool(fastboot_yaml)})",
+            f"[DubSyncWorker/sm_120] Serverless single-GPU container ready in {time.monotonic() - t0:.2f}s "
+            f"(audiocpp_gguf={Path(DRAMA3_GGUF_PATH).exists()}, default_mode={TBDUB_DEFAULT_MODE}, "
+            f"default_preset={TBDUB_DEFAULT_PRESET})",
             flush=True,
         )
 
@@ -4326,7 +4491,7 @@ class DubSyncWorker:
 
     def _ensure_tbdub_mode(
         self,
-        mode: str = "fast_fp8_sage_compile",
+        mode: str = TBDUB_DEFAULT_MODE,
         *,
         variant: str = "teacher",
         need_lighttae: bool = False,
@@ -4350,13 +4515,14 @@ class DubSyncWorker:
                 engine=f"tbdub_{variant}",
                 phase="load",
             ):
-                use_sage, use_fp8, use_compile = _parse_mode_flags(mode)
+                cfg_m = _parse_engine_mode(mode)
                 self._fast_model_fn = _build_fast_dit_engine(
                     self.pipeline,
                     self.prompt_embedding,
-                    use_sage=use_sage,
-                    use_fp8=use_fp8,
-                    use_compile=use_compile,
+                    quant_mode=cfg_m["quant_mode"],
+                    attn_backend=cfg_m["attn_backend"],
+                    use_compile=cfg_m["use_compile"],
+                    compile_mode=cfg_m["compile_mode"],
                 )
                 self._active_mode = mode
         if need_lighttae and self._lighttae_decoder is None:
@@ -4578,84 +4744,98 @@ class DubSyncWorker:
         refs: dict[str, dict],
         jobs: list[dict],
         *,
-        max_workers: int = 16,
+        max_workers: int = 1,
     ) -> tuple[dict[str, bytes], dict]:
-        """Stage 3c: High-batch Fish Audio Drama 3 synthesis (44.1 kHz, stays HOT across Hydrogen Pass-2!)."""
-        import concurrent.futures
+        """Stage 3c: Native CUDA `audio.cpp` Fish Drama 3 synthesis (44.1 kHz, stays HOT across Hydrogen Pass-2!)."""
         import shutil as _sh
-        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
         from drama3_engine import _http_post
 
         t0 = time.monotonic()
-        workers = max(1, min(32, int(max_workers or 16)))
         with self._gpu_lock:
             self._prepare_for_engine("drama3")
-            # Download weights once onto drama3_vol if absent
-            target = Path(DRAMA3_DIR)
-            if not (target / "config.json").exists():
-                from huggingface_hub import snapshot_download
+            # Download Jmica/Drama-3-GGUF V2 Q4_K+F32R+BF16H once onto drama3_vol if absent
+            gguf_path = Path(DRAMA3_GGUF_PATH)
+            if not gguf_path.exists() or gguf_path.stat().st_size < 10_000_000_000:
+                from huggingface_hub import hf_hub_download
 
-                target.mkdir(parents=True, exist_ok=True)
-                print(f"[DubSyncWorker/drama3] Downloading fishaudio/drama-3 -> {DRAMA3_DIR} ...", flush=True)
-                snapshot_download(repo_id="fishaudio/drama-3", local_dir=str(target))
+                gguf_path.parent.mkdir(parents=True, exist_ok=True)
+                print(
+                    f"[DubSyncWorker/drama3] Downloading {DRAMA3_GGUF_REPO}::{DRAMA3_GGUF_FILENAME} -> {gguf_path} ...",
+                    flush=True,
+                )
+                hf_hub_download(
+                    repo_id=DRAMA3_GGUF_REPO,
+                    filename=DRAMA3_GGUF_FILENAME,
+                    local_dir=str(gguf_path.parent),
+                )
                 drama3_vol.commit()
-                self._drama3_engine.model_ref = str(target)
 
             self._drama3_engine.ensure_awake(self._recorder, stage="Stage 3 Voice")
             base = self._drama3_engine.base_url
 
             ref_tmp = Path(tempfile.mkdtemp(prefix="dubsync_d3_refs_"))
-            ref_urls: dict[str, str] = {}
+            ref_paths: dict[str, Path] = {}
             for spk, entry in (refs or {}).items():
                 wb = entry.get("wav_bytes")
                 if wb:
-                    fn = f"ref_{spk}.wav"
-                    (ref_tmp / fn).write_bytes(wb)
-                    ref_urls[spk] = fn
+                    dst = (ref_tmp / f"ref_{spk}.wav").resolve()
+                    dst.write_bytes(wb)
+                    ref_paths[spk] = dst
 
-            class _QuietRefHandler(SimpleHTTPRequestHandler):
-                def __init__(self_h, *a, **kw):
-                    super().__init__(*a, directory=str(ref_tmp), **kw)
-
-                def log_message(self_h, fmt, *a):
-                    return
-
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuietRefHandler)
-            ref_port = httpd.server_address[1]
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
-            def _synth_one(job: dict) -> tuple[str, bytes]:
+            def _synth_one(idx: int, job: dict) -> tuple[str, bytes]:
                 key = str(job["key"])
                 spk = str(job["speaker_id"])
                 ref = (refs or {}).get(spk) or {}
                 formatted = _clean_text_for_drama3(str(job["text"]), str(job.get("delivery_style") or ""))
+                base_seed = 42 + idx
                 body: dict = {
-                    "model": self._drama3_engine.model_ref,
+                    "model": self._drama3_engine.api_model_name,
                     "input": formatted,
-                    "voice": "default",
-                    "response_format": "wav",
-                    "temperature": 0.7,
-                    "top_p": 0.85,
+                    "seed": base_seed,
+                    "options": {
+                        "temperature": self._drama3_engine.temperature,
+                        "top_p": self._drama3_engine.top_p,
+                        "top_k": self._drama3_engine.top_k,
+                        "max_tokens": 1024,
+                    },
                 }
-                if spk in ref_urls:
-                    body["ref_audio"] = f"http://127.0.0.1:{ref_port}/{ref_urls[spk]}"
-                    body["ref_text"] = _clean_text_for_drama3(str(ref.get("ref_text") or ""), is_ref_text=True)
-                wav_b = _http_post(f"{base}/v1/audio/speech", body, timeout_s=180.0)
-                return key, wav_b
+                if spk in ref_paths:
+                    body["voice_ref"] = str(ref_paths[spk])
+                    body["reference_text"] = _clean_text_for_drama3(
+                        str(ref.get("ref_text") or ""), is_ref_text=True
+                    )
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        req_body = dict(body)
+                        req_body["seed"] = base_seed + attempt * 17
+                        req_opts = dict(body["options"])
+                        if attempt > 0:
+                            req_opts["temperature"] = min(0.95, float(req_opts["temperature"]) + 0.08 * attempt)
+                        req_body["options"] = req_opts
+                        wav_b = _http_post(f"{base}/v1/audio/speech", req_body, timeout_s=240.0)
+                        if len(wav_b) < 1024:
+                            raise RuntimeError(f"Tiny audio.cpp WAV response ({len(wav_b)} B)")
+                        return key, wav_b
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            time.sleep(0.25)
+                assert last_exc is not None
+                raise last_exc
 
             out_map: dict[str, bytes] = {}
             try:
                 with self._recorder.span(
                     stage="Stage 3 Voice",
-                    sub_stage=f"Fish Drama 3 batch ({len(jobs)} clauses, w={workers})",
+                    sub_stage=f"Fish Drama 3 audio.cpp ({len(jobs)} clauses)",
                     engine=self._drama3_engine.name,
                     phase="compute",
                 ):
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                        for k, wb in pool.map(_synth_one, jobs):
-                            out_map[k] = wb
+                    for idx, job in enumerate(jobs):
+                        k, wb = _synth_one(idx, job)
+                        out_map[k] = wb
             finally:
-                httpd.shutdown()
                 _sh.rmtree(ref_tmp, ignore_errors=True)
 
         wall_s = round(time.monotonic() - t0, 2)
@@ -4664,11 +4844,12 @@ class DubSyncWorker:
             "clips_synthesized": len(out_map),
             "wall_s": wall_s,
             "usd": usd,
+            "engine": self._drama3_engine.name,
             "gpu_key": "RTX-PRO-6000",
             "task_id": os.environ.get("MODAL_TASK_ID", ""),
         }
         print(
-            f"[DubSyncWorker/drama3] Synthesized {len(out_map)} batch(es) in {wall_s:.2f}s (w={workers}, ${usd:.4f})",
+            f"[DubSyncWorker/drama3] Synthesized {len(out_map)} batch(es) via audio.cpp in {wall_s:.2f}s (${usd:.4f})",
             flush=True,
         )
         return out_map, stats
@@ -4679,7 +4860,7 @@ class DubSyncWorker:
         video_slice_bytes: bytes,
         local_render_jobs: list[dict],
         audio_slice_bytes_map: dict[str, bytes],
-        mode: str = "fast_fp8_sage_compile",
+        mode: str = TBDUB_DEFAULT_MODE,
         already_25fps: bool = True,
         chunk_index: int = 0,
         stage_job_id: str | None = None,

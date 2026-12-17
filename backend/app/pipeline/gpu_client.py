@@ -5,10 +5,10 @@ Tailored exclusively for ONE serverless GPU container (`gpu="RTX-PRO-6000"`, 96 
   - Stage 1 Prepare: parallel 3-pass Stems+Denoise (10Hz vocal envelope) || 25fps BT.709
     -> 25fps GPU RetinaFace-R34 + OC-SORT + Light-ASD -> VRAM released.
   - Stage 3a Anchor: OpenVoice v2 (MIT) timbre adaptation on local NVMe.
-  - Stage 3c Voice: Isolated high-batch Fish Audio Drama 3 (`vllm-omni`, `max_workers=16`,
-    stays HOT in VRAM while Gemini 4 Hydrogen runs Pass-2 feedback in the cloud!).
-  - Stage 5 Lip-Sync: Unloads Drama 3 -> TBDub V1.1 Teacher 12-step (`fast_fp8_sage_compile`,
-    persistent `/models/inductor_cache_sm120`) + streaming `Wan2.2_VAE` + `V3_CRISP`.
+  - Stage 3c Voice: Native C++/CUDA `0xShug0/audio.cpp` (`Jmica/Drama-3-GGUF` V2 `Q4_K+F32R+BF16H`,
+    `24.98 GiB` peak, `15.7s` cold / `1.4s` warm, stays HOT in VRAM across Hydrogen Pass-2!).
+  - Stage 5 Lip-Sync: Unloads Drama 3 -> TBDub V1.1 `"fast"` preset (`T8_sh5_s321_ltae`) on Blackwell
+    `fast_int8_sage2pp_autotune_compile` (INT8 W8A8 + `SageAttention 2++` + chunked `lighttaew2_2_v2`) + `V3_CRISP`.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ class GPUClient:
 
     app_name: str = "dubsync-modal-engine"
     class_name: str = "DubSyncWorker"
-    default_mode: str = "fast_fp8_sage_compile"
+    default_mode: str = "fast_int8_sage2pp_autotune_compile"
     backend_name: str = "modal_rtx_pro_6000"
     _worker: Any = None
 
