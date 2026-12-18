@@ -120,7 +120,7 @@ class GPUClient:
     worker_token: str = ""
     endpoint_id: str = ""
     api_key: str = ""
-    default_mode: str = "fast_int8_sage2pp_autotune_compile"
+    default_mode: str = "fast_int8_sage2pp_compile"
     backend_name: str = "runpod_serverless_rtx_5090"
     request_timeout_s: float = 1800.0
     poll_interval_s: float = 1.5

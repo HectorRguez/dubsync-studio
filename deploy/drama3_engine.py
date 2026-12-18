@@ -217,7 +217,7 @@ class AudioCppDrama3Engine:
     perf_mode: str = "cuda_perf"
     moe_cpu_expert_layers: int = 0
     context_length: int = 4096
-    threads: int = 8
+    threads: int = field(default_factory=lambda: min(16, max(8, os.cpu_count() or 8)))
     temperature: float = 0.75
     top_p: float = 0.85
     top_k: int = 4097

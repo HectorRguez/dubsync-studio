@@ -681,8 +681,10 @@ def test_unified_single_h100_dubsync_worker_architecture(tmp_path: Path) -> None
     for removed in ("WarmStemsH100", "WarmStemsL40S", "WarmTBDubB200", "WarmTBDubRTXPro6000", "WarmTBDubH100"):
         assert not hasattr(mw, removed), f"Legacy class {removed} should be removed"
     src_text = (Path(__file__).resolve().parents[2] / "deploy" / "gpu_worker.py").read_text(encoding="utf-8")
-    for dead_token in ("_level_live_ambience", "bf16_eager", "h264_nvenc", "GPU_RATE_PER_S"):
+    for dead_token in ("_level_live_ambience", "bf16_eager", "GPU_RATE_PER_S"):
         assert dead_token not in src_text, f"Legacy fallback token {dead_token} should be removed"
+    # Blackwell RTX 5090 uses 9th-gen hardware NVENC with automatic libx264 fallback.
+    assert "h264_nvenc" in src_text and "libx264" in src_text
 
 
 def test_speaker_visuals_parsing_and_direct_vision_injection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1498,7 +1500,7 @@ def test_tbdub_fast_stack_cfg_schedule_and_gpu_client(tmp_path: Path) -> None:
     # 1. Single fast stack constants & exact 17-NFE scheduled 3->2->1 CFG profile
     assert mw.TBDUB_NUM_STEPS == 8
     assert mw.TBDUB_SIGMA_SHIFT == 5.0
-    assert mw.TBDUB_DEFAULT_MODE == "fast_int8_sage2pp_autotune_compile"
+    assert mw.TBDUB_DEFAULT_MODE == "fast_int8_sage2pp_compile"
     assert not hasattr(mw, "TBDUB_PRESETS")
     assert not hasattr(mw, "TBDUB_STUDENT_CKPT")
     assert not hasattr(mw, "TBDUB_LIGHTTAE_CKPT")
