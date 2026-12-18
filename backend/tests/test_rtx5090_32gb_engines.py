@@ -17,14 +17,14 @@ from drama3_engine import AudioCppDrama3Engine
 
 
 def _load_parse_engine_mode():
-    src = (DEPLOY_DIR / "modal_worker.py").read_text(encoding="utf-8")
+    src = (DEPLOY_DIR / "gpu_worker.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     ns: dict = {}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "_parse_engine_mode":
-            exec(compile(ast.Module(body=[node], type_ignores=[]), "modal_worker.py", "exec"), {"Any": object}, ns)
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "gpu_worker.py", "exec"), {"Any": object}, ns)
             return ns["_parse_engine_mode"]
-    raise AssertionError("_parse_engine_mode not found in deploy/modal_worker.py")
+    raise AssertionError("_parse_engine_mode not found in deploy/gpu_worker.py")
 
 
 class TestFastEngineConfigs(unittest.TestCase):

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""DubSync Studio — Unified CLI Runner (delegates 100% to `app.pipeline.runner`).
+"""DubSync Studio — Unified CLI Runner (RunPod Serverless RTX 5090 prod / Vast.ai RTX 5090 dev).
 
 Usage:
-  python deploy/run_dubsync.py --input /path/to/clip.mp4 --src es --tgt en --accent "American (Natural US)" --multi --stop-after
-  python deploy/run_dubsync.py --input /path/to/clip.mp4 --src en --tgt es --accent "Spain (Castilian)" --multi --out-dir ./outputs
+  # Production (RunPod Serverless RTX 5090 scale-to-zero)
+  RUNPOD_ENDPOINT_ID=<endpoint-id> GOOGLE_CLOUD_PROJECT=<gcp-project> \\
+  backend/.venv/bin/python deploy/run_dubsync.py \\
+    --input /path/to/clip.mp4 --src es --tgt en --accent "American (Natural US)" --multi
+
+  # Development (Vast.ai RTX 5090 HTTP worker on :8080)
+  DUBSYNC_WORKER_URL=http://127.0.0.1:8080 GOOGLE_CLOUD_PROJECT=<gcp-project> \\
+  backend/.venv/bin/python deploy/run_dubsync.py \\
+    --input /path/to/clip.mp4 --src en --tgt es --accent "Spain (Castilian)" --multi --stop-vast <instance-id>
 """
 
 from __future__ import annotations
@@ -26,7 +33,6 @@ from app.pipeline.runner import run_dubbing_pipeline  # noqa: E402
 from app.schemas import PipelineOptions  # noqa: E402
 
 DEFAULT_OUT_ROOT = REPO_ROOT / "outputs"
-MODAL_APP_NAME = "dubsync-modal-engine"
 
 
 def _ffprobe_video_stats(video_path: Path) -> dict:
@@ -68,22 +74,20 @@ def _measure_lufs(video_path: Path) -> float | None:
     return round(float(m.group(1)), 2) if m else None
 
 
-def _stop_dubsync_modal_containers() -> None:
-    """Stop any lingering `dubsync-modal-engine` containers immediately when done."""
+def _cleanup_vast_instance(instance_id: str, *, destroy: bool = False) -> None:
+    """Stop or destroy a Vast.ai dev RTX 5090 instance immediately when done."""
+    iid = instance_id.strip()
+    if not iid:
+        return
+    verb = "destroy" if destroy else "stop"
     try:
-        out = subprocess.check_output([sys.executable, "-m", "modal", "container", "list", "--json"], text=True, timeout=20)
-        containers = json.loads(out or "[]")
-        stopped = 0
-        for c in containers:
-            app_name = str(c.get("App Name") or c.get("app_name") or "")
-            cid = str(c.get("Container ID") or c.get("container_id") or "")
-            if app_name == MODAL_APP_NAME and cid:
-                subprocess.run([sys.executable, "-m", "modal", "container", "stop", "--yes", cid], capture_output=True, timeout=20)
-                stopped += 1
-        if stopped:
-            print(f"[CLEANUP] Stopped {stopped} idle {MODAL_APP_NAME} container(s) (0s idle burn).", flush=True)
+        vast_bin = str(Path(sys.executable).parent / "vastai")
+        if not Path(vast_bin).exists():
+            vast_bin = "vastai"
+        subprocess.run([vast_bin, verb, "instance", iid], check=True, timeout=30)
+        print(f"[CLEANUP] Vast.ai {verb} instance {iid} complete (0s idle burn).", flush=True)
     except Exception as exc:
-        print(f"[CLEANUP] Warning checking/stopping Modal containers: {exc}", flush=True)
+        print(f"[CLEANUP] Warning running vastai {verb} instance {iid}: {exc}", flush=True)
 
 
 def run_clip(
@@ -170,7 +174,7 @@ def run_clip(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="DubSync Studio CLI — Single-GPU Fast Dubbing Pipeline")
+    parser = argparse.ArgumentParser(description="DubSync Studio CLI — RunPod Serverless / Vast.ai RTX 5090 Pipeline")
     parser.add_argument("--input", type=Path, required=True, help="Local MP4 video path to dub")
     parser.add_argument("--clip-id", default=None, help="Output subfolder name (defaults to input filename stem)")
     parser.add_argument("--src", default="en", help="Source language code (e.g. en, es, fr)")
@@ -178,10 +182,18 @@ def main() -> int:
     parser.add_argument("--accent", default="Spain (Castilian)", help="Target accent label")
     parser.add_argument("--multi", dest="multi", action="store_true", default=True)
     parser.add_argument("--solo", dest="multi", action="store_false")
-    parser.add_argument("--stop-after", action="store_true", help="Stop DubSync Modal containers immediately when done")
+    parser.add_argument("--endpoint-id", default=None, help="Production RunPod Serverless RTX 5090 endpoint ID")
+    parser.add_argument("--worker-url", default=None, help="Dev Vast.ai / local HTTP GPU worker URL (overrides serverless)")
+    parser.add_argument("--stop-vast", default=None, help="Stop this Vast.ai dev instance ID immediately when done")
+    parser.add_argument("--destroy-vast", default=None, help="Destroy this Vast.ai dev instance ID immediately when done")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_ROOT)
     parser.add_argument("--keep-temp", action="store_true")
     args = parser.parse_args()
+
+    if args.endpoint_id:
+        os.environ["RUNPOD_ENDPOINT_ID"] = args.endpoint_id
+    if args.worker_url:
+        os.environ["DUBSYNC_WORKER_URL"] = args.worker_url
 
     try:
         summary = run_clip(
@@ -195,8 +207,10 @@ def main() -> int:
             keep_temp=args.keep_temp,
         )
     finally:
-        if args.stop_after:
-            _stop_dubsync_modal_containers()
+        if args.destroy_vast:
+            _cleanup_vast_instance(args.destroy_vast, destroy=True)
+        elif args.stop_vast:
+            _cleanup_vast_instance(args.stop_vast, destroy=False)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     sum_path = args.out_dir / "summary.json"

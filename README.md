@@ -2,7 +2,7 @@
 
 **[Live Multi-Language Showcase (Hugging Face Space) →](https://huggingface.co/spaces/HectorRguez/dubsync-studio)** — switch between **Original**, **Spanish**, and **French** (or **Original ES**, **English**, and **French**) **while any video keeps playing** across 5 legally clear clips, including two ~2-minute multi-speaker U.S. government press briefings.
 
-DubSync Studio is an open-source, end-to-end video dubbing and visual lip-sync pipeline tailored for a **single 24–32 GB+ NVIDIA GPU** (scale-to-zero Modal, RunPod, or local Docker/Linux) paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI run the exact same universal 5-step pipeline (`Prepare ∥ Direct` → `Voice ∥ Route` → `Render`).
+DubSync Studio is an open-source, end-to-end video dubbing and visual lip-sync pipeline tailored for a **single RunPod RTX 5090 (32 GB Blackwell `sm_120`)** — or any 24–32 GB+ NVIDIA GPU via Docker/Linux — paired with **Google Cloud Vertex AI** (`gemini-4-hydrogen` + `gemini-3.8-flash-lite-tts`). Both the FastAPI web studio and the headless CLI run the exact same universal 5-step pipeline (`Prepare ∥ Direct` → `Voice ∥ Route` → `Render`).
 
 ## Why this `"fast"` single-GPU stack
 
@@ -20,27 +20,32 @@ Everything in this repository is streamlined around **one verified `"fast"` setu
 
 ---
 
-## Quick Start (Modal, RunPod, or Local 24–32 GB GPU)
+## Quick Start (RunPod RTX 5090 or Local 24–32 GB GPU)
 
-All model weights are **100% ungated** (no Hugging Face token required). You only need `GOOGLE_CLOUD_PROJECT` (Vertex AI credentials for Stage 2/3a/4) and a single 24–32 GB+ NVIDIA GPU.
+All model weights are **100% ungated** (no Hugging Face token required). You only need `GOOGLE_CLOUD_PROJECT` (Vertex AI credentials for Stage 2/3a/4) and a single 24–32 GB+ NVIDIA GPU (production default: **RunPod RTX 5090 32 GB**, `$0.69/hr` Community / `$1.39/hr` Secure Cloud).
 
-### Option A — Modal Serverless (1× Blackwell GPU, scales to zero in 60 s)
+### Option A — Production (RunPod Serverless RTX 5090) + Development (Vast.ai RTX 5090)
+
+Both environments run the **exact same single-GPU `Dockerfile` (`sm_120`) and `deploy/gpu_worker.py`**:
 
 ```bash
-# 1. Initialize local virtualenv & backend/.env
-./scripts/init.sh --target modal
+# 1. Build & push the sm_120 RTX 5090 Docker image once
+docker build --build-arg CUDA_ARCH=120 --build-arg TORCH_CUDA_ARCH_LIST=12.0 -t <registry>/dubsync-studio:sm120 .
+docker push <registry>/dubsync-studio:sm120
 
-# 2. Authenticate Modal (once), deploy the single-GPU worker, and cache all weights on CPU
-backend/.venv/bin/modal token new
-backend/.venv/bin/modal deploy deploy/modal_worker.py
-backend/.venv/bin/modal run deploy/modal_worker.py::ensure_weights
+# 2a. Production — scale-to-zero RunPod Serverless RTX 5090 (workers-min=0, $0 idle spend)
+./scripts/deploy_runpod_5090.sh --image <registry>/dubsync-studio:sm120 --name dubsync-rtx5090
+# Then set RUNPOD_ENDPOINT_ID=<id> and RUNPOD_API_KEY=<key> in backend/.env
 
-# 3. Dub any video clip end-to-end
+# 2b. Development — cheap on-demand Vast.ai RTX 5090 (~$0.47-$0.55/hr)
+./scripts/deploy_vast_5090.sh --image <registry>/dubsync-studio:sm120
+# Open SSH tunnel (-L 8080:127.0.0.1:8080) and run with auto-stop:
+DUBSYNC_WORKER_URL=http://127.0.0.1:8080 \
 GOOGLE_CLOUD_PROJECT=<your-gcp-project> \
 backend/.venv/bin/python deploy/run_dubsync.py \
   --input /path/to/clip.mp4 \
-  --src es --tgt en --accent "US (General American)" \
-  --multi --stop-after
+  --src es --tgt en --accent "American (Natural US)" \
+  --multi --stop-vast <instance-id>
 ```
 
 ### Option B — Reproducible Docker Image (RunPod or Local `--gpus all`)

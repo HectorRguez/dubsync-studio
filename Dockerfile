@@ -142,10 +142,12 @@ COPY deploy/ /app/deploy/
 COPY scripts/ /app/scripts/
 
 RUN pip install --no-cache-dir --no-deps -e /app/backend && \
-    pip install --no-cache-dir fastapi "uvicorn[standard]" pydantic pydantic-settings python-multipart httpx modal && \
+    pip install --no-cache-dir fastapi "uvicorn[standard]" pydantic pydantic-settings python-multipart httpx runpod && \
     chmod +x /app/scripts/init.sh
 
 VOLUME ["/models", "/app/outputs"]
-EXPOSE 8000 8012
+EXPOSE 8000 8012 8080
 
-CMD ["uvicorn", "app.main:app", "--app-dir", "/app/backend", "--host", "0.0.0.0", "--port", "8000"]
+# Default: Production RunPod Serverless RTX 5090 scale-to-zero handler.
+# Dev (Vast.ai RTX 5090 / local Docker): set DUBSYNC_WORKER_MODE=http (serves /rpc on :8080).
+CMD ["python", "/app/deploy/gpu_worker.py"]

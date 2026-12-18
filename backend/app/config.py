@@ -43,10 +43,16 @@ class Settings(BaseSettings):
     cloud_run_region: str = Field(default="europe-west1", alias="DUBSYNC_CLOUD_RUN_REGION")
     cloud_run_worker_job: str = Field(default="dubsync-worker-l4", alias="DUBSYNC_CLOUD_RUN_WORKER_JOB")
 
-    # Local Storage & Single-GPU Serverless Worker (Modal 1x RTX PRO 6000 `DubSyncWorker`)
+    # Local Storage & Single-GPU RTX 5090 Worker (`deploy/gpu_worker.py::DubSyncWorker`)
+    # Production: RunPod Serverless RTX 5090 scale-to-zero (RUNPOD_ENDPOINT_ID + RUNPOD_API_KEY)
+    # Dev: Vast.ai RTX 5090 HTTP worker / local Docker (DUBSYNC_WORKER_URL + optional DUBSYNC_WORKER_TOKEN)
     data_dir: Path = Field(default=BACKEND_ROOT / "data" / "jobs", alias="DUBSYNC_DATA_DIR")
     cache_dir: Path = Field(default=BACKEND_ROOT / "data" / "cache", alias="DUBSYNC_CACHE_DIR")
-    modal_app_name: str = Field(default="dubsync-modal-engine", alias="DUBSYNC_MODAL_APP_NAME")
+    runpod_endpoint_id: str = Field(default="", alias="RUNPOD_ENDPOINT_ID")
+    runpod_api_key: str = Field(default="", alias="RUNPOD_API_KEY")
+    runpod_gpu_id: str = Field(default="NVIDIA GeForce RTX 5090", alias="RUNPOD_GPU_ID")
+    worker_url: str = Field(default="", alias="DUBSYNC_WORKER_URL")
+    worker_token: str = Field(default="", alias="DUBSYNC_WORKER_TOKEN")
 
     # CPU-only / CI mock mode
     mock_pipeline: bool = Field(default=False, alias="DUBSYNC_MOCK_PIPELINE")
@@ -88,12 +94,13 @@ class Settings(BaseSettings):
         return self.storage_backend == "gcp"
 
     def venv_readiness(self) -> dict[str, bool]:
-        gpu_configured = bool(self.modal_app_name.strip())
+        gpu_configured = bool(self.runpod_endpoint_id.strip() or self.worker_url.strip())
         return {"stems": gpu_configured, "tbdub": gpu_configured}
 
     def cpp_engine_readiness(self) -> dict[str, bool]:
         return {
-            "modal_rtx_pro_6000": bool(self.modal_app_name.strip()),
+            "runpod_serverless_rtx_5090": bool(self.runpod_endpoint_id.strip()),
+            "vast_dev_rtx_5090": bool(self.worker_url.strip()),
         }
 
     def ensure_dirs(self) -> None:

@@ -2,7 +2,7 @@
 
 DubSync Studio's application code (FastAPI backend, universal 5-step pipeline orchestrator, Modal/Colab GPU workers, CLI, and React frontend) is released under the **MIT License** (see [LICENSE](LICENSE)).
 
-The production stack runs on a **single 24–32 GB+ NVIDIA GPU** (`DubSyncWorker` on scale-to-zero Modal, RunPod, or local Docker) paired with **Google Cloud Vertex AI**:
+The production stack runs on a **single RunPod RTX 5090 (32 GB)** — or any 24–32 GB+ NVIDIA GPU via Docker — paired with **Google Cloud Vertex AI**:
 - **Zero GPL ML dependencies**
 - **Zero gated Hugging Face tokens required**
 - **Two voice-cloning engine modes:**
@@ -28,8 +28,8 @@ The production stack runs on a **single 24–32 GB+ NVIDIA GPU** (`DubSyncWorker
 | **Step 5 · Visual Lip-Sync DiT** | **Alibaba TBDub V1.1 Teacher (8-Step Scheduled 3→2→1 CFG)** (`TaoLiveAIGC/TBDub`) | Alibaba TaoLiveAIGC | **Apache 2.0** | **Apache 2.0** | 8-step Wan2.2-5B DiT teacher (17 NFEs/clip, `sigma_shift=5.0`, `audio_cfg=5.0, ref_cfg=2.5`) in `fast_int8_sage2pp_autotune_compile` (`torchao` INT8 W8A8 + `SageAttention 2++`), Active-RMS HuBERT, `1.26×` mouth-centered framing, 5-frame real-frame camera-cut pre-roll, and `V3_CRISP` compositing. |
 | **Step 5 · 3D Causal VAE** | **Wan2.2 48-ch VAE** (`Wan-AI/Wan2.2-TI2V-5B`) | Alibaba Wan-AI | **Apache 2.0** | **Apache 2.0** | Chunked causal streaming encode & decode (`chunk_t=4` on 24–32 GB / `chunk_t=6` on >36 GB, `1.64 s/clip`, `<= 18 GiB` VRAM, `0.97×` mouth/beard sharpness). |
 | **Step 5 · Audio Encoder** | **`facebook/hubert-large-ll60k`** | Meta AI | **MIT** | **MIT** | Ungated 16 kHz speech encoder driven by Active-RMS normalized lossless 16 kHz mono FLAC audio with 5-frame (`200 ms`) real-frame pre-roll. |
-| **GPU Runtime Libraries** | **PyTorch**, **TorchAO**, **SageAttention 2++**, **Diffusers**, **Transformers**, **`audio.cpp`**, **OpenCV**, **SciPy** | PyTorch / THU-ML / Hugging Face / `0xShug0` / OpenCV | **BSD-3 / MIT / Apache 2.0** | N/A | Standard permissive Python/CUDA/C++ ML stack inside the single-GPU Modal/Docker worker (`DubSyncWorker`). |
-| **Cloud Infrastructure** | **Modal** (single-GPU scale-to-zero) / **RunPod** / **Local Docker** + **Google Cloud Vertex AI** | Modal / RunPod / Google Cloud | Managed Services | **Commercial ToS** | Scale-to-zero single-GPU execution (`DubSyncWorker` `scaledown_window=60`, `max_containers=1`) or self-hosted Docker/RunPod. |
+| **GPU Runtime Libraries** | **PyTorch**, **TorchAO**, **SageAttention 2++**, **Diffusers**, **Transformers**, **`audio.cpp`**, **OpenCV**, **SciPy** | PyTorch / THU-ML / Hugging Face / `0xShug0` / OpenCV | **BSD-3 / MIT / Apache 2.0** | N/A | Standard permissive Python/CUDA/C++ ML stack inside the single-GPU RunPod/Docker worker (`DubSyncWorker`). |
+| **Cloud Infrastructure** | **RunPod** (single RTX 5090 Serverless / HTTP Pod) / **Local Docker** + **Google Cloud Vertex AI** | RunPod / Google Cloud | Managed Services | **Commercial ToS** | Single-GPU RTX 5090 execution (`DubSyncWorker`, `workers-min=0, workers-max=1, idle-timeout=60s`) or self-hosted Docker. |
 | **Audio/Video Mux** | **FFmpeg / ffprobe** | FFmpeg Project | **LGPL 2.1+ / GPL 2+** *(build-dependent)* | N/A | Invoked strictly as an external CLI binary (`subprocess`), never linked into application code. Select an LGPL FFmpeg build if redistributing containers commercially without GPL obligations. |
 
 ---

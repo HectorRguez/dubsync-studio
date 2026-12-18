@@ -465,7 +465,7 @@ def test_commercial_safe_single_tbdub_stack_hygiene() -> None:
         repo_root / "backend" / "app" / "pipeline" / "shot_router.py",
         repo_root / "backend" / "app" / "pipeline" / "gpu_client.py",
         repo_root / "backend" / "app" / "pipeline" / "runner.py",
-        repo_root / "deploy" / "modal_worker.py",
+        repo_root / "deploy" / "gpu_worker.py",
         repo_root / "deploy" / "run_dubsync.py",
         repo_root / "LICENSES.md",
         repo_root / "README.md",

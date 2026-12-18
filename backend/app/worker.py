@@ -303,9 +303,10 @@ def main() -> None:
 
     cold_start_s = time.monotonic() - t_boot
     log.info(
-        "Worker ready in %.2fs (Modal H100 app=%s).",
+        "Worker ready in %.2fs (RunPod Serverless RTX 5090 endpoint=%s, dev_url=%s).",
         cold_start_s,
-        settings.modal_app_name,
+        settings.runpod_endpoint_id or "unset",
+        settings.worker_url or "unset",
     )
 
     execution_name = os.environ.get("CLOUD_RUN_EXECUTION", "")

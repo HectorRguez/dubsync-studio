@@ -529,45 +529,9 @@ def test_hydrogen_orchestrator_selective_high_detail_spans(tmp_path: Path, monke
 
 def _load_modal_worker_for_test(tmp_path: Path):
     import importlib.util
-    import sys
-    import types
 
-    if "modal" not in sys.modules:
-        shim = types.ModuleType("modal")
-
-        class _NoOpImage:
-            @classmethod
-            def debian_slim(cls, *a, **kw): return cls()
-            @classmethod
-            def from_registry(cls, *a, **kw): return cls()
-            def apt_install(self, *a, **kw): return self
-            def pip_install(self, *a, **kw): return self
-            def env(self, *a, **kw): return self
-            def run_commands(self, *a, **kw): return self
-            def entrypoint(self, *a, **kw): return self
-            def add_local_file(self, *a, **kw): return self
-
-        class _NoOpVolume:
-            @classmethod
-            def from_name(cls, *a, **kw): return cls()
-            def reload(self): return None
-            def commit(self): return None
-
-        class _NoOpApp:
-            def __init__(self, *a, **kw): pass
-            def function(self, *a, **kw): return lambda fn: fn
-            def cls(self, *a, **kw): return lambda cls_obj: cls_obj
-
-        shim.Image = _NoOpImage
-        shim.Volume = _NoOpVolume
-        shim.App = _NoOpApp
-        shim.enter = lambda *a, **kw: (lambda fn: fn)
-        shim.exit = lambda *a, **kw: (lambda fn: fn)
-        shim.method = lambda *a, **kw: (lambda fn: fn)
-        sys.modules["modal"] = shim
-
-    mw_path = Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py"
-    spec = importlib.util.spec_from_file_location("modal_worker_single_gpu_test", str(mw_path))
+    mw_path = Path(__file__).resolve().parents[2] / "deploy" / "gpu_worker.py"
+    spec = importlib.util.spec_from_file_location("gpu_worker_single_gpu_test", str(mw_path))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -595,8 +559,11 @@ def test_single_gpu_serverless_worker_and_engines_contract(tmp_path: Path) -> No
         "cleanup_job",
     ):
         assert hasattr(mw.DubSyncWorker, method), f"DubSyncWorker missing {method}"
-    assert mw.MODAL_MAX_CONTAINERS == 1
-    assert mw.MODAL_SCALEDOWN_S == 60
+    assert mw.RUNPOD_MAX_WORKERS == 1
+    assert mw.RUNPOD_IDLE_TIMEOUT_S == 60
+    assert hasattr(mw, "runpod_serverless_handler")
+    assert hasattr(mw, "serve_http")
+    assert hasattr(mw, "handle_rpc")
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
     from drama3_engine import AudioCppDrama3Engine, GanttRecorder
@@ -713,7 +680,7 @@ def test_unified_single_h100_dubsync_worker_architecture(tmp_path: Path) -> None
     assert hasattr(mw, "ensure_weights")
     for removed in ("WarmStemsH100", "WarmStemsL40S", "WarmTBDubB200", "WarmTBDubRTXPro6000", "WarmTBDubH100"):
         assert not hasattr(mw, removed), f"Legacy class {removed} should be removed"
-    src_text = (Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py").read_text(encoding="utf-8")
+    src_text = (Path(__file__).resolve().parents[2] / "deploy" / "gpu_worker.py").read_text(encoding="utf-8")
     for dead_token in ("_level_live_ambience", "bf16_eager", "h264_nvenc", "GPU_RATE_PER_S"):
         assert dead_token not in src_text, f"Legacy fallback token {dead_token} should be removed"
 
@@ -1106,7 +1073,7 @@ def test_tbdub_teacher_fast_config_and_wiring(tmp_path: Path) -> None:
     assert hasattr(mw, "_normalize_audio_active_rms")
     assert hasattr(mw, "_extract_hubert_active_rms")
 
-    src = (Path(__file__).resolve().parents[2] / "deploy" / "modal_worker.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[2] / "deploy" / "gpu_worker.py").read_text(encoding="utf-8")
     assert "TBDUB_TEACHER_CKPT" in src
     assert "_extract_hubert_active_rms(pipeline, span_wav)" in src
     assert "get_ref_guidance_scale_schedule" in src
