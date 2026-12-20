@@ -1,46 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 232" width="896" height="232" role="img" aria-label="5-stage DubSync Studio pipeline on a single RTX 5090 32 GB GPU plus Vertex AI: Stage 1 Prepare (4.4 GiB VRAM), Stage 2 Direct on Vertex AI (0 GiB), Stage 3 Voice with OpenVoice v2 and audio.cpp Drama 3 (24.98 GiB), Stage 4 Route (0 GiB), Stage 5 Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (18.9 GiB). Models unload cleanly between stages.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 128" width="896" height="128" role="img" aria-label="5-stage DubSync Studio pipeline on a single RTX 5090 32 GB GPU plus Vertex AI: Stage 1 Prepare (4.4 GiB VRAM), Stage 2 Direct on Vertex AI (0 GiB), Stage 3 Voice with OpenVoice v2 and audio.cpp Drama 3 (24.98 GiB), Stage 4 Route (0 GiB), Stage 5 Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (18.9 GiB).">
   <title>DubSync Studio 5-Stage Single-GPU Architecture</title>
   <defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1.5 L9,5 L1,8.5 Z" fill="#9198a1" /></marker></defs>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
-  <text x="79.0" y="22.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 4.4 GiB</text>
-  <rect x="0.0" y="36.0" width="158.0" height="84.0" rx="7" fill="#35a877" />
-  <text x="79.0" y="63.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">1 · Prepare</text>
-  <text x="79.0" y="83.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">Stems + RetinaFace</text>
-  <text x="79.0" y="100.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">OC-SORT + Light-ASD</text>
-  <path d="M161.0,78.0 L179.5,78.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
-  <text x="263.5" y="22.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#9198a1" letter-spacing="0.4">Vertex AI · 0 GiB</text>
-  <rect x="184.5" y="36.0" width="158.0" height="84.0" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
-  <text x="263.5" y="63.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#e6edf3">2 · Direct</text>
-  <text x="263.5" y="83.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">Gemini 4 Hydrogen</text>
-  <text x="263.5" y="100.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">script + casting</text>
-  <path d="M345.5,78.0 L364.0,78.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
-  <text x="448.0" y="22.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 24.98 GiB</text>
-  <rect x="369.0" y="36.0" width="158.0" height="84.0" rx="7" fill="#35a877" />
-  <text x="448.0" y="63.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">3 · Voice</text>
-  <text x="448.0" y="83.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">OpenVoice v2 anchor</text>
-  <text x="448.0" y="100.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">audio.cpp Drama 3</text>
-  <path d="M530.0,78.0 L548.5,78.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
-  <text x="632.5" y="22.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#9198a1" letter-spacing="0.4">CPU / AI · 0 GiB</text>
-  <rect x="553.5" y="36.0" width="158.0" height="84.0" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
-  <text x="632.5" y="63.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#e6edf3">4 · Route</text>
-  <text x="632.5" y="83.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">Light-ASD + Vision</text>
-  <text x="632.5" y="100.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">shot-to-speaker</text>
-  <path d="M714.5,78.0 L733.0,78.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
-  <text x="817.0" y="22.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 18.9 GiB</text>
-  <rect x="738.0" y="36.0" width="158.0" height="84.0" rx="7" fill="#c4922a" />
-  <text x="817.0" y="63.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">5 · Lip-Sync</text>
-  <text x="817.0" y="83.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">TBDub 17-NFE DiT</text>
-  <text x="817.0" y="100.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">Wan2.2 VAE + NVENC</text>
-  <rect x="0.0" y="148.0" width="896.0" height="74.0" rx="8" fill="#122021" stroke="#245d48" stroke-width="1.1" />
-  <text x="14.0" y="168.0" font-size="11.5" font-weight="800" fill="#3fb984" letter-spacing="0.5">RTX 5090 · 32 GB VRAM LIFECYCLE (SEQUENTIAL UNLOAD BETWEEN STAGES)</text>
-  <line x1="14.0" y1="178.0" x2="882.0" y2="178.0" stroke="#8b949e" stroke-width="1" stroke-dasharray="4,3" opacity="0.55" />
-  <text x="882.0" y="174.0" text-anchor="end" font-size="10.0" font-weight="600" fill="#8b949e">32 GB ceiling</text>
-  <rect x="14.0" y="204.0" width="130.0" height="6.0" rx="3" fill="#35a877" />
-  <text x="79.0" y="200.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e6edf3">4.4 GiB</text>
-  <text x="263.5" y="204.0" text-anchor="middle" font-size="10.5" font-weight="600" fill="#8b949e">unloaded (0 GiB)</text>
-  <rect x="383.0" y="185.0" width="130.0" height="25.0" rx="3" fill="#35a877" />
-  <text x="448.0" y="181.0" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e6edf3">24.98 GiB</text>
-  <text x="632.5" y="204.0" text-anchor="middle" font-size="10.5" font-weight="600" fill="#8b949e">unloaded (0 GiB)</text>
-  <rect x="752.0" y="191.1" width="130.0" height="18.9" rx="3" fill="#c4922a" />
-  <text x="817.0" y="187.1" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e6edf3">18.9 GiB</text>
+  <text x="79.0" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 4.4 GiB</text>
+  <rect x="0.0" y="34.0" width="158.0" height="84.0" rx="7" fill="#35a877" />
+  <text x="79.0" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">1 · Prepare</text>
+  <text x="79.0" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">Stems + RetinaFace</text>
+  <text x="79.0" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">OC-SORT + Light-ASD</text>
+  <path d="M161.0,76.0 L179.5,76.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <text x="263.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#9198a1" letter-spacing="0.4">Vertex AI · 0 GiB</text>
+  <rect x="184.5" y="34.0" width="158.0" height="84.0" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="263.5" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#e6edf3">2 · Direct</text>
+  <text x="263.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">Gemini 4 Hydrogen</text>
+  <text x="263.5" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">script + casting</text>
+  <path d="M345.5,76.0 L364.0,76.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <text x="448.0" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 24.98 GiB</text>
+  <rect x="369.0" y="34.0" width="158.0" height="84.0" rx="7" fill="#35a877" />
+  <text x="448.0" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">3 · Voice</text>
+  <text x="448.0" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">OpenVoice v2 anchor</text>
+  <text x="448.0" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">audio.cpp Drama 3</text>
+  <path d="M530.0,76.0 L548.5,76.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <text x="632.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#9198a1" letter-spacing="0.4">CPU / AI · 0 GiB</text>
+  <rect x="553.5" y="34.0" width="158.0" height="84.0" rx="7" fill="#161b22" stroke="#484f58" stroke-width="1.3" />
+  <text x="632.5" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#e6edf3">4 · Route</text>
+  <text x="632.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">Light-ASD + Vision</text>
+  <text x="632.5" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#e6edf3" opacity="0.92">shot-to-speaker</text>
+  <path d="M714.5,76.0 L733.0,76.0" fill="none" stroke="#9198a1" stroke-width="1.6" marker-end="url(#a)" />
+  <text x="817.0" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#3fb984" letter-spacing="0.4">GPU · 18.9 GiB</text>
+  <rect x="738.0" y="34.0" width="158.0" height="84.0" rx="7" fill="#c4922a" />
+  <text x="817.0" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0d1117">5 · Lip-Sync</text>
+  <text x="817.0" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">TBDub 17-NFE DiT</text>
+  <text x="817.0" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#0d1117" opacity="0.92">Wan2.2 VAE + NVENC</text>
 </svg>

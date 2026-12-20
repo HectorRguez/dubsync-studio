@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from dubsync.config import RUNPOD_5090_USD_PER_HR
+from dubsync.config import RTX5090_EST_USD_PER_HR
 from dubsync.gpu.weights import ensure_openvoice_v2_weights, models_root
 
 class _OpenVoiceV2Converter:
@@ -238,7 +238,7 @@ class _OpenVoiceV2Converter:
             "speakers_cloned": speakers_cloned,
             "speakers_skipped": speakers_skipped,
             "clips_converted": clips_converted,
-            "usd": round(wall_s * (RUNPOD_5090_USD_PER_HR / 3600.0), 5),
+            "usd": round(wall_s * (RTX5090_EST_USD_PER_HR / 3600.0), 5),
         }
         return converted_clips, stats
 _DRAMA3_INLINE_CUE_MAP: dict[str, str] = {

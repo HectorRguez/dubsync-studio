@@ -1,4 +1,4 @@
-"""GPU Client & Server RPC tests — JSON-only transport (no pickle), HTTP auth, RunPod polling, presigned URLs."""
+"""GPU Client & Server RPC tests — JSON-only transport (no pickle), HTTP auth, and local GPU fallback."""
 
 from __future__ import annotations
 
@@ -110,62 +110,15 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry() -> None:
         srv.server_close()
 
 
-def test_presigned_url_video_handoff_bypasses_payload_cap() -> None:
-    stub = _StubWorker()
-    uploaded: list[bytes] = []
-
-    class _MediaHandler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: Any) -> None:
-            return
-
-        def do_GET(self) -> None:
-            data = b"PRESIGNED_VIDEO_PAYLOAD"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def do_PUT(self) -> None:
-            uploaded.append(self.rfile.read(int(self.headers["Content-Length"])))
-            self.send_response(200)
-            self.end_headers()
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MediaHandler)
-    port = srv.server_address[1]
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
-        out_p = handle_rpc("prepare", {"video_url": f"http://127.0.0.1:{port}/in.mp4", "stage_job_id": "j2"}, worker=stub)
-        assert out_p["ok"] is True
-        assert f"prepare:{len(b'PRESIGNED_VIDEO_PAYLOAD')}:j2" in stub.calls
-
-        stub.fail_first_render = False
-        out_r = handle_rpc(
-            "render",
-            {
-                "video_url": f"http://127.0.0.1:{port}/in.mp4",
-                "output_put_url": f"http://127.0.0.1:{port}/out.mp4",
-                "render_jobs": [{"f0": 0, "f1": 10}],
-                "audio_bytes_map_b64": {},
-                "stage_job_id": "j2",
-            },
-            worker=stub,
-        )
-        assert out_r["output_uploaded"] is True
-        assert "mp4_b64" not in out_r
-        assert uploaded == [b"MP4_BYTES_OUT"]
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
 def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DUBSYNC_WORKER_TOKEN", raising=False)
     with pytest.raises(RuntimeError, match="DUBSYNC_WORKER_TOKEN"):
         serve_http(host="0.0.0.0", port=8080)
 
 
-def test_create_gpu_client_error_names_real_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+def test_create_gpu_client_error_when_no_cuda_or_worker_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dubsync.gpu.client as client_mod
+
+    monkeypatch.setattr(client_mod, "_has_local_cuda", lambda: False)
     with pytest.raises(RuntimeError, match="DUBSYNC_WORKER_URL"):
         create_gpu_client(Settings())

@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from dubsync.config import RUNPOD_5090_USD_PER_HR
+from dubsync.config import RTX5090_EST_USD_PER_HR
 from dubsync.gpu.weights import (
     CROWD_STEM_CKPT,
     MUSIC_STEM_CKPT,
@@ -585,6 +585,6 @@ def _run_stems_impl(
             "clean_vocals_rms_db": round(clean_vox_db, 2),
             "vocals_rms_10hz_db": vocals_rms_10hz_db,
             "ref_snr_gate": ref_snr_stats,
-            "usd": round(total_s * (RUNPOD_5090_USD_PER_HR / 3600.0), 5),
+            "usd": round(total_s * (RTX5090_EST_USD_PER_HR / 3600.0), 5),
         },
     )

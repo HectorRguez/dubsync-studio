@@ -1,7 +1,6 @@
 """Ungated model weight management for the single-GPU RTX 5090 stack.
 
-Automatically prefers RunPod Serverless's `/runpod-volume/models` mount when present,
-followed by `DUBSYNC_MODELS_DIR`, `/workspace/models`, and `/models`.
+Uses `DUBSYNC_MODELS_DIR` if set, otherwise `/models` (or `./models` if present).
 """
 
 from __future__ import annotations
@@ -30,15 +29,13 @@ AUDIOCPP_SERVER_BIN = os.environ.get("AUDIOCPP_SERVER_BIN", "/opt/audio.cpp/buil
 
 
 def models_root() -> Path:
-    """Resolve persistent model weight directory across RunPod Serverless, Vast.ai, and local Docker."""
+    """Resolve persistent model weight directory (`DUBSYNC_MODELS_DIR` or `/models`)."""
     env_dir = os.environ.get("DUBSYNC_MODELS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    if Path("/runpod-volume").exists():
-        return Path("/runpod-volume/models")
-    if Path("/workspace/models").exists():
-        return Path("/workspace/models")
-    return Path("/models")
+    if Path("/models").exists():
+        return Path("/models")
+    return Path.cwd() / "models"
 
 
 def drama3_gguf_path() -> Path:

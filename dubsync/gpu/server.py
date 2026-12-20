@@ -1,9 +1,8 @@
-"""Unified RTX 5090 RPC server for RunPod Serverless (prod) and direct HTTP (Vast.ai / local Docker).
+"""Local HTTP RPC server for the single-GPU RTX 5090 worker.
 
-Security & Serverless transport design:
+Security design:
   - JSON-only transport (zero `pickle`): thumbnail bytes inside `raw_tracks` are base64-encoded in JSON.
-  - Presigned URL handoff (`video_url` / `output_put_url`) bypasses RunPod Serverless's 10 MB payload limit.
-  - Refuses to bind non-loopback interfaces (`0.0.0.0`) without `DUBSYNC_WORKER_TOKEN` unless explicitly overridden.
+  - Binds `127.0.0.1` by default; refuses non-loopback binds (`0.0.0.0`) without `DUBSYNC_WORKER_TOKEN`.
   - No arbitrary local filesystem `video_path` inputs accepted over RPC.
 """
 
@@ -14,7 +13,6 @@ import base64
 import json
 import os
 import threading
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -45,28 +43,6 @@ def _b64d(s: str | None) -> bytes:
     return base64.b64decode(s) if s else b""
 
 
-def _download_url_bytes(url: str, *, timeout_s: float = 300.0) -> bytes:
-    if not (url.startswith("https://") or url.startswith("http://")):
-        raise ValueError("video_url must be an http(s) URL")
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return resp.read()
-
-
-def _upload_url_bytes(url: str, data: bytes, *, content_type: str = "video/mp4", timeout_s: float = 300.0) -> None:
-    if not (url.startswith("https://") or url.startswith("http://")):
-        raise ValueError("output_put_url must be an http(s) URL")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": content_type, "Content-Length": str(len(data))},
-        method="PUT",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        if not (200 <= resp.status < 300):
-            raise RuntimeError(f"Presigned PUT failed with HTTP {resp.status}")
-
-
 def _to_json_safe(obj: Any) -> Any:
     """Recursively convert numpy types and raw bytes (e.g. contact-sheet JPEG thumbs) to JSON-safe dicts."""
     if isinstance(obj, bytes):
@@ -83,7 +59,7 @@ def _to_json_safe(obj: Any) -> Any:
 
 
 def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | None = None) -> dict[str, Any]:
-    """Dispatch a single RPC action across RunPod Serverless and direct HTTP."""
+    """Dispatch a single JSON RPC action to the local RTX 5090 worker."""
     act = str(action or "").strip().lower()
     if act == "health":
         return {"ok": True, "status": "ready"}
@@ -93,10 +69,9 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
     w = worker or get_worker()
 
     if act == "prepare":
-        video_url = str(payload.get("video_url") or "").strip()
-        video_bytes = _download_url_bytes(video_url) if video_url else _b64d(payload.get("video_b64"))
+        video_bytes = _b64d(payload.get("video_b64"))
         if not video_bytes:
-            raise ValueError("prepare requires `video_url` or `video_b64`")
+            raise ValueError("prepare requires `video_b64`")
         bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(
             video_bytes,
             det_max_width=int(payload.get("det_max_width", 640)),
@@ -116,8 +91,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
             str(spk): [(str(k), _b64d(b64)) for k, b64 in pairs]
             for spk, pairs in raw_clips.items()
         }
-        fb_url = str(payload.get("fallback_video_url") or "").strip()
-        fb_bytes = _download_url_bytes(fb_url) if fb_url else _b64d(payload.get("fallback_video_b64"))
+        fb_bytes = _b64d(payload.get("fallback_video_b64"))
         converted, stats = w.convert_voices_batch(
             payload.get("speaker_ref_windows") or {},
             clips_by_spk,
@@ -146,8 +120,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
         }
 
     if act == "render":
-        video_url = str(payload.get("video_url") or "").strip()
-        video_bytes = _download_url_bytes(video_url) if video_url else _b64d(payload.get("video_b64"))
+        video_bytes = _b64d(payload.get("video_b64"))
         audio_map = {str(k): _b64d(v) for k, v in (payload.get("audio_bytes_map_b64") or {}).items()}
         mp4_bytes, stats = w.run_lipsync_slice(
             video_bytes,
@@ -157,15 +130,6 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
             already_25fps=bool(payload.get("already_25fps", False)),
             seed=int(payload.get("seed", 42)),
         )
-        put_url = str(payload.get("output_put_url") or "").strip()
-        if put_url:
-            _upload_url_bytes(put_url, mp4_bytes, content_type="video/mp4")
-            return {
-                "ok": True,
-                "output_uploaded": True,
-                "output_bytes": len(mp4_bytes),
-                "stats": _to_json_safe(stats),
-            }
         return {
             "ok": True,
             "mp4_b64": _b64e(mp4_bytes),
@@ -185,20 +149,14 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
     raise ValueError(f"Unknown RPC action: {action!r}")
 
 
-def runpod_serverless_handler(event: dict[str, Any]) -> dict[str, Any]:
-    """RunPod Serverless handler (`{"input": {"action": "...", "payload": {...}}}`)."""
-    inp = event.get("input") or {}
-    return handle_rpc(str(inp.get("action") or ""), dict(inp.get("payload") or {}))
-
-
 def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_auth: bool = False) -> None:
-    """Serve the RTX 5090 worker over HTTP (`POST /rpc`, `GET /health`)."""
+    """Serve the RTX 5090 worker over local HTTP (`POST /rpc`, `GET /health`)."""
     token = os.environ.get("DUBSYNC_WORKER_TOKEN", "").strip()
     bind_host = host or ("0.0.0.0" if token else "127.0.0.1")
     if bind_host not in ("127.0.0.1", "localhost", "::1") and not token and not allow_insecure_no_auth:
         raise RuntimeError(
             "Refusing to bind non-loopback address without DUBSYNC_WORKER_TOKEN. "
-            "Set DUBSYNC_WORKER_TOKEN or bind 127.0.0.1 (SSH tunnel)."
+            "Set DUBSYNC_WORKER_TOKEN or bind 127.0.0.1."
         )
     worker = get_worker()
 
@@ -242,8 +200,7 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="DubSync Studio RTX 5090 GPU worker server")
-    parser.add_argument("--mode", choices=["http", "runpod"], default=os.environ.get("DUBSYNC_WORKER_MODE", "runpod"))
+    parser = argparse.ArgumentParser(description="DubSync Studio local RTX 5090 GPU worker server")
     parser.add_argument("--host", default=os.environ.get("DUBSYNC_WORKER_HOST", ""))
     parser.add_argument("--port", type=int, default=int(os.environ.get("DUBSYNC_WORKER_PORT", "8080")))
     parser.add_argument("--allow-insecure-no-auth", action="store_true")
@@ -254,14 +211,7 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(ensure_all_weights(), indent=2), flush=True)
         return
 
-    if args.mode == "http":
-        serve_http(host=args.host or None, port=args.port, allow_insecure_no_auth=args.allow_insecure_no_auth)
-        return
-
-    import runpod
-
-    get_worker()
-    runpod.serverless.start({"handler": runpod_serverless_handler})
+    serve_http(host=args.host or None, port=args.port, allow_insecure_no_auth=args.allow_insecure_no_auth)
 
 
 if __name__ == "__main__":

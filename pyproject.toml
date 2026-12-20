@@ -16,10 +16,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cli = [
-    "runpod>=1.7.0",
-    "vastai>=1.0.0",
-]
 dev = [
     "pytest>=8.3.0",
     "numpy>=1.26.0",

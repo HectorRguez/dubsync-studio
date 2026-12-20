@@ -1,12 +1,19 @@
-# DubSync Studio — Single-GPU RTX 5090 (32 GB Blackwell sm_120) Worker Image
+# DubSync Studio — Local Single-GPU RTX 5090 (32 GB Blackwell sm_120) Image
 #
-# Supports both RunPod Serverless (default) and direct HTTP (Vast.ai / local Docker):
-#   docker build -t ghcr.io/hectorrguez/dubsync-studio:sm120 .
-#   docker run --gpus all -p 8080:8080 -v dubsync_models:/models \
-#     -e DUBSYNC_WORKER_MODE=http -e DUBSYNC_WORKER_TOKEN=secret \
-#     ghcr.io/hectorrguez/dubsync-studio:sm120
+# Run a video directly in-process:
+#   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
+#     -e GOOGLE_CLOUD_PROJECT=your-project \
+#     -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
+#     ghcr.io/hectorrguez/dubsync-studio:latest \
+#     dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
+#
+# Or keep a warm local HTTP worker running:
+#   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" \
+#     ghcr.io/hectorrguez/dubsync-studio:latest
 
 FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04
+
+ARG CUDA_ARCH=120
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -15,9 +22,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
     TORCH_CUDA_ARCH_LIST="12.0" \
     CUDA_HOME=/usr/local/cuda \
-    DUBSYNC_WORKER_MODE=runpod \
+    DUBSYNC_MODELS_DIR=/models \
     DUBSYNC_WORKER_PORT=8080 \
-    AUDIOCPP_SERVER_BIN=/opt/audio.cpp/build/bin/audiocpp_server \
+    AUDIOCPP_SERVER_BIN=/usr/local/bin/audiocpp_server \
     TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
     TORCHINDUCTOR_AUTOGRAD_CACHE=1
 
@@ -28,6 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
     && ln -sf /opt/venv/bin/python /usr/local/bin/python \
+    && ln -sf /opt/venv/bin/dubsync /usr/local/bin/dubsync \
     && pip install --upgrade pip setuptools wheel
 
 # PyTorch 2.11 + CUDA 12.8 (sm_120 Blackwell)
@@ -38,7 +46,6 @@ RUN pip install --index-url https://download.pytorch.org/whl/cu128 \
 RUN pip install \
     "audio-separator[gpu]>=0.30.0" \
     "torchao>=0.18.0" \
-    "runpod>=1.7.0" \
     "huggingface_hub>=0.28.0" \
     "safetensors>=0.4.5" \
     "transformers>=4.48.0" \
@@ -56,23 +63,26 @@ RUN pip install \
 
 # TBDub V1.1 upstream (Apache 2.0)
 RUN git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub \
+    && rm -rf /opt/TBDub/.git \
     && pip install --no-deps -e /opt/TBDub || true
 
 # SageAttention 2++ compiled for Blackwell sm_120
-RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /opt/SageAttention \
-    && cd /opt/SageAttention \
-    && EXT_PARALLEL=4 NVCC_APPEND_FLAGS="--threads 4" MAX_JOBS=8 \
-       pip install --no-build-isolation --no-deps .
+RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
+    && cd /tmp/SageAttention \
+    && EXT_PARALLEL=2 NVCC_APPEND_FLAGS="--threads 2" MAX_JOBS=4 \
+       pip install --no-build-isolation --no-deps . \
+    && rm -rf /tmp/SageAttention
 
 # 0xShug0/audio.cpp compiled for Blackwell sm_120 (Fish Audio Drama 3 GGUF engine)
-RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /opt/audio.cpp \
-    && cmake -S /opt/audio.cpp -B /opt/audio.cpp/build -G Ninja \
+RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /tmp/audio.cpp \
+    && cmake -S /tmp/audio.cpp -B /tmp/audio.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
-        -DCMAKE_CUDA_ARCHITECTURES=120 \
+        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
         -DAUDIOCPP_BUILD_SERVER=ON \
-    && cmake --build /opt/audio.cpp/build --target audiocpp_server -j8 \
-    && test -x /opt/audio.cpp/build/bin/audiocpp_server
+    && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
+    && install -m 0755 /tmp/audio.cpp/build/bin/audiocpp_server /usr/local/bin/audiocpp_server \
+    && rm -rf /tmp/audio.cpp
 
 WORKDIR /app
 COPY pyproject.toml LICENSE README.md /app/
@@ -80,4 +90,4 @@ COPY dubsync/ /app/dubsync/
 RUN pip install --no-deps -e /app
 
 EXPOSE 8080
-CMD ["/opt/venv/bin/python", "-m", "dubsync.gpu.server"]
+CMD ["/opt/venv/bin/python", "-m", "dubsync.gpu.server", "--host", "0.0.0.0", "--allow-insecure-no-auth"]

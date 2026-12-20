@@ -69,7 +69,7 @@ def run_dubbing_pipeline(
     log = log_cb or (lambda msg: print(f"[dubsync] {msg}", flush=True))
 
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
-    video_bytes = b"" if options.video_url else source_video.read_bytes()
+    video_bytes = source_video.read_bytes()
     gpu = gpu_client or create_gpu_client(settings)
     run_id = f"dubsync_{uuid.uuid4().hex[:10]}"
     gpu.reset_timeline()
@@ -97,7 +97,6 @@ def run_dubbing_pipeline(
         bg_flac, stems_stats, raw_tracks = gpu.prepare(
             video_bytes,
             stage_job_id=run_id,
-            video_url=options.video_url,
         )
         bg_flac_path = work_dir / "bg_stem.flac"
         bg_flac_path.write_bytes(bg_flac)
@@ -202,7 +201,6 @@ def run_dubbing_pipeline(
                 clips_by_spk,
                 stage_job_id=run_id,
                 fallback_video_bytes=video_bytes,
-                fallback_video_url=options.video_url,
                 tau=0.3,
             )
             out_anchors: dict[str, tuple[bytes, str]] = {}
@@ -336,8 +334,6 @@ def run_dubbing_pipeline(
                 audio_flac_map,
                 stage_job_id=run_id,
                 video_bytes=video_bytes,
-                video_url=options.video_url,
-                output_put_url=options.output_put_url,
             )
             if silent_bytes:
                 silent_mp4.write_bytes(silent_bytes)
@@ -352,7 +348,7 @@ def run_dubbing_pipeline(
         metrics["costs_usd"]["render_gpu"] = float(render_stats.get("actual_run_usd") or 0.0)
         metrics["render_stats"] = render_stats
 
-        if video_for_remux.exists() and not options.output_put_url:
+        if video_for_remux.exists():
             t_rmx = time.monotonic()
             remux_high_quality_audio(
                 video_for_remux,

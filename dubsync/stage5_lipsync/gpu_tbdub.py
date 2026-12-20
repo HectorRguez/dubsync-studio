@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from dubsync.common.ffmpeg import normalize_video_to_25fps_bt709
-from dubsync.config import FPS, RUNPOD_5090_USD_PER_HR
+from dubsync.config import FPS, RTX5090_EST_USD_PER_HR
 from dubsync.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
 from dubsync.stage5_lipsync.gpu_composite import (
     _crop_virtual_padded,
@@ -657,12 +657,12 @@ def _run_tbdub_slice_impl(
         out_bytes = raw_out.read_bytes()
 
     total_s = time.monotonic() - t_total0
-    rate_s = RUNPOD_5090_USD_PER_HR / 3600.0
+    rate_s = RTX5090_EST_USD_PER_HR / 3600.0
     steady = clip_times[1:] if len(clip_times) > 1 else clip_times
     avg_clip_s = sum(steady) / max(1, len(steady)) if steady else 0.0
     stats = {
         "chunk_index": chunk_index,
-        "task_id": os.environ.get("RUNPOD_POD_ID") or os.environ.get("HOSTNAME") or "local",
+        "task_id": os.environ.get("HOSTNAME") or "local",
         "start_epoch": t_start_epoch,
         "gpu_key": gpu_key,
         "gpu_name": gpu_name,

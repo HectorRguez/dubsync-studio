@@ -61,8 +61,6 @@ class DubOptions:
     mix_room_tone: bool = True
     enable_subtitles: bool = True
     burn_subtitles: bool = False
-    video_url: str = ""
-    output_put_url: str = ""
 
 
 @dataclass(frozen=True)

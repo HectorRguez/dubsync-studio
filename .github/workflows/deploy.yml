@@ -1,4 +1,4 @@
-name: Deploy RTX 5090 Worker Image
+name: Publish RTX 5090 Docker Image
 
 on:
   push:
@@ -15,7 +15,7 @@ on:
         default: "120"
 
 concurrency:
-  group: deploy-dubsync-5090-${{ github.ref }}
+  group: docker-ghcr-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -39,15 +39,16 @@ jobs:
           pip install -e ".[dev]"
           pytest -q
 
-  build-and-deploy:
-    name: Build & Push RTX 5090 Image
+  build-and-push:
+    name: Build & Push GHCR Image
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - name: Free disk space for CUDA build
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/lib/node_modules
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache
+          docker system prune -af || true
           df -h
 
       - uses: actions/checkout@v4
@@ -72,7 +73,6 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build and push RTX 5090 image
-        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -84,77 +84,3 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=dubsync-5090
           cache-to: type=gha,mode=max,scope=dubsync-5090
-
-      - name: Roll RunPod Serverless endpoint (if configured)
-        env:
-          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
-          RUNPOD_ENDPOINT_ID: ${{ secrets.RUNPOD_ENDPOINT_ID }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-          REPO: ${{ github.repository }}
-        run: |
-          IMAGE_REF="ghcr.io/${REPO,,}@${IMAGE_DIGEST}"
-          if [ -z "$RUNPOD_API_KEY" ] || [ -z "$RUNPOD_ENDPOINT_ID" ]; then
-            echo "RUNPOD_API_KEY / RUNPOD_ENDPOINT_ID not set — skipped RunPod rollout."
-            echo "### Published RTX 5090 Image (${GITHUB_SHA::12})" >> "$GITHUB_STEP_SUMMARY"
-            echo "- Image: \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "- RunPod rollout: skipped (add \`RUNPOD_API_KEY\` + \`RUNPOD_ENDPOINT_ID\` repo secrets to auto-roll Serverless)" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          python3 - <<'PY'
-          import json, os, urllib.request
-
-          api_key = os.environ["RUNPOD_API_KEY"]
-          endpoint_id = os.environ["RUNPOD_ENDPOINT_ID"]
-          image_ref = f"ghcr.io/{os.environ['REPO'].lower()}@{os.environ['IMAGE_DIGEST']}"
-
-          def gql(query: str, variables: dict | None = None) -> dict:
-              req = urllib.request.Request(
-                  "https://api.runpod.io/graphql",
-                  data=json.dumps({"query": query, "variables": variables or {}}).encode(),
-                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-              )
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  out = json.loads(resp.read().decode())
-              if out.get("errors"):
-                  raise RuntimeError(f"RunPod GraphQL error: {out['errors']}")
-              return out["data"]
-
-          data = gql(
-              "query { myself { endpoints { id name templateId } } }"
-          )
-          eps = [e for e in data["myself"]["endpoints"] if e["id"] == endpoint_id]
-          if not eps:
-              raise SystemExit(f"RunPod endpoint {endpoint_id} not found")
-          tpl_id = eps[0]["templateId"]
-          tpl_data = gql(
-              "query { myself { podTemplates { id name containerDiskInGb dockerArgs env { key value } } } }"
-          )
-          tpls = [t for t in tpl_data["myself"]["podTemplates"] if t["id"] == tpl_id]
-          if not tpls:
-              raise SystemExit(f"RunPod template {tpl_id} not found")
-          tpl = tpls[0]
-          gql(
-              """
-              mutation ($input: SaveTemplateInput!) {
-                saveTemplate(input: $input) { id imageName }
-              }
-              """,
-              {
-                  "input": {
-                      "id": tpl["id"],
-                      "name": tpl["name"],
-                      "imageName": image_ref,
-                      "isServerless": True,
-                      "containerDiskInGb": tpl.get("containerDiskInGb") or 30,
-                      "dockerArgs": tpl.get("dockerArgs") or "",
-                      "env": tpl.get("env") or [],
-                  }
-              },
-          )
-          print(f"Updated RunPod template {tpl_id} (endpoint {endpoint_id}) -> {image_ref}")
-          PY
-
-          echo "### Deployed RTX 5090 Image (${GITHUB_SHA::12})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Image: \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- RunPod Serverless endpoint \`${RUNPOD_ENDPOINT_ID}\`: updated" >> "$GITHUB_STEP_SUMMARY"

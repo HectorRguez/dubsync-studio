@@ -17,7 +17,7 @@ AUDIO_ATEMPO_MIN = 0.95
 AUDIO_ATEMPO_MAX = 1.18
 AUDIO_BG_GAIN_DB = -2.0
 FPS = 25
-RUNPOD_5090_USD_PER_HR = 1.89
+RTX5090_EST_USD_PER_HR = 0.75
 
 
 def _load_dotenv(env_path: Path) -> None:
@@ -37,12 +37,10 @@ def _load_dotenv(env_path: Path) -> None:
 
 @dataclass(frozen=True)
 class Settings:
-    """Six runtime settings for Vertex AI + RTX 5090 GPU worker transport."""
+    """Runtime settings for Vertex AI and optional local HTTP GPU worker."""
 
     google_cloud_project: str = ""
     vertex_access_token: str = ""
-    runpod_endpoint_id: str = ""
-    runpod_api_key: str = ""
     worker_url: str = ""
     worker_token: str = ""
 
@@ -68,8 +66,6 @@ class Settings:
         return cls(
             google_cloud_project=os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip(),
             vertex_access_token=os.environ.get("VERTEX_ACCESS_TOKEN", "").strip(),
-            runpod_endpoint_id=os.environ.get("RUNPOD_ENDPOINT_ID", "").strip(),
-            runpod_api_key=os.environ.get("RUNPOD_API_KEY", "").strip(),
             worker_url=os.environ.get("DUBSYNC_WORKER_URL", "").strip(),
             worker_token=os.environ.get("DUBSYNC_WORKER_TOKEN", "").strip(),
         )

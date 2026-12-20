@@ -1,20 +1,20 @@
 # DubSync Studio
 
-Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $1.50–$5.20 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
+Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.60 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
 
 Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—on one consumer 32 GB GPU runs out of memory before the second stage loads.
 
-The goal of this project is fitting the entire multi-speaker dubbing and lip-sync pipeline onto a single **NVIDIA RTX 5090 (32 GB)** that scales to zero on RunPod Serverless (**$0.19/min**)—4× to 24× cheaper than commercial dubbing and lip-sync APIs.
+The goal of this project is fitting the entire multi-speaker dubbing and lip-sync pipeline onto a single local **NVIDIA RTX 5090 (32 GB)**—bringing cost down to **~$0.09/min** on a rented 5090 (or **~$0.025/min** API-only on your own hardware).
 
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2 + Sync.so $4.60/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on RunPod Serverless RTX 5090 + Vertex AI $0.19/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2 + Sync.so $4.60/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
-<sub>Published API / plan rates vs. DubSync Studio warm on RunPod Serverless RTX 5090 ($1.89/hr) plus ~$0.025/min Vertex AI; drops to $0.07/min on Vast.ai ($0.50/hr).</sub>
+<sub>Published API / plan rates vs. DubSync Studio on a ~$0.75/hr RTX 5090 plus ~$0.025/min Vertex AI (~$0.025/min API-only on your own local RTX 5090).</sub>
 
 ## Contents
 
@@ -50,11 +50,11 @@ Baseline 12-step TBDub V1.1 runs 36 DiT evaluations per 5-second clip in BF16: *
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/lipsync-waterfall-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/lipsync-waterfall-light.svg" />
-    <img alt="Stage 5 TBDub DiT latency per 5-second clip on RTX 5090: T12_B3 36-NFE BF16 baseline 13.37 s/clip; T12 25-NFE scheduled 7.96 s/clip; T8 17-NFE FP8 + SageAttention 2++ 6.91 s/clip; T8 17-NFE INT8 W8A8 max-autotune 6.46 s/clip; T8 17-NFE INT8 W8A8 default compile 6.41 s/clip (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
+    <img alt="Stage 5 TBDub DiT latency per 5-second clip on RTX 5090: T12_B3 36-NFE BF16 baseline 13.37 s/clip; T12 25-NFE scheduled 7.96 s/clip; T8 17-NFE FP8 + SageAttention 2++ 6.91 s/clip; T8 17-NFE INT8 W8A8 + SageAttention 2++ 6.41 s/clip (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
   </picture>
 </p>
 
-Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts evaluations from 36 to **17 NFEs** with 8% higher facial sharpness. Quantizing linear layers to cuBLASLt `INT8 W8A8`, switching self-attention to `SageAttention 2++`, and compiling with `mode="default"` brings the DiT down to **6.41 s/clip** (**2.08×** faster) while cutting cold compile time by **3.9 min** versus `max-autotune`. Decoding through `Wan2.2_VAE` in `chunk_t=4` slices adds **2.25 s/clip** while keeping peak VRAM at **18.9 GiB**.
+Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts evaluations from 36 to **17 NFEs** with 8% higher facial sharpness. Quantizing linear layers to cuBLASLt `INT8 W8A8`, switching self-attention to `SageAttention 2++`, and compiling with `torch.compile` brings the DiT down to **6.41 s/clip** (**2.08×** faster). Decoding through `Wan2.2_VAE` in `chunk_t=4` slices adds **2.25 s/clip** while keeping peak VRAM at **18.9 GiB**.
 
 ## 4. Stage breakdown
 
@@ -70,16 +70,19 @@ On a 2 m 20 s three-speaker 1080p podcast (56 lip-sync clips), the warm end-to-e
 
 ## Quickstart
 
+Run directly on a local RTX 5090 with Docker (weights download once into `./models` on first run):
+
 ```bash
-pip install -e ".[cli]"
-cp .env.example .env          # set GOOGLE_CLOUD_PROJECT + RunPod or worker keys
-./scripts/deploy_runpod.sh --image ghcr.io/hectorrguez/dubsync-studio:latest --network-volume-id <vol_id>
-dubsync input.mp4 --src en --tgt es --out outputs/demo
+docker run --rm --gpus all \
+  -v "$PWD/models:/models" -v "$PWD:/work" \
+  -e GOOGLE_CLOUD_PROJECT=your-gcp-project \
+  -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
+  ghcr.io/hectorrguez/dubsync-studio:latest \
+  dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 ```
 
-- **Dev / batch on Vast.ai RTX 5090:** `./scripts/deploy_vast.sh --image ghcr.io/hectorrguez/dubsync-studio:latest` then pass `--worker-url` and `--worker-token`.
-- **Local RTX 5090 Docker:** `docker build -t dubsync-5090 . && docker run --rm --gpus all -p 8080:8080 -e DUBSYNC_WORKER_TOKEN=dev -v "$PWD/models:/models" dubsync-5090`.
-- **Videos > 7.5 MB on RunPod Serverless:** pass `--video-url <presigned_get_url> --output-put-url <presigned_put_url>` to bypass the 10 MB Serverless JSON cap.
+- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `dubsync input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
+- **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
 
 ## Samples
 
