@@ -1,6 +1,6 @@
 # DubSync Studio
 
-Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.60 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
+Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.89 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
 
 Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—on one consumer 32 GB GPU runs out of memory before the second stage loads.
 
@@ -10,7 +10,7 @@ The goal of this project is fitting the entire multi-speaker dubbing and lip-syn
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2 + Sync.so $4.60/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
