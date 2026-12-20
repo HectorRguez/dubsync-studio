@@ -16,13 +16,37 @@ The goal of this project is fitting the entire multi-speaker dubbing and lip-syn
 
 <sub>Published API / plan rates vs. DubSync Studio on a ~$0.75/hr RTX 5090 plus ~$0.025/min Vertex AI (~$0.025/min API-only on your own local RTX 5090).</sub>
 
-## Contents
+## Samples
+
+English original stitched into Spanish and French dubs with neural lip-sync (*Tears of Steel*, 2 speakers):
+
+https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
+
+Watch all 5 multi-speaker demos and provider comparisons (DubSync vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/dubsync-studio/).
+
+## Quickstart
+
+Run directly on a local RTX 5090 with Docker (weights download once into `./models` on first run):
+
+```bash
+docker run --rm --gpus all \
+  -v "$PWD/models:/models" -v "$PWD:/work" \
+  -e GOOGLE_CLOUD_PROJECT=your-gcp-project \
+  -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
+  ghcr.io/hectorrguez/dubsync-studio:latest \
+  dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
+```
+
+- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `dubsync input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
+- **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
+
+
+## Details
 
 - [1. Pipeline](#1-pipeline)
 - [2. Fitting the voice in 32 GB](#2-fitting-the-voice-in-32-gb)
 - [3. Fitting lip-sync in 32 GB](#3-fitting-lip-sync-in-32-gb)
 - [4. Stage breakdown](#4-stage-breakdown)
-- [Quickstart](#quickstart) · [Samples](#samples)
 
 ## 1. Pipeline
 
@@ -68,29 +92,6 @@ Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts 
 
 On a 2 m 20 s three-speaker 1080p podcast (56 lip-sync clips), the warm end-to-end run finishes in **14 m 35 s** (**~6.25 min per minute of video**, **5.16 active GPU min**). Stage 4 routing runs in parallel behind Stage 3 voice synthesis, and Stage 5 lip-sync accounts for 72% of total wall time (TBDub DiT `6 m 05 s`, `Wan2.2_VAE` `1 m 56 s`, Blackwell `h264_nvenc` `4.9 s`).
 
-## Quickstart
-
-Run directly on a local RTX 5090 with Docker (weights download once into `./models` on first run):
-
-```bash
-docker run --rm --gpus all \
-  -v "$PWD/models:/models" -v "$PWD:/work" \
-  -e GOOGLE_CLOUD_PROJECT=your-gcp-project \
-  -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
-  ghcr.io/hectorrguez/dubsync-studio:latest \
-  dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
-```
-
-- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `dubsync input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
-- **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
-
-## Samples
-
-English original stitched into Spanish and French dubs with neural lip-sync (*Tears of Steel*, 2 speakers):
-
-https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
-
-Watch all 5 multi-speaker demos and provider comparisons (DubSync vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/dubsync-studio/).
 
 ## License
 
