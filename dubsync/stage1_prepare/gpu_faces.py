@@ -167,14 +167,14 @@ class _RetinaFaceGPU:
         if not bgr_frames:
             return []
 
-        scale = min(1.0, float(self.max_width) / float(max(1, full_w)))
+        scale = min(1.0, float(self.max_width) / float(max(1, full_w, full_h)))
         det_w = max(64, int(round((full_w * scale) / 32.0)) * 32)
         det_h = max(64, int(round((full_h * scale) / 32.0)) * 32)
         inv_sx = float(full_w) / float(det_w)
         inv_sy = float(full_h) / float(det_h)
 
         priors = self._get_priors(det_h, det_w)
-        min_face_px = max(32.0, float(full_h) * 0.045)
+        min_face_px = max(32.0, float(min(full_w, full_h)) * 0.045)
 
         resized = [
             cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)

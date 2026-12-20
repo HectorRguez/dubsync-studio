@@ -40,6 +40,25 @@ docker run --rm --gpus all \
 - **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `dubsync input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
 - **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
 
+### Editor / NLE Workflow (DaVinci Resolve & Adobe Premiere Pro)
+
+Edit the translated script before rendering and export an uncompressed multi-track timeline bundle instead of a single baked MP4:
+
+```bash
+# 1. Generate a standard editable WebVTT script (`dub_script.vtt`) with speaker clone refs & emotion notes
+dubsync input.mov --src en --tgt es --plan-only --out outputs/demo
+
+# 2. Edit lines, speaker voice cues, or clone ref ranges in `outputs/demo/dub_script.vtt`,
+#    then render + export the NLE bundle (re-running only re-synthesizes edited lines)
+dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out outputs/demo
+```
+
+`--nle-bundle` creates `nle_bundle/` containing:
+- **`timeline.otio`** (native import in **DaVinci Resolve Free & Studio** and **Premiere Pro 26+**) and **`timeline_fcp7.xml`** (**Resolve** and **Premiere Pro 24/25+**) conformed to the source frame rate.
+- **V1:** untouched original master · **V2:** trimmed **ProRes 4444 (`yuva444p10le`)** straight-alpha mouth-patch overlays per lip-synced shot (toggle any shot off with `D` in Resolve / `Shift+E` in Premiere).
+- **A1:** clean 48 kHz 24-bit music/SFX stem · **A2+:** per-speaker dry dialogue clips placed at exact timestamps (plus continuous per-speaker stems in `media/stems/`).
+- Works natively across landscape (`16:9`, `2.40:1`), square (`1:1`), and vertical (`9:16`) videos and containers (`.mp4`, `.mov`, `.mkv`, `.webm`).
+
 
 ## Details
 

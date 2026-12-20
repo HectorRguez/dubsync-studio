@@ -15,6 +15,7 @@ from dubsync.common.ffmpeg import normalize_video_to_25fps_bt709
 from dubsync.config import FPS, RTX5090_EST_USD_PER_HR
 from dubsync.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
 from dubsync.stage5_lipsync.gpu_composite import (
+    _build_straight_alpha_frame,
     _crop_virtual_padded,
     _paste_virtual_padded,
     _smooth_track_bboxes,
@@ -462,6 +463,46 @@ def _load_tbdub_pipeline():
 
 
 
+def _encode_rgba_frames_prores4444(
+    rgba_frames: list,
+    out_mov: Path,
+    *,
+    src_fps: int = 25,
+    target_fps_str: str = "",
+) -> None:
+    """Encode full-res straight-alpha RGBA frames to 10-bit ProRes 4444 (.mov) with BT.709 tags."""
+    if not rgba_frames:
+        return
+    h, w = rgba_frames[0].shape[:2]
+    vf_parts: list[str] = []
+    if target_fps_str and target_fps_str.strip() not in ("", "25", "25/1", "25.0"):
+        vf_parts.append(f"fps={target_fps_str.strip()}")
+    vf_parts.append("scale=out_color_matrix=bt709:out_range=tv")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-r", str(int(src_fps)),
+        "-i", "-",
+        "-vf", ",".join(vf_parts),
+        "-c:v", "prores_ks", "-profile:v", "4444",
+        "-pix_fmt", "yuva444p10le", "-alpha_bits", "16", "-vendor", "apl0",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        str(out_mov),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for fr in rgba_frames:
+            proc.stdin.write(fr.tobytes())
+        proc.stdin.close()
+    except Exception:
+        proc.kill()
+        raise
+    stderr_b = proc.stderr.read() if proc.stderr else b""
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"ProRes 4444 alpha encode failed ({rc}): {stderr_b.decode('utf-8', 'replace')[:400]}")
+
+
 def _run_tbdub_slice_impl(
     video_slice_bytes: bytes,
     local_render_jobs: list[dict],
@@ -477,6 +518,8 @@ def _run_tbdub_slice_impl(
     preloaded: tuple | None = None,
     local_v25_path: str | None = None,
     audio_offset_frames: int = 0,
+    export_alpha_overlays: bool = False,
+    source_fps_str: str = "",
 ) -> tuple[bytes, dict]:
     """Render ONE shot-aligned `[c0, c1)` slice (or full video when `K=1`) on a warm GPU container.
 
@@ -578,6 +621,7 @@ def _run_tbdub_slice_impl(
             audio_paths[key] = str(ap)
 
         comp_frames_rgb = [fr.copy() for fr in frames_rgb]
+        alpha_overlays_out: list[dict[str, Any]] = []
         clip_times: list[float] = []
         vae_total_s = 0.0
         post_total_s = 0.0
@@ -631,6 +675,7 @@ def _run_tbdub_slice_impl(
 
             fade_n = 6
             span_len = f1 - f0
+            span_rgba_frames: list[np.ndarray] = []
             for k in range(span_len):
                 alpha = 1.0
                 if fade_start and k < fade_n:
@@ -638,12 +683,46 @@ def _run_tbdub_slice_impl(
                 if fade_end and (span_len - 1 - k) < fade_n:
                     d_end = span_len - 1 - k
                     alpha = min(alpha, 0.5 * (1.0 - math.cos(math.pi * (d_end + 1) / (fade_n + 1))))
+                m_k = masks[k] if masks is not None else None
                 _paste_virtual_padded(
                     comp_frames_rgb[f0 + k],
                     blended[k],
                     span_bboxes[k],
                     alpha=alpha,
-                    mask_u8=masks[k] if masks is not None else None,
+                    mask_u8=m_k,
+                )
+                if export_alpha_overlays:
+                    span_rgba_frames.append(
+                        _build_straight_alpha_frame(
+                            frames_rgb[f0 + k],
+                            blended[k],
+                            span_bboxes[k],
+                            alpha=alpha,
+                            mask_u8=m_k,
+                        )
+                    )
+            if export_alpha_overlays and span_rgba_frames:
+                spk_tag = "".join(
+                    ch if ch.isalnum() or ch in ("_", "-") else "_"
+                    for ch in str(rj.get("speaker_id") or "SPEAKER_00")
+                )
+                mov_name = f"shot_{si + 1:03d}_{spk_tag}_alpha.mov"
+                mov_p = work / mov_name
+                _encode_rgba_frames_prores4444(
+                    span_rgba_frames,
+                    mov_p,
+                    src_fps=FPS,
+                    target_fps_str=source_fps_str,
+                )
+                alpha_overlays_out.append(
+                    {
+                        "span_index": si,
+                        "speaker_id": str(rj.get("speaker_id") or "SPEAKER_00"),
+                        "start_s": round(float(f0) / float(FPS), 4),
+                        "end_s": round(float(f1) / float(FPS), 4),
+                        "filename": mov_name,
+                        "mov_bytes": mov_p.read_bytes(),
+                    }
                 )
             spans_rendered += 1
 
@@ -682,6 +761,7 @@ def _run_tbdub_slice_impl(
         "encode_s": round(enc_s, 2),
         "wall_total_s": round(total_s, 2),
         "actual_run_usd": round(total_s * rate_s, 5),
+        "alpha_overlays": alpha_overlays_out,
     }
     print(
         f"[slice:{chunk_index}/{gpu_key}/{mode}] {total_frames}f, {spans_rendered} spans, {len(clip_times)} clips "

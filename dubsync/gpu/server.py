@@ -129,6 +129,8 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
             stage_job_id=payload.get("stage_job_id"),
             already_25fps=bool(payload.get("already_25fps", False)),
             seed=int(payload.get("seed", 42)),
+            export_alpha_overlays=bool(payload.get("export_alpha_overlays", False)),
+            source_fps_str=str(payload.get("source_fps_str") or ""),
         )
         return {
             "ok": True,

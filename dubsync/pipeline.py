@@ -11,6 +11,7 @@ Reads top to bottom in plain order:
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import time
 import uuid
@@ -19,6 +20,16 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dubsync.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg
+from dubsync.common.nle_bundle import (
+    AlphaOverlaySpan,
+    export_nle_bundle,
+    probe_video_stream_info,
+)
+from dubsync.common.script_vtt import (
+    hash_voice_job,
+    parse_dub_script_vtt,
+    write_dub_script_vtt,
+)
 from dubsync.common.subtitles import generate_subtitle_files
 from dubsync.config import Settings
 from dubsync.gpu.client import GPUClient, create_gpu_client
@@ -76,12 +87,33 @@ def run_dubbing_pipeline(
 
     bg_wav = work_dir / "bg_stem.wav"
     final_mp4 = work_dir / "final_dubbed.mp4"
+    script_vtt_out = work_dir / "dub_script.vtt"
+    nle_bundle_dir: Path | None = None
     metrics: dict[str, Any] = {
         "duration_s": round(duration_s, 2),
         "backend": gpu.backend_name,
         "timings": {},
         "costs_usd": {},
     }
+
+    # Resolve effective options if resuming from an edited WebVTT script
+    parsed_script = None
+    if options.script_vtt is not None:
+        parsed_script = parse_dub_script_vtt(options.script_vtt)
+        if not parsed_script.segments:
+            raise ValueError(f"Script VTT contains no valid cues: {options.script_vtt}")
+        options = replace(
+            options,
+            source_lang=parsed_script.source_lang or options.source_lang,
+            target_lang=parsed_script.target_lang or options.target_lang,
+            accent=parsed_script.accent or options.accent,
+            accent_style_prompt=parsed_script.accent_style_prompt or options.accent_style_prompt,
+        )
+        log(
+            f"Loaded script VTT ({len(parsed_script.segments)} cues, "
+            f"{len(parsed_script.speaker_casting)} speaker castings, "
+            f"{len(parsed_script.speaker_ref_windows)} speaker clone refs) from {options.script_vtt.name}."
+        )
 
     precreate_pool: concurrent.futures.ThreadPoolExecutor | None = None
     precreate_fut: concurrent.futures.Future | None = None
@@ -119,44 +151,105 @@ def run_dubbing_pipeline(
         )
 
         # ==================================================================
-        # STAGE 2: DIRECT (Gemini 4 Hydrogen native audio+video ASR, casting, translation)
+        # STAGE 2: DIRECT (Gemini 4 Hydrogen ASR, casting, visuals, translation) OR SCRIPT VTT RESUME
         # ==================================================================
-        precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-
-        def _on_speaker_casting_ready(casting: dict[str, str]) -> None:
-            nonlocal precreate_fut
-            if precreate_fut is None and casting and precreate_pool is not None:
+        vtt_ref_windows: dict[str, list[list[float]]] = {}
+        if parsed_script is not None:
+            segments = list(parsed_script.segments)
+            speaker_casting = dict(parsed_script.speaker_casting)
+            speaker_visuals = dict(parsed_script.speaker_visuals)
+            vtt_ref_windows = dict(parsed_script.speaker_ref_windows)
+            metrics["timings"]["director_s"] = 0.0
+            metrics["costs_usd"]["director"] = 0.0
+            if speaker_casting:
+                precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                 precreate_fut = precreate_pool.submit(
                     precreate_vertex_voices,
-                    casting,
+                    speaker_casting,
                     target_lang=options.target_lang,
                     accent=options.accent,
                     accent_style_prompt=options.accent_style_prompt,
                     settings=settings,
                     log_cb=log,
                 )
+        else:
+            if not options.plan_only:
+                precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
-        log("Stage 2 (Direct): running Gemini 4 Hydrogen Director...")
-        t2 = time.monotonic()
-        dir_res = run_hydrogen_director(
-            source_video,
-            work_dir / "director",
+            def _on_speaker_casting_ready(casting: dict[str, str]) -> None:
+                nonlocal precreate_fut
+                if (
+                    not options.plan_only
+                    and precreate_fut is None
+                    and casting
+                    and precreate_pool is not None
+                ):
+                    precreate_fut = precreate_pool.submit(
+                        precreate_vertex_voices,
+                        casting,
+                        target_lang=options.target_lang,
+                        accent=options.accent,
+                        accent_style_prompt=options.accent_style_prompt,
+                        settings=settings,
+                        log_cb=log,
+                    )
+
+            log("Stage 2 (Direct): running Gemini 4 Hydrogen Director...")
+            t2 = time.monotonic()
+            dir_res = run_hydrogen_director(
+                source_video,
+                work_dir / "director",
+                source_lang=options.source_lang,
+                target_lang=options.target_lang,
+                accent=options.accent,
+                accent_style_prompt=options.accent_style_prompt,
+                multi_speaker=options.multi_speaker,
+                clean_vocal_windows=clean_vocal_windows,
+                on_casting_ready=_on_speaker_casting_ready,
+                settings=settings,
+                log_cb=log,
+            )
+            segments = list(dir_res.segments)
+            speaker_casting = dict(dir_res.speaker_casting)
+            speaker_visuals = dict(dir_res.speaker_visuals)
+            metrics["timings"]["director_s"] = round(time.monotonic() - t2, 2)
+            metrics["costs_usd"]["director"] = dir_res.estimated_cost_usd
+            log(
+                f"Stage 2 done in {metrics['timings']['director_s']:.1f}s "
+                f"({len(segments)} segments, {len(speaker_casting)} speakers)."
+            )
+
+        # Always emit a standard editable WebVTT script with original-audio speaker clone refs
+        planned_ref_windows = vtt_ref_windows or build_speaker_reference_windows(segments, max_total_s=20.0)
+        write_dub_script_vtt(
+            script_vtt_out,
+            segments,
             source_lang=options.source_lang,
             target_lang=options.target_lang,
             accent=options.accent,
             accent_style_prompt=options.accent_style_prompt,
-            multi_speaker=options.multi_speaker,
-            clean_vocal_windows=clean_vocal_windows,
-            on_casting_ready=_on_speaker_casting_ready,
-            settings=settings,
-            log_cb=log,
+            speaker_casting=speaker_casting,
+            speaker_visuals=speaker_visuals,
+            speaker_ref_windows=planned_ref_windows,
         )
-        segments: list[SpeechSegment] = list(dir_res.segments)
-        speaker_casting = dict(dir_res.speaker_casting)
-        speaker_visuals = dict(dir_res.speaker_visuals)
-        metrics["timings"]["director_s"] = round(time.monotonic() - t2, 2)
-        metrics["costs_usd"]["director"] = dir_res.estimated_cost_usd
-        log(f"Stage 2 done in {metrics['timings']['director_s']:.1f}s ({len(segments)} segments, {len(speaker_casting)} speakers).")
+
+        if options.plan_only:
+            log(f"Plan-only mode complete -> {script_vtt_out}")
+            metrics["timings"]["total_wall_s"] = round(time.monotonic() - t_pipe0, 2)
+            total_usd = round(sum(float(v) for v in metrics["costs_usd"].values()), 5)
+            metrics["costs_usd"]["total"] = total_usd
+            metrics["usd_per_min"] = round(total_usd / max(0.01, duration_s / 60.0), 4)
+            metrics["gantt_events"] = gpu.get_timeline()
+            (work_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, default=str), encoding="utf-8")
+            return PipelineArtifacts(
+                source_mp4=source_video,
+                script_vtt=script_vtt_out,
+                bg_stem_wav=bg_wav if bg_wav.exists() else None,
+                segments=segments,
+                speaker_casting=speaker_casting,
+                speaker_visuals=speaker_visuals,
+                metrics=metrics,
+            )
 
         # ==================================================================
         # STAGE 3 (VOICE) || STAGE 4 (ROUTE)
@@ -191,7 +284,13 @@ def run_dubbing_pipeline(
             native_anchors: dict[str, tuple[Path, str]],
             ordered_segs: list[SpeechSegment],
         ) -> tuple[dict[str, tuple[bytes, str]], dict[str, Any]]:
-            ref_windows = build_speaker_reference_windows(ordered_segs, max_total_s=20.0)
+            # Prefer explicit VTT `NOTE speaker ... | ref: ...` windows so editing cue timings
+            # never corrupts the original-audio speaker clone extraction; fall back per speaker.
+            derived_windows = build_speaker_reference_windows(ordered_segs, max_total_s=20.0)
+            ref_windows = dict(derived_windows)
+            for spk, wins in vtt_ref_windows.items():
+                if wins:
+                    ref_windows[spk] = wins
             clips_by_spk = {
                 spk: [(f"anchor_{spk}", wav_p.read_bytes())]
                 for spk, (wav_p, _txt) in native_anchors.items()
@@ -213,29 +312,61 @@ def run_dubbing_pipeline(
             batches: list[TTSBatch],
             pass_tag: str,
         ) -> tuple[dict[int, Path], dict[str, Any]]:
-            refs_payload = {
-                spk: {"wav_bytes": wav_b, "text": txt}
-                for spk, (wav_b, txt) in anchors_map.items()
-            }
-            jobs_payload = [
-                {
-                    "key": f"{pass_tag}_{b.index}",
-                    "speaker_id": b.speaker_id,
-                    "text": b.text,
-                    "delivery_style": b.delivery_style,
-                }
-                for b in batches
-            ]
-            wavs_out, stats = gpu.synthesize_drama3(refs_payload, jobs_payload)
+            cache_dir = work_dir / "voice" / "drama3_cache"
             out_dir = work_dir / "voice" / f"drama3_{pass_tag}"
+            cache_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
+
+            ref_hashes = {
+                spk: hashlib.sha256(wav_b).hexdigest()[:16]
+                for spk, (wav_b, _txt) in anchors_map.items()
+            }
             paths_by_idx: dict[int, Path] = {}
+            miss_batches: list[TTSBatch] = []
+            cache_hits = 0
+
             for b in batches:
-                wav_b = wavs_out.get(f"{pass_tag}_{b.index}")
-                if wav_b:
+                ckey = hash_voice_job(
+                    b.speaker_id, b.text, b.delivery_style, ref_hashes.get(b.speaker_id, "")
+                )
+                cp = cache_dir / f"{ckey}.wav"
+                if cp.exists() and cp.stat().st_size > 44:
                     p = out_dir / f"batch_{b.index:04d}.wav"
-                    p.write_bytes(wav_b)
+                    p.write_bytes(cp.read_bytes())
                     paths_by_idx[b.index] = p
+                    cache_hits += 1
+                else:
+                    miss_batches.append(b)
+
+            stats: dict[str, Any] = {"cache_hits": cache_hits, "cache_misses": len(miss_batches), "usd": 0.0}
+            if miss_batches:
+                refs_payload = {
+                    spk: {"wav_bytes": wav_b, "text": txt}
+                    for spk, (wav_b, txt) in anchors_map.items()
+                }
+                jobs_payload = [
+                    {
+                        "key": f"{pass_tag}_{b.index}",
+                        "speaker_id": b.speaker_id,
+                        "text": b.text,
+                        "delivery_style": b.delivery_style,
+                    }
+                    for b in miss_batches
+                ]
+                wavs_out, gpu_stats = gpu.synthesize_drama3(refs_payload, jobs_payload)
+                stats = {**gpu_stats, "cache_hits": cache_hits, "cache_misses": len(miss_batches)}
+                for b in miss_batches:
+                    wav_b = wavs_out.get(f"{pass_tag}_{b.index}")
+                    if wav_b:
+                        p = out_dir / f"batch_{b.index:04d}.wav"
+                        p.write_bytes(wav_b)
+                        paths_by_idx[b.index] = p
+                        ckey = hash_voice_job(
+                            b.speaker_id, b.text, b.delivery_style, ref_hashes.get(b.speaker_id, "")
+                        )
+                        (cache_dir / f"{ckey}.wav").write_bytes(wav_b)
+            elif cache_hits:
+                log(f"Stage 3 ({pass_tag}): reused {cache_hits}/{len(batches)} cached voice batch(es).")
             return paths_by_idx, stats
 
         log("Stage 3 (Voice): synthesizing Setup B (OpenVoice v2 anchor -> audio.cpp Drama 3)...")
@@ -328,13 +459,48 @@ def run_dubbing_pipeline(
         log(f"Stage 5 (Lip-Sync): rendering {len(render_jobs)} span(s) on {gpu.backend_name}...")
         t5 = time.monotonic()
         silent_mp4 = work_dir / "lipsync_silent.mp4"
+        source_fps_str = ""
+        if options.nle_bundle:
+            try:
+                vinfo = probe_video_stream_info(source_video, ffprobe_bin=settings.ffprobe_bin)
+                source_fps_str = f"{vinfo.fps_num}/{vinfo.fps_den}"
+            except Exception:
+                source_fps_str = ""
+
+        alpha_spans: list[AlphaOverlaySpan] = []
         if render_jobs:
+            render_kwargs: dict[str, Any] = {
+                "stage_job_id": run_id,
+                "video_bytes": video_bytes,
+            }
+            if options.nle_bundle:
+                render_kwargs["export_alpha_overlays"] = True
+                render_kwargs["source_fps_str"] = source_fps_str
             silent_bytes, render_stats = gpu.render(
                 render_jobs,
                 audio_flac_map,
-                stage_job_id=run_id,
-                video_bytes=video_bytes,
+                **render_kwargs,
             )
+            raw_overlays = list(render_stats.pop("alpha_overlays", None) or [])
+            if options.nle_bundle and raw_overlays:
+                alpha_tmp_dir = work_dir / "nle_bundle" / "media" / "lipsync"
+                alpha_tmp_dir.mkdir(parents=True, exist_ok=True)
+                for ov in raw_overlays:
+                    mov_b = ov.get("mov_bytes")
+                    if not mov_b:
+                        continue
+                    fname = str(ov.get("filename") or f"shot_{int(ov.get('span_index', 0)) + 1:03d}_alpha.mov")
+                    mp = alpha_tmp_dir / fname
+                    mp.write_bytes(mov_b)
+                    alpha_spans.append(
+                        AlphaOverlaySpan(
+                            span_index=int(ov.get("span_index", 0)),
+                            speaker_id=str(ov.get("speaker_id") or "SPEAKER_00"),
+                            start_s=float(ov.get("start_s", 0.0)),
+                            end_s=float(ov.get("end_s", 0.0)),
+                            mov_path=mp,
+                        )
+                    )
             if silent_bytes:
                 silent_mp4.write_bytes(silent_bytes)
                 video_for_remux = silent_mp4
@@ -361,6 +527,25 @@ def run_dubbing_pipeline(
             )
             silent_mp4.unlink(missing_ok=True)
             metrics["timings"]["remux_s"] = round(time.monotonic() - t_rmx, 2)
+
+        if options.nle_bundle:
+            t_nle = time.monotonic()
+            nle_bundle_dir = export_nle_bundle(
+                work_dir / "nle_bundle",
+                source_video=source_video,
+                target_lang=options.target_lang,
+                bg_stem_wav=bg_wav if bg_wav.exists() else None,
+                speaker_dry_tracks=voice_res.speaker_dry_tracks_by_id,
+                aligned_clips=voice_res.aligned_clips,
+                alpha_overlays=alpha_spans,
+                segments=segments,
+                subtitles_srt=subs.target_srt if subs else None,
+                subtitles_vtt=subs.target_vtt if subs else None,
+                ffmpeg_bin=settings.ffmpeg_bin,
+                ffprobe_bin=settings.ffprobe_bin,
+            )
+            metrics["timings"]["nle_bundle_s"] = round(time.monotonic() - t_nle, 2)
+            log(f"Exported NLE bundle ({len(alpha_spans)} ProRes 4444 alpha overlays) -> {nle_bundle_dir}")
     finally:
         if precreate_fut is not None and not voices_handed_to_stage3:
             try:
@@ -384,6 +569,8 @@ def run_dubbing_pipeline(
     return PipelineArtifacts(
         source_mp4=source_video,
         final_dubbed_mp4=final_mp4 if final_mp4.exists() else None,
+        script_vtt=script_vtt_out if script_vtt_out.exists() else None,
+        nle_bundle_dir=nle_bundle_dir,
         bg_stem_wav=bg_wav if bg_wav.exists() else None,
         dubbed_audio_wav=voice_res.dubbed_audio_wav,
         dubbed_vocals_dry_wav=voice_res.dubbed_vocals_dry_wav,

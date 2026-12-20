@@ -9,20 +9,29 @@ from typing import Sequence
 
 from dubsync.common.ffmpeg import probe_media_duration, run_ffmpeg
 
+def _longest_edge_scale_filter(max_dim: int) -> str:
+    """Clamp the longest edge (`max(iw, ih)`) to `max_dim` while keeping both dimensions even.
+
+    Handles both landscape (16:9, 21:9) and portrait (9:16) videos with equal pixel budgets.
+    """
+    d = max(160, int(max_dim))
+    return f"scale='if(gte(iw,ih),min({d},iw),-2)':'if(gte(iw,ih),-2,min({d},ih))'"
+
+
 def transcode_director_proxy(
     source_video: Path,
     proxy_mp4: Path,
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Create a compact <=640px H.264 + 96k AAC proxy MP4 for fast Vertex inline video upload."""
+    """Create a compact <=640px (longest edge) H.264 + 96k AAC proxy MP4 for fast Vertex inline upload."""
     proxy_mp4.parent.mkdir(parents=True, exist_ok=True)
     run_ffmpeg(
         [
             "-i",
             str(source_video),
             "-vf",
-            "scale='min(640,iw)':-2",
+            _longest_edge_scale_filter(640),
             "-c:v",
             "libx264",
             "-crf",
@@ -157,7 +166,7 @@ def transcode_global_speaker_proxy(
             "-i",
             str(source_video),
             "-vf",
-            f"fps={eff_fps:.2f},scale='min({eff_w},iw)':-2",
+            f"fps={eff_fps:.2f},{_longest_edge_scale_filter(eff_w)}",
             "-c:v",
             "libx264",
             "-crf",
@@ -214,7 +223,7 @@ def transcode_director_chunk_proxy(
             "-t",
             f"{dur_s:.3f}",
             "-vf",
-            f"scale='min({eff_w},iw)':-2,fps={eff_fps:.2f}",
+            f"{_longest_edge_scale_filter(eff_w)},fps={eff_fps:.2f}",
             "-c:v",
             "libx264",
             "-crf",

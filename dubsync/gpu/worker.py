@@ -413,6 +413,8 @@ class DubSyncWorker:
         stage_job_id: str | None = None,
         already_25fps: bool = False,
         seed: int = 42,
+        export_alpha_overlays: bool = False,
+        source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
         with self._gpu_lock:
             self._prepare_for_engine("tbdub")
@@ -440,9 +442,9 @@ class DubSyncWorker:
                     already_25fps=already_25fps,
                     seed=seed,
                     stage_job_id=stage_job_id,
-                    preloaded_pipeline=self._tbdub_pipeline,
-                    preloaded_prompt_emb=self._tbdub_prompt_emb,
-                    preloaded_fast_fn=self._tbdub_fast_fn,
+                    preloaded=(self._tbdub_pipeline, self._tbdub_prompt_emb, self._tbdub_fast_fn),
                     local_v25_path=local_v25,
+                    export_alpha_overlays=export_alpha_overlays,
+                    source_fps_str=source_fps_str,
                 )
         return mp4_bytes, stats

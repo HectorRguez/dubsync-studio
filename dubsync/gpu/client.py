@@ -177,13 +177,19 @@ class GPUClient:
         *,
         stage_job_id: str,
         video_bytes: bytes = b"",
+        export_alpha_overlays: bool = False,
+        source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
         if self._worker is not None:
+            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id}
+            if export_alpha_overlays:
+                kwargs["export_alpha_overlays"] = True
+                kwargs["source_fps_str"] = source_fps_str
             return self._worker.run_lipsync_slice(
                 video_bytes,
                 render_jobs,
                 audio_bytes_map,
-                stage_job_id=stage_job_id,
+                **kwargs,
             )
 
         def _call(use_video_fallback: bool) -> dict[str, Any]:
@@ -191,6 +197,8 @@ class GPUClient:
                 "render_jobs": render_jobs,
                 "audio_bytes_map_b64": {k: _b64e(v) for k, v in audio_bytes_map.items()},
                 "stage_job_id": stage_job_id,
+                "export_alpha_overlays": bool(export_alpha_overlays),
+                "source_fps_str": str(source_fps_str or ""),
             }
             if use_video_fallback and video_bytes:
                 payload["video_b64"] = _b64e(video_bytes)
@@ -203,7 +211,7 @@ class GPUClient:
                 out = _call(use_video_fallback=True)
             else:
                 raise
-        return _b64d(out.get("mp4_b64")), dict(out.get("stats") or {})
+        return _b64d(out.get("mp4_b64")), dict(_from_json_safe(out.get("stats") or {}))
 
     def reset_timeline(self) -> None:
         if self._worker is not None:

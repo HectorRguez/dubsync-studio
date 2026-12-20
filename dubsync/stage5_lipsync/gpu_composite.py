@@ -159,6 +159,64 @@ def _paste_virtual_padded(
         dst_frame[vy1:vy2, vx1:vx2] = patch
 
 
+def _build_straight_alpha_frame(
+    source_frame_rgb: "np.ndarray",
+    blended_crop: "np.ndarray",
+    bbox: list[int],
+    alpha: float = 1.0,
+    mask_u8: "np.ndarray | None" = None,
+) -> "np.ndarray":
+    """Build a full-resolution RGBA uint8 frame for straight-alpha ProRes 4444 NLE overlays.
+
+    Keeps un-multiplied source/blended RGB (never black) under the feathered alpha border so
+    DaVinci Resolve and Adobe Premiere Pro composite the mouth patch with zero dark edge halo.
+    """
+    import numpy as np
+
+    h, w = source_frame_rgb.shape[:2]
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[:, :, :3] = source_frame_rgb
+    rgba[:, :, 3] = 0
+
+    x1, y1, x2, y2 = bbox
+    side = max(2, x2 - x1)
+    vx1, vy1 = max(0, x1), max(0, y1)
+    vx2, vy2 = min(w, x2), min(h, y2)
+    if vx2 <= vx1 or vy2 <= vy1:
+        return rgba
+
+    def _resize_u8(arr: np.ndarray, size: int, *, is_mask: bool) -> np.ndarray:
+        if arr.shape[0] == size and arr.shape[1] == size:
+            return arr
+        try:
+            import cv2
+
+            interp = cv2.INTER_AREA if arr.shape[0] > size else (cv2.INTER_LINEAR if is_mask else cv2.INTER_CUBIC)
+            return cv2.resize(arr, (size, size), interpolation=interp)
+        except ImportError:
+            from PIL import Image
+
+            resamp = Image.Resampling.BILINEAR if is_mask else Image.Resampling.BICUBIC
+            return np.asarray(Image.fromarray(arr).resize((size, size), resample=resamp), dtype=np.uint8)
+
+    resized = _resize_u8(blended_crop, side, is_mask=False)
+    ox1, oy1 = vx1 - x1, vy1 - y1
+    vh, vw = vy2 - vy1, vx2 - vx1
+    rgba[vy1:vy2, vx1:vx2, :3] = resized[oy1 : oy1 + vh, ox1 : ox1 + vw]
+
+    if mask_u8 is not None:
+        m_resized = _resize_u8(mask_u8, side, is_mask=True)
+        m_patch = np.clip(
+            np.round(m_resized[oy1 : oy1 + vh, ox1 : ox1 + vw].astype(np.float32) * float(alpha)),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        rgba[vy1:vy2, vx1:vx2, 3] = m_patch
+    else:
+        rgba[vy1:vy2, vx1:vx2, 3] = int(round(max(0.0, min(1.0, float(alpha))) * 255.0))
+    return rgba
+
+
 # ==============================================================================
 # STAGE 4 GPU POST-PROCESSING v3:
 #   1. Confidence-Weighted Local OKLab Illumination Match (zero dark-wall halo)
