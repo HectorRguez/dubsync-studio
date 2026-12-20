@@ -4,24 +4,24 @@ Video dubbing with expressive voice cloning and neural lip-sync usually forces a
 
 Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—on one consumer 32 GB GPU runs out of memory before the second stage loads.
 
-The goal of this project is fitting the entire multi-speaker dubbing and lip-sync pipeline onto a single **NVIDIA RTX 5090 (32 GB)** that scales to zero on RunPod Serverless (**$0.188/min**) or runs on a Vast.ai 5090 for **$0.068/min**.
+The goal of this project is fitting the entire multi-speaker dubbing and lip-sync pipeline onto a single **NVIDIA RTX 5090 (32 GB)** that scales to zero on RunPod Serverless (**$0.19/min**)—4× to 24× cheaper than commercial dubbing and lip-sync APIs.
 
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video (warm, including Vertex AI): HeyGen API $1.50/min (off scale); Modal H100 $0.414/min; Modal RTX PRO 6000 $0.324/min; DubSync RunPod Serverless RTX 5090 $0.188/min; DubSync Vast.ai RTX 5090 $0.068/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2 + Sync.so $4.60/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on RunPod Serverless RTX 5090 + Vertex AI $0.19/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
-<sub>Measured warm on a 2 m 20 s 3-speaker 1080p podcast (56 lip-sync clips), including ~$0.025/min Vertex AI Gemini 4 Hydrogen + anchor TTS.</sub>
+<sub>Published API / plan rates vs. DubSync Studio warm on RunPod Serverless RTX 5090 ($1.89/hr) plus ~$0.025/min Vertex AI; drops to $0.07/min on Vast.ai ($0.50/hr).</sub>
 
 ## Contents
 
 - [1. Pipeline](#1-pipeline)
 - [2. Fitting the voice in 32 GB](#2-fitting-the-voice-in-32-gb)
 - [3. Fitting lip-sync in 32 GB](#3-fitting-lip-sync-in-32-gb)
-- [4. Summary](#4-summary)
+- [4. Stage breakdown](#4-stage-breakdown)
 - [Quickstart](#quickstart) · [Samples](#samples)
 
 ## 1. Pipeline
@@ -56,17 +56,17 @@ Baseline 12-step TBDub V1.1 runs 36 DiT evaluations per 5-second clip in BF16: *
 
 Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts evaluations from 36 to **17 NFEs** with 8% higher facial sharpness. Quantizing linear layers to cuBLASLt `INT8 W8A8`, switching self-attention to `SageAttention 2++`, and compiling with `mode="default"` brings the DiT down to **6.41 s/clip** (**2.08×** faster) while cutting cold compile time by **3.9 min** versus `max-autotune`. Decoding through `Wan2.2_VAE` in `chunk_t=4` slices adds **2.25 s/clip** while keeping peak VRAM at **18.9 GiB**.
 
-## 4. Summary
+## 4. Stage breakdown
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/stage-speedups-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/stage-speedups-light.svg" />
-    <img alt="Blackwell sm_120 optimizations on RTX 5090: Stage 1 Prepare 114.3s to 79.6s (1.44x); RetinaFace-R34 33.6s to 13.2s (2.55x); Blackwell NVENC 13.2s to 4.9s (2.69x); audio.cpp Drama 3 boot 18.6s to 9.6s (1.94x); TBDub cold compile 618s to 385s (-3.9 min)." src="assets/stage-speedups-light.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/gantt-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/gantt-light.svg" />
+    <img alt="End-to-end Gantt stage breakdown for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm wall clock, 6.25 min per video min): Stage 1 Prepare 1m 20s (GPU 4.4 GiB); Stage 2 Direct 1m 13s (Vertex AI); Stage 3 Voice 1m 22s (GPU 24.98 GiB); Stage 4 Route 8s running in parallel behind Stage 3; Stage 5 Lip-Sync 10m 29s (TBDub DiT 6m 05s, Wan2.2 VAE 1m 56s, I/O and NVENC 2m 28s, GPU 18.9 GiB); Stage 5b Remux 12s (CPU FFmpeg)." src="assets/gantt-light.svg" width="100%" />
   </picture>
 </p>
 
-Blackwell `sm_120` tuning (batched FP16 RetinaFace, `h264_nvenc`, 16-thread `audio.cpp` boot, INT8 + Sage2++ TBDub) brings end-to-end warm processing to **~6.25 min per minute of video** (**5.16 active GPU min**)—**$0.068/min** on a Vast.ai 5090 and **$0.188/min** scale-to-zero on RunPod Serverless.
+On a 2 m 20 s three-speaker 1080p podcast (56 lip-sync clips), the warm end-to-end run finishes in **14 m 35 s** (**~6.25 min per minute of video**, **5.16 active GPU min**). Stage 4 routing runs in parallel behind Stage 3 voice synthesis, and Stage 5 lip-sync accounts for 72% of total wall time (TBDub DiT `6 m 05 s`, `Wan2.2_VAE` `1 m 56 s`, Blackwell `h264_nvenc` `4.9 s`).
 
 ## Quickstart
 

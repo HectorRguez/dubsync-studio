@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 342" width="896" height="342" role="img" aria-label="End-to-end Gantt stage breakdown for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm wall clock, 6.25 min per video min): Stage 1 Prepare 1m 20s (GPU 4.4 GiB); Stage 2 Direct 1m 13s (Vertex AI); Stage 3 Voice 1m 22s (GPU 24.98 GiB); Stage 4 Route 8s running in parallel behind Stage 3; Stage 5 Lip-Sync 10m 29s (TBDub DiT 6m 05s, Wan2.2 VAE 1m 56s, I/O and NVENC 2m 28s, GPU 18.9 GiB); Stage 5b Remux 12s (CPU FFmpeg).">
+  <title>Stage-by-Stage Gantt Breakdown · 2m 20s Video on 1× RTX 5090</title>
+  <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+  <line x1="222.0" y1="22.0" x2="222.0" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="222.0" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">0 m</text>
+  <line x1="340.8" y1="22.0" x2="340.8" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="340.8" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">3 m</text>
+  <line x1="459.6" y1="22.0" x2="459.6" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="459.6" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">6 m</text>
+  <line x1="578.4" y1="22.0" x2="578.4" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="578.4" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">9 m</text>
+  <line x1="697.2" y1="22.0" x2="697.2" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="697.2" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">12 m</text>
+  <line x1="816.0" y1="22.0" x2="816.0" y2="294.0" stroke="#21262d" stroke-width="1" />
+  <text x="816.0" y="310" font-size="10.5" fill="#8b949e" text-anchor="middle">15 m</text>
+  <line x1="799.5" y1="20.0" x2="799.5" y2="294.0" stroke="#3fb984" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.75" />
+  <text x="799.5" y="14.0" font-size="10.5" font-weight="700" fill="#3fb984" text-anchor="middle">14 m 35 s total</text>
+  <text x="0" y="40.5" font-size="12.5" font-weight="700" fill="#e6edf3">1 · Prepare</text>
+  <text x="0" y="54.5" font-size="10.2" fill="#8b949e">GPU · 4.4 GiB · stems + faces</text>
+  <rect x="222.0" y="31.0" width="52.5" height="24.0" rx="4" fill="#2ea06d" />
+  <text x="892.0" y="47.0" font-size="11.5" font-weight="600" fill="#8b949e" text-anchor="end">1 m 20 s</text>
+  <text x="0" y="84.5" font-size="12.5" font-weight="700" fill="#e6edf3">2 · Direct</text>
+  <text x="0" y="98.5" font-size="10.2" fill="#8b949e">Vertex AI · 0 GiB · script</text>
+  <rect x="274.5" y="75.0" width="47.9" height="24.0" rx="4" fill="#2d333b" stroke="#6e7681" stroke-width="1" />
+  <text x="892.0" y="91.0" font-size="11.5" font-weight="600" fill="#8b949e" text-anchor="end">1 m 13 s</text>
+  <text x="0" y="128.5" font-size="12.5" font-weight="700" fill="#e6edf3">3 · Voice</text>
+  <text x="0" y="142.5" font-size="10.2" fill="#8b949e">GPU · 24.98 GiB · Drama 3</text>
+  <rect x="322.5" y="119.0" width="54.1" height="24.0" rx="4" fill="#2ea06d" />
+  <text x="892.0" y="135.0" font-size="11.5" font-weight="600" fill="#8b949e" text-anchor="end">1 m 22 s</text>
+  <text x="0" y="172.5" font-size="12.5" font-weight="700" fill="#e6edf3">4 · Route</text>
+  <text x="0" y="186.5" font-size="10.2" fill="#8b949e">CPU / AI · overlaps Stage 3</text>
+  <rect x="322.5" y="163.0" width="8.0" height="24.0" rx="4" fill="#58a6ff" />
+  <text x="338.5" y="179.0" font-size="10.5" font-weight="600" fill="#58a6ff">parallel (hidden behind Voice)</text>
+  <text x="892.0" y="179.0" font-size="11.5" font-weight="600" fill="#8b949e" text-anchor="end">8 s</text>
+  <text x="0" y="216.5" font-size="12.5" font-weight="700" fill="#e6edf3">5 · Lip-Sync</text>
+  <text x="0" y="230.5" font-size="10.2" fill="#8b949e">GPU · 18.9 GiB · 56 clips</text>
+  <rect x="376.6" y="207.0" width="239.4" height="24.0" rx="4" fill="#c4922a" />
+  <text x="497.0" y="223.0" text-anchor="middle" font-size="11.0" font-weight="700" fill="#0d1117">TBDub DiT · 6 m 05 s</text>
+  <rect x="617.5" y="207.0" width="75.0" height="24.0" rx="4" fill="#c96543" />
+  <text x="655.7" y="223.0" text-anchor="middle" font-size="10.0" font-weight="700" fill="#ffffff">VAE 1m56</text>
+  <rect x="694.0" y="207.0" width="97.5" height="24.0" rx="4" fill="#484f58" />
+  <text x="742.7" y="223.0" text-anchor="middle" font-size="10.0" font-weight="600" fill="#ffffff">I/O + NVENC</text>
+  <text x="892.0" y="223.0" font-size="11.5" font-weight="700" fill="#3fb984" text-anchor="end">10 m 29 s</text>
+  <text x="0" y="260.5" font-size="12.5" font-weight="700" fill="#e6edf3">5b · Remux</text>
+  <text x="0" y="274.5" font-size="10.2" fill="#8b949e">CPU FFmpeg · AAC + subs</text>
+  <rect x="791.4" y="251.0" width="8.1" height="24.0" rx="4" fill="#2d333b" stroke="#6e7681" stroke-width="1" />
+  <text x="892.0" y="267.0" font-size="11.5" font-weight="600" fill="#8b949e" text-anchor="end">12 s</text>
+  <rect x="222.0" y="322.0" width="11" height="11" rx="2.5" fill="#2ea06d" />
+  <text x="237.0" y="332.0" font-size="10.5" fill="#8b949e">GPU (Prepare / Voice)</text>
+  <rect x="374.0" y="322.0" width="11" height="11" rx="2.5" fill="#c4922a" />
+  <text x="389.0" y="332.0" font-size="10.5" fill="#8b949e">TBDub 17-NFE DiT</text>
+  <rect x="514.0" y="322.0" width="11" height="11" rx="2.5" fill="#c96543" />
+  <text x="529.0" y="332.0" font-size="10.5" fill="#8b949e">Wan2.2 VAE</text>
+  <rect x="614.0" y="322.0" width="11" height="11" rx="2.5" fill="#2d333b" stroke="#6e7681" stroke-width="1" />
+  <text x="629.0" y="332.0" font-size="10.5" fill="#8b949e">Vertex AI / CPU</text>
+  <rect x="726.0" y="322.0" width="11" height="11" rx="2.5" fill="#58a6ff" />
+  <text x="741.0" y="332.0" font-size="10.5" fill="#8b949e">Parallel</text>
+</svg>
