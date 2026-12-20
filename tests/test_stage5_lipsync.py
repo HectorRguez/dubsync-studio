@@ -1,0 +1,62 @@
+"""Stage 5 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from dubsync.stage5_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
+from dubsync.stage5_lipsync.gpu_tbdub import (
+    TBDUB_NUM_STEPS,
+    TBDUB_SIGMA_SHIFT,
+    _compute_span_preroll,
+    _normalize_audio_active_rms,
+    _scheduled_cfg_branch,
+)
+
+
+def test_tbdub_fast_17nfe_cfg_schedule() -> None:
+    assert TBDUB_NUM_STEPS == 8
+    assert TBDUB_SIGMA_SHIFT == 5.0
+    branches = [_scheduled_cfg_branch(s) for s in range(TBDUB_NUM_STEPS)]
+    assert branches == [3, 3, 3, 2, 2, 2, 1, 1]
+    assert sum(branches) == 17
+
+
+def test_compute_span_preroll_at_cut_vs_start() -> None:
+    # At frame 0, no preceding audio exists -> preroll=0
+    pre0, st0, dur0 = _compute_span_preroll(0, 50, max_preroll=5, fps=25.0)
+    assert pre0 == 0 and st0 == 0.0 and dur0 == 2.0
+
+    # At mid-video cut (f0=100 = 4.0s), grabs 5 preceding frames (200 ms) of real audio context
+    pre1, st1, dur1 = _compute_span_preroll(100, 150, max_preroll=5, fps=25.0)
+    assert pre1 == 5
+    assert abs(st1 - 3.8) < 1e-6
+    assert abs(dur1 - 2.2) < 1e-6
+
+
+def test_normalize_audio_active_rms_ignores_long_trailing_silence() -> None:
+    sr = 16000
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    speech = 0.25 * np.sin(2.0 * np.pi * 250.0 * t)
+    short_pad = np.concatenate([speech, np.zeros(sr, dtype=np.float32)])
+    long_pad = np.concatenate([speech, np.zeros(sr * 10, dtype=np.float32)])
+
+    n_short = _normalize_audio_active_rms(speech, short_pad, sample_rate=sr)
+    n_long = _normalize_audio_active_rms(speech, long_pad, sample_rate=sr)
+    # Active speech amplitude must be identical regardless of how much trailing silence is appended
+    rms_s = float(np.sqrt(np.mean(n_short[:sr] ** 2)))
+    rms_l = float(np.sqrt(np.mean(n_long[:sr] ** 2)))
+    assert abs(rms_s - rms_l) < 1e-3
+
+
+def test_smooth_track_bboxes_and_virtual_crop() -> None:
+    raw = np.array([[400 + (i % 3), 120, 600 + (i % 3), 340] for i in range(30)], dtype=np.float32)
+    smooth = _smooth_track_bboxes(raw, slot_width=1280, height=720, x_offset=0)
+    assert len(smooth) == 30
+    # 1.26x mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
+    for sbox, rbox in zip(smooth, raw):
+        w = sbox[2] - sbox[0]
+        h = sbox[3] - sbox[1]
+        assert w == h and w % 2 == 0 and w >= 250
+        assert sbox[0] <= rbox[0] and sbox[2] >= rbox[2]
+        assert sbox[1] <= rbox[1] and sbox[3] >= rbox[3]

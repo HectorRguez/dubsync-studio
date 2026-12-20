@@ -12,28 +12,18 @@ build/
 .mypy_cache/
 .venv/
 venv/
-backend/.venv/
 
-# Node / Frontend
-node_modules/
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-*.tsbuildinfo
-*.local
-
-# Environment files
+# Environment & local workspace
 .env
-backend/.env
-frontend/.env
 *.env.local
-
-# Runtime data, caches, and binary media artifacts
-backend/data/
+outputs/
 data/
-checkpoints/
 models/
-venvs/
+scratch/
+docs/
+hf_space/
+
+# Media & weights
 *.mp4
 *.mov
 *.mkv
@@ -47,7 +37,6 @@ venvs/
 *.onnx
 *.safetensors
 *.gguf
-.firebase/
 
 # IDE / OS
 .DS_Store

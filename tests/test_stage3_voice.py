@@ -1,0 +1,134 @@
+"""Stage 3 behavioral tests — batching, Drama 3 tags, anchor selection/pace, silence trim, atempo & mixing."""
+
+from __future__ import annotations
+
+import math
+import struct
+import wave
+from pathlib import Path
+
+from dubsync.common.vertex import resolve_bcp47_language_code
+from dubsync.stage3_voice.anchors import write_vertex_audio_payload
+from dubsync.stage3_voice.batching import (
+    TTSBatch,
+    _clean_text_for_drama3,
+    coalesce_tts_batches,
+    select_speaker_anchor_text,
+)
+from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
+from dubsync.stage3_voice.mix import assemble_timeline_and_mix
+from dubsync.stage3_voice.timing import (
+    calibrate_anchor_pace,
+    compute_bounded_atempo,
+    fast_wav_duration,
+    trim_tts_silence,
+)
+from dubsync.types import AlignedClip, SpeechSegment
+
+
+def _write_tone_wav(path: Path, *, sr: int = 24000, lead_sil_s: float = 0.0, tone_s: float = 1.0, tail_sil_s: float = 0.0, amp: float = 0.35) -> Path:
+    n_lead = int(sr * lead_sil_s)
+    n_tone = int(sr * tone_s)
+    n_tail = int(sr * tail_sil_s)
+    samples = [0] * n_lead
+    samples += [int(amp * 32767.0 * math.sin(2.0 * math.pi * 330.0 * i / sr)) for i in range(n_tone)]
+    samples += [0] * n_tail
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return path
+
+
+def test_bcp47_locale_and_l16_wav_wrapping(tmp_path: Path) -> None:
+    assert resolve_bcp47_language_code("es", "Spain (Castilian Madrid)") == "es-ES"
+    assert resolve_bcp47_language_code("en", "American (Natural US)") == "en-US"
+    assert resolve_bcp47_language_code("fr", "Quebec") == "fr-CA"
+
+    raw_pcm = struct.pack("<2400h", *([0] * 2400))
+    out = write_vertex_audio_payload(raw_pcm, "audio/L16;rate=24000", tmp_path / "out.wav")
+    assert abs((fast_wav_duration(out) or 0.0) - 0.1) < 0.01
+
+
+def test_coalesce_tts_batches_and_drama3_tag_mapping() -> None:
+    segs = [
+        SpeechSegment(index=0, start=0.0, end=2.0, text="a", translated_text="Hello there", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=2.15, end=4.0, text="b", translated_text="how are you?", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=2, start=4.5, end=6.0, text="c", translated_text="Great!", speaker_id="SPEAKER_01"),
+    ]
+    batches = coalesce_tts_batches(segs)
+    assert len(batches) == 2
+    assert len(batches[0].segments) == 2
+    assert batches[1].speaker_id == "SPEAKER_01"
+
+    assert "[laughing]" in clean_text_for_drama3("Wait <laugh> really?", delivery_style="warm")
+    assert clean_text_for_drama3("Hello", delivery_style="calm").startswith("[calm]")
+    assert "<laugh>" not in _clean_text_for_drama3("Hi <laugh> there")
+
+
+def test_select_speaker_anchor_text_prefers_complete_sentence() -> None:
+    b0 = TTSBatch(
+        index=0,
+        start=0.0,
+        end=4.0,
+        speaker_id="SPEAKER_00",
+        speaker_slot="left",
+        text="You hear it a lot in headlines, and the industry is changing fast every single month.",
+        delivery_style="warm",
+        energy_offset_db=0.0,
+        segments=(SpeechSegment(index=0, start=0.0, end=4.0, text="x", translated_text="x"),),
+    )
+    anchor = select_speaker_anchor_text([b0], "en")
+    assert anchor.endswith(".")
+    assert len(anchor.split()) >= 8
+
+
+def test_trim_silence_atempo_bounds_and_anchor_pace_calibration(tmp_path: Path) -> None:
+    raw = _write_tone_wav(tmp_path / "raw.wav", lead_sil_s=0.4, tone_s=1.0, tail_sil_s=0.6)
+    trimmed = trim_tts_silence(raw, tmp_path / "trimmed.wav")
+    dur = fast_wav_duration(trimmed) or 0.0
+    assert 0.90 <= dur <= 1.25
+
+    assert compute_bounded_atempo(2.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 1.0
+    assert compute_bounded_atempo(1.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 0.95
+    assert compute_bounded_atempo(3.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 1.18
+
+    # Slow anchor (20 syllables in 6.5s -> 3.08 syl/s vs 5.2 target) gets calibrated faster!
+    slow_wav = _write_tone_wav(tmp_path / "slow_anc.wav", tone_s=6.5)
+    orig_dur, new_dur, factor = calibrate_anchor_pace(
+        slow_wav,
+        speech_units=20.0,
+        target_units_per_s=5.2,
+    )
+    assert orig_dur >= 6.4
+    assert factor > 1.05
+    assert new_dur < 6.0
+
+
+def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
+    c0 = _write_tone_wav(tmp_path / "c0.wav", sr=44100, tone_s=1.0, amp=0.25)
+    bg = _write_tone_wav(tmp_path / "bg.wav", sr=44100, tone_s=3.0, amp=0.05)
+    out = tmp_path / "master.wav"
+    dry = tmp_path / "dry.wav"
+    assemble_timeline_and_mix(
+        [AlignedClip(index=0, start_s=0.5, end_s=1.5, audio_path=c0, speaker_id="SPEAKER_00")],
+        total_duration_s=3.0,
+        output_wav=out,
+        dry_vocals_out=dry,
+        bg_stem_wav=bg,
+        mix_room_tone=True,
+        source_vocal_rms_10hz_db=[-18.0] * 30,
+    )
+    assert out.exists() and dry.exists()
+    assert abs((fast_wav_duration(out) or 0.0) - 3.0) < 0.15
+
+
+def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
+    eng = AudioCppDrama3Engine(model_path="/models/drama3.gguf", port=8012)
+    cfg = eng.build_server_config()
+    opts = cfg["models"][0]["session_options"]
+    assert opts["device"] == "cuda"
+    assert opts["moe_cpu_expert_layers"] == 0
+    assert opts["fish_drama3.context_length"] == 4096
+    assert 8 <= opts["threads"] <= 16
