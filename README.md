@@ -73,11 +73,11 @@ Blackwell `sm_120` tuning (batched FP16 RetinaFace, `h264_nvenc`, 16-thread `aud
 ```bash
 pip install -e ".[cli]"
 cp .env.example .env          # set GOOGLE_CLOUD_PROJECT + RunPod or worker keys
-./scripts/deploy_runpod.sh --image ghcr.io/<org>/dubsync-5090:latest --network-volume-id <vol_id>
+./scripts/deploy_runpod.sh --image ghcr.io/hectorrguez/dubsync-studio:latest --network-volume-id <vol_id>
 dubsync input.mp4 --src en --tgt es --out outputs/demo
 ```
 
-- **Dev / batch on Vast.ai RTX 5090:** `./scripts/deploy_vast.sh --image ghcr.io/<org>/dubsync-5090:latest` then pass `--worker-url` and `--worker-token`.
+- **Dev / batch on Vast.ai RTX 5090:** `./scripts/deploy_vast.sh --image ghcr.io/hectorrguez/dubsync-studio:latest` then pass `--worker-url` and `--worker-token`.
 - **Local RTX 5090 Docker:** `docker build -t dubsync-5090 . && docker run --rm --gpus all -p 8080:8080 -e DUBSYNC_WORKER_TOKEN=dev -v "$PWD/models:/models" dubsync-5090`.
 - **Videos > 7.5 MB on RunPod Serverless:** pass `--video-url <presigned_get_url> --output-put-url <presigned_put_url>` to bypass the 10 MB Serverless JSON cap.
 
