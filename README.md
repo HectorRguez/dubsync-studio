@@ -90,7 +90,7 @@ English original stitched into Spanish and French dubs with neural lip-sync (*Te
 
 https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
 
-Watch all 5 full multi-speaker demos (English, Spanish, French side-by-side) on the [Hugging Face Space](https://huggingface.co/spaces/HectorRguez/dubsync-studio).
+Watch all 5 multi-speaker demos and provider comparisons (DubSync vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/dubsync-studio/).
 
 ## License
 
