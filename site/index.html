@@ -1,624 +1,126 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DubSync Studio — RTX 5090 Video Dubbing &amp; Lip-Sync Samples</title>
-  <meta name="description" content="Multi-speaker video dubbing with expressive voice cloning and neural lip-sync running on a single local NVIDIA RTX 5090 (32 GB)." />
-  <style>
-    :root {
-      --bg: #0b0e12;
-      --surface: #12171e;
-      --surface-2: #181f29;
-      --border: #232b36;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #2ea06d;
-      --accent-hi: #3fb984;
-      --accent-soft: rgba(46, 160, 109, 0.14);
-      --accent-border: rgba(63, 185, 132, 0.45);
-      --warn: #d48952;
-      --radius: 12px;
-      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Noto Sans", Helvetica, Arial, sans-serif;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    @media (prefers-color-scheme: light) {
-      :root:not([data-theme="dark"]) {
-        --bg: #f6f8fa;
-        --surface: #ffffff;
-        --surface-2: #f0f3f6;
-        --border: #d8dee4;
-        --text: #1f2328;
-        --muted: #57606a;
-        --accent: #1f6f52;
-        --accent-hi: #1f6f52;
-        --accent-soft: rgba(31, 111, 82, 0.10);
-        --accent-border: rgba(31, 111, 82, 0.40);
-        --warn: #b35927;
-      }
-    }
-
-    :root[data-theme="light"] {
-      --bg: #f6f8fa;
-      --surface: #ffffff;
-      --surface-2: #f0f3f6;
-      --border: #d8dee4;
-      --text: #1f2328;
-      --muted: #57606a;
-      --accent: #1f6f52;
-      --accent-hi: #1f6f52;
-      --accent-soft: rgba(31, 111, 82, 0.10);
-      --accent-border: rgba(31, 111, 82, 0.40);
-      --warn: #b35927;
-    }
-
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--font);
-      line-height: 1.55;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a { color: var(--accent-hi); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-
-    .wrap {
-      max-width: 960px;
-      margin: 0 auto;
-      padding: 0 20px;
-    }
-
-    header {
-      border-bottom: 1px solid var(--border);
-      padding: 28px 0 24px;
-    }
-
-    .topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 750;
-      font-size: 1.15rem;
-      letter-spacing: -0.02em;
-      color: var(--text);
-    }
-
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--accent-hi);
-      box-shadow: 0 0 12px var(--accent-hi);
-    }
-
-    .nav {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      font-size: 0.9rem;
-    }
-
-    .nav a {
-      color: var(--muted);
-      font-weight: 500;
-    }
-    .nav a:hover { color: var(--text); text-decoration: none; }
-
-    .btn-ghost {
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 0.85rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-ghost:hover { border-color: var(--muted); }
-
-    .hero {
-      padding: 36px 0 20px;
-    }
-
-    .hero h1 {
-      margin: 0 0 10px;
-      font-size: clamp(1.7rem, 3.2vw, 2.35rem);
-      letter-spacing: -0.03em;
-      line-height: 1.15;
-    }
-
-    .hero p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 1.02rem;
-      max-width: 68ch;
-    }
-
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 12px;
-      margin-top: 22px;
-    }
-
-    .stat {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-    }
-
-    .stat-k {
-      font-size: 0.78rem;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      font-weight: 600;
-    }
-
-    .stat-v {
-      font-size: 1.15rem;
-      font-weight: 750;
-      margin-top: 2px;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .stat-v.accent { color: var(--accent-hi); }
-
-    .section-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin: 40px 0 16px;
-    }
-
-    .section-head h2 {
-      margin: 0;
-      font-size: 1.25rem;
-      letter-spacing: -0.02em;
-    }
-
-    .section-head span {
-      color: var(--muted);
-      font-size: 0.88rem;
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px;
-      margin-bottom: 22px;
-    }
-
-    .card.featured {
-      border-color: var(--accent-border);
-      box-shadow: 0 0 0 1px var(--accent-soft);
-    }
-
-    .card-header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin-bottom: 12px;
-    }
-
-    .card-title {
-      margin: 0;
-      font-size: 1.05rem;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-    }
-
-    .card-meta {
-      color: var(--muted);
-      font-size: 0.84rem;
-      margin-top: 2px;
-    }
-
-    .controls {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-
-    .track-btn {
-      appearance: none;
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 13px;
-      font-size: 0.86rem;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      transition: border-color 0.14s ease, background 0.14s ease;
-    }
-
-    .track-btn:hover:not([aria-pressed="true"]) {
-      border-color: var(--muted);
-    }
-
-    .track-btn[aria-pressed="true"] {
-      background: var(--accent-soft);
-      border-color: var(--accent-hi);
-      color: var(--accent-hi);
-      cursor: default;
-    }
-
-    .pill {
-      font-size: 0.72rem;
-      font-weight: 650;
-      font-family: var(--mono);
-      padding: 1px 6px;
-      border-radius: 999px;
-      background: rgba(139, 148, 158, 0.16);
-      color: var(--muted);
-    }
-
-    .track-btn[aria-pressed="true"] .pill {
-      background: var(--accent);
-      color: #ffffff;
-    }
-
-    .stage {
-      position: relative;
-      width: 100%;
-      background: #000000;
-      border-radius: 8px;
-      overflow: hidden;
-      border: 1px solid var(--border);
-    }
-
-    .stage video {
-      display: block;
-      width: 100%;
-      height: auto;
-      max-height: 540px;
-      background: #000000;
-    }
-
-    .stage video[hidden] {
-      display: none;
-    }
-
-    .track-note {
-      margin: 10px 0 0;
-      font-size: 0.84rem;
-      color: var(--muted);
-      display: flex;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .track-note strong { color: var(--text); font-weight: 600; }
-
-    footer {
-      border-top: 1px solid var(--border);
-      margin-top: 48px;
-      padding: 24px 0 40px;
-      color: var(--muted);
-      font-size: 0.86rem;
-      display: flex;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DubSync Studio: multi-speaker dubbing and lip-sync on one RTX 5090</title>
+  <meta name="description" content="Open-source multi-speaker video dubbing with voice cloning and neural lip-sync, running locally on a single NVIDIA RTX 5090 (32 GB). Watch it side by side with paid services.">
+  <meta name="color-scheme" content="dark light">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="DubSync Studio">
+  <meta property="og:description" content="Multi-speaker video dubbing and neural lip-sync on a single RTX 5090. Compare it frame by frame with paid services.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090b10'/%3E%3Crect x='6' y='9' width='14' height='5' rx='1.5' fill='%23818cf8'/%3E%3Crect x='12' y='18' width='14' height='5' rx='1.5' fill='%23e8ebf4'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://storage.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    try {
+      var t = localStorage.getItem('dubsync:theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
 </head>
 <body>
-  <header>
-    <div class="wrap topbar">
-      <div class="brand">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>DubSync Studio</span>
-      </div>
-      <nav class="nav">
-        <a href="#compare">Compare</a>
-        <a href="#demos">All Demos</a>
-        <a href="https://github.com/HectorRguez/dubsync-studio" target="_blank" rel="noopener">GitHub</a>
-        <button id="theme-toggle" class="btn-ghost" type="button" aria-label="Toggle color theme">Theme</button>
-      </nav>
-    </div>
+  <a class="skip" href="#compare">Skip to the comparison</a>
+
+  <header class="top">
+    <a class="wordmark" href="#top">
+      <svg viewBox="0 0 20 16" width="20" height="16" aria-hidden="true"><rect x="0" y="1" width="13" height="5" rx="1.5" fill="var(--accent)"/><rect x="7" y="10" width="13" height="5" rx="1.5" fill="currentColor"/></svg>
+      DubSync Studio
+    </a>
+    <nav aria-label="Sections">
+      <a class="nav-jump" href="#compare">Compare</a>
+      <a class="nav-jump" href="#languages">Languages</a>
+      <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
+    </nav>
+    <button class="theme-toggle" id="theme-toggle" type="button"></button>
   </header>
 
-  <main class="wrap">
-    <section class="hero">
-      <h1>Multi-speaker dubbing &amp; neural lip-sync on one RTX 5090.</h1>
-      <p>
-        Switch languages or providers mid-playback without losing your timestamp. Every DubSync sample below was
-        dubbed and lip-synced end-to-end with stem separation, accent-free timbre cloning, and 17-NFE TBDub V1.1
-        fitting inside 32 GB VRAM.
-      </p>
-      <div class="stats">
-        <div class="stat">
-          <div class="stat-k">Hardware</div>
-          <div class="stat-v">1× RTX 5090 (32 GB)</div>
+  <main id="top">
+    <section class="hero wrap">
+      <div class="lanes" id="lanes">
+        <div class="lane is-on">
+          <button class="lane-code" type="button" aria-pressed="true" aria-label="Highlight the English line">EN</button>
+          <h1 class="lane-text" lang="en">Multi-speaker dubbing and lip-sync on a single RTX 5090.</h1>
         </div>
-        <div class="stat">
-          <div class="stat-k">Est. Cost (Self-Hosted)</div>
-          <div class="stat-v accent">~$0.09 / min</div>
+        <div class="lane">
+          <button class="lane-code" type="button" aria-pressed="false" aria-label="Highlight the Spanish line">ES</button>
+          <p class="lane-text" lang="es">Doblaje a varias voces y sincronización labial en una sola RTX 5090.</p>
         </div>
-        <div class="stat">
-          <div class="stat-k">Own GPU (API Only)</div>
-          <div class="stat-v accent">~$0.025 / min</div>
+        <div class="lane">
+          <button class="lane-code" type="button" aria-pressed="false" aria-label="Highlight the French line">FR</button>
+          <p class="lane-text" lang="fr">Doublage à plusieurs voix et synchronisation labiale sur une seule RTX 5090.</p>
         </div>
-        <div class="stat">
-          <div class="stat-k">Warm Speed</div>
-          <div class="stat-v">~6.25 min / min</div>
+      </div>
+
+      <div class="hero-body">
+        <div>
+          <p class="lede">DubSync Studio translates a video, clones each speaker's voice and redraws their lips to match the new language. The whole open-weight pipeline runs locally on one 32 GB consumer graphics card.</p>
+          <p class="actions">
+            <a class="btn btn--primary" href="#compare">Watch the comparison</a>
+            <a class="btn" href="https://github.com/HectorRguez/dubsync-studio">Read the code on GitHub</a>
+          </p>
         </div>
+        <dl class="specs" id="specs">
+          <div><dt>Hardware</dt><dd data-sum="hardware">—</dd></div>
+          <div><dt>Rented GPU, all-in</dt><dd data-sum="rented">—</dd></div>
+          <div><dt>Your own GPU, API costs only</dt><dd data-sum="own">—</dd></div>
+          <div><dt>Warm turnaround</dt><dd data-sum="warm">—</dd></div>
+        </dl>
       </div>
     </section>
 
-    <div id="compare" class="section-head">
-      <h2>Head-to-Head Provider Comparison</h2>
-      <span>Spanish (EN → ES) · click any tab mid-playback to compare lip-sync &amp; timing</span>
-    </div>
-    <div id="compare-root"></div>
+    <section class="section" id="compare">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Compare against paid setups</h2>
+          <div>
+            <p>The same clip, dubbed into the same language by each service. Switch tracks while it plays: the picture holds its frame, so what changes is the voice, the lips and the bill.</p>
+          </div>
+        </div>
+        <div id="compare-root"><p class="loading">Loading the comparison…</p></div>
+      </div>
+    </section>
 
-    <div id="demos" class="section-head">
-      <h2>Multi-Language Demos</h2>
-      <span>All 5 public-domain &amp; CC clips · Original, Spanish, and French</span>
-    </div>
-    <div id="demos-root"></div>
+    <section class="section" id="languages">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Explore different languages</h2>
+          <div>
+            <p>Multi-speaker clips from public-domain and Creative Commons footage, dubbed by DubSync Studio. Switch between the original and each dub at any point in the clip.</p>
+          </div>
+        </div>
+        <div class="reels" id="languages-root">
+          <p class="loading">Loading the clips…</p>
+          <aside class="run">
+            <h3>Dub your own clip</h3>
+            <p>The pipeline is open source under Apache-2.0. An MP4 goes in, and a lip-synced MP4 with soft subtitles comes out. After the Docker quickstart, one command runs every stage:</p>
+            <pre><code>dubsync input.mp4 --src en --tgt es --out outputs/demo</code></pre>
+            <p><a href="https://github.com/HectorRguez/dubsync-studio#quickstart">Follow the quickstart on GitHub</a></p>
+          </aside>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <footer>
-    <div class="wrap" style="width:100%; display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px;">
-      <span>Code licensed under Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio" target="_blank" rel="noopener">github.com/HectorRguez/dubsync-studio</a></span>
-      <span>Clips: Blender Foundation (CC-BY 3.0), NASA / JPL-Caltech, The White House (Public Domain).</span>
+  <footer class="foot">
+    <div class="wrap foot-grid">
+      <div>
+        <p class="foot-name">DubSync Studio</p>
+        <p>Code licensed under Apache-2.0. Model weights carry their own licenses.</p>
+        <p id="foot-measured"></p>
+        <p><a href="https://github.com/HectorRguez/dubsync-studio">github.com/HectorRguez/dubsync-studio</a></p>
+      </div>
+      <div>
+        <p class="foot-name">Footage</p>
+        <ul class="credits" id="foot-credits"></ul>
+        <p>HeyGen, ElevenLabs and Sync.so are trademarks of their owners. Their outputs appear here for comparison only.</p>
+      </div>
     </div>
   </footer>
 
-  <script>
-    const CDN = "https://storage.googleapis.com/dubsync-studio-showcase/videos";
-
-    const COMPARE_CLIPS = [
-      {
-        id: "compare_tears_es",
-        featured: true,
-        title: "Tears of Steel — Spanish Dub Showdown (0:28)",
-        meta: "2 speakers · loud cinema score & shouting · CC-BY 3.0 (Blender Foundation)",
-        defaultIndex: 1,
-        tracks: [
-          {
-            label: "Original (EN)",
-            badge: "28.00 s",
-            src: `${CDN}/01_tears_of_steel_en_original.mp4`,
-            note: "Original English cinema mix with score and sound effects."
-          },
-          {
-            label: "DubSync Studio (Ours)",
-            badge: "$0.09/min",
-            src: `${CDN}/01_tears_of_steel_es.mp4`,
-            note: "Exact 28.00 s frame-accurate timeline · Castilian Spanish · OpenVoice v2 + Drama 3 + TBDub V1.1."
-          },
-          {
-            label: "HeyGen Precision",
-            badge: "$1.50/min",
-            src: `${CDN}/01_tears_of_steel_heygen_precision_es.mp4`,
-            note: "HeyGen Video Translate v3 (Precision Lip-Sync, $0.70 actual). Note: stretches video to 29.25 s (+1.25 s drift)."
-          },
-          {
-            label: "ElevenLabs + Sync.so lipsync-2",
-            badge: "$4.60/min",
-            src: `${CDN}/01_tears_of_steel_elevenlabs_sync2_es.mp4`,
-            note: "ElevenLabs Spanish dub piped into Sync Labs lipsync-2 ($3.00/min via fal.ai). Exact 28.00 s timeline."
-          }
-        ]
-      }
-    ];
-
-    const DEMO_CLIPS = [
-      {
-        id: "01_tears_of_steel",
-        title: "1. Tears of Steel (0:28)",
-        meta: "EN → ES / FR · 2 speakers · loud score & shouting · CC-BY 3.0 (Blender Foundation)",
-        defaultIndex: 1,
-        tracks: [
-          { label: "Original (EN)", src: `${CDN}/01_tears_of_steel_en_original.mp4`, note: "Original English track." },
-          { label: "Spanish", src: `${CDN}/01_tears_of_steel_es.mp4`, note: "DubSync Studio · Castilian Spanish (es-ES)." },
-          { label: "French", src: `${CDN}/01_tears_of_steel_fr.mp4`, note: "DubSync Studio · Parisian French (fr-FR)." }
-        ]
-      },
-      {
-        id: "05_wh_press_briefing",
-        title: "2. White House Press Briefing Q&A (2:18)",
-        meta: "EN → ES / FR · 4 speakers · podium + off-camera reporters · Public Domain",
-        defaultIndex: 1,
-        tracks: [
-          { label: "Original (EN)", src: `${CDN}/05_wh_press_briefing_en_original.mp4`, note: "Original English press briefing." },
-          { label: "Spanish", src: `${CDN}/05_wh_press_briefing_es.mp4`, note: "DubSync Studio · Castilian Spanish (es-ES)." },
-          { label: "French", src: `${CDN}/05_wh_press_briefing_fr.mp4`, note: "DubSync Studio · Parisian French (fr-FR)." }
-        ]
-      },
-      {
-        id: "06_artemis2_briefing",
-        title: "3. NASA Artemis II Post-Launch Briefing (2:07)",
-        meta: "EN → ES / FR · multi-speaker press panel · Public Domain (NASA KSC)",
-        defaultIndex: 1,
-        tracks: [
-          { label: "Original (EN)", src: `${CDN}/06_artemis2_briefing_en_original.mp4`, note: "Original English NASA briefing." },
-          { label: "Spanish", src: `${CDN}/06_artemis2_briefing_es.mp4`, note: "DubSync Studio · Castilian Spanish (es-ES)." },
-          { label: "French", src: `${CDN}/06_artemis2_briefing_fr.mp4`, note: "DubSync Studio · Parisian French (fr-FR)." }
-        ]
-      },
-      {
-        id: "02_nasa_mars_report",
-        title: "4. NASA Mars Report (0:34)",
-        meta: "EN → ES / FR · broadcast host + field geologist · Public Domain (NASA / JPL-Caltech)",
-        defaultIndex: 1,
-        tracks: [
-          { label: "Original (EN)", src: `${CDN}/02_nasa_mars_report_en_original.mp4`, note: "Original English report." },
-          { label: "Spanish", src: `${CDN}/02_nasa_mars_report_es.mp4`, note: "DubSync Studio · Castilian Spanish (es-ES)." },
-          { label: "French", src: `${CDN}/02_nasa_mars_report_fr.mp4`, note: "DubSync Studio · Parisian French (fr-FR)." }
-        ]
-      },
-      {
-        id: "04_nasa_iss_chat",
-        title: "5. NASA ISS Live Chat (0:36)",
-        meta: "ES → EN / FR · Spanish interview dubbed into English & French · Public Domain (NASA)",
-        defaultIndex: 1,
-        tracks: [
-          { label: "Original (ES)", src: `${CDN}/04_nasa_iss_chat_es_original.mp4`, note: "Original Spanish ISS interview." },
-          { label: "English", src: `${CDN}/04_nasa_iss_chat_en.mp4`, note: "DubSync Studio · Natural American English (en-US)." },
-          { label: "French", src: `${CDN}/04_nasa_iss_chat_fr.mp4`, note: "DubSync Studio · Parisian French (fr-FR)." }
-        ]
-      }
-    ];
-
-    const allGroups = [];
-
-    function mountClip(clip, container) {
-      const card = document.createElement("article");
-      card.className = "card" + (clip.featured ? " featured" : "");
-
-      const header = document.createElement("div");
-      header.className = "card-header";
-      header.innerHTML = `
-        <div>
-          <h3 class="card-title">${clip.title}</h3>
-          <div class="card-meta">${clip.meta}</div>
-        </div>
-      `;
-      card.appendChild(header);
-
-      const controls = document.createElement("div");
-      controls.className = "controls";
-      card.appendChild(controls);
-
-      const stage = document.createElement("div");
-      stage.className = "stage";
-      card.appendChild(stage);
-
-      const noteEl = document.createElement("div");
-      noteEl.className = "track-note";
-      card.appendChild(noteEl);
-
-      const videos = [];
-      const buttons = [];
-      let activeIdx = clip.defaultIndex ?? 0;
-
-      function refreshUI() {
-        buttons.forEach((btn, idx) => {
-          btn.setAttribute("aria-pressed", idx === activeIdx ? "true" : "false");
-        });
-        const tr = clip.tracks[activeIdx];
-        noteEl.innerHTML = `<span><strong>${tr.label}:</strong> ${tr.note || ""}</span><span>Tip: toggle tabs while playing to compare the exact moment</span>`;
-      }
-
-      async function switchTo(newIdx) {
-        if (newIdx === activeIdx) return;
-        const prev = videos[activeIdx];
-        const next = videos[newIdx];
-        const t = prev.currentTime || 0;
-        const wasPlaying = !prev.paused && !prev.ended;
-        const vol = prev.volume;
-        const muted = prev.muted;
-        const rate = prev.playbackRate;
-
-        if (next.preload !== "auto") next.preload = "auto";
-        if (next.readyState < 1) {
-          next.load();
-          await new Promise((resolve) => {
-            const done = () => { next.removeEventListener("loadedmetadata", done); resolve(); };
-            next.addEventListener("loadedmetadata", done, { once: true });
-            setTimeout(done, 1500);
-          });
-        }
-
-        try {
-          next.currentTime = Math.min(t, isFinite(next.duration) ? Math.max(0, next.duration - 0.05) : t);
-          await new Promise((resolve) => {
-            const done = () => { next.removeEventListener("seeked", done); resolve(); };
-            next.addEventListener("seeked", done, { once: true });
-            setTimeout(done, 250);
-          });
-        } catch (_) {}
-
-        next.volume = vol;
-        next.muted = muted;
-        next.playbackRate = rate;
-
-        prev.pause();
-        prev.hidden = true;
-        next.hidden = false;
-        activeIdx = newIdx;
-        refreshUI();
-
-        if (wasPlaying) {
-          try { await next.play(); } catch (_) {}
-        }
-      }
-
-      clip.tracks.forEach((tr, idx) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "track-btn";
-        btn.innerHTML = tr.badge ? `${tr.label} <span class="pill">${tr.badge}</span>` : tr.label;
-        btn.addEventListener("click", () => switchTo(idx));
-        controls.appendChild(btn);
-        buttons.push(btn);
-
-        const v = document.createElement("video");
-        v.src = tr.src;
-        v.controls = true;
-        v.playsInline = true;
-        v.preload = idx === activeIdx ? "metadata" : "none";
-        if (idx !== activeIdx) v.hidden = true;
-        v.addEventListener("play", () => {
-          videos.forEach((sv, sIdx) => {
-            if (sIdx !== idx && sv.preload !== "auto") sv.preload = "auto";
-          });
-          allGroups.forEach((group) => {
-            if (group !== videos) {
-              group.forEach((ov) => { if (!ov.paused) ov.pause(); });
-            }
-          });
-        });
-        stage.appendChild(v);
-        videos.push(v);
-      });
-
-      allGroups.push(videos);
-      refreshUI();
-      container.appendChild(card);
-    }
-
-    const cmpRoot = document.getElementById("compare-root");
-    COMPARE_CLIPS.forEach((c) => mountClip(c, cmpRoot));
-
-    const demoRoot = document.getElementById("demos-root");
-    DEMO_CLIPS.forEach((c) => mountClip(c, demoRoot));
-
-    const toggle = document.getElementById("theme-toggle");
-    toggle.addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme");
-      const isDark = cur ? cur === "dark" : !window.matchMedia("(prefers-color-scheme: light)").matches;
-      document.documentElement.setAttribute("data-theme", isDark ? "light" : "dark");
-    });
-  </script>
+  <script src="app.js" defer></script>
 </body>
 </html>

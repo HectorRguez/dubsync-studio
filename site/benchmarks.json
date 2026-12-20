@@ -1,0 +1,226 @@
+{
+  "cdnBase": "https://storage.googleapis.com/dubsync-studio-showcase/videos",
+  "generatedAt": "2026-12-20T22:56:30Z",
+  "summary": {
+    "hardware": "1× NVIDIA RTX 5090 (32 GB)",
+    "dubsyncSelfHostedPerMinUsd": 0.09,
+    "dubsyncOwnGpuPerMinUsd": 0.025,
+    "dubsyncWarmMinPerMin": 6.25
+  },
+  "comparisons": [
+    {
+      "id": "01_tears_of_steel_es",
+      "title": "Tears of Steel",
+      "subtitle": "2 speakers · loud cinema score & shouting · EN → ES",
+      "sourceDurationS": 28.0,
+      "license": "CC-BY 3.0 (Blender Foundation)",
+      "defaultTrackId": "dubsync",
+      "tracks": [
+        {
+          "id": "original",
+          "provider": "Original (EN)",
+          "tier": "Source",
+          "released": "2012",
+          "file": "01_tears_of_steel_en_original.mp4",
+          "ready": true,
+          "durationS": 28.0,
+          "costUsd": 0.0,
+          "costPerMinUsd": 0.0,
+          "runtimeS": null,
+          "notes": "Original 1280×534 25 fps English cinema mix."
+        },
+        {
+          "id": "dubsync",
+          "provider": "DubSync Studio",
+          "tier": "Ours · 1× RTX 5090",
+          "released": "Sep–Nov 2026 (TBDub V1.1 / Drama 3 / Hydrogen)",
+          "highlight": true,
+          "file": "01_tears_of_steel_es.mp4",
+          "ready": true,
+          "durationS": 28.0,
+          "costUsd": 0.042,
+          "costPerMinUsd": 0.09,
+          "runtimeS": 175.0,
+          "notes": "Frame-accurate 28.00 s · Castilian Spanish · OpenVoice v2 + audio.cpp Drama 3 + TBDub V1.1 17-NFE. (~$0.012 API-only on own GPU)."
+        },
+        {
+          "id": "heygen_precision",
+          "provider": "HeyGen",
+          "tier": "Precision Lip-Sync (v3)",
+          "released": "Jan 2026",
+          "file": "01_tears_of_steel_heygen_precision_es.mp4",
+          "ready": true,
+          "durationS": 29.25,
+          "costUsd": 0.70,
+          "costPerMinUsd": 1.50,
+          "runtimeS": 95.3,
+          "notes": "Measured $0.70 wallet spend ($1.50/min), 95.3 s turnaround. Stretches clip to 29.25 s (+1.25 s drift); mistranslates gender ('lista')."
+        },
+        {
+          "id": "elevenlabs_sync2",
+          "provider": "ElevenLabs v2.5 + Sync.so",
+          "tier": "Dubbing v2.5 + lipsync-2",
+          "released": "Dec 2026 (EL v2.5) + Apr 2025 (lipsync-2)",
+          "file": "01_tears_of_steel_elevenlabs_v25_sync2_es.mp4",
+          "ready": true,
+          "durationS": 28.0,
+          "costUsd": 2.28,
+          "costPerMinUsd": 4.89,
+          "runtimeS": 257.4,
+          "notes": "ElevenLabs Dubbing v2.5 (4,410 credits = $0.88 at $6/30k, ~30 s) + fal-ai/sync-lipsync/v2 ($3.00/min = $1.40, 227.4 s). Exact 28.00 s."
+        },
+        {
+          "id": "elevenlabs_sync2_pro",
+          "provider": "ElevenLabs v2.5 + Sync.so",
+          "tier": "Dubbing v2.5 + lipsync-2-pro",
+          "released": "Dec 2026 (EL v2.5) + Mid 2025 (lipsync-2-pro)",
+          "file": "01_tears_of_steel_elevenlabs_v25_sync2pro_es.mp4",
+          "ready": true,
+          "durationS": 28.0,
+          "costUsd": 3.21,
+          "costPerMinUsd": 6.89,
+          "runtimeS": 219.5,
+          "notes": "ElevenLabs Dubbing v2.5 (4,410 credits = $0.88, ~30 s) + fal-ai/sync-lipsync/v2/pro ($5.00/min = $2.33, 189.5 s). Exact 28.00 s."
+        }
+      ]
+    },
+    {
+      "id": "05_wh_press_briefing_es",
+      "title": "White House Press Briefing Q&A",
+      "subtitle": "4 speakers · podium + off-camera reporters & crosstalk · EN → ES",
+      "sourceDurationS": 138.12,
+      "license": "Public Domain (The White House)",
+      "defaultTrackId": "dubsync",
+      "tracks": [
+        {
+          "id": "original",
+          "provider": "Original (EN)",
+          "tier": "Source",
+          "released": "2025",
+          "file": "05_wh_press_briefing_en_original.mp4",
+          "ready": true,
+          "durationS": 138.12,
+          "costUsd": 0.0,
+          "costPerMinUsd": 0.0,
+          "runtimeS": null,
+          "notes": "Original 2m 18s English press room Q&A."
+        },
+        {
+          "id": "dubsync",
+          "provider": "DubSync Studio",
+          "tier": "Ours · 1× RTX 5090",
+          "released": "Sep–Nov 2026 (TBDub V1.1 / Drama 3 / Hydrogen)",
+          "highlight": true,
+          "file": "05_wh_press_briefing_es.mp4",
+          "ready": true,
+          "durationS": 138.12,
+          "costUsd": 0.21,
+          "costPerMinUsd": 0.09,
+          "runtimeS": 863.0,
+          "notes": "Frame-accurate 2m 18s · 4 distinct speakers · formal press register (~$0.058 API-only on own GPU)."
+        },
+        {
+          "id": "heygen_precision",
+          "provider": "HeyGen",
+          "tier": "Precision Lip-Sync (v3)",
+          "released": "Jan 2026",
+          "file": "05_wh_press_briefing_heygen_precision_es.mp4",
+          "ready": true,
+          "durationS": 148.78,
+          "costUsd": 3.46,
+          "costPerMinUsd": 1.50,
+          "runtimeS": 504.1,
+          "notes": "Measured $3.46 wallet spend ($1.50/min), 8m 24s turnaround. Stretches clip from 138.12 s to 148.78 s (+10.66 s timeline drift)."
+        },
+        {
+          "id": "elevenlabs_sync2",
+          "provider": "ElevenLabs v2.5 + Sync.so",
+          "tier": "Dubbing v2.5 + lipsync-2",
+          "released": "Dec 2026 (EL v2.5) + Apr 2025 (lipsync-2)",
+          "file": "05_wh_press_briefing_elevenlabs_v25_sync2_es.mp4",
+          "ready": true,
+          "durationS": 138.12,
+          "costUsd": 11.26,
+          "costPerMinUsd": 4.89,
+          "runtimeS": 465.2,
+          "notes": "ElevenLabs Dubbing v2.5 (21,753 credits = $4.35 at $6/30k, ~152 s) + fal-ai/sync-lipsync/v2 ($3.00/min = $6.91, 313.2 s). Exact 138.12 s."
+        },
+        {
+          "id": "elevenlabs_sync2_pro",
+          "provider": "ElevenLabs v2.5 + Sync.so",
+          "tier": "Dubbing v2.5 + lipsync-2-pro",
+          "released": "Dec 2026 (EL v2.5) + Mid 2025 (lipsync-2-pro)",
+          "file": "05_wh_press_briefing_elevenlabs_v25_sync2pro_es.mp4",
+          "ready": true,
+          "durationS": 138.12,
+          "costUsd": 15.86,
+          "costPerMinUsd": 6.89,
+          "runtimeS": 494.9,
+          "notes": "ElevenLabs Dubbing v2.5 (21,753 credits = $4.35, ~152 s) + fal-ai/sync-lipsync/v2/pro ($5.00/min = $11.51, 342.9 s). Exact 138.12 s."
+        }
+      ]
+    }
+  ],
+  "languages": [
+    {
+      "id": "01_tears_of_steel",
+      "title": "Tears of Steel",
+      "durationLabel": "0:28",
+      "meta": "2 speakers · cinema score & shouting · CC-BY 3.0 (Blender Foundation)",
+      "defaultIndex": 1,
+      "tracks": [
+        { "lang": "Original (EN)", "code": "EN", "file": "01_tears_of_steel_en_original.mp4" },
+        { "lang": "Spanish", "code": "ES", "file": "01_tears_of_steel_es.mp4" },
+        { "lang": "French", "code": "FR", "file": "01_tears_of_steel_fr.mp4" }
+      ]
+    },
+    {
+      "id": "05_wh_press_briefing",
+      "title": "White House Press Briefing Q&A",
+      "durationLabel": "2:18",
+      "meta": "4 speakers · podium + off-camera reporters · Public Domain",
+      "defaultIndex": 1,
+      "tracks": [
+        { "lang": "Original (EN)", "code": "EN", "file": "05_wh_press_briefing_en_original.mp4" },
+        { "lang": "Spanish", "code": "ES", "file": "05_wh_press_briefing_es.mp4" },
+        { "lang": "French", "code": "FR", "file": "05_wh_press_briefing_fr.mp4" }
+      ]
+    },
+    {
+      "id": "06_artemis2_briefing",
+      "title": "NASA Artemis II Post-Launch Briefing",
+      "durationLabel": "2:07",
+      "meta": "Multi-speaker press panel · Public Domain (NASA KSC)",
+      "defaultIndex": 1,
+      "tracks": [
+        { "lang": "Original (EN)", "code": "EN", "file": "06_artemis2_briefing_en_original.mp4" },
+        { "lang": "Spanish", "code": "ES", "file": "06_artemis2_briefing_es.mp4" },
+        { "lang": "French", "code": "FR", "file": "06_artemis2_briefing_fr.mp4" }
+      ]
+    },
+    {
+      "id": "02_nasa_mars_report",
+      "title": "NASA Mars Report",
+      "durationLabel": "0:34",
+      "meta": "Broadcast host + field geologist · Public Domain (NASA / JPL-Caltech)",
+      "defaultIndex": 1,
+      "tracks": [
+        { "lang": "Original (EN)", "code": "EN", "file": "02_nasa_mars_report_en_original.mp4" },
+        { "lang": "Spanish", "code": "ES", "file": "02_nasa_mars_report_es.mp4" },
+        { "lang": "French", "code": "FR", "file": "02_nasa_mars_report_fr.mp4" }
+      ]
+    },
+    {
+      "id": "04_nasa_iss_chat",
+      "title": "NASA ISS Live Chat",
+      "durationLabel": "0:36",
+      "meta": "Spanish interview dubbed to English & French · Public Domain (NASA)",
+      "defaultIndex": 1,
+      "tracks": [
+        { "lang": "Original (ES)", "code": "ES", "file": "04_nasa_iss_chat_es_original.mp4" },
+        { "lang": "English", "code": "EN", "file": "04_nasa_iss_chat_en.mp4" },
+        { "lang": "French", "code": "FR", "file": "04_nasa_iss_chat_fr.mp4" }
+      ]
+    }
+  ]
+}
