@@ -86,7 +86,11 @@ docker run --rm --gpus all \
 
 ## Samples
 
-Watch multi-speaker side-by-side demos (English, Spanish, French) on the [Hugging Face Space](https://huggingface.co/spaces/HectorRguez/dubsync-studio).
+English original stitched into Spanish and French dubs with neural lip-sync (*Tears of Steel*, 2 speakers):
+
+https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
+
+Watch all 5 full multi-speaker demos (English, Spanish, French side-by-side) on the [Hugging Face Space](https://huggingface.co/spaces/HectorRguez/dubsync-studio).
 
 ## License
 
