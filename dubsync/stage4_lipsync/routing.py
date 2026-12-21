@@ -1,10 +1,248 @@
-"""Stage 4 — ASD-first shot classification, anchor selection, and render-job resolution."""
+"""Stage 4 (CPU) — Decide which on-screen face says which line, before any pixel is rendered.
+
+  `assign_faces`:      match speakers to face tracks from the Stage 1 Light-ASD scores. Only unclear shots cost
+                       one Hydrogen Vision call. Needs the source timing only, so it runs behind Stage 3.
+  `build_render_jobs`: apply those assignments to the final dubbed line timings.
+"""
 
 from __future__ import annotations
 
-from typing import Sequence
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+
+from dubsync.config import FPS, Settings
+from dubsync.stage1_prepare.windows import group_segments_by_speaker
+from dubsync.stage4_lipsync.vision_tiebreak import break_ties_with_vision
+from dubsync.types import SpeechSegment
+
+DRY_MASTER_KEY = "dubbed_vocals_dry.wav"
 
 
+@dataclass(frozen=True)
+class FaceAssignments:
+    """`(shot_id, speaker_id) -> face track`, or `None` when the speaker is not on screen."""
+
+    tracks: dict[tuple[int, str], int | None] = field(default_factory=dict)
+    stats: dict[str, int] = field(default_factory=dict)
+    cost_usd: float = 0.0
+
+
+def assign_faces(
+    raw_tracks: dict,
+    segments: Sequence[SpeechSegment],
+    *,
+    speaker_visuals: dict[str, str],
+    speaker_casting: dict[str, str],
+    contact_sheet_path: Path,
+    settings: Settings,
+    log: Callable[[str], None],
+) -> FaceAssignments:
+    """Match every speaker to a face per shot: Light-ASD first, Hydrogen Vision only for the unclear shots."""
+    turns = build_speaker_render_turns(segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS)
+    clear, unclear, stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    if not unclear:
+        return FaceAssignments(clear, stats)
+    from_vision, usd = break_ties_with_vision(
+        unclear,
+        speaker_visuals=speaker_visuals,
+        speaker_casting=speaker_casting,
+        contact_sheet_path=contact_sheet_path,
+        settings=settings,
+        log=log,
+    )
+    return FaceAssignments({**clear, **from_vision}, stats, usd)
+
+
+def build_render_jobs(
+    raw_tracks: dict,
+    segments: Sequence[SpeechSegment],
+    faces: FaceAssignments,
+    speaker_dry_tracks: dict[str, Path],
+) -> tuple[list[dict], dict]:
+    """Return `(render_jobs, stats)` for the final line timings; each job names the dry vocal track it follows."""
+    total_frames = int(raw_tracks.get("total_frames") or 0)
+    turns = [
+        {
+            **t,
+            "audio_key": speaker_dry_tracks[t["speaker_id"]].name
+            if t["speaker_id"] in speaker_dry_tracks
+            else DRY_MASTER_KEY,
+        }
+        for t in build_speaker_render_turns(segments, total_frames=total_frames, fps=FPS)
+    ]
+    return resolve_render_jobs(
+        build_shot_routing_candidates(raw_tracks, turns, fps=FPS),
+        faces.tracks,
+        total_frames=total_frames,
+        cut_indices=raw_tracks.get("cut_indices") or raw_tracks.get("cuts") or [],
+    )
+
+
+# ----------------------------------------------------------------------
+# Who speaks in which shot
+# ----------------------------------------------------------------------
+def build_speaker_render_turns(
+    segments: Sequence[SpeechSegment],
+    *,
+    total_frames: int,
+    fps: float = 25.0,
+    pad_s: float = 0.28,
+    merge_gap_s: float = 1.00,
+) -> list[dict]:
+    """Build per-speaker active frame turns (`union(raw, placed)`) + unpadded `src_turns` for ASD routing.
+
+    Every speaker gets:
+      - `turns`: padded `union(raw, placed)` frame spans for TBDub lip-sync rendering
+      - `src_turns`: unpadded original `[seg.start, seg.end]` source speech spans so Light-ASD
+        evaluates strictly over original spoken frames (never padded silent tails).
+    """
+    if total_frames <= 0 or not segments:
+        return []
+
+    grouped = group_segments_by_speaker(segments)
+    gap_frames = int(round(merge_gap_s * fps))
+    src_gap_frames = max(2, int(round(0.20 * fps)))
+    payloads: list[dict] = []
+
+    for spk_id, spk_segs in grouped.items():
+        raw_turns: list[tuple[int, int]] = []
+        src_raw_turns: list[tuple[int, int]] = []
+        for seg in spk_segs:
+            raw_s, raw_e = float(seg.start), float(seg.end)
+            if raw_e > raw_s:
+                sf0 = max(0, int(math.floor(raw_s * fps)))
+                sf1 = min(total_frames, int(math.ceil(raw_e * fps)))
+                if sf1 > sf0:
+                    src_raw_turns.append((sf0, sf1))
+            if seg.placed_start is not None and seg.placed_end is not None:
+                # Visual safety net: union(raw, placed) feeds silence on early-finish tails
+                # so TBDub closes the speaker's mouth cleanly instead of exposing source speech.
+                s_sec = min(raw_s, float(seg.placed_start))
+                e_sec = max(raw_e, float(seg.placed_end))
+            else:
+                s_sec, e_sec = raw_s, raw_e
+            if e_sec <= s_sec:
+                continue
+            f0 = max(0, int(math.floor((s_sec - pad_s) * fps)))
+            f1 = min(total_frames, int(math.ceil((e_sec + pad_s) * fps)))
+            if f1 > f0:
+                raw_turns.append((f0, f1))
+
+        if not raw_turns:
+            continue
+
+        merged: list[list[int]] = []
+        for f0, f1 in sorted(raw_turns):
+            if merged and f0 <= merged[-1][1] + gap_frames:
+                merged[-1][1] = max(merged[-1][1], f1)
+            else:
+                merged.append([f0, f1])
+
+        merged_src: list[list[int]] = []
+        for sf0, sf1 in sorted(src_raw_turns):
+            if merged_src and sf0 <= merged_src[-1][1] + src_gap_frames:
+                merged_src[-1][1] = max(merged_src[-1][1], sf1)
+            else:
+                merged_src.append([sf0, sf1])
+
+        payloads.append({"speaker_id": spk_id, "turns": merged, "src_turns": merged_src or merged})
+    return payloads
+
+
+def _merge_frame_spans(
+    ivs: Sequence[tuple[int, int]],
+    *,
+    n_frames: int,
+    gap_f: int = 25,
+) -> list[tuple[int, int]]:
+    if not ivs:
+        return []
+    ordered = sorted((max(0, int(a)), min(n_frames, int(b))) for a, b in ivs if int(b) > int(a))
+    out: list[list[int]] = []
+    for a, b in ordered:
+        if out and a <= out[-1][1] + gap_f:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(x[0], x[1]) for x in out if x[1] - x[0] >= 4]
+
+
+def build_shot_routing_candidates(
+    raw_tracks: dict,
+    speaker_turns: Sequence[dict],
+    *,
+    fps: float = 25.0,
+) -> list[dict]:
+    """Pair tracked face shots with overlapping speaker turns (zero spatial/seat_x heuristics).
+
+    Each `speaker_turns` entry has:
+      `{"speaker_id": str, "audio_key": str, "turns": [[f0, f1, ...], ...]}`
+    """
+    n_frames = int(raw_tracks["total_frames"])
+    shots = raw_tracks.get("shots") or []
+
+    candidates: list[dict] = []
+
+    for shot in shots:
+        shot_id = int(shot["shot_id"])
+        s0, s1 = int(shot["s0"]), int(shot["s1"])
+        tracks = shot.get("tracks") or []
+        if s1 <= s0:
+            continue
+
+        active_speakers: list[dict] = []
+        for sj in speaker_turns:
+            ivs: list[tuple[int, int]] = []
+            for t in sj.get("turns") or []:
+                a = max(s0, int(t[0]))
+                b = min(s1, int(t[1]))
+                if b - a >= 2:
+                    ivs.append((a, b))
+            merged = _merge_frame_spans(ivs, n_frames=n_frames, gap_f=25)
+            if merged:
+                src_ivs: list[tuple[int, int]] = []
+                for st in sj.get("src_turns") or sj.get("turns") or []:
+                    sa = max(s0, int(st[0]))
+                    sb = min(s1, int(st[1]))
+                    if sb - sa >= 2:
+                        src_ivs.append((sa, sb))
+                merged_src = _merge_frame_spans(src_ivs, n_frames=n_frames, gap_f=6) or merged
+                active_speakers.append(
+                    {
+                        "speaker_id": str(sj["speaker_id"]),
+                        "audio_key": str(sj.get("audio_key") or f"spk_{sj['speaker_id']}.wav"),
+                        "spans": merged,
+                        "src_spans": merged_src,
+                        "total_f": sum(b - a for a, b in merged),
+                    }
+                )
+
+        if not active_speakers or not tracks:
+            continue
+
+        active_speakers.sort(key=lambda d: d["total_f"], reverse=True)
+        candidates.append(
+            {
+                "shot_id": shot_id,
+                "s0": s0,
+                "s1": s1,
+                "time_range": f"{s0 / fps:.1f}s-{s1 / fps:.1f}s",
+                "keyframe_idx": int(shot.get("keyframe_idx", (s0 + s1) // 2)),
+                "keyframe_jpg": bytes(shot.get("keyframe_jpg") or b""),
+                "num_faces": len(tracks),
+                "total_speech_f": sum(d["total_f"] for d in active_speakers),
+                "active_speakers": active_speakers,
+                "tracks": tracks,
+            }
+        )
+    return candidates
+
+
+# ----------------------------------------------------------------------
+# Light-ASD decisions
+# ----------------------------------------------------------------------
 def _spans_overlap_frames(
     spans_a: Sequence[tuple[int, int]],
     spans_b: Sequence[tuple[int, int]],
@@ -84,7 +322,6 @@ def classify_shots_by_asd(
     ambiguous_candidates: list[dict] = []
     asd_rendered = 0
     asd_skipped = 0
-    per_shot_debug: list[dict] = []
 
     for c in candidates:
         sid = int(c["shot_id"])
@@ -97,7 +334,6 @@ def classify_shots_by_asd(
         # If any track lacks Light-ASD scores (e.g. legacy tracks or mock unit tests), delegate to Vision.
         if any(not tr.get("asd_scores") for tr in tracks):
             ambiguous_candidates.append(c)
-            per_shot_debug.append({"shot_id": sid, "decision": "vision_no_asd"})
             continue
 
         # Compute (speaker_id, track_id) -> ASD score over each speaker's original source speech spans
@@ -135,13 +371,11 @@ def classify_shots_by_asd(
 
         if has_crosstalk:
             ambiguous_candidates.append(c)
-            per_shot_debug.append({"shot_id": sid, "decision": "vision_crosstalk", "scores": spk_scores})
             continue
 
         shot_tentative: dict[tuple[int, str], int | None] = {}
         claimed_tids: dict[int, str] = {}
         shot_ambiguous = False
-        ambig_reason = ""
 
         for sp in active_spks:
             spk = str(sp["speaker_id"])
@@ -156,25 +390,19 @@ def classify_shots_by_asd(
                 if second_sc <= asd_silent_thresh or (top_sc - second_sc) >= clear_margin:
                     if top_tid in claimed_tids:
                         shot_ambiguous = True
-                        ambig_reason = f"track_collision_T{top_tid}"
                         break
                     claimed_tids[top_tid] = spk
                     shot_tentative[(sid, spk)] = top_tid
                 else:
                     shot_ambiguous = True
-                    ambig_reason = f"close_margin_{top_sc:.2f}_vs_{second_sc:.2f}"
                     break
             else:
                 # Narrow gray zone (asd_silent_thresh < top_sc < asd_active_thresh) -> Vision tiebreak
                 shot_ambiguous = True
-                ambig_reason = f"gray_zone_{top_sc:.2f}"
                 break
 
         if shot_ambiguous:
             ambiguous_candidates.append(c)
-            per_shot_debug.append(
-                {"shot_id": sid, "decision": f"vision_{ambig_reason}", "scores": spk_scores}
-            )
         else:
             for k, v in shot_tentative.items():
                 asd_assignments[k] = v
@@ -182,70 +410,20 @@ def classify_shots_by_asd(
                     asd_skipped += 1
                 else:
                     asd_rendered += 1
-            per_shot_debug.append(
-                {
-                    "shot_id": sid,
-                    "decision": "asd_resolved",
-                    "assignments": {spk: tid for (_, spk), tid in shot_tentative.items()},
-                    "scores": spk_scores,
-                }
-            )
 
     stats = {
         "asd_resolved_shots": len(candidates) - len(ambiguous_candidates),
         "asd_rendered_pairs": asd_rendered,
         "asd_skipped_pairs": asd_skipped,
         "vision_tiebreak_shots": len(ambiguous_candidates),
-        "per_shot": per_shot_debug,
     }
     return asd_assignments, ambiguous_candidates, stats
 
 
-def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> list[dict]:
-    """Select up to `max_panels` anchor shots for direct Vision assignment.
-
-    For videos with <= `max_panels` active shots, ALL active shots are selected directly.
-    For longer videos, guarantees >=3 high-speech anchors per speaker, prioritizes multi-face
-    shots, and fills remaining slots uniformly across the timeline.
-    """
-    if not candidates:
-        return []
-    ordered = sorted(candidates, key=lambda c: int(c["shot_id"]))
-    if len(ordered) <= max_panels:
-        return ordered
-
-    selected_ids: set[int] = set()
-    # 1. Guarantee up to 3 longest-speech anchor shots per speaker
-    per_spk_counts: dict[str, int] = {}
-    for c in sorted(ordered, key=lambda x: int(x.get("total_speech_f", 0)), reverse=True):
-        for sp in c["active_speakers"]:
-            sid = sp["speaker_id"]
-            if per_spk_counts.get(sid, 0) < 3 and len(selected_ids) < max_panels:
-                selected_ids.add(int(c["shot_id"]))
-                per_spk_counts[sid] = per_spk_counts.get(sid, 0) + 1
-
-    # 2. Prioritize multi-face shots (highest risk of bystander/swap ambiguity)
-    for c in sorted(
-        (x for x in ordered if int(x["num_faces"]) >= 2),
-        key=lambda x: int(x.get("total_speech_f", 0)),
-        reverse=True,
-    ):
-        if len(selected_ids) >= max_panels:
-            break
-        selected_ids.add(int(c["shot_id"]))
-
-    # 3. Fill remaining slots uniformly across the timeline
-    remaining = [c for c in ordered if int(c["shot_id"]) not in selected_ids]
-    need = max_panels - len(selected_ids)
-    if need > 0 and remaining:
-        step = max(1.0, len(remaining) / float(need))
-        for k in range(min(need, len(remaining))):
-            selected_ids.add(int(remaining[int(k * step)]["shot_id"]))
-
-    return [c for c in ordered if int(c["shot_id"]) in selected_ids]
-
-
-def resolve_render_jobs_from_vision(
+# ----------------------------------------------------------------------
+# Render jobs
+# ----------------------------------------------------------------------
+def resolve_render_jobs(
     candidates: Sequence[dict],
     assignments: dict[tuple[int, str], int | None],
     *,

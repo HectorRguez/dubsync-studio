@@ -1,9 +1,10 @@
-"""End-to-end 5-stage pipeline DAG, subtitle generation, and Vertex voice cleanup tests."""
+"""End-to-end 4-stage pipeline DAG, subtitle generation, and Vertex voice cleanup tests."""
 
 from __future__ import annotations
 
 import math
 import struct
+import threading
 import wave
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,7 @@ def test_subtitle_wrapping_and_srt_vtt_export(tmp_path: Path) -> None:
     assert subs.target_vtt.read_text(encoding="utf-8").startswith("WEBVTT")
 
 
-def test_full_5stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_full_4stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     src_mp4 = _make_tiny_mp4(tmp_path / "in.mp4", duration_s=2.0)
     bg_wav_src = _make_wav(tmp_path / "bg_src.wav", duration_s=2.0)
     bg_flac_path = tmp_path / "bg_src.flac"
@@ -93,7 +94,7 @@ def test_full_5stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytes
             pass
 
         def get_timeline(self) -> list[dict[str, Any]]:
-            return [{"stage": "Stage 1"}, {"stage": "Stage 5"}]
+            return [{"stage": "Stage 1"}, {"stage": "Stage 4"}]
 
         def cleanup_job(self, job_id: str) -> bool:
             cleaned_jobs.append(job_id)
@@ -124,8 +125,22 @@ def test_full_5stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytes
 
     import dubsync.pipeline as pipe_mod
 
+    real_assign_faces = pipe_mod.assign_faces
+    faces_assigned = threading.Event()
+
+    def _assign_faces(*args, **kwargs):
+        faces = real_assign_faces(*args, **kwargs)
+        faces_assigned.set()
+        return faces
+
+    def _voice_waiting_for_faces(*args, **kwargs):
+        # Only passes if face routing runs behind Stage 3 instead of after it.
+        assert faces_assigned.wait(5.0)
+        return _fake_voice(*args, **kwargs)
+
+    monkeypatch.setattr(pipe_mod, "assign_faces", _assign_faces)
     monkeypatch.setattr(pipe_mod, "run_hydrogen_director", _fake_director)
-    monkeypatch.setattr(pipe_mod, "run_voice_synthesis", _fake_voice)
+    monkeypatch.setattr(pipe_mod, "run_voice_synthesis", _voice_waiting_for_faces)
 
     out_dir = tmp_path / "out"
     res = run_dubbing_pipeline(
@@ -140,3 +155,4 @@ def test_full_5stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytes
     assert len(cleaned_jobs) == 1
     assert (out_dir / "metrics.json").exists()
     assert res.metrics["costs_usd"]["total"] > 0
+    assert res.metrics["routing"]["routed_spans"] == 1 and res.metrics["costs_usd"]["vision_route"] == 0.0

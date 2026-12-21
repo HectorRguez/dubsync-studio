@@ -1,4 +1,4 @@
-"""FFmpeg / ffprobe helpers shared across Stages 1, 3, and 5."""
+"""FFmpeg / ffprobe helpers shared across stages."""
 
 from __future__ import annotations
 
@@ -9,6 +9,14 @@ import time
 from pathlib import Path
 
 from dubsync.config import FPS
+
+# Convert to BT.709 limited range and tag it. `setparams` tags the frames themselves: newer FFmpeg (seen on 8.0)
+# writes those tags and ignores the output flags, which older versions (6.x) still use.
+BT709_FILTER = (
+    "scale=out_color_matrix=bt709:out_range=tv,"
+    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+)
+BT709_FLAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
 
 def run_ffmpeg(args: list[str], ffmpeg_bin: str = "ffmpeg") -> subprocess.CompletedProcess[str]:
@@ -58,9 +66,6 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
     Uses hardware `h264_nvenc` (2.67x faster on RTX 5090) with automatic `libx264` fallback.
     """
     t0 = time.monotonic()
-    tags = [
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-    ]
     plans = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "17", "-pix_fmt", "yuv420p",
          "-g", str(FPS), "-no-scenecut", "1"],
@@ -72,8 +77,7 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
     for codec in plans:
         try:
             run_ffmpeg(
-                ["-i", str(source), "-an", "-vf", f"fps={FPS},scale=out_color_matrix=bt709:out_range=tv",
-                 *codec, *tags, str(tmp)]
+                ["-i", str(source), "-an", "-vf", f"fps={FPS},{BT709_FILTER}", *codec, *BT709_FLAGS, str(tmp)]
             )
         except RuntimeError as exc:
             error = str(exc)

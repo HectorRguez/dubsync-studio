@@ -1,12 +1,16 @@
-"""Stage 5 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
+"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 import numpy as np
 
-from dubsync.stage5_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
-from dubsync.stage5_lipsync.gpu_fast_dit import build_tbdub_rope_tables
-from dubsync.stage5_lipsync.gpu_tbdub import (
+from dubsync.common.ffmpeg import normalize_video_to_25fps_bt709
+from dubsync.stage4_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
+from dubsync.stage4_lipsync.gpu_fast_dit import build_tbdub_rope_tables
+from dubsync.stage4_lipsync.gpu_tbdub import (
     TBDUB_NUM_STEPS,
     TBDUB_SIGMA_SHIFT,
     _compute_span_preroll,
@@ -85,7 +89,7 @@ def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
 
 def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` (full + frame_range) roundtrip cleanly."""
-    from dubsync.stage5_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
+    from dubsync.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
 
     h, w, n_frames = 64, 96, 20
     frames = []
@@ -104,6 +108,20 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     assert enc_name in ("h264_nvenc", "libx264")
     assert exposed_s >= 0.0
     assert out_mp4.exists() and out_mp4.stat().st_size > 1000
+
+    # Every encoder must tag BT.709 in the file itself, whatever the FFmpeg version
+    normalized = tmp_path / "normalized.mp4"
+    normalize_video_to_25fps_bt709(out_mp4, normalized)
+    for video in (out_mp4, normalized):
+        probe = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
+                "-show_entries", "stream=color_space,color_primaries,color_transfer,color_range", str(video),
+            ]
+        )
+        assert json.loads(probe)["streams"][0] == {
+            "color_range": "tv", "color_space": "bt709", "color_transfer": "bt709", "color_primaries": "bt709",
+        }
 
     decoded_all = _decode_video_frames_rgb(out_mp4)
     assert len(decoded_all) == n_frames

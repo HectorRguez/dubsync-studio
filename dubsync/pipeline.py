@@ -1,10 +1,12 @@
-"""End-to-end 5-stage DubSync pipeline. `run_dubbing_pipeline` reads top to bottom, one function per stage:
+"""End-to-end 4-stage DubSync pipeline. `run_dubbing_pipeline` reads top to bottom:
 
-  Stage 1 (Prepare):  split voices from background, denoise, and track every face (GPU)
-  Stage 2 (Direct):   transcribe, cast, and translate in one Gemini 4 Hydrogen call (or load an edited script)
-  Stage 3 (Voice):    clone each speaker, speak every line with Drama 3, and mix (Vertex + GPU)
-  Stage 4 (Route):    decide which face says which line; runs in the background behind Stage 3
-  Stage 5 (Lip-Sync): re-render the mouths with TBDub V1.1, then remux audio and subtitles
+  Stage 1 (Prepare):           split voices from background, denoise, and track every face (GPU)
+  Stage 2 (Direct):            transcribe, cast, and translate in one Gemini 4 Hydrogen call (or load an edited script)
+  Stage 3 (Voice):             clone each speaker, speak every line with Drama 3, and mix (Vertex + GPU)
+  Stage 4 (Lip-Sync & Export): re-render the speaking mouths with TBDub V1.1, then remux audio and subtitles (GPU)
+
+Stage 4 first needs to know which face says which line. That is CPU work on the Stage 1 face tracks, plus at most
+one Vision call for unclear shots, so it runs behind Stage 3 and costs no wall time.
 """
 
 from __future__ import annotations
@@ -21,27 +23,16 @@ from typing import Any, Callable, Iterator
 from dubsync.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg
 from dubsync.common.nle_bundle import AlphaOverlaySpan, export_nle_bundle, probe_video_stream_info
 from dubsync.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
-from dubsync.common.subtitles import generate_subtitle_files
-from dubsync.config import Settings
+from dubsync.common.subtitles import SubtitleArtifacts, generate_subtitle_files
+from dubsync.config import FPS, Settings
 from dubsync.gpu.client import GPUClient, create_gpu_client
 from dubsync.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
 from dubsync.stage2_direct.director import run_hydrogen_director
 from dubsync.stage3_voice.engine import VoiceEngine
 from dubsync.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
-from dubsync.stage4_route.candidates import (
-    build_contact_sheet_ffmpeg,
-    build_shot_routing_candidates,
-    build_speaker_render_turns,
-)
-from dubsync.stage4_route.route import classify_shots_by_asd, resolve_render_jobs_from_vision, select_anchor_shots
-from dubsync.stage4_route.vision_tiebreak import assign_shots_with_hydrogen
-from dubsync.stage5_lipsync.remux import remux_high_quality_audio
+from dubsync.stage4_lipsync.remux import remux_high_quality_audio
+from dubsync.stage4_lipsync.routing import FaceAssignments, assign_faces, build_render_jobs
 from dubsync.types import DubOptions, PipelineArtifacts, SpeechSegment
-
-FPS = 25.0
-DRY_MASTER_KEY = "dubbed_vocals_dry.wav"
-
-ShotAssignments = dict[tuple[int, str], int | None]
 
 
 @dataclass
@@ -222,57 +213,19 @@ def _stage3_voice(run: _Run, options: DubOptions, prepared: _Prepared, script: _
     return voice
 
 
-def _stage4_assign_faces(
-    run: _Run, prepared: _Prepared, script: _Script
-) -> tuple[ShotAssignments, dict[str, Any], float]:
-    """Match speakers to on-screen faces: Light-ASD first, one Hydrogen Vision call for the unclear shots."""
-    total_frames = int(prepared.raw_tracks.get("total_frames") or 0)
-    turns = build_speaker_render_turns(script.segments, total_frames=total_frames, fps=FPS)
-    candidates, _ = build_shot_routing_candidates(prepared.raw_tracks, turns, fps=FPS)
-    assignments, ambiguous, stats = classify_shots_by_asd(candidates)
-    usd = 0.0
-    anchors = select_anchor_shots(ambiguous, max_panels=24)
-    sheet = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=run.settings.ffmpeg_bin) if anchors else b""
-    if sheet:
-        (run.work_dir / "contact_sheet.jpg").write_bytes(sheet)
-        from_vision, usd = assign_shots_with_hydrogen(
-            sheet,
-            anchors,
-            speaker_visuals=script.speaker_visuals,
-            speaker_casting=script.speaker_casting,
-            settings=run.settings,
-            log_cb=run.log,
-        )
-        assignments = {**assignments, **from_vision}
-    return assignments, {k: v for k, v in stats.items() if k != "per_shot"}, usd
-
-
-def _stage4_render_jobs(
-    run: _Run, prepared: _Prepared, segments: list[SpeechSegment], assignments: ShotAssignments, tracks: dict[str, Path]
-) -> list[dict[str, Any]]:
-    """Apply the face assignments to the final (dubbed) line timings."""
-    raw = prepared.raw_tracks
-    total_frames = int(raw.get("total_frames") or 0)
-    turns = [
-        {**t, "audio_key": tracks[t["speaker_id"]].name if t["speaker_id"] in tracks else DRY_MASTER_KEY}
-        for t in build_speaker_render_turns(segments, total_frames=total_frames, fps=FPS)
-    ]
-    candidates, _ = build_shot_routing_candidates(raw, turns, fps=FPS)
-    jobs, stats = resolve_render_jobs_from_vision(
-        candidates,
-        assignments,
-        total_frames=total_frames,
-        cut_indices=raw.get("cut_indices") or raw.get("cuts") or [],
-    )
-    run.metrics["routing"].update(stats)
-    return jobs
-
-
-def _stage5_lipsync(
-    run: _Run, options: DubOptions, render_jobs: list[dict[str, Any]], voice: VoiceResult
+def _stage4_lipsync(
+    run: _Run,
+    options: DubOptions,
+    prepared: _Prepared,
+    segments: list[SpeechSegment],
+    faces: FaceAssignments,
+    voice: VoiceResult,
 ) -> tuple[Path, list[AlphaOverlaySpan]]:
-    """Render the mouths. Returns the silent video to remux and any ProRes overlays for the NLE bundle."""
-    run.log(f"Stage 5 (Lip-Sync): rendering {len(render_jobs)} span(s) on {run.gpu.backend_name}...")
+    """Re-render the speaking mouths. Returns the silent video and any ProRes overlays for the NLE bundle."""
+    render_jobs, job_stats = build_render_jobs(prepared.raw_tracks, segments, faces, voice.speaker_dry_tracks)
+    run.metrics["routing"] = {**faces.stats, **job_stats}
+    run.add_cost("vision_route", faces.cost_usd)
+    run.log(f"Stage 4 (Lip-Sync): rendering {len(render_jobs)} span(s) on {run.gpu.backend_name}...")
     if not render_jobs:
         run.metrics["render_stats"] = {"spans_rendered": 0, "num_clips": 0}
         run.metrics["timings"]["render_s"] = 0.0
@@ -330,6 +283,52 @@ def _save_overlays(out_dir: Path, raw_overlays: list[dict[str, Any]] | None) -> 
     return spans
 
 
+def _stage4_export(
+    run: _Run,
+    options: DubOptions,
+    prepared: _Prepared,
+    segments: list[SpeechSegment],
+    voice: VoiceResult,
+    subs: SubtitleArtifacts | None,
+    rendered_video: Path,
+    overlays: list[AlphaOverlaySpan],
+) -> tuple[Path, Path | None]:
+    """Mux the final MP4 and, if asked, the editable NLE bundle. Returns `(final_mp4, nle_bundle_dir)`."""
+    final_mp4 = run.work_dir / "final_dubbed.mp4"
+    with run.timed("remux_s"):
+        remux_high_quality_audio(
+            rendered_video,
+            voice.dubbed_audio_wav,
+            final_mp4,
+            subtitle_srt=subs.target_srt if subs else None,
+            burn_subtitles=options.burn_subtitles,
+            subtitle_lang=options.target_lang,
+            ffmpeg_bin=run.settings.ffmpeg_bin,
+        )
+    if rendered_video != run.source_video:
+        rendered_video.unlink(missing_ok=True)
+    if not options.nle_bundle:
+        return final_mp4, None
+
+    with run.timed("nle_bundle_s"):
+        bundle_dir = export_nle_bundle(
+            run.work_dir / "nle_bundle",
+            source_video=run.source_video,
+            target_lang=options.target_lang,
+            bg_stem_wav=prepared.bg_wav,
+            speaker_dry_tracks=voice.speaker_dry_tracks,
+            aligned_clips=voice.aligned_clips,
+            alpha_overlays=overlays,
+            segments=segments,
+            subtitles_srt=subs.target_srt if subs else None,
+            subtitles_vtt=subs.target_vtt if subs else None,
+            ffmpeg_bin=run.settings.ffmpeg_bin,
+            ffprobe_bin=run.settings.ffprobe_bin,
+        )
+    run.log(f"Exported NLE bundle ({len(overlays)} ProRes 4444 alpha overlays) -> {bundle_dir}")
+    return final_mp4, bundle_dir
+
+
 def _apply_voice_result(segments: list[SpeechSegment], voice: VoiceResult) -> list[SpeechSegment]:
     """Copy Pass-2 rewrites and final placements back onto the script lines."""
     out: list[SpeechSegment] = []
@@ -349,7 +348,7 @@ def run_dubbing_pipeline(
     gpu_client: GPUClient | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> PipelineArtifacts:
-    """Execute the complete 5-stage RTX 5090 + Vertex AI dubbing pipeline."""
+    """Execute the complete 4-stage RTX 5090 + Vertex AI dubbing pipeline."""
     started = time.monotonic()
     work_dir.mkdir(parents=True, exist_ok=True)
     gpu = gpu_client or create_gpu_client(settings)
@@ -413,57 +412,36 @@ def run_dubbing_pipeline(
             run.log(f"Plan-only mode complete -> {script_vtt}")
             return replace(artifacts, metrics=run.finish_metrics())
 
-        # Stage 4 only needs the CPU and one API call, so it runs behind Stage 3.
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as background:
-            routing = background.submit(_stage4_assign_faces, run, prepared, script)
+            faces_pending = background.submit(
+                assign_faces,
+                prepared.raw_tracks,
+                script.segments,
+                speaker_visuals=script.speaker_visuals,
+                speaker_casting=script.speaker_casting,
+                contact_sheet_path=work_dir / "contact_sheet.jpg",
+                settings=settings,
+                log=run.log,
+            )
             voice = _stage3_voice(run, options, prepared, script)
             run.preload("tbdub")
-            assignments, run.metrics["routing"], vision_usd = routing.result()
-        run.add_cost("vision_route", vision_usd)
-
-        segments = _apply_voice_result(script.segments, voice)
-        subs = None
-        if options.enable_subtitles:
-            subs = generate_subtitle_files(
-                segments,
-                work_dir,
-                aligned_clips=voice.aligned_clips,
-                segment_placements=voice.segment_placements,
-            )
-        render_jobs = _stage4_render_jobs(run, prepared, segments, assignments, voice.speaker_dry_tracks)
-
-        rendered_video, overlays = _stage5_lipsync(run, options, render_jobs, voice)
-        final_mp4 = work_dir / "final_dubbed.mp4"
-        with run.timed("remux_s"):
-            remux_high_quality_audio(
-                rendered_video,
-                voice.dubbed_audio_wav,
-                final_mp4,
-                subtitle_srt=subs.target_srt if subs else None,
-                burn_subtitles=options.burn_subtitles,
-                subtitle_lang=options.target_lang,
-                ffmpeg_bin=settings.ffmpeg_bin,
-            )
-        (work_dir / "lipsync_silent.mp4").unlink(missing_ok=True)
-
-        nle_bundle_dir: Path | None = None
-        if options.nle_bundle:
-            with run.timed("nle_bundle_s"):
-                nle_bundle_dir = export_nle_bundle(
-                    work_dir / "nle_bundle",
-                    source_video=source_video,
-                    target_lang=options.target_lang,
-                    bg_stem_wav=prepared.bg_wav,
-                    speaker_dry_tracks=voice.speaker_dry_tracks,
+            segments = _apply_voice_result(script.segments, voice)
+            subs = (
+                generate_subtitle_files(
+                    segments,
+                    work_dir,
                     aligned_clips=voice.aligned_clips,
-                    alpha_overlays=overlays,
-                    segments=segments,
-                    subtitles_srt=subs.target_srt if subs else None,
-                    subtitles_vtt=subs.target_vtt if subs else None,
-                    ffmpeg_bin=settings.ffmpeg_bin,
-                    ffprobe_bin=settings.ffprobe_bin,
+                    segment_placements=voice.segment_placements,
                 )
-            run.log(f"Exported NLE bundle ({len(overlays)} ProRes 4444 alpha overlays) -> {nle_bundle_dir}")
+                if options.enable_subtitles
+                else None
+            )
+            faces = faces_pending.result()
+
+        rendered_video, overlays = _stage4_lipsync(run, options, prepared, segments, faces, voice)
+        final_mp4, nle_bundle_dir = _stage4_export(
+            run, options, prepared, segments, voice, subs, rendered_video, overlays
+        )
     finally:
         gpu.cleanup(run.job_id)
 

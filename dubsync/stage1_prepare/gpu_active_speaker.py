@@ -6,7 +6,7 @@ import math
 import time
 from pathlib import Path
 
-from dubsync.stage5_lipsync.gpu_composite import _smooth_track_bboxes
+from dubsync.stage4_lipsync.gpu_composite import _smooth_track_bboxes
 
 from dubsync.stage1_prepare.gpu_faces import _RetinaFaceGPU
 from dubsync.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort

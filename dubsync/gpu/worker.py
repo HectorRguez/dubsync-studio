@@ -4,7 +4,7 @@ Orchestrates sequential VRAM handoffs across one GPU:
   1. Stage 1 Prepare: 3-pass RoFormer + BF16 Resemble || NVENC 25fps + RetinaFace/OC-SORT -> Light-ASD -> free VRAM.
   2. Stage 3a Anchor: OpenVoice v2 timbre adaptation -> free VRAM.
   3. Stage 3c Voice:  audio.cpp Drama 3 (24.98 GiB, stays HOT across Hydrogen Pass-2) -> unload.
-  4. Stage 5 Render:  TBDub V1.1 Teacher (Native FP8 + Sage2++ + shared compile + Wan2.2_VAE chunk_t=4, <=16.1 GiB).
+  4. Stage 4 Lip-Sync:  TBDub V1.1 Teacher (Native FP8 + Sage2++ + shared compile + Wan2.2_VAE chunk_t=4, <=16.1 GiB).
 """
 
 from __future__ import annotations
@@ -37,12 +37,12 @@ from dubsync.stage1_prepare.gpu_faces import _RetinaFaceGPU
 from dubsync.stage1_prepare.gpu_stems import _build_stems_separators, _run_stems_impl
 from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
 from dubsync.stage3_voice.gpu_openvoice import _OpenVoiceV2Converter
-from dubsync.stage5_lipsync.gpu_fast_dit import build_fast_dit_engine
-from dubsync.stage5_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tbdub_pipeline, _run_tbdub_slice_impl
+from dubsync.stage4_lipsync.gpu_fast_dit import build_fast_dit_engine
+from dubsync.stage4_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tbdub_pipeline, _run_tbdub_slice_impl
 
 
 class DubSyncWorker:
-    """Single-GPU RTX 5090 worker managing Stage 1, Stage 3, and Stage 5 sequentially."""
+    """Single-GPU RTX 5090 worker managing Stage 1, Stage 3, and Stage 4 sequentially."""
 
     def __init__(self) -> None:
         self._gpu_lock = threading.Lock()
@@ -123,7 +123,7 @@ class DubSyncWorker:
         """Asynchronously warm the requested GPU engine (`drama3` or `tbdub`) in a background thread.
 
         Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
-        behind Stage 2 Vertex AI Director, and TBDub + Wan2.2_VAE load behind Stage 4/FLAC prep).
+        behind Stage 2 Vertex AI Director, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
         Serialized safely by `self._gpu_lock` so active GPU stages never collide.
         """
         tgt = str(target or "").strip().lower()
@@ -423,12 +423,12 @@ class DubSyncWorker:
         return synth_wavs, stats
 
     # ------------------------------------------------------------------
-    # Stage 5: TBDub V1.1 Lip-Sync (FP8 weights + Sage2++ + default compile + Wan2.2_VAE)
+    # Stage 4: TBDub V1.1 Lip-Sync (FP8 weights + Sage2++ + default compile + Wan2.2_VAE)
     # ------------------------------------------------------------------
     def _ensure_tbdub_loaded(self) -> None:
         if self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
             return
-        with self._recorder.span(stage="Stage 5 Lip-Sync", sub_stage="Load TBDub V1.1 + Wan2.2_VAE", engine="tbdub", phase="load"):
+        with self._recorder.span(stage="Stage 4 Lip-Sync", sub_stage="Load TBDub V1.1 + Wan2.2_VAE", engine="tbdub", phase="load"):
             self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline()
             self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb)
 
@@ -459,7 +459,7 @@ class DubSyncWorker:
                 frames_rgb = decoding.result()
                 ready_s = round(time.monotonic() - t0, 2)
                 with self._recorder.span(
-                    stage="Stage 5 Lip-Sync",
+                    stage="Stage 4 Lip-Sync",
                     sub_stage=f"TBDub FP8+Sage2++ ({len(render_jobs)} spans)",
                     engine="tbdub",
                     phase="compute",

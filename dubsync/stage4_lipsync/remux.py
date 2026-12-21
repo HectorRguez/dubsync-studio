@@ -1,4 +1,4 @@
-"""Stage 5 — Final lossless AAC + soft/burned subtitle MP4 remux."""
+"""Stage 4 — Final lossless AAC + soft/burned subtitle MP4 remux."""
 
 from __future__ import annotations
 
