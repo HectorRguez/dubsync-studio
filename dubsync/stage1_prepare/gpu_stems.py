@@ -131,66 +131,86 @@ class _ResembleDenoiser:
         w_acc = np.zeros((n_samp, 1), dtype=np.float32)
 
         starts = list(range(0, n_samp, step)) or [0]
-        with torch.inference_mode():
-            for ci, st_i in enumerate(starts):
-                ed_i = min(n_samp, st_i + chunk_len)
-                seg = np.ascontiguousarray(wav_stereo[st_i:ed_i].T)  # [2, L]
-                L = seg.shape[1]
-                if L < n_fft:
-                    dry_acc[st_i:ed_i] += wav_stereo[st_i:ed_i]
-                    w_acc[st_i:ed_i] += 1.0
-                    continue
-                t_in = torch.from_numpy(seg).to(self.device, dtype=torch.float32)
-                abs_max = t_in.abs().max(dim=-1, keepdim=True).values.clamp(min=1e-7)
-                t_norm = F.pad(t_in / abs_max, (0, 441))
+        full_indices: list[tuple[int, int, int]] = []
+        tail_indices: list[tuple[int, int, int]] = []
+        for ci, st_i in enumerate(starts):
+            ed_i = min(n_samp, st_i + chunk_len)
+            L = ed_i - st_i
+            if L < n_fft:
+                dry_acc[st_i:ed_i] += wav_stereo[st_i:ed_i]
+                w_acc[st_i:ed_i] += 1.0
+            elif L == chunk_len:
+                full_indices.append((ci, st_i, ed_i))
+            else:
+                tail_indices.append((ci, st_i, ed_i))
 
-                S = torch.stft(
-                    t_norm,
-                    n_fft=n_fft,
-                    hop_length=hop_length,
-                    win_length=win_length,
-                    window=self.window,
-                    return_complex=True,
-                )[..., :-1]
-                mag = S.abs()
-                phi = S.angle()
-                cos, sin = phi.cos(), phi.sin()
-                x = torch.stack([mag, cos, sin], dim=1)
-                if str(self.device).startswith("cuda"):
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        net_out = self.net(x)
-                    mag_mask, real_r, imag_r = net_out.float().unbind(1)
-                else:
-                    mag_mask, real_r, imag_r = self.net(x).unbind(1)
-                mag_mask = mag_mask.sigmoid()
-                real_r = real_r.tanh()
-                imag_r = imag_r.tanh()
-                rmag = (real_r.pow(2) + imag_r.pow(2) + 1e-7).sqrt()
-                sin_res = real_r / rmag
-                cos_res = imag_r / rmag
+        def _run_chunk_batch(batch_items: list[tuple[int, int, int]]) -> None:
+            if not batch_items:
+                return
+            L = batch_items[0][2] - batch_items[0][1]
+            # Stack stereo chunks -> [2 * B_chunks, L]
+            segs = [np.ascontiguousarray(wav_stereo[st_i:ed_i].T) for _, st_i, ed_i in batch_items]
+            batch_np = np.concatenate(segs, axis=0)
+            t_in = torch.from_numpy(batch_np).to(self.device, dtype=torch.float32, non_blocking=True)
+            abs_max = t_in.abs().max(dim=-1, keepdim=True).values.clamp(min=1e-7)
+            t_norm = F.pad(t_in / abs_max, (0, 441))
 
-                sep_mag = F.relu(mag * mag_mask)
-                sep_cos = cos * cos_res - sin * sin_res
-                sep_sin = sin * cos_res + cos * sin_res
+            S = torch.stft(
+                t_norm,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                win_length=win_length,
+                window=self.window,
+                return_complex=True,
+            )[..., :-1]
+            mag = S.abs()
+            phi = S.angle()
+            cos, sin = phi.cos(), phi.sin()
+            x = torch.stack([mag, cos, sin], dim=1)
+            if str(self.device).startswith("cuda"):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    net_out = self.net(x)
+                mag_mask, real_r, imag_r = net_out.float().unbind(1)
+            else:
+                mag_mask, real_r, imag_r = self.net(x).unbind(1)
+            mag_mask = mag_mask.sigmoid()
+            real_r = real_r.tanh()
+            imag_r = imag_r.tanh()
+            rmag = (real_r.pow(2) + imag_r.pow(2) + 1e-7).sqrt()
+            sin_res = real_r / rmag
+            cos_res = imag_r / rmag
 
-                s_dry = F.pad(torch.complex(sep_mag * sep_cos, sep_mag * sep_sin), (0, 1), "replicate")
-                dry_c = torch.istft(s_dry, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
-                dry_c = F.pad(dry_c, (0, max(0, L - dry_c.shape[-1])))[:, :L] * abs_max
+            sep_mag = F.relu(mag * mag_mask)
+            sep_cos = cos * cos_res - sin * sin_res
+            sep_sin = sin * cos_res + cos * sin_res
 
-                noise_mag = F.relu(mag * (1.0 - mag_mask))
-                s_noi = F.pad(torch.complex(noise_mag * cos, noise_mag * sin), (0, 1), "replicate")
-                noi_c = torch.istft(s_noi, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
-                noi_c = F.pad(noi_c, (0, max(0, L - noi_c.shape[-1])))[:, :L] * abs_max
+            s_dry = F.pad(torch.complex(sep_mag * sep_cos, sep_mag * sep_sin), (0, 1), "replicate")
+            dry_c = torch.istft(s_dry, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
+            dry_c = F.pad(dry_c, (0, max(0, L - dry_c.shape[-1])))[:, :L] * abs_max
 
+            noise_mag = F.relu(mag * (1.0 - mag_mask))
+            s_noi = F.pad(torch.complex(noise_mag * cos, noise_mag * sin), (0, 1), "replicate")
+            noi_c = torch.istft(s_noi, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
+            noi_c = F.pad(noi_c, (0, max(0, L - noi_c.shape[-1])))[:, :L] * abs_max
+
+            dry_cpu = dry_c.cpu().numpy()
+            noi_cpu = noi_c.cpu().numpy()
+            for bi, (ci, st_i, ed_i) in enumerate(batch_items):
                 win_w = np.ones((L, 1), dtype=np.float32)
                 if ci > 0 and L > overlap:
                     win_w[:overlap, 0] = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
                 if ed_i < n_samp and L > overlap:
                     win_w[-overlap:, 0] = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
-
-                dry_acc[st_i:ed_i] += dry_c.cpu().numpy().T * win_w
-                noise_acc[st_i:ed_i] += noi_c.cpu().numpy().T * win_w
+                dry_acc[st_i:ed_i] += dry_cpu[2 * bi : 2 * bi + 2].T * win_w
+                noise_acc[st_i:ed_i] += noi_cpu[2 * bi : 2 * bi + 2].T * win_w
                 w_acc[st_i:ed_i] += win_w
+
+        batch_chunks = 4 if str(self.device).startswith("cuda") else 1
+        with torch.inference_mode():
+            for b0 in range(0, len(full_indices), batch_chunks):
+                _run_chunk_batch(full_indices[b0 : b0 + batch_chunks])
+            for item in tail_indices:
+                _run_chunk_batch([item])
 
         w_acc = np.maximum(w_acc, 1e-6)
         return (dry_acc / w_acc).astype(np.float32), (noise_acc / w_acc).astype(np.float32)
@@ -274,15 +294,22 @@ def _apply_vocal_snr_reference_gate(
 
     hop = max(1, int(round(sr * (frame_ms / 1000.0))))
     n_frames = (n + hop - 1) // hop
+    n_full = n // hop
     vox_db = np.empty(n_frames, dtype=np.float32)
     bg_db = np.empty(n_frames, dtype=np.float32)
-    for fi in range(n_frames):
-        a = fi * hop
-        b = min(n, a + hop)
-        vr = float(np.sqrt(np.mean(vox_m[a:b].astype(np.float64) ** 2)) + 1e-12)
-        br = float(np.sqrt(np.mean(bg_m[a:b].astype(np.float64) ** 2)) + 1e-12)
-        vox_db[fi] = max(-80.0, float(20.0 * math.log10(vr)))
-        bg_db[fi] = max(-80.0, float(20.0 * math.log10(br)))
+    if n_full > 0:
+        v_mat = vox_m[: n_full * hop].reshape(n_full, hop)
+        b_mat = bg_m[: n_full * hop].reshape(n_full, hop)
+        v_rms = np.sqrt(np.mean(v_mat * v_mat, axis=1, dtype=np.float64)) + 1e-12
+        b_rms = np.sqrt(np.mean(b_mat * b_mat, axis=1, dtype=np.float64)) + 1e-12
+        vox_db[:n_full] = np.maximum(-80.0, 20.0 * np.log10(v_rms)).astype(np.float32)
+        bg_db[:n_full] = np.maximum(-80.0, 20.0 * np.log10(b_rms)).astype(np.float32)
+    if n_full < n_frames:
+        a = n_full * hop
+        vr = float(np.sqrt(np.mean(vox_m[a:n].astype(np.float64) ** 2)) + 1e-12)
+        br = float(np.sqrt(np.mean(bg_m[a:n].astype(np.float64) ** 2)) + 1e-12)
+        vox_db[n_full] = max(-80.0, float(20.0 * math.log10(vr)))
+        bg_db[n_full] = max(-80.0, float(20.0 * math.log10(br)))
 
     snr_db = vox_db - bg_db
     active = vox_db >= float(min_vocal_db)
@@ -524,15 +551,21 @@ def _run_stems_impl(
         # 10 Hz (100 ms) RMS envelope in dBFS over SNR-gated clean vocals
         # so Stage 3 preserves exact original speaker loudness dynamics & vocal-to-BG balance.
         hop_10hz = max(1, int(round(sr * 0.1)))
-        n_bins_10hz = max(1, (len(ref_vox_wav) + hop_10hz - 1) // hop_10hz)
+        n_full_10 = len(ref_vox_wav) // hop_10hz
         vocals_rms_10hz_db: list[float] = []
-        for bi in range(n_bins_10hz):
-            seg_b = ref_vox_wav[bi * hop_10hz : (bi + 1) * hop_10hz]
-            if len(seg_b) == 0:
-                vocals_rms_10hz_db.append(-80.0)
-            else:
-                b_rms = float(np.sqrt(np.mean(seg_b.astype(np.float64) ** 2)) + 1e-12)
-                vocals_rms_10hz_db.append(round(max(-80.0, float(20.0 * math.log10(b_rms))), 1))
+        if n_full_10 > 0:
+            r_mat = ref_vox_wav[: n_full_10 * hop_10hz].reshape(n_full_10, -1)
+            r_rms = np.sqrt(np.mean(r_mat * r_mat, axis=1, dtype=np.float64)) + 1e-12
+            vocals_rms_10hz_db.extend(
+                [round(v, 1) for v in np.maximum(-80.0, 20.0 * np.log10(r_rms)).tolist()]
+            )
+        rem_start = n_full_10 * hop_10hz
+        if rem_start < len(ref_vox_wav):
+            seg_b = ref_vox_wav[rem_start:]
+            b_rms = float(np.sqrt(np.mean(seg_b.astype(np.float64) ** 2)) + 1e-12)
+            vocals_rms_10hz_db.append(round(max(-80.0, float(20.0 * math.log10(b_rms))), 1))
+        if not vocals_rms_10hz_db:
+            vocals_rms_10hz_db = [-80.0]
 
         dry_vox_p = work / "dry_vocals_44k.wav"
         sf.write(str(dry_vox_p), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")

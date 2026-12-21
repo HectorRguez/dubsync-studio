@@ -81,3 +81,38 @@ def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
     assert np.allclose(sin[0, :half, 0, :c_t], sin[0, half:, 0, :c_t])
     # Spatial slices [c_t:] must be shifted ([h..2h-1, w..2w-1] vs [0..h-1, 0..w-1]) so ref != tgt spatially
     assert not np.allclose(cos[0, :half, 0, c_t:], cos[0, half:, 0, c_t:])
+
+
+def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
+    """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` (full + frame_range) roundtrip cleanly."""
+    from dubsync.stage5_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
+
+    h, w, n_frames = 64, 96, 20
+    frames = []
+    for i in range(n_frames):
+        fr = np.zeros((h, w, 3), dtype=np.uint8)
+        fr[:, :, 0] = (i * 12) % 256
+        fr[:, :, 1] = 80
+        fr[:, :, 2] = 200 - (i * 8) % 200
+        frames.append(fr)
+
+    out_mp4 = tmp_path / "streamed.mp4"
+    enc = _StreamingVideoEncoder(out_mp4, w, h, fps=25, crf=12)
+    for fr in frames:
+        enc.write(fr)
+    enc_name, exposed_s = enc.finish()
+    assert enc_name in ("h264_nvenc", "libx264")
+    assert exposed_s >= 0.0
+    assert out_mp4.exists() and out_mp4.stat().st_size > 1000
+
+    decoded_all = _decode_video_frames_rgb(out_mp4)
+    assert len(decoded_all) == n_frames
+    assert decoded_all[0].shape == (h, w, 3)
+    # Check mean color accuracy across frames (H.264 BT.709 4:2:0 roundtrip stays well within a few counts)
+    for i in (0, 10, 19):
+        assert abs(float(decoded_all[i][:, :, 0].mean()) - float(frames[i][:, :, 0].mean())) < 8.0
+
+    decoded_slice = _decode_video_frames_rgb(out_mp4, frame_range=(5, 13))
+    assert len(decoded_slice) == 8
+    assert np.array_equal(decoded_slice[0], decoded_all[5])
+    assert np.array_equal(decoded_slice[-1], decoded_all[12])

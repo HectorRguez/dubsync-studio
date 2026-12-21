@@ -47,6 +47,10 @@ class _StubWorker:
     def get_timeline(self) -> list[dict[str, Any]]:
         return [{"stage": "Stage 1"}]
 
+    def preload_engine(self, target: str) -> bool:
+        self.calls.append(f"preload:{target}")
+        return target in ("drama3", "tbdub")
+
     def cleanup_job(self, job_id: str) -> bool:
         self.calls.append(f"cleanup:{job_id}")
         return True
@@ -99,6 +103,8 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry() -> None:
         bg, stats, tracks = client.prepare(b"VIDEO123", stage_job_id="j1")
         assert bg == b"fLaC_bg"
         assert tracks["shots"][0]["thumb_jpg"] == b"\xff\xd8\xff\xe0thumb"
+        assert client.preload("drama3") is True
+        assert "preload:drama3" in stub.calls
 
         # First render omits video_bytes -> server raises missing staged -> client automatically retries with video_bytes!
         mp4, rstats = client.render([{"f0": 0, "f1": 10}], {"a.wav": b"fLaC"}, stage_job_id="j1", video_bytes=b"VIDEO123")

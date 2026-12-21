@@ -224,20 +224,29 @@ def _build_straight_alpha_frame(
 #   3. Frame-Border-Aware Edge Taper (zero fade on video edges)
 #   4. 4-Level GPU Laplacian Pyramid Multi-Band Blending
 # ==============================================================================
+_GAUSS_KERNEL_CACHE: dict[tuple[float, int, str], tuple] = {}
+
+
 def _gauss_blur_gpu(x, sigma: float):
-    """Fast separable 1D Gaussian blur on [B, C, H, W] GPU tensor."""
+    """Fast separable 1D Gaussian blur on [B, C, H, W] GPU tensor with cached kernels."""
     import torch
     import torch.nn.functional as F
 
     if sigma < 0.35:
         return x
     radius = max(1, int(math.ceil(3.0 * sigma)))
-    xs = torch.arange(-radius, radius + 1, dtype=torch.float32, device=x.device)
-    k1d = torch.exp(-0.5 * (xs / max(1e-4, sigma)) ** 2)
-    k1d = k1d / k1d.sum()
-    c = x.shape[1]
-    kh = k1d.view(1, 1, 1, -1).expand(c, 1, 1, -1)
-    kv = k1d.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    c = int(x.shape[1])
+    key = (round(float(sigma), 4), c, str(x.device))
+    cached = _GAUSS_KERNEL_CACHE.get(key)
+    if cached is None:
+        xs = torch.arange(-radius, radius + 1, dtype=torch.float32, device=x.device)
+        k1d = torch.exp(-0.5 * (xs / max(1e-4, sigma)) ** 2)
+        k1d = k1d / k1d.sum()
+        kh = k1d.view(1, 1, 1, -1).expand(c, 1, 1, -1).contiguous()
+        kv = k1d.view(1, 1, -1, 1).expand(c, 1, -1, 1).contiguous()
+        _GAUSS_KERNEL_CACHE[key] = (kh, kv, radius)
+    else:
+        kh, kv, radius = cached
     x = F.pad(x, (radius, radius, 0, 0), mode="reflect")
     x = F.conv2d(x, kh, groups=c)
     x = F.pad(x, (0, 0, radius, radius), mode="reflect")
@@ -428,15 +437,15 @@ def _gpu_seamless_composite_span(
     out: list[np.ndarray] = []
     out_masks: list[np.ndarray] = []
     pos = 0
-    with torch.no_grad():
+    with torch.inference_mode():
         while pos < n:
             end = min(n, pos + batch_size)
             pad_s = max(0, pos - overlap)
             pad_e = min(n, end + overlap)
             g_arr = np.stack(gen_u8_list[pad_s:pad_e], axis=0)
             r_arr = np.stack(ref_u8_list[pad_s:pad_e], axis=0)
-            g_t = torch.from_numpy(g_arr).to(device="cuda:0", dtype=torch.float32).permute(0, 3, 1, 2) / 255.0
-            r_t = torch.from_numpy(r_arr).to(device="cuda:0", dtype=torch.float32).permute(0, 3, 1, 2) / 255.0
+            g_t = torch.from_numpy(g_arr).to(device="cuda:0", dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
+            r_t = torch.from_numpy(r_arr).to(device="cuda:0", dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
             edge_t = _build_edge_tapers_gpu(span_bboxes[pad_s:pad_e], full_w, full_h, size=int(g_t.shape[2]))
             blended_t, mask_t = _gpu_seamless_composite_batch(g_t, r_t, edge_t)
             blended_u8 = blended_t.cpu().numpy()
@@ -444,6 +453,50 @@ def _gpu_seamless_composite_span(
             keep_l = pos - pad_s
             keep_r = keep_l + (end - pos)
             for j in range(keep_l, keep_r):
+                out.append(blended_u8[j])
+                out_masks.append(mask_u8[j])
+            del g_t, r_t, edge_t, blended_t, mask_t
+            pos = end
+    return out, out_masks
+
+
+def _gpu_seamless_composite_span_gpu(
+    gen_u8_tchw_gpu,
+    ref_u8_list: list,
+    span_bboxes: list[list[int]],
+    full_w: int,
+    full_h: int,
+    *,
+    batch_size: int = 64,
+    overlap: int = 2,
+) -> tuple[list, list]:
+    """Zero-roundtrip V3_CRISP compositing taking `[N, 3, S, S]` uint8 directly on GPU from VAE decode."""
+    import numpy as np
+    import torch
+
+    n = min(int(gen_u8_tchw_gpu.shape[0]), len(ref_u8_list), len(span_bboxes))
+    if n == 0:
+        return [], []
+    dev = gen_u8_tchw_gpu.device
+    size = int(gen_u8_tchw_gpu.shape[2])
+    out: list[np.ndarray] = []
+    out_masks: list[np.ndarray] = []
+    pos = 0
+    with torch.inference_mode():
+        while pos < n:
+            end = min(n, pos + batch_size)
+            pad_s = max(0, pos - overlap)
+            pad_e = min(n, end + overlap)
+            g_t = gen_u8_tchw_gpu[pad_s:pad_e].to(dtype=torch.float32) * (1.0 / 255.0)
+            r_arr = np.stack(ref_u8_list[pad_s:pad_e], axis=0)
+            r_t = torch.from_numpy(r_arr).to(device=dev, dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
+            edge_t = _build_edge_tapers_gpu(span_bboxes[pad_s:pad_e], full_w, full_h, size=size, device=dev)
+            blended_t, mask_t = _gpu_seamless_composite_batch(g_t, r_t, edge_t)
+            keep_l = pos - pad_s
+            keep_r = keep_l + (end - pos)
+            blended_u8 = blended_t[keep_l:keep_r].cpu().numpy()
+            mask_u8 = mask_t[keep_l:keep_r].cpu().numpy()
+            for j in range(blended_u8.shape[0]):
                 out.append(blended_u8[j])
                 out_masks.append(mask_u8[j])
             del g_t, r_t, edge_t, blended_t, mask_t

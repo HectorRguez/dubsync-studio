@@ -149,6 +149,12 @@ class _RetinaFaceGPU:
             order = order[np.where(ovr <= iou_thresh)[0] + 1]
         return keep
 
+    def detect_dims(self, full_w: int, full_h: int) -> tuple[int, int]:
+        scale = min(1.0, float(self.max_width) / float(max(1, full_w, full_h)))
+        det_w = max(64, int(round((full_w * scale) / 32.0)) * 32)
+        det_h = max(64, int(round((full_h * scale) / 32.0)) * 32)
+        return det_w, det_h
+
     def detect_batch(
         self,
         bgr_frames: list,
@@ -158,6 +164,7 @@ class _RetinaFaceGPU:
         low_thresh: float = 0.25,
         nms_thresh: float = 0.40,
         max_faces: int = 8,
+        already_resized: bool = False,
     ) -> list[list[tuple]]:
         """Run GPU RetinaFace on a batch of BGR frames -> list of `[(cx, cy, x1, y1, x2, y2, score), ...]`."""
         import cv2
@@ -167,21 +174,22 @@ class _RetinaFaceGPU:
         if not bgr_frames:
             return []
 
-        scale = min(1.0, float(self.max_width) / float(max(1, full_w, full_h)))
-        det_w = max(64, int(round((full_w * scale) / 32.0)) * 32)
-        det_h = max(64, int(round((full_h * scale) / 32.0)) * 32)
+        det_w, det_h = self.detect_dims(full_w, full_h)
         inv_sx = float(full_w) / float(det_w)
         inv_sy = float(full_h) / float(det_h)
 
         priors = self._get_priors(det_h, det_w)
         min_face_px = max(32.0, float(min(full_w, full_h)) * 0.045)
 
-        resized = [
-            cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
-            if (det_w != full_w or det_h != full_h)
-            else bgr
-            for bgr in bgr_frames
-        ]
+        if already_resized:
+            resized = bgr_frames
+        else:
+            resized = [
+                cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                if (det_w != full_w or det_h != full_h)
+                else bgr
+                for bgr in bgr_frames
+            ]
         batch_u8 = np.stack(resized, axis=0)  # [B, H, W, 3] BGR
 
         with torch.inference_mode():
@@ -192,19 +200,28 @@ class _RetinaFaceGPU:
                     locs_t, confs_t = self.net(t_in)
             else:
                 locs_t, confs_t = self.net(t_in)
-            locs = locs_t.float().cpu().numpy()
-            confs = confs_t.float().cpu().numpy()
+            scores_t = confs_t[:, :, 1].float()
+            # Filter candidates on GPU before copying to CPU (transfers ~1% of anchors instead of 100%!)
+            keep_mask = scores_t >= low_thresh
+            nonzero_idx = torch.nonzero(keep_mask, as_tuple=False)
+            if nonzero_idx.numel() == 0:
+                return [[] for _ in range(len(bgr_frames))]
+            b_idx_cpu = nonzero_idx[:, 0].cpu().numpy()
+            a_idx_cpu = nonzero_idx[:, 1].cpu().numpy()
+            locs_sel = locs_t[nonzero_idx[:, 0], nonzero_idx[:, 1]].float().cpu().numpy()
+            sc_sel = scores_t[nonzero_idx[:, 0], nonzero_idx[:, 1]].cpu().numpy()
 
-        results: list[list[tuple]] = []
-        for bi in range(len(bgr_frames)):
-            scores = confs[bi, :, 1]
-            mask = scores >= low_thresh
-            if not np.any(mask):
-                results.append([])
-                continue
-            loc_m = locs[bi][mask]
-            pri_m = priors[mask]
-            sc_m = scores[mask]
+        # Group selected candidates by batch index
+        results: list[list[tuple]] = [[] for _ in range(len(bgr_frames))]
+        boundaries = np.flatnonzero(np.diff(b_idx_cpu)) + 1
+        starts = np.concatenate([[0], boundaries])
+        ends = np.concatenate([boundaries, [len(b_idx_cpu)]])
+
+        for s_i, e_i in zip(starts.tolist(), ends.tolist()):
+            bi = int(b_idx_cpu[s_i])
+            loc_m = locs_sel[s_i:e_i]
+            pri_m = priors[a_idx_cpu[s_i:e_i]]
+            sc_m = sc_sel[s_i:e_i]
 
             # Vectorized RetinaFace box decode: variances = [0.1, 0.2]
             cx_n = pri_m[:, 0] + loc_m[:, 0] * 0.1 * pri_m[:, 2]
@@ -243,6 +260,6 @@ class _RetinaFaceGPU:
                 cy = 0.5 * (by1 + by2)
                 cands.append((bw * bh * sc, (cx, cy, bx1, by1, bx2, by2, sc)))
             cands.sort(key=lambda item: item[0], reverse=True)
-            results.append([item[1] for item in cands[:max_faces]])
+            results[bi] = [item[1] for item in cands[:max_faces]]
         return results
 

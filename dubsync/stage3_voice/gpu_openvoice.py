@@ -201,7 +201,15 @@ class _OpenVoiceV2Converter:
                         tau=float(tau),
                     )[0][0, 0]
 
-                    out_44k = self._resample_1d(out_22k.float().cpu().numpy(), self.sr, 44100).float().cpu().numpy()
+                    import torchaudio
+
+                    out_44k = (
+                        torchaudio.functional.resample(
+                            out_22k.float(), self.sr, 44100, resampling_method="sinc_interp_kaiser"
+                        )
+                        .cpu()
+                        .numpy()
+                    )
 
                     target_len_44k = int(round(len(mono) * 44100.0 / float(c_sr)))
                     if len(out_44k) > target_len_44k:

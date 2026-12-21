@@ -229,59 +229,76 @@ def extract_clean_vocal_windows(
     """Measure the exact 25 fps clean-vocal speech windows (`orig_audio - bg_stem`) for Stage 2 input."""
     import array
     import subprocess
-    import tempfile
     import wave
 
     if not source_video.exists() or not bg_wav.exists():
         return []
 
     try:
-        with tempfile.TemporaryDirectory(prefix="dubsync_vw_") as tmp:
-            orig_wav = Path(tmp) / "orig_44k.wav"
-            subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(source_video),
-                    "-vn",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "44100",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(orig_wav),
-                ],
-                check=True,
-            )
+        # Stream 44.1 kHz stereo PCM16 directly from FFmpeg stdout (zero temp file!)
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source_video),
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        with wave.open(str(bg_wav), "rb") as wf:
+            sr_b, ch_b, nf_b = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+            bg_raw = wf.readframes(nf_b)
+        if sr_b != 44100 or not proc.stdout or not bg_raw:
+            return []
 
-            def _read_mono(path: Path) -> tuple[int, list[float]]:
-                with wave.open(str(path), "rb") as wf:
-                    sr, ch, nf = wf.getframerate(), wf.getnchannels(), wf.getnframes()
-                    buf = array.array("h")
-                    buf.frombytes(wf.readframes(nf))
-                if ch == 2:
-                    return sr, [0.5 * (buf[k] + buf[k + 1]) / 32768.0 for k in range(0, len(buf) - 1, 2)]
-                return sr, [x / 32768.0 for x in buf]
+        try:
+            import numpy as np
 
-            sr_o, mono_o = _read_mono(orig_wav)
-            sr_b, mono_b = _read_mono(bg_wav)
-            if sr_o != sr_b or not mono_o or not mono_b:
-                return []
+            orig_i16 = np.frombuffer(proc.stdout, dtype=np.int16)
+            mono_o = orig_i16[: (len(orig_i16) // 2) * 2].reshape(-1, 2).mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
+            bg_i16 = np.frombuffer(bg_raw, dtype=np.int16)
+            if ch_b == 2:
+                mono_b = bg_i16[: (len(bg_i16) // 2) * 2].reshape(-1, 2).mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
+            else:
+                mono_b = bg_i16.astype(np.float32) * (1.0 / 32768.0)
             n = min(len(mono_o), len(mono_b))
-            win = max(1, int(round(sr_o / float(fps))))
-            rms_db: list[float] = []
+            win = max(1, int(round(sr_b / float(fps))))
+            n_wins = n // win
+            if n_wins <= 0:
+                return []
+            diff = (mono_o[: n_wins * win] - mono_b[: n_wins * win]).reshape(n_wins, win)
+            rms = np.sqrt(np.mean(diff * diff, axis=1, dtype=np.float64)) + 1e-12
+            rms_db = (20.0 * np.log10(rms)).tolist()
+        except ImportError:
+            buf_o = array.array("h")
+            buf_o.frombytes(proc.stdout)
+            mono_o_l = [0.5 * (buf_o[k] + buf_o[k + 1]) / 32768.0 for k in range(0, len(buf_o) - 1, 2)]
+            buf_b = array.array("h")
+            buf_b.frombytes(bg_raw)
+            if ch_b == 2:
+                mono_b_l = [0.5 * (buf_b[k] + buf_b[k + 1]) / 32768.0 for k in range(0, len(buf_b) - 1, 2)]
+            else:
+                mono_b_l = [x / 32768.0 for x in buf_b]
+            n = min(len(mono_o_l), len(mono_b_l))
+            win = max(1, int(round(sr_b / float(fps))))
+            rms_db = []
             for start_i in range(0, n - win + 1, win):
                 acc = 0.0
                 for k in range(start_i, start_i + win):
-                    diff = mono_o[k] - mono_b[k]
-                    acc += diff * diff
-                rms = math.sqrt(acc / float(win)) + 1e-12
-                rms_db.append(20.0 * math.log10(rms))
+                    d = mono_o_l[k] - mono_b_l[k]
+                    acc += d * d
+                rms_db.append(20.0 * math.log10(math.sqrt(acc / float(win)) + 1e-12))
     except Exception:
         return []
 

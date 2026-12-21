@@ -4,7 +4,7 @@ Orchestrates sequential VRAM handoffs across one GPU:
   1. Stage 1 Prepare: 3-pass RoFormer + BF16 Resemble || NVENC 25fps + RetinaFace/OC-SORT -> Light-ASD -> free VRAM.
   2. Stage 3a Anchor: OpenVoice v2 timbre adaptation -> free VRAM.
   3. Stage 3c Voice:  audio.cpp Drama 3 (24.98 GiB, stays HOT across Hydrogen Pass-2) -> unload.
-  4. Stage 5 Render:  TBDub V1.1 Teacher (INT8 W8A8 + Sage2++ + default compile + Wan2.2_VAE chunk_t=4, <=18.9 GiB).
+  4. Stage 5 Render:  TBDub V1.1 Teacher (Native FP8 + Sage2++ + shared compile + Wan2.2_VAE chunk_t=4, <=16.1 GiB).
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from dubsync.stage1_prepare.gpu_stems import _build_stems_separators, _run_stems
 from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, GanttRecorder, clean_text_for_drama3
 from dubsync.stage3_voice.gpu_openvoice import _OpenVoiceV2Converter
 from dubsync.stage5_lipsync.gpu_fast_dit import build_fast_dit_engine
-from dubsync.stage5_lipsync.gpu_tbdub import _load_tbdub_pipeline, _run_tbdub_slice_impl
+from dubsync.stage5_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tbdub_pipeline, _run_tbdub_slice_impl
 
 
 def _hourly_rate_per_s() -> float:
@@ -125,6 +125,38 @@ class DubSyncWorker:
     def get_timeline(self) -> list[dict[str, Any]]:
         return self._recorder.snapshot()
 
+    def preload_engine(self, target: str) -> bool:
+        """Asynchronously warm the requested GPU engine (`drama3` or `tbdub`) in a background thread.
+
+        Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
+        behind Stage 2 Vertex AI Director, and TBDub + Wan2.2_VAE load behind Stage 4/FLAC prep).
+        Serialized safely by `self._gpu_lock` so active GPU stages never collide.
+        """
+        tgt = str(target or "").strip().lower()
+        if tgt not in ("drama3", "tbdub"):
+            return False
+
+        def _bg_load() -> None:
+            try:
+                with self._gpu_lock:
+                    if tgt == "drama3":
+                        if self._active_engine == "drama3" and self._drama3_engine and self._drama3_engine.state == "awake":
+                            return
+                        self._prepare_for_engine("drama3")
+                        ensure_drama3_weights()
+                        assert self._drama3_engine is not None
+                        self._drama3_engine.ensure_awake(self._recorder)
+                    elif tgt == "tbdub":
+                        if self._active_engine == "tbdub" and self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
+                            return
+                        self._prepare_for_engine("tbdub")
+                        self._ensure_tbdub_loaded()
+            except Exception as exc:
+                print(f"[DubSyncWorker/preload] Background preload '{tgt}' skipped: {exc}", flush=True)
+
+        threading.Thread(target=_bg_load, name=f"dubsync-preload-{tgt}", daemon=True).start()
+        return True
+
     def cleanup_job(self, stage_job_id: str) -> bool:
         if not stage_job_id:
             return False
@@ -154,20 +186,6 @@ class DubSyncWorker:
 
         with self._gpu_lock:
             self._prepare_for_engine("stems")
-            ensure_stems_weights()
-            if self._stems_seps is None:
-                with self._recorder.span(
-                    stage="Stage 1 Prepare",
-                    sub_stage="Load RoFormer + Resemble",
-                    engine="prepare",
-                    phase="load",
-                ):
-                    self._stems_seps = _build_stems_separators(
-                        "RTX-5090",
-                        str(self._base_tmp / "stems_p1"),
-                        str(self._base_tmp / "stems_p2"),
-                        str(self._base_tmp / "stems_p3"),
-                    )
 
             with tempfile.TemporaryDirectory(prefix="dubsync_prep_") as tmp:
                 work = Path(tmp)
@@ -176,13 +194,38 @@ class DubSyncWorker:
                 clean_vox_16k = job_dir / "clean_vocals_16k.wav"
                 clean_vox_44k = job_dir / "clean_vocals_44k.wav"
 
-                with self._recorder.span(
-                    stage="Stage 1 Prepare",
-                    sub_stage="3-pass Stems+Denoise || 25fps NVENC + RetinaFace/OC-SORT -> Light-ASD",
-                    engine="prepare",
-                    phase="compute",
-                ):
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    # Start 25fps NVENC normalization IMMEDIATELY so it overlaps with RoFormer + Resemble loading!
+                    f_norm = pool.submit(
+                        normalize_video_to_25fps_bt709,
+                        video_bytes,
+                        already_25fps=already_25fps,
+                        stage_job_id=stage_job_id,
+                        local_stage_dir=self._local_jobs_dir,
+                        fallback_work_dir=work,
+                    )
+
+                    ensure_stems_weights()
+                    if self._stems_seps is None:
+                        with self._recorder.span(
+                            stage="Stage 1 Prepare",
+                            sub_stage="Load RoFormer + Resemble",
+                            engine="prepare",
+                            phase="load",
+                        ):
+                            self._stems_seps = _build_stems_separators(
+                                "RTX-5090",
+                                str(self._base_tmp / "stems_p1"),
+                                str(self._base_tmp / "stems_p2"),
+                                str(self._base_tmp / "stems_p3"),
+                            )
+
+                    with self._recorder.span(
+                        stage="Stage 1 Prepare",
+                        sub_stage="3-pass Stems+Denoise || 25fps NVENC + RetinaFace/OC-SORT -> Light-ASD",
+                        engine="prepare",
+                        phase="compute",
+                    ):
                         f_stems = pool.submit(
                             _run_stems_impl,
                             video_bytes,
@@ -191,14 +234,6 @@ class DubSyncWorker:
                             return_flac_bg_only=True,
                             save_clean_vocals_16k_path=clean_vox_16k,
                             save_clean_vocals_44k_path=clean_vox_44k,
-                        )
-                        f_norm = pool.submit(
-                            normalize_video_to_25fps_bt709,
-                            video_bytes,
-                            already_25fps=already_25fps,
-                            stage_job_id=stage_job_id,
-                            local_stage_dir=self._local_jobs_dir,
-                            fallback_work_dir=work,
                         )
                         _in_mp4, video_25fps, norm_s = f_norm.result()
                         stems_box: dict[str, Any] = {}
@@ -257,7 +292,21 @@ class DubSyncWorker:
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         t0 = time.monotonic()
         with self._gpu_lock:
-            self._prepare_for_engine("openvoice")
+            # OpenVoice v2 uses only ~131 MB (~0.3 GiB peak). If Drama 3 was preloaded behind Stage 2
+            # and >= 2.0 GiB VRAM is free on the 32 GB RTX 5090, keep Drama 3 HOT instead of unloading!
+            keep_drama3_hot = False
+            if self._active_engine == "drama3":
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        free_b, _ = torch.cuda.mem_get_info(0)
+                        if free_b >= 2 * (1024**3):
+                            keep_drama3_hot = True
+                except Exception:
+                    keep_drama3_hot = False
+            if not keep_drama3_hot:
+                self._prepare_for_engine("openvoice")
             with tempfile.TemporaryDirectory(prefix="dubsync_ov2_") as tmp:
                 work = Path(tmp)
                 clean_44k = (self._local_jobs_dir / stage_job_id / "clean_vocals_44k.wav") if stage_job_id else None
@@ -266,6 +315,9 @@ class DubSyncWorker:
                         raise FileNotFoundError(
                             f"Staged clean_vocals_44k.wav missing for job '{stage_job_id}' and no fallback video given."
                         )
+                    if keep_drama3_hot:
+                        self._prepare_for_engine("openvoice")
+                        keep_drama3_hot = False
                     ensure_stems_weights()
                     clean_44k = work / "fallback_clean_44k.wav"
                     _run_stems_impl(
@@ -289,7 +341,8 @@ class DubSyncWorker:
                     finally:
                         del converter
                         self._free_local_torch()
-                        self._active_engine = "idle"
+                        if not keep_drama3_hot:
+                            self._active_engine = "idle"
 
         wall_s = round(time.monotonic() - t0, 2)
         stats["wall_s"] = wall_s
@@ -344,53 +397,54 @@ class DubSyncWorker:
                     phase="compute",
                     meta={"n_jobs": len(jobs)},
                 ):
-                    for job in jobs:
-                        key = str(job["key"])
-                        spk_id = str(job["speaker_id"])
-                        if spk_id not in ref_paths:
-                            failed[key] = f"missing ref for {spk_id}"
-                            continue
-                        ref_path_str, ref_txt = ref_paths[spk_id]
-                        raw_text = str(job.get("text") or "").strip()
-                        style = str(job.get("delivery_style") or "").strip()
-                        clean_txt = clean_text_for_drama3(raw_text, delivery_style=style)
-                        if not clean_txt:
-                            failed[key] = "empty text"
-                            continue
-                        payload = {
-                            "model": self._drama3_engine.api_model_name,
-                            "input": clean_txt,
-                            "voice_ref": ref_path_str,
-                            "reference_text": ref_txt,
-                            "response_format": "wav",
-                            "options": {
-                                "temperature": self._drama3_engine.temperature,
-                                "top_p": self._drama3_engine.top_p,
-                                "top_k": self._drama3_engine.top_k,
-                                "max_tokens": 1024,
-                            },
-                        }
-                        last_err = ""
-                        for attempt in range(2):
-                            try:
-                                req = urllib.request.Request(
-                                    f"{self._drama3_engine.base_url}/v1/audio/speech",
-                                    data=json.dumps(payload).encode("utf-8"),
-                                    headers={"Content-Type": "application/json"},
-                                    method="POST",
-                                )
-                                with urllib.request.urlopen(req, timeout=180.0) as resp:
-                                    wav_out = resp.read()
-                                if len(wav_out) < 200:
-                                    raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
-                                synth_wavs[key] = wav_out
-                                last_err = ""
-                                break
-                            except Exception as exc:
-                                last_err = str(exc)
-                                time.sleep(0.5 * (attempt + 1))
-                        if last_err:
-                            failed[key] = last_err[:200]
+                    import httpx
+
+                    with httpx.Client(
+                        base_url=self._drama3_engine.base_url,
+                        timeout=httpx.Timeout(180.0, connect=10.0),
+                    ) as http_client:
+                        for job in jobs:
+                            key = str(job["key"])
+                            spk_id = str(job["speaker_id"])
+                            if spk_id not in ref_paths:
+                                failed[key] = f"missing ref for {spk_id}"
+                                continue
+                            ref_path_str, ref_txt = ref_paths[spk_id]
+                            raw_text = str(job.get("text") or "").strip()
+                            style = str(job.get("delivery_style") or "").strip()
+                            clean_txt = clean_text_for_drama3(raw_text, delivery_style=style)
+                            if not clean_txt:
+                                failed[key] = "empty text"
+                                continue
+                            payload = {
+                                "model": self._drama3_engine.api_model_name,
+                                "input": clean_txt,
+                                "voice_ref": ref_path_str,
+                                "reference_text": ref_txt,
+                                "response_format": "wav",
+                                "options": {
+                                    "temperature": self._drama3_engine.temperature,
+                                    "top_p": self._drama3_engine.top_p,
+                                    "top_k": self._drama3_engine.top_k,
+                                    "max_tokens": 1024,
+                                },
+                            }
+                            last_err = ""
+                            for attempt in range(2):
+                                try:
+                                    resp = http_client.post("/v1/audio/speech", json=payload)
+                                    resp.raise_for_status()
+                                    wav_out = resp.content
+                                    if len(wav_out) < 200:
+                                        raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
+                                    synth_wavs[key] = wav_out
+                                    last_err = ""
+                                    break
+                                except Exception as exc:
+                                    last_err = str(exc)
+                                    time.sleep(0.5 * (attempt + 1))
+                            if last_err:
+                                failed[key] = last_err[:200]
 
         wall_s = round(time.monotonic() - t0, 2)
         stats = {
@@ -429,28 +483,41 @@ class DubSyncWorker:
         source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
         with self._gpu_lock:
-            self._prepare_for_engine("tbdub")
-            self._ensure_tbdub_loaded()
-
             local_v25: str | None = None
-            if stage_job_id and not video_bytes:
+            if stage_job_id:
                 cand = self._local_jobs_dir / stage_job_id / "source_25fps.mp4"
                 if cand.exists():
                     local_v25 = str(cand)
 
+            # Overlap staged 25fps video decode with TBDub + Wan2.2_VAE model load when cold!
+            predecoded_frames = None
+            dec_fut: concurrent.futures.Future | None = None
+            dec_pool: concurrent.futures.ThreadPoolExecutor | None = None
+            if local_v25 is not None and (self._tbdub_pipeline is None or self._tbdub_fast_fn is None):
+                dec_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                dec_fut = dec_pool.submit(_decode_video_frames_rgb, Path(local_v25))
+            try:
+                self._prepare_for_engine("tbdub")
+                self._ensure_tbdub_loaded()
+                if dec_fut is not None:
+                    predecoded_frames = dec_fut.result()
+            finally:
+                if dec_pool is not None:
+                    dec_pool.shutdown(wait=False)
+
             with self._recorder.span(
                 stage="Stage 5 Lip-Sync",
-                sub_stage=f"TBDub INT8+Sage2++ ({len(render_jobs)} spans)",
+                sub_stage=f"TBDub FP8+Sage2++ ({len(render_jobs)} spans)",
                 engine="tbdub",
                 phase="compute",
                 meta={"spans": len(render_jobs)},
             ):
                 mp4_bytes, stats = _run_tbdub_slice_impl(
-                    video_bytes,
+                    b"" if local_v25 is not None else video_bytes,
                     render_jobs,
                     audio_bytes_map,
                     gpu_key="RTX-5090",
-                    mode="fast_int8_sage2pp_compile",
+                    mode="fast_fp8_sage2pp_compile",
                     already_25fps=already_25fps,
                     seed=seed,
                     stage_job_id=stage_job_id,
@@ -458,5 +525,6 @@ class DubSyncWorker:
                     local_v25_path=local_v25,
                     export_alpha_overlays=export_alpha_overlays,
                     source_fps_str=source_fps_str,
+                    predecoded_frames=predecoded_frames,
                 )
         return mp4_bytes, stats

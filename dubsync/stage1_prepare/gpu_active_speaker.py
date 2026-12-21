@@ -222,22 +222,50 @@ class _LightASDScorer:
         vid = video_gray_112[:t_len]
         dur_scores: list[np.ndarray] = []
 
-        with torch.no_grad():
+        with torch.inference_mode():
+            use_cuda = str(self.device).startswith("cuda")
             for dur_s in (1, 2, 4):
                 step_v = dur_s * 25
                 step_a = dur_s * 100
                 n_chunks = int(math.ceil(t_len / float(step_v)))
-                chunk_out: list[np.ndarray] = []
+                full_v: list[np.ndarray] = []
+                full_a: list[np.ndarray] = []
+                tail_v: np.ndarray | None = None
+                tail_a: np.ndarray | None = None
                 for ci in range(n_chunks):
                     v_sl = vid[ci * step_v : (ci + 1) * step_v]
                     a_sl = aud[ci * step_a : (ci + 1) * step_a]
                     if v_sl.shape[0] < 1 or a_sl.shape[0] < 4:
                         continue
-                    t_a = torch.from_numpy(a_sl).float().unsqueeze(0).to(self.device)
-                    t_v = torch.from_numpy(v_sl).float().unsqueeze(0).to(self.device)
-                    feat = self.net.model.forward_av(t_a, t_v)
-                    sc = self.net.lossAV(feat).detach().cpu().numpy().reshape(-1)
-                    chunk_out.append(sc)
+                    if v_sl.shape[0] == step_v and a_sl.shape[0] == step_a:
+                        full_v.append(v_sl)
+                        full_a.append(a_sl)
+                    else:
+                        tail_v, tail_a = v_sl, a_sl
+
+                chunk_out: list[np.ndarray] = []
+                if full_v:
+                    t_a = torch.from_numpy(np.stack(full_a, axis=0)).float().to(self.device, non_blocking=True)
+                    t_v = torch.from_numpy(np.stack(full_v, axis=0)).float().to(self.device, non_blocking=True)
+                    if use_cuda:
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            feat = self.net.model.forward_av(t_a, t_v)
+                            sc = self.net.lossAV(feat).float()
+                    else:
+                        feat = self.net.model.forward_av(t_a, t_v)
+                        sc = self.net.lossAV(feat)
+                    chunk_out.append(sc.cpu().numpy().reshape(-1))
+                if tail_v is not None and tail_a is not None:
+                    t_a = torch.from_numpy(tail_a).float().unsqueeze(0).to(self.device, non_blocking=True)
+                    t_v = torch.from_numpy(tail_v).float().unsqueeze(0).to(self.device, non_blocking=True)
+                    if use_cuda:
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            feat = self.net.model.forward_av(t_a, t_v)
+                            sc = self.net.lossAV(feat).float()
+                    else:
+                        feat = self.net.model.forward_av(t_a, t_v)
+                        sc = self.net.lossAV(feat)
+                    chunk_out.append(sc.cpu().numpy().reshape(-1))
                 if chunk_out:
                     cat = np.concatenate(chunk_out)[:t_len]
                     if len(cat) < t_len:
@@ -282,14 +310,15 @@ def _extract_tracks_and_asd_gpu(
     full_h = int(cap0.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
     cap0.release()
 
-    # Pass 1: Pipelined background CPU decode + 96x54 cut thumbnails || GPU RetinaFace-R34 (bs=64)
-    # Measured on RTX 5090 (3500f): 13.23s vs 33.56s synchronous (2.54x faster, 1.21 GiB VRAM).
+    # Pass 1: Pipelined background CPU decode + det resize + 96x54 cut thumbnails || GPU RetinaFace-R34 (bs=64)
     t_det0 = time.monotonic()
     raw_cuts: list[int] = []
     cand_diffs: list[tuple[int, float]] = []
     all_frame_faces: list[list[tuple]] = []
     frame_q: queue.Queue = queue.Queue(maxsize=4)
     reader_err: list[BaseException] = []
+    det_w, det_h = retinaface.detect_dims(full_w, full_h)
+    need_resize = (det_w != full_w or det_h != full_h)
 
     def _decode_worker() -> None:
         cap = cv2.VideoCapture(video_25fps_path)
@@ -301,7 +330,8 @@ def _extract_tracks_and_asd_gpu(
                 ok, bgr = cap.read()
                 if not ok or bgr is None:
                     break
-                cur_thumb = cv2.resize(bgr, (96, 54), interpolation=cv2.INTER_AREA).astype(np.float32)
+                det_fr = cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA) if need_resize else bgr
+                cur_thumb = cv2.resize(det_fr, (96, 54), interpolation=cv2.INTER_AREA).astype(np.float32)
                 if prev_thumb is not None:
                     dv = float(np.mean(np.abs(cur_thumb - prev_thumb)))
                     if dv > 14.0:
@@ -309,7 +339,7 @@ def _extract_tracks_and_asd_gpu(
                     if dv > 7.5:
                         cand_diffs.append((f_idx, dv))
                 prev_thumb = cur_thumb
-                buf.append(bgr)
+                buf.append(det_fr)
                 if len(buf) >= batch_size:
                     frame_q.put(buf)
                     buf = []
@@ -328,7 +358,7 @@ def _extract_tracks_and_asd_gpu(
         chunk = frame_q.get()
         if chunk is None:
             break
-        all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h))
+        all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h, already_resized=True))
     dec_thread.join()
     if reader_err:
         raise reader_err[0]
@@ -374,11 +404,47 @@ def _extract_tracks_and_asd_gpu(
     crop_scale = 0.40
 
     shots_out: list[dict] = []
-    cap2 = cv2.VideoCapture(video_25fps_path)
-    cur_f = 0
     asd_tracks_scored = 0
 
-    for sh in shot_tracks_raw:
+    # Prefetch face-bearing shot frames in a background decoder thread overlapped with GPU Light-ASD!
+    shot_q: queue.Queue = queue.Queue(maxsize=2)
+    shot_err: list[BaseException] = []
+
+    def _shot_decode_worker() -> None:
+        cap2 = cv2.VideoCapture(video_25fps_path)
+        cur_f = 0
+        try:
+            for sh in shot_tracks_raw:
+                if not sh["tracks"]:
+                    shot_q.put((sh, None))
+                    continue
+                s0, s1 = int(sh["s0"]), int(sh["s1"])
+                while cur_f < s0:
+                    if not cap2.grab():
+                        break
+                    cur_f += 1
+                shot_bgrs: list[np.ndarray] = []
+                while cur_f < s1:
+                    ok, fr = cap2.read()
+                    if not ok or fr is None:
+                        break
+                    shot_bgrs.append(fr)
+                    cur_f += 1
+                shot_q.put((sh, shot_bgrs))
+        except BaseException as exc:
+            shot_err.append(exc)
+        finally:
+            cap2.release()
+            shot_q.put(None)
+
+    shot_thread = threading.Thread(target=_shot_decode_worker, daemon=True)
+    shot_thread.start()
+
+    while True:
+        item = shot_q.get()
+        if item is None:
+            break
+        sh, shot_bgrs = item
         s0, s1 = int(sh["s0"]), int(sh["s1"])
         slen = max(1, s1 - s0)
         trs = sh["tracks"]
@@ -394,19 +460,6 @@ def _extract_tracks_and_asd_gpu(
                 }
             )
             continue
-
-        # Advance sequential decoder cleanly to s0 and read [s0, s1)
-        while cur_f < s0:
-            if not cap2.grab():
-                break
-            cur_f += 1
-        shot_bgrs: list[np.ndarray] = []
-        while cur_f < s1:
-            ok, fr = cap2.read()
-            if not ok or fr is None:
-                break
-            shot_bgrs.append(fr)
-            cur_f += 1
         if not shot_bgrs:
             continue
         actual_slen = len(shot_bgrs)
@@ -429,7 +482,8 @@ def _extract_tracks_and_asd_gpu(
             built_bboxes.append(_smooth_track_bboxes(xyxy, full_w, full_h, 0))
             obs_ranges.append([int(obs_idx[0]), int(obs_idx[-1])])
 
-        # Score every track in this shot with Light-ASD (uses exact Columbia_test.py 224->112 center crop!)
+        # Score every track in this shot with Light-ASD (ROI crop first -> pad only border pixels, ~50x less RAM traffic!)
+        shot_grays: list[np.ndarray | None] = [None] * actual_slen
         asd_by_track: list[list[float]] = []
         for tid, xyxy in enumerate(built_xyxy):
             if light_asd is None or full_mfcc is None:
@@ -449,17 +503,36 @@ def _extract_tracks_and_asd_gpu(
 
             crops_112 = np.empty((span_n, 112, 112), dtype=np.uint8)
             for k in range(span_n):
-                fr_gray = cv2.cvtColor(shot_bgrs[r0 + k], cv2.COLOR_BGR2GRAY)
+                fi_rel = r0 + k
+                fr_gray = shot_grays[fi_rel]
+                if fr_gray is None:
+                    fr_gray = cv2.cvtColor(shot_bgrs[fi_rel], cv2.COLOR_BGR2GRAY)
+                    shot_grays[fi_rel] = fr_gray
+                fh, fw = fr_gray.shape
                 bs = max(8.0, float(s_arr[k]))
-                bsi = int(round(bs * (1.0 + 2.0 * crop_scale)))
-                padded = cv2.copyMakeBorder(fr_gray, bsi, bsi, bsi, bsi, cv2.BORDER_CONSTANT, value=110)
-                my = float(cy_arr[k]) + bsi
-                mx = float(cx_arr[k]) + bsi
-                y1c = max(0, int(round(my - bs)))
-                y2c = max(y1c + 2, int(round(my + bs * (1.0 + 2.0 * crop_scale))))
-                x1c = max(0, int(round(mx - bs * (1.0 + crop_scale))))
-                x2c = max(x1c + 2, int(round(mx + bs * (1.0 + crop_scale))))
-                face224 = cv2.resize(padded[y1c:y2c, x1c:x2c], (224, 224), interpolation=cv2.INTER_LINEAR)
+                cy_k = float(cy_arr[k])
+                cx_k = float(cx_arr[k])
+                y1c = int(round(cy_k - bs))
+                y2c = max(y1c + 2, int(round(cy_k + bs * (1.0 + 2.0 * crop_scale))))
+                x1c = int(round(cx_k - bs * (1.0 + crop_scale)))
+                x2c = max(x1c + 2, int(round(cx_k + bs * (1.0 + crop_scale))))
+                sy1, sy2 = max(0, y1c), min(fh, y2c)
+                sx1, sx2 = max(0, x1c), min(fw, x2c)
+                if sy1 == y1c and sy2 == y2c and sx1 == x1c and sx2 == x2c:
+                    roi = fr_gray[sy1:sy2, sx1:sx2]
+                elif sy2 > sy1 and sx2 > sx1:
+                    roi = cv2.copyMakeBorder(
+                        fr_gray[sy1:sy2, sx1:sx2],
+                        sy1 - y1c,
+                        y2c - sy2,
+                        sx1 - x1c,
+                        x2c - sx2,
+                        cv2.BORDER_CONSTANT,
+                        value=110,
+                    )
+                else:
+                    roi = np.full((max(2, y2c - y1c), max(2, x2c - x1c)), 110, dtype=np.uint8)
+                face224 = cv2.resize(roi, (224, 224), interpolation=cv2.INTER_LINEAR)
                 crops_112[k] = face224[56:168, 56:168]
 
             mfcc_start = (s0 + r0) * 4
@@ -542,7 +615,9 @@ def _extract_tracks_and_asd_gpu(
             }
         )
 
-    cap2.release()
+    shot_thread.join()
+    if shot_err:
+        raise shot_err[0]
     t_asd = time.monotonic() - t_asd0
     t_tot = time.monotonic() - t0
     frames_with_faces = sum(1 for f in all_frame_faces if any(float(x[6]) >= 0.55 for x in f))

@@ -145,6 +145,9 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
     if act == "get_timeline":
         return {"ok": True, "events": _to_json_safe(w.get_timeline())}
 
+    if act == "preload":
+        return {"ok": True, "scheduled": w.preload_engine(str(payload.get("target") or ""))}
+
     if act == "cleanup":
         return {"ok": True, "removed": w.cleanup_job(str(payload.get("stage_job_id") or ""))}
 

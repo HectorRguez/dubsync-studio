@@ -230,6 +230,18 @@ class GPUClient:
         except Exception:
             return []
 
+    def preload(self, target: str) -> bool:
+        """Hint the worker to asynchronously warm an engine (`drama3` or `tbdub`) while CPU/API stages run."""
+        if not target:
+            return False
+        if self._worker is not None:
+            fn = getattr(self._worker, "preload_engine", None)
+            return bool(fn(target)) if callable(fn) else False
+        try:
+            return bool(self._rpc("preload", {"target": str(target)}).get("scheduled", False))
+        except Exception:
+            return False
+
     def cleanup(self, stage_job_id: str) -> bool:
         if not stage_job_id:
             return False

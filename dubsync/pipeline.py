@@ -150,6 +150,12 @@ def run_dubbing_pipeline(
             f"{len(clean_vocal_windows)} acoustic speech windows)."
         )
 
+        # Hide Drama 3's ~9.6s cold server boot behind Stage 2 (Vertex AI Director, ~73s idle GPU)!
+        if not options.plan_only:
+            preload_fn = getattr(gpu, "preload", None)
+            if callable(preload_fn):
+                preload_fn("drama3")
+
         # ==================================================================
         # STAGE 2: DIRECT (Gemini 4 Hydrogen ASR, casting, visuals, translation) OR SCRIPT VTT RESUME
         # ==================================================================
@@ -396,6 +402,12 @@ def run_dubbing_pipeline(
         metrics["timings"]["voice_s"] = round(time.monotonic() - t3, 2)
         metrics["costs_usd"]["voice"] = round(voice_res.estimated_cost_usd + precreate_cost_usd, 5)
         metrics["costs_usd"]["voice_clone_gpu"] = float(voice_res.voice_cloning_stats.get("usd") or 0.0)
+
+        # Stage 3 voice synthesis is done — immediately swap Drama 3 out and preload TBDub + Wan2.2_VAE
+        # in the background while Stage 4 Vision tiebreak, subtitles, and FLAC encoding finish!
+        preload_fn = getattr(gpu, "preload", None)
+        if callable(preload_fn):
+            preload_fn("tbdub")
 
         # Apply updated Pass-2 text & placed timestamps onto segments
         updated_segs: list[SpeechSegment] = []
