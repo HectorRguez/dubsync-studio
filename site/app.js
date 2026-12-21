@@ -441,6 +441,20 @@
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncAllThumbs);
   }
 
+  /* ---------- top banner: mark the section in view ---------- */
+  const navLinks = $$('[data-nav] a');
+  if (navLinks.length && 'IntersectionObserver' in window) {
+    const linkFor = (id) => navLinks.find((a) => a.getAttribute('href') === '#' + id);
+    const spy = new IntersectionObserver((entries) => {
+      entries.forEach((e) => {
+        if (!e.isIntersecting) return;
+        const on = linkFor(e.target.id);
+        navLinks.forEach((a) => { if (a === on) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current'); });
+      });
+    }, { rootMargin: '-45% 0px -50% 0px' });
+    $$('section[id]').forEach((s) => spy.observe(s));
+  }
+
   fetch('benchmarks.json')
     .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(boot)
