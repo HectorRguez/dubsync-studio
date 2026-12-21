@@ -8,6 +8,9 @@
     '02_nasa_mars_report': 'NASA Mars Report',
     '04_nasa_iss_chat': 'NASA ISS Chat',
   };
+  const CLIP_ASPECTS = {
+    '01_tears_of_steel': '1280 / 534',
+  };
   const TRACK_NAMES = {
     original: 'Original',
     dubsync: 'DubSync Studio',
@@ -174,9 +177,16 @@
 
     const player = el('div', 'player');
     const stage = el('div', 'stage');
+    const initAr = CLIP_ASPECTS[clipKey(clip.id)];
+    if (initAr) stage.style.setProperty('--ar', initAr);
     const video = el('video');
     video.playsInline = true;
     video.preload = 'none';
+    video.addEventListener('loadedmetadata', () => {
+      if (video.videoWidth && video.videoHeight) {
+        stage.style.setProperty('--ar', `${video.videoWidth} / ${video.videoHeight}`);
+      }
+    });
     const bigplay = el('button', 'stage-hit');
     bigplay.type = 'button';
     bigplay.innerHTML = `<span class="glyph">${ICON.play}${ICON.pause}</span>`;

@@ -20,7 +20,9 @@ svg.ic-pause,svg.ic-muted{display:none}
 .is-muted svg.ic-sound{display:none}.is-muted svg.ic-muted{display:block}
 
 /* stage + tiles */
-.stage,.tile-media{position:relative;aspect-ratio:16/9;overflow:hidden}
+.stage{position:relative;aspect-ratio:var(--ar,16/9);overflow:hidden}
+.tile-media{position:relative;aspect-ratio:16/9;overflow:hidden}
+.tile-media video{object-fit:cover}
 .stage-hit,.tile-play{position:absolute;inset:0;width:100%;height:100%;display:block}
 .player{position:relative}
 .player:fullscreen{width:100vw;height:100vh;display:flex;flex-direction:column;background:#000}
