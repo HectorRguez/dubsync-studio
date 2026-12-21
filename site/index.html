@@ -14,17 +14,18 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=6">
+  <link rel="stylesheet" href="styles.css?v=7">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
 
   <section id="demo" class="hero-bleed" aria-label="Demo">
     <h1 class="vh">DubSync Studio</h1>
+    <canvas class="hero-glow" data-hero-glow width="64" height="27" aria-hidden="true"></canvas>
     <div class="player player--demo" data-demo-stage>
       <div class="stage stage--cinema">
         <div class="hero-langs glass-dark seg scroll-x" data-demo-tracks role="group" aria-label="Language"><span class="thumb"></span></div>
-        <video data-demo-video playsinline preload="metadata"></video>
+        <video data-demo-video crossorigin="anonymous" playsinline preload="metadata"></video>
         <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
         <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
         <div class="hud glass-dark fade">
@@ -41,7 +42,6 @@
 
   <main>
     <section id="compare" aria-label="Compare">
-      <h2 class="sec-head">Compare</h2>
       <div class="compare-stack" data-compare-list></div>
     </section>
 
@@ -71,6 +71,6 @@
     · Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
   </footer>
 
-  <script src="app.js?v=6" defer></script>
+  <script src="app.js?v=7" defer></script>
 </body>
 </html>

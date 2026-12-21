@@ -314,6 +314,30 @@
       dVideo.dataset.src = dVideo.src;
       $$('[data-ambient]').forEach((n) => { n.style.backgroundImage = `url("${dVideo.poster}")`; });
 
+      // Live ambient under-glow synced to the hero video frame (falls back to poster before playback / if CORS blocked)
+      const glowCanvas = $('[data-hero-glow]');
+      if (glowCanvas && glowCanvas.getContext) {
+        const gctx = glowCanvas.getContext('2d');
+        const posterImg = new Image();
+        posterImg.onload = () => {
+          try { gctx.drawImage(posterImg, 0, 0, glowCanvas.width, glowCanvas.height); } catch (e) {}
+        };
+        posterImg.src = dVideo.poster;
+        let glowRaf = 0;
+        const paintGlow = () => {
+          if (dVideo.readyState >= 2) {
+            try { gctx.drawImage(dVideo, 0, 0, glowCanvas.width, glowCanvas.height); } catch (e) {}
+          }
+          glowRaf = dVideo.paused || dVideo.ended ? 0 : requestAnimationFrame(paintGlow);
+        };
+        dVideo.addEventListener('play', () => { if (!glowRaf) glowRaf = requestAnimationFrame(paintGlow); });
+        ['seeked', 'loadeddata'].forEach((ev) => dVideo.addEventListener(ev, () => {
+          if (dVideo.readyState >= 2) {
+            try { gctx.drawImage(dVideo, 0, 0, glowCanvas.width, glowCanvas.height); } catch (e) {}
+          }
+        }));
+      }
+
       const paintDemo = wireHudPlayer(
         dStage,
         dVideo,

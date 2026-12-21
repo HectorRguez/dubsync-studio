@@ -92,17 +92,32 @@ body{
 .ambient i{position:absolute;left:50%;top:0;width:100%;aspect-ratio:1280/534;transform:translateX(-50%);
   background:center/cover no-repeat;filter:blur(110px) saturate(160%);opacity:.48}
 
-/* screen-wide full-bleed cinema hero */
+/* screen-wide full-bleed cinema hero with seamless ambient under-glow */
 .hero-bleed{position:relative;z-index:1;width:100%}
+.hero-glow{
+  position:absolute;left:-6%;right:-6%;top:22%;height:118%;width:112%;
+  pointer-events:none;z-index:0;
+  filter:blur(96px) saturate(190%);
+  opacity:.52;
+  transform:translateZ(0);
+  -webkit-mask-image:linear-gradient(to bottom,transparent 10%,rgba(0,0,0,.95) 58%,transparent 100%);
+  mask-image:linear-gradient(to bottom,transparent 10%,rgba(0,0,0,.95) 58%,transparent 100%);
+}
+.hero-bleed .player--demo{position:relative;z-index:1}
 .hero-bleed .stage--cinema{
   width:100%;
   aspect-ratio:1280/534;
   max-height:min(82vh, 760px);
   border-radius:0;
-  background:#05060c;
-  box-shadow:0 1px 0 rgba(255,255,255,.08),0 40px 90px -40px rgba(0,0,0,.95);
+  background:transparent;
+  box-shadow:none;
 }
-.hero-bleed .stage--cinema video{object-fit:cover}
+.hero-bleed .stage--cinema video{
+  object-fit:cover;
+  background:transparent;
+  -webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 76%,transparent 100%);
+  mask-image:linear-gradient(to bottom,#000 0%,#000 76%,transparent 100%);
+}
 .hero-langs{
   position:absolute;left:50%;top:18px;transform:translateX(-50%);z-index:3;
   display:flex;width:max-content;max-width:calc(100% - 28px);padding:5px;border-radius:999px;
@@ -113,7 +128,7 @@ body{
 .hero-bleed .hud{
   left:50%;right:auto;transform:translateX(-50%);
   width:min(1120px, calc(100% - 28px));
-  bottom:18px;
+  bottom:22px;
 }
 
 main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-right:auto}
@@ -121,6 +136,7 @@ main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-r
 .sec-head{margin:68px 4px 20px;font-size:22px;font-weight:600;letter-spacing:-.022em}
 
 /* stacked comparisons */
+#compare{padding-top:44px}
 .compare-stack{display:flex;flex-direction:column;gap:56px}
 .cmp-head{display:flex;align-items:baseline;justify-content:space-between;margin:0 4px 12px}
 .cmp-title{font-size:17px;font-weight:600;letter-spacing:-.015em;color:var(--ink)}
