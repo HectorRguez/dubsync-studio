@@ -26,6 +26,7 @@ from dubsync.gpu.weights import (
     AUDIOCPP_SERVER_BIN,
     drama3_gguf_path,
     ensure_drama3_weights,
+    ensure_openvoice_v2_weights,
     ensure_stems_weights,
     ensure_vision_asd_weights,
     inductor_cache_dir,
@@ -276,9 +277,10 @@ class DubSyncWorker:
                     self._free_local_torch()
 
                 with self._recorder.span(stage="Stage 3a Anchor", sub_stage="OpenVoice v2", engine="openvoice", phase="compute"):
-                    converter = _OpenVoiceV2Converter(device="cuda:0")
+                    ov_repo, ov_cfg, ov_ckpt = ensure_openvoice_v2_weights()
+                    converter = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
                     try:
-                        converted_map, stats = converter.convert_batch(
+                        converted_map, stats = converter.convert_speaker_clips(
                             clean_44k,
                             speaker_ref_windows,
                             clips_by_speaker,
@@ -322,7 +324,14 @@ class DubSyncWorker:
                         continue
                     safe_k = "".join(c if c.isalnum() or c == "_" else "_" for c in str(spk_id))
                     rp = work / f"ref_{safe_k}.wav"
-                    rp.write_bytes(wav_b)
+                    if len(wav_b) >= 4 and wav_b[:4] == b"fLaC":
+                        import io as _io
+                        import soundfile as sf
+
+                        arr, sr = sf.read(_io.BytesIO(wav_b), dtype="float32")
+                        sf.write(str(rp), arr, sr, subtype="PCM_16")
+                    else:
+                        rp.write_bytes(wav_b)
                     ref_paths[str(spk_id)] = (str(rp), ref_txt)
 
                 synth_wavs: dict[str, bytes] = {}
@@ -354,9 +363,12 @@ class DubSyncWorker:
                             "voice_ref": ref_path_str,
                             "reference_text": ref_txt,
                             "response_format": "wav",
-                            "temperature": self._drama3_engine.temperature,
-                            "top_p": self._drama3_engine.top_p,
-                            "top_k": self._drama3_engine.top_k,
+                            "options": {
+                                "temperature": self._drama3_engine.temperature,
+                                "top_p": self._drama3_engine.top_p,
+                                "top_k": self._drama3_engine.top_k,
+                                "max_tokens": 1024,
+                            },
                         }
                         last_err = ""
                         for attempt in range(2):

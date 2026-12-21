@@ -176,7 +176,7 @@ def run_dubbing_pipeline(
             if not options.plan_only:
                 precreate_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
-            def _on_speaker_casting_ready(casting: dict[str, str]) -> None:
+            def _on_speaker_casting_ready(casting: dict[str, str], _layout: dict[str, float] | None = None) -> None:
                 nonlocal precreate_fut
                 if (
                     not options.plan_only
@@ -204,8 +204,8 @@ def run_dubbing_pipeline(
                 accent=options.accent,
                 accent_style_prompt=options.accent_style_prompt,
                 multi_speaker=options.multi_speaker,
-                clean_vocal_windows=clean_vocal_windows,
-                on_casting_ready=_on_speaker_casting_ready,
+                acoustic_speech_windows=clean_vocal_windows,
+                on_registry_ready=_on_speaker_casting_ready,
                 settings=settings,
                 log_cb=log,
             )
@@ -263,12 +263,12 @@ def run_dubbing_pipeline(
         vision_fut: concurrent.futures.Future | None = None
         anchors = select_anchor_shots(ambiguous_cands, max_panels=24) if ambiguous_cands else []
         if anchors:
-            cs_path = work_dir / "contact_sheet.jpg"
-            build_contact_sheet_ffmpeg(anchors, cs_path, ffmpeg_bin=settings.ffmpeg_bin)
-            if cs_path.exists():
+            cs_bytes = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=settings.ffmpeg_bin)
+            if cs_bytes:
+                (work_dir / "contact_sheet.jpg").write_bytes(cs_bytes)
                 vision_fut = vision_pool.submit(
                     assign_shots_with_hydrogen,
-                    cs_path.read_bytes(),
+                    cs_bytes,
                     anchors,
                     speaker_visuals=speaker_visuals,
                     speaker_casting=speaker_casting,
