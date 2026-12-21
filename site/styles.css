@@ -53,13 +53,13 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
   *,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important}
 }
 
-/* Apple Liquid Glass Dark */
+/* Apple Liquid Glass Dark (neutral obsidian + emerald accent) */
 :root{
-  --bg:#05060c;
+  --bg:#07090b;
   --ink:#f5f5f7;
-  --ink-2:rgba(235,236,245,.66);
-  --ink-3:rgba(235,236,245,.42);
-  --accent:#818cf8;
+  --ink-2:rgba(235,240,238,.66);
+  --ink-3:rgba(235,240,238,.42);
+  --accent:#34d399;
   --w:min(1120px, calc(100vw - 40px));
   --ic-round:1.6px;
   --seek-fill:#fff;
@@ -68,7 +68,7 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
 html{background:var(--bg)}
 body{
   position:relative;min-height:100vh;color:var(--ink);
-  background:radial-gradient(1500px 760px at 50% -220px,#12152e 0%,rgba(18,21,46,0) 70%) no-repeat,var(--bg);
+  background:radial-gradient(1500px 760px at 50% -220px,#101916 0%,rgba(16,25,22,0) 70%) no-repeat,var(--bg);
   font:400 15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
   letter-spacing:-.008em;
 }
@@ -143,7 +143,7 @@ main{padding-top:28px}
 .tracks .opt:hover{color:var(--ink)}
 .tracks .opt[aria-pressed="true"]{color:var(--ink)}
 .is-ours .opt-t::before,.is-ours .p-name::before{content:"";display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;
-  background:var(--accent);box-shadow:0 0 10px rgba(129,140,248,.9);vertical-align:.14em}
+  background:var(--accent);box-shadow:0 0 10px rgba(52,211,153,.85);vertical-align:.14em}
 
 /* table */
 .sheet{margin-top:18px;padding:6px;border-radius:28px}
