@@ -115,13 +115,11 @@ def test_full_5stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytes
             dubbed_vocals_dry_wav=dry_wav,
             aligned_clips=[AlignedClip(index=0, start_s=0.2, end_s=1.8, audio_path=dry_wav, speaker_id="SPEAKER_00")],
             speaker_dry_tracks={"SPEAKER_00": dry_wav},
-            speaker_dry_tracks_by_id={"SPEAKER_00": dry_wav},
             segment_placements={0: (0.2, 1.8)},
             updated_segment_texts={0: "Hola"},
             feedback_stats={},
-            voice_cloning_stats={"usd": 0.01},
-            timings={},
-            estimated_cost_usd=0.002,
+            vertex_cost_usd=0.002,
+            gpu_cost_usd=0.01,
         )
 
     import dubsync.pipeline as pipe_mod

@@ -5,12 +5,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Sequence
 
 from dubsync.types import FaceSlot, SpeechSegment
-
-
-VERTEX_HYDROGEN_MODEL_DEFAULT = "gemini-4-hydrogen"
 
 _LANG_NAMES: dict[str, str] = {
     "en": "English",
@@ -23,6 +19,7 @@ _LANG_NAMES: dict[str, str] = {
     "ko": "Korean",
     "zh": "Chinese (Mandarin)",
 }
+
 
 @dataclass(frozen=True)
 class SpeechPace:

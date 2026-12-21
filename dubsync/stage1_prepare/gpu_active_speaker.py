@@ -358,7 +358,7 @@ def _extract_tracks_and_asd_gpu(
         chunk = frame_q.get()
         if chunk is None:
             break
-        all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h, already_resized=True))
+        all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h))
     dec_thread.join()
     if reader_err:
         raise reader_err[0]

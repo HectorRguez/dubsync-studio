@@ -9,15 +9,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from dubsync.config import RTX5090_EST_USD_PER_HR
-from dubsync.gpu.weights import (
-    CROWD_STEM_CKPT,
-    MUSIC_STEM_CKPT,
-    ensure_vision_asd_weights,
-    models_root,
-)
+from dubsync.gpu.weights import CROWD_STEM_CKPT, MUSIC_STEM_CKPT, ensure_vision_asd_weights, models_root
+from dubsync.stage1_prepare.windows import vocal_envelope_db
 
-JOBS_MOUNT = os.environ.get("DUBSYNC_JOBS_DIR", "/tmp/dubsync_jobs")
 
 class _ResembleDenoiser:
     """Native 44.1 kHz pure-PyTorch speech denoiser (MIT `ResembleAI/resemble-enhance`, 21 MB).
@@ -216,83 +210,52 @@ class _ResembleDenoiser:
         return (dry_acc / w_acc).astype(np.float32), (noise_acc / w_acc).astype(np.float32)
 
 
-def _build_stems_separators(
-    gpu_key: str,
-    out_dir_p1: str,
-    out_dir_p2: str,
-    out_dir_p3: str | None = None,
-):
+def _build_stems_separators() -> tuple:
     """Load BS-RoFormer Music + Mel-Band RoFormer Crowd + MIT Resemble-Enhance 44.1 kHz Denoiser onto GPU."""
     from audio_separator.separator import Separator
 
-    del out_dir_p3
-    stems_model_dir = models_root() / "audio_separator"
-    bs = 16
-    fast_mdxc = {
-        "segment_size": 256,
-        "override_model_segment_size": False,
-        "batch_size": bs,
-        "overlap": 2,
-        "pitch_shift": 0,
-    }
-    Path(out_dir_p1).mkdir(parents=True, exist_ok=True)
-    Path(out_dir_p2).mkdir(parents=True, exist_ok=True)
+    def _load(ckpt: str):
+        sep = Separator(
+            output_dir=tempfile.gettempdir(),  # each job points it at its own work dir
+            output_format="WAV",
+            model_file_dir=str(models_root() / "audio_separator"),
+            normalization_threshold=1.0,
+            use_autocast=True,
+            mdxc_params={
+                "segment_size": 256,
+                "override_model_segment_size": False,
+                "batch_size": 16,
+                "overlap": 2,
+                "pitch_shift": 0,
+            },
+        )
+        sep.load_model(model_filename=ckpt)
+        return sep
 
-    sep1 = Separator(
-        output_dir=out_dir_p1,
-        output_format="WAV",
-        model_file_dir=str(stems_model_dir),
-        normalization_threshold=1.0,
-        use_autocast=True,
-        mdxc_params=fast_mdxc,
-    )
-    sep1.load_model(model_filename=MUSIC_STEM_CKPT)
-
-    sep2 = Separator(
-        output_dir=out_dir_p2,
-        output_format="WAV",
-        model_file_dir=str(stems_model_dir),
-        normalization_threshold=1.0,
-        use_autocast=True,
-        mdxc_params=fast_mdxc,
-    )
-    sep2.load_model(model_filename=CROWD_STEM_CKPT)
-
-    _, _, den_p = ensure_vision_asd_weights(models_root() / "tbdub_student")
-    denoiser = _ResembleDenoiser(den_p, device="cuda:0")
-    return sep1, sep2, denoiser
+    _, _, denoiser_ckpt = ensure_vision_asd_weights()
+    return _load(MUSIC_STEM_CKPT), _load(CROWD_STEM_CKPT), _ResembleDenoiser(denoiser_ckpt, device="cuda:0")
 
 
 def _run_stems_impl(
-    source_audio_bytes: bytes,
-    gpu_key: str = "RTX-5090",
+    source_media: Path,
+    separators: tuple,
     *,
-    preloaded_seps: tuple | None = None,
-    stage_job_id: str | None = None,
-    return_flac_bg_only: bool = False,
-    save_clean_vocals_16k_path: Path | None = None,
-    save_clean_vocals_44k_path: Path | None = None,
-) -> tuple[bytes, bytes, dict]:
+    clean_vocals_44k_path: Path,
+    clean_vocals_16k_path: Path | None = None,
+) -> tuple[bytes, dict]:
     """3-Pass Surgical Audio Separation (BS-RoFormer Music -> RoFormer Crowd -> RoFormer Denoise) on GPU.
 
     Pass 3 separates continuous room/mic/cabin noise from foreground speech (`SDR 27.99 dB`),
     folding the real room ambience into `bg_stem` (eliminating pause noise-gate dropouts!) while
-    preserving studio-clean dry vocals for Light-ASD and zero-hiss voice cloning.
+    preserving studio-clean dry vocals for Light-ASD (16 kHz) and zero-hiss voice cloning (44.1 kHz).
+
+    Returns `(bg_stem_flac, stats)`; `stats` carries the two loudness envelopes later stages need.
     """
     import numpy as np
     import soundfile as sf
-    from audio_separator.separator import Separator
 
     t0 = time.monotonic()
-    stems_model_dir = models_root() / "audio_separator"
-    bs = 16
-    fast_mdxc = {
-        "segment_size": 256,
-        "override_model_segment_size": False,
-        "batch_size": bs,
-        "overlap": 2,
-        "pitch_shift": 0,
-    }
+    sep1, sep2, denoiser = separators
 
     def _read_stereo_44k(path: Path) -> tuple[np.ndarray, int]:
         audio, sr = sf.read(str(path), dtype="float32", always_2d=True)
@@ -322,61 +285,25 @@ def _run_stems_impl(
     with tempfile.TemporaryDirectory(prefix="dubsync_stems_") as tmp:
         work = Path(tmp)
         in_wav = work / "source_audio.wav"
-        if stage_job_id and not source_audio_bytes:
-            staged_src = Path(JOBS_MOUNT) / stage_job_id / "source.mp4"
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(staged_src), "-vn",
-                    "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-                    str(in_wav),
-                ],
-                check=True,
-            )
-        elif len(source_audio_bytes) >= 12 and source_audio_bytes[:4] == b"RIFF" and source_audio_bytes[8:12] == b"WAVE":
-            in_wav.write_bytes(source_audio_bytes)
-        else:
-            raw_in = work / "source_media.bin"
-            raw_in.write_bytes(source_audio_bytes)
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(raw_in), "-vn",
-                    "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-                    str(in_wav),
-                ],
-                check=True,
-            )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(source_media), "-vn",
+                "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+                str(in_wav),
+            ],
+            check=True,
+        )
         p1_dir = work / "p1"
         p2_dir = work / "p2"
         p1_dir.mkdir()
         p2_dir.mkdir()
 
-        t1 = time.monotonic()
-        denoiser: _ResembleDenoiser | None = None
-        if preloaded_seps is not None:
-            if len(preloaded_seps) >= 3:
-                sep1, sep2, denoiser = preloaded_seps[0], preloaded_seps[1], preloaded_seps[2]
-            else:
-                sep1, sep2 = preloaded_seps[0], preloaded_seps[1]
-            _set_sep_out_dir(sep1, p1_dir)
-            _set_sep_out_dir(sep2, p2_dir)
-            t_p1_load = 0.0
-        else:
-            sep1 = Separator(
-                output_dir=str(p1_dir),
-                output_format="WAV",
-                model_file_dir=str(stems_model_dir),
-                normalization_threshold=1.0,
-                use_autocast=True,
-                mdxc_params=fast_mdxc,
-            )
-            sep1.load_model(model_filename=MUSIC_STEM_CKPT)
-            t_p1_load = time.monotonic() - t1
+        _set_sep_out_dir(sep1, p1_dir)
+        _set_sep_out_dir(sep2, p2_dir)
 
-        t1s = time.monotonic()
+        t1 = time.monotonic()
         p1_files = sep1.separate(str(in_wav))
-        t_p1_sep = time.monotonic() - t1s
         t_p1 = time.monotonic() - t1
 
         bs_vox = _find_stem(p1_files, p1_dir, ("(vocals)",))
@@ -392,19 +319,9 @@ def _run_stems_impl(
         assert bs_vox is not None and bs_bg is not None
 
         t2 = time.monotonic()
-        if preloaded_seps is None:
-            sep2 = Separator(
-                output_dir=str(p2_dir),
-                output_format="WAV",
-                model_file_dir=str(stems_model_dir),
-                normalization_threshold=1.0,
-                use_autocast=True,
-                mdxc_params=fast_mdxc,
-            )
-            sep2.load_model(model_filename=CROWD_STEM_CKPT)
         # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.
         p2_in = work / "pass2_in.wav"
-        os.link(bs_vox, p2_in) if not p2_in.exists() else None
+        os.link(bs_vox, p2_in)
         p2_files = sep2.separate(str(p2_in))
         t_p2 = time.monotonic() - t2
 
@@ -415,9 +332,6 @@ def _run_stems_impl(
         # Pass 3: MIT Resemble-Enhance 44.1 kHz pure-PyTorch Speech Denoiser ->
         # complementary STFT mask cleanly separates studio dry speech from real cabin/room/fan noise!
         t3 = time.monotonic()
-        if denoiser is None:
-            _, _, den_p = ensure_vision_asd_weights(models_root() / "tbdub_student")
-            denoiser = _ResembleDenoiser(den_p, device="cuda:0")
         music_wav, sr = _read_stereo_44k(bs_bg)
         crowd_wav, _ = _read_stereo_44k(crowd_p)
         noisy_vox_wav, _ = _read_stereo_44k(fg_vox_noisy_p)
@@ -459,56 +373,36 @@ def _run_stems_impl(
         if not vocals_rms_10hz_db:
             vocals_rms_10hz_db = [-80.0]
 
-        dry_vox_p = work / "dry_vocals_44k.wav"
-        sf.write(str(dry_vox_p), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
-        if save_clean_vocals_44k_path is not None:
-            save_clean_vocals_44k_path.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(save_clean_vocals_44k_path), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
-
-        if save_clean_vocals_16k_path is not None:
-            save_clean_vocals_16k_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_vocals_44k_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(clean_vocals_44k_path), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
+        if clean_vocals_16k_path is not None:
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(dry_vox_p),
+                    "-i", str(clean_vocals_44k_path),
                     "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                    str(save_clean_vocals_16k_path),
+                    str(clean_vocals_16k_path),
                 ],
                 check=True,
             )
 
-        if return_flac_bg_only:
-            bg_out = work / "bg_stem.flac"
-            sf.write(str(bg_out), combined_bg, sr, format="FLAC", subtype="PCM_16")
-            vox_bytes = b""
-            bg_bytes = bg_out.read_bytes()
-        else:
-            bg_out = work / "bg_stem.wav"
-            sf.write(str(bg_out), combined_bg, sr, subtype="PCM_16")
-            vox_bytes = dry_vox_p.read_bytes()
-            bg_bytes = bg_out.read_bytes()
+        bg_out = work / "bg_stem.flac"
+        sf.write(str(bg_out), combined_bg, sr, format="FLAC", subtype="PCM_16")
+        bg_bytes = bg_out.read_bytes()
+        source_pcm, _ = sf.read(str(in_wav), dtype="int16", always_2d=True)
+        bg_pcm, _ = sf.read(str(bg_out), dtype="int16", always_2d=True)
+        vocal_env_25hz_db = vocal_envelope_db(source_pcm, bg_pcm, sr)
 
-    total_s = round(time.monotonic() - t0, 2)
-    return (
-        vox_bytes,
-        bg_bytes,
-        {
-            "gpu_key": gpu_key,
-            "warm": preloaded_seps is not None,
-            "batch_size": bs,
-            "bg_format": "flac" if return_flac_bg_only else "wav",
-            "bg_kb": round(len(bg_bytes) / 1024.0, 1),
-            "pass1_load_s": round(t_p1_load, 2),
-            "pass1_sep_s": round(t_p1_sep, 2),
-            "pass1_s": round(t_p1, 2),
-            "pass2_s": round(t_p2, 2),
-            "pass3_denoise_s": round(t_p3, 2),
-            "total_s": total_s,
-            "music_rms_db": round(music_db, 2),
-            "crowd_rms_db": round(crowd_db, 2),
-            "room_noise_rms_db": round(room_noise_db, 2),
-            "clean_vocals_rms_db": round(clean_vox_db, 2),
-            "vocals_rms_10hz_db": vocals_rms_10hz_db,
-            "usd": round(total_s * (RTX5090_EST_USD_PER_HR / 3600.0), 5),
-        },
-    )
+    return bg_bytes, {
+        "bg_kb": round(len(bg_bytes) / 1024.0, 1),
+        "pass1_s": round(t_p1, 2),
+        "pass2_s": round(t_p2, 2),
+        "pass3_denoise_s": round(t_p3, 2),
+        "total_s": round(time.monotonic() - t0, 2),
+        "music_rms_db": round(music_db, 2),
+        "crowd_rms_db": round(crowd_db, 2),
+        "room_noise_rms_db": round(room_noise_db, 2),
+        "clean_vocals_rms_db": round(clean_vox_db, 2),
+        "vocals_rms_10hz_db": vocals_rms_10hz_db,
+        "vocal_env_25hz_db": vocal_env_25hz_db,
+    }

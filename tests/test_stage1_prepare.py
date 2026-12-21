@@ -7,9 +7,9 @@ import numpy as np
 from dubsync.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
 from dubsync.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
 from dubsync.stage1_prepare.windows import (
-    build_speaker_profiles,
     build_speaker_reference_windows,
     extract_vocal_windows_from_envelope,
+    vocal_envelope_db,
 )
 from dubsync.types import SpeechSegment
 
@@ -66,9 +66,6 @@ def test_build_speaker_reference_windows_excludes_overlaps() -> None:
         assert b <= 4.05 or a >= 4.95
     for a, b in refs["SPEAKER_01"]:
         assert a >= 4.95
-    profiles = build_speaker_profiles(segs, multi_speaker=True)
-    assert profiles["SPEAKER_00"].speaker_slot == "left"
-    assert profiles["SPEAKER_01"].speaker_slot == "right"
 
 
 def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -> None:
@@ -131,3 +128,21 @@ def test_compute_mfcc_13_returns_expected_frame_shape() -> None:
     mfcc = _compute_mfcc_13(pcm, sample_rate=sr)
     assert mfcc.ndim == 2 and mfcc.shape[1] == 13
     assert 95 <= mfcc.shape[0] <= 105  # 100 fps (10 ms hop)
+
+
+def test_vocal_envelope_is_the_source_minus_background_and_yields_speech_windows() -> None:
+    sr = 8000
+    t = np.arange(sr * 4) / sr
+    music = 0.2 * np.sin(2.0 * np.pi * 110.0 * t)
+    voice = np.where((t >= 1.0) & (t < 2.5), 0.25 * np.sin(2.0 * np.pi * 300.0 * t), 0.0)
+
+    def _stereo(x: np.ndarray) -> np.ndarray:
+        return (np.column_stack([x, x]) * 32767.0).astype(np.int16)
+
+    env = vocal_envelope_db(_stereo(music + voice), _stereo(music), sr)
+    assert len(env) == 100  # 25 fps
+    assert env[10] < -70.0  # loud music alone is not voice
+    assert -17.0 < env[40] < -13.0  # 0.25 sine = -15 dBFS RMS
+    windows = extract_vocal_windows_from_envelope(env, fps=25.0)
+    assert len(windows) == 1
+    assert abs(windows[0][0] - 1.0) <= 0.1 and abs(windows[0][1] - 2.5) <= 0.1

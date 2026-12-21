@@ -14,7 +14,6 @@ Outputs an editor-ready folder alongside the standard dubbed MP4:
 from __future__ import annotations
 
 import json
-import math
 import shutil
 import subprocess
 from dataclasses import dataclass

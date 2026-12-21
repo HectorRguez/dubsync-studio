@@ -212,12 +212,6 @@ def _clean_text_for_drama3(text: str) -> str:
     return t
 
 
-def _strip_scoped_tags_for_gemini_tts(text: str) -> str:
-    """Unwrap Drama-3-only paired tags (`<whisper>`, `<emphasis>`) while keeping Gemini inline cues."""
-    t = re.sub(r"</?(?:whisper|emphasis)>", "", text, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", t).strip()
-
-
 _TARGET_LANG_ANCHOR_PAD: dict[str, str] = {
     "es": "Hoy vamos a repasar cada detalle paso a paso con total claridad y naturalidad.",
     "en": "Today we are going to walk through every detail clearly and naturally step by step.",

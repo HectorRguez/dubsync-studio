@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-import time
+
 
 def _smooth_track_bboxes(
     raw_xyxy: "np.ndarray",
@@ -417,49 +417,6 @@ def _gpu_seamless_composite_batch(gen_tchw, ref_tchw, edge_taper):
     return blended_u8, mask_u8
 
 
-def _gpu_seamless_composite_span(
-    gen_u8_list: list,
-    ref_u8_list: list,
-    span_bboxes: list[list[int]],
-    full_w: int,
-    full_h: int,
-    *,
-    batch_size: int = 64,
-    overlap: int = 2,
-) -> tuple[list, list]:
-    """Apply V3_CRISP GPU compositing across a full span with overlapped batches -> (blended_list, mask_list)."""
-    import numpy as np
-    import torch
-
-    n = min(len(gen_u8_list), len(ref_u8_list), len(span_bboxes))
-    if n == 0:
-        return [], []
-    out: list[np.ndarray] = []
-    out_masks: list[np.ndarray] = []
-    pos = 0
-    with torch.inference_mode():
-        while pos < n:
-            end = min(n, pos + batch_size)
-            pad_s = max(0, pos - overlap)
-            pad_e = min(n, end + overlap)
-            g_arr = np.stack(gen_u8_list[pad_s:pad_e], axis=0)
-            r_arr = np.stack(ref_u8_list[pad_s:pad_e], axis=0)
-            g_t = torch.from_numpy(g_arr).to(device="cuda:0", dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
-            r_t = torch.from_numpy(r_arr).to(device="cuda:0", dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
-            edge_t = _build_edge_tapers_gpu(span_bboxes[pad_s:pad_e], full_w, full_h, size=int(g_t.shape[2]))
-            blended_t, mask_t = _gpu_seamless_composite_batch(g_t, r_t, edge_t)
-            blended_u8 = blended_t.cpu().numpy()
-            mask_u8 = mask_t.cpu().numpy()
-            keep_l = pos - pad_s
-            keep_r = keep_l + (end - pos)
-            for j in range(keep_l, keep_r):
-                out.append(blended_u8[j])
-                out_masks.append(mask_u8[j])
-            del g_t, r_t, edge_t, blended_t, mask_t
-            pos = end
-    return out, out_masks
-
-
 def _gpu_seamless_composite_span_gpu(
     gen_u8_tchw_gpu,
     ref_u8_list: list,
@@ -502,7 +459,3 @@ def _gpu_seamless_composite_span_gpu(
             del g_t, r_t, edge_t, blended_t, mask_t
             pos = end
     return out, out_masks
-
-
-# ==============================================================================
-# STAGE 4 ENGINE CORE: FastDiT + Chunked Causal Streaming Wan2.2_VAE

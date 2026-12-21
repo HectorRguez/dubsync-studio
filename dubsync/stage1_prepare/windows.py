@@ -1,23 +1,20 @@
-"""Stage 1 / Stage 3 speaker window & acoustic vocal-envelope helpers."""
+"""Speech windows and calm voice-clone reference windows derived from Stage 1 vocal loudness."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Mapping, Sequence
+import re
+from typing import TYPE_CHECKING, Mapping, Sequence
 
-from dubsync.types import FaceSlot, SpeechSegment
+from dubsync.types import SpeechSegment
 
-@dataclass
-class SpeakerProfile:
-    """Per-speaker vocal metadata and face slot assignment."""
+if TYPE_CHECKING:
+    import numpy as np
 
-    speaker_id: str
-    speaker_slot: FaceSlot = "auto"
-    segment_indices: list[int] = field(default_factory=list)
-    total_speech_s: float = 0.0
-    casting_instruction: str | None = None
+_STRAINED_STYLE_RE = re.compile(
+    r"\b(?:shout\w*|scream\w*|yell\w*|roar\w*|radio|walkie|phone|whisper\w*|laugh\w*|chuckl\w*|cry\w*|sob\w*|cheer\w*|hype\w*)\b",
+    re.IGNORECASE,
+)
 
 
 def group_segments_by_speaker(
@@ -67,19 +64,8 @@ def detect_overlapping_intervals(segments: Sequence[SpeechSegment]) -> list[tupl
     return _merge_intervals(overlaps)
 
 
-_STRAINED_STYLE_RE = None
-
-
 def _is_strained_reference_segment(seg: SpeechSegment) -> bool:
     """True when a segment is shouting, radio-distorted, whispered, or laughing (poor timbre ref)."""
-    import re
-
-    global _STRAINED_STYLE_RE
-    if _STRAINED_STYLE_RE is None:
-        _STRAINED_STYLE_RE = re.compile(
-            r"\b(?:shout\w*|scream\w*|yell\w*|roar\w*|radio|walkie|phone|whisper\w*|laugh\w*|chuckl\w*|cry\w*|sob\w*|cheer\w*|hype\w*)\b",
-            re.IGNORECASE,
-        )
     if abs(float(seg.energy_offset_db or 0.0)) >= 1.2:
         return True
     style = (seg.delivery_style or "").strip()
@@ -229,53 +215,6 @@ def build_speaker_reference_windows(
     return out
 
 
-def resolve_speaker_slot(
-    speaker_id: str,
-    spk_segments: Sequence[SpeechSegment],
-    fallback_index: int,
-) -> FaceSlot:
-    """Determine canonical face slot ('left', 'right', or 'auto') for a speaker."""
-    votes: dict[str, int] = {}
-    for seg in spk_segments:
-        if seg.speaker_slot in ("left", "right"):
-            votes[seg.speaker_slot] = votes.get(seg.speaker_slot, 0) + 1
-    if votes:
-        winner = max(votes.items(), key=lambda kv: kv[1])[0]
-        return "left" if winner == "left" else "right"
-
-    upper = speaker_id.upper()
-    if "LEFT" in upper:
-        return "left"
-    if "RIGHT" in upper:
-        return "right"
-    if fallback_index == 0:
-        return "left"
-    if fallback_index == 1:
-        return "right"
-    return "auto"
-
-
-def build_speaker_profiles(
-    segments: Sequence[SpeechSegment],
-    *,
-    multi_speaker: bool = False,
-) -> dict[str, SpeakerProfile]:
-    """Build per-speaker profiles with segment indices, face slots, and total speech time."""
-    grouped = group_segments_by_speaker(segments)
-    profiles: dict[str, SpeakerProfile] = {}
-    is_multi = multi_speaker or len(grouped) > 1
-    for idx, (spk_id, spk_segs) in enumerate(grouped.items()):
-        total_s = round(sum(s.duration for s in spk_segs), 3)
-        slot: FaceSlot = resolve_speaker_slot(spk_id, spk_segs, idx) if is_multi else "auto"
-        profiles[spk_id] = SpeakerProfile(
-            speaker_id=spk_id,
-            speaker_slot=slot,
-            segment_indices=[s.index for s in spk_segs],
-            total_speech_s=total_s,
-        )
-    return profiles
-
-
 def extract_vocal_windows_from_envelope(
     vocal_rms_db: Sequence[float],
     *,
@@ -341,94 +280,20 @@ def extract_vocal_windows_from_envelope(
     ]
 
 
-def extract_clean_vocal_windows(
-    source_video: Path,
-    bg_wav: Path,
-    *,
-    ffmpeg_bin: str = "ffmpeg",
-    fps: float = 25.0,
-    min_window_s: float = 0.30,
-    merge_gap_s: float = 0.35,
-) -> list[tuple[float, float]]:
-    """Measure the exact 25 fps clean-vocal speech windows (`orig_audio - bg_stem`) for Stage 2 input."""
-    import array
-    import subprocess
-    import wave
+def vocal_envelope_db(source_pcm16: "np.ndarray", bg_pcm16: "np.ndarray", sample_rate: int, *, fps: float = 25.0) -> list[float]:
+    """Per-frame loudness (dBFS) of `source - background`, i.e. every foreground voice incl. soft reactions.
 
-    if not source_video.exists() or not bg_wav.exists():
+    Both inputs are int16 `[samples, 2]`. Runs on the GPU worker, which already holds both signals.
+    """
+    import numpy as np
+
+    n = min(len(source_pcm16), len(bg_pcm16))
+    win = max(1, int(round(sample_rate / float(fps))))
+    n_wins = n // win
+    if n_wins <= 0:
         return []
-
-    try:
-        # Stream 44.1 kHz stereo PCM16 directly from FFmpeg stdout (zero temp file!)
-        proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(source_video),
-                "-vn",
-                "-ac",
-                "2",
-                "-ar",
-                "44100",
-                "-f",
-                "s16le",
-                "pipe:1",
-            ],
-            capture_output=True,
-            check=True,
-        )
-        with wave.open(str(bg_wav), "rb") as wf:
-            sr_b, ch_b, nf_b = wf.getframerate(), wf.getnchannels(), wf.getnframes()
-            bg_raw = wf.readframes(nf_b)
-        if sr_b != 44100 or not proc.stdout or not bg_raw:
-            return []
-
-        try:
-            import numpy as np
-
-            orig_i16 = np.frombuffer(proc.stdout, dtype=np.int16)
-            mono_o = orig_i16[: (len(orig_i16) // 2) * 2].reshape(-1, 2).mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
-            bg_i16 = np.frombuffer(bg_raw, dtype=np.int16)
-            if ch_b == 2:
-                mono_b = bg_i16[: (len(bg_i16) // 2) * 2].reshape(-1, 2).mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
-            else:
-                mono_b = bg_i16.astype(np.float32) * (1.0 / 32768.0)
-            n = min(len(mono_o), len(mono_b))
-            win = max(1, int(round(sr_b / float(fps))))
-            n_wins = n // win
-            if n_wins <= 0:
-                return []
-            diff = (mono_o[: n_wins * win] - mono_b[: n_wins * win]).reshape(n_wins, win)
-            rms = np.sqrt(np.mean(diff * diff, axis=1, dtype=np.float64)) + 1e-12
-            rms_db = (20.0 * np.log10(rms)).tolist()
-        except ImportError:
-            buf_o = array.array("h")
-            buf_o.frombytes(proc.stdout)
-            mono_o_l = [0.5 * (buf_o[k] + buf_o[k + 1]) / 32768.0 for k in range(0, len(buf_o) - 1, 2)]
-            buf_b = array.array("h")
-            buf_b.frombytes(bg_raw)
-            if ch_b == 2:
-                mono_b_l = [0.5 * (buf_b[k] + buf_b[k + 1]) / 32768.0 for k in range(0, len(buf_b) - 1, 2)]
-            else:
-                mono_b_l = [x / 32768.0 for x in buf_b]
-            n = min(len(mono_o_l), len(mono_b_l))
-            win = max(1, int(round(sr_b / float(fps))))
-            rms_db = []
-            for start_i in range(0, n - win + 1, win):
-                acc = 0.0
-                for k in range(start_i, start_i + win):
-                    d = mono_o_l[k] - mono_b_l[k]
-                    acc += d * d
-                rms_db.append(20.0 * math.log10(math.sqrt(acc / float(win)) + 1e-12))
-    except Exception:
-        return []
-
-    return extract_vocal_windows_from_envelope(
-        rms_db,
-        fps=fps,
-        min_window_s=min_window_s,
-        merge_gap_s=merge_gap_s,
-    )
+    source = source_pcm16[: n_wins * win].mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
+    background = bg_pcm16[: n_wins * win].mean(axis=1, dtype=np.float32) * (1.0 / 32768.0)
+    diff = (source - background).reshape(n_wins, win)
+    rms = np.sqrt(np.mean(diff * diff, axis=1, dtype=np.float64)) + 1e-12
+    return (20.0 * np.log10(rms)).tolist()

@@ -2,18 +2,7 @@
 
 from __future__ import annotations
 
-import math
 from typing import Sequence
-
-def _dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return float(sum(x * y for x, y in zip(a, b)))
-
-
-def _l2_normalize(vec: Sequence[float]) -> list[float] | None:
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm <= 1e-8:
-        return None
-    return [float(v) / norm for v in vec]
 
 
 def _spans_overlap_frames(
@@ -226,7 +215,7 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
         return ordered
 
     selected_ids: set[int] = set()
-    # 1. Guarantee up to 3 longest-speech anchor shots per speaker (builds solid SFace prototypes)
+    # 1. Guarantee up to 3 longest-speech anchor shots per speaker
     per_spk_counts: dict[str, int] = {}
     for c in sorted(ordered, key=lambda x: int(x.get("total_speech_f", 0)), reverse=True):
         for sp in c["active_speakers"]:
@@ -255,140 +244,68 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
 
     return [c for c in ordered if int(c["shot_id"]) in selected_ids]
 
+
 def resolve_render_jobs_from_vision(
     candidates: Sequence[dict],
-    vision_assignments: dict[tuple[int, str], int | None],
+    assignments: dict[tuple[int, str], int | None],
     *,
     total_frames: int,
     cut_indices: Sequence[int] = (),
-    sface_min_sim: float = 0.30,
 ) -> tuple[list[dict], dict]:
-    """Turn direct Vision assignments (+ Vision-verified SFace 1-NN for >24-shot videos) into render jobs."""
+    """Turn the `(shot_id, speaker_id) -> track | None` assignments (Light-ASD + Vision) into render jobs.
+
+    Pairs nobody assigned (e.g. ambiguous shots beyond the contact sheet) render only when the shot has a single face.
+    """
     cut_set = {int(c) for c in cut_indices}
     n_frames = int(total_frames)
-
-    # 1. Build unpoisonable ground-truth SFace prototypes ONLY from Vision-confirmed tracks
-    proto_obs: dict[str, list[tuple[float, list[float]]]] = {}
-    for c in candidates:
-        sid = int(c["shot_id"])
-        tracks = c["tracks"]
-        for sp in c["active_speakers"]:
-            spk = sp["speaker_id"]
-            key = (sid, spk)
-            if key not in vision_assignments:
-                continue
-            tid = vision_assignments[key]
-            if tid is None or not (0 <= int(tid) < len(tracks)):
-                continue
-            emb = tracks[int(tid)].get("embedding")
-            if emb:
-                proto_obs.setdefault(spk, []).append((float(max(1, sp["total_f"])), emb))
-
-    verified_prototypes: dict[str, list[float]] = {}
-    for spk, items in proto_obs.items():
-        dim = len(items[0][1])
-        acc = [0.0] * dim
-        for w, emb in items:
-            for k in range(dim):
-                acc[k] += w * emb[k]
-        normed = _l2_normalize(acc)
-        if normed is not None:
-            verified_prototypes[spk] = normed
-
-    # 2. Emit render jobs across all candidate shots
     render_jobs: list[dict] = []
-    vision_rendered = 0
-    vision_skipped = 0
-    sface_propagated = 0
-    sface_skipped = 0
+    rendered = skipped = unassigned = 0
 
     for c in candidates:
-        sid = int(c["shot_id"])
-        s0, s1 = int(c["s0"]), int(c["s1"])
+        sid, s0 = int(c["shot_id"]), int(c["s0"])
         tracks = c["tracks"]
-        used_tracks_in_shot: set[int] = set()
-
         for sp in c["active_speakers"]:
-            spk = sp["speaker_id"]
-            key = (sid, spk)
-            chosen_tid: int | None = None
-
-            if key in vision_assignments:
-                raw_tid = vision_assignments[key]
-                if raw_tid is not None and 0 <= int(raw_tid) < len(tracks):
-                    chosen_tid = int(raw_tid)
-                    vision_rendered += 1
-                else:
-                    vision_skipped += 1
+            key = (sid, sp["speaker_id"])
+            if key in assignments:
+                tid = assignments[key]
             else:
-                # Non-anchor shot on long (>24 shot) videos: classify via Vision-verified SFace 1-NN
-                proto = verified_prototypes.get(spk)
-                if proto is not None:
-                    best_tid: int | None = None
-                    best_sim = -1.0
-                    for j_t, tr in enumerate(tracks):
-                        if j_t in used_tracks_in_shot:
-                            continue
-                        emb = tr.get("embedding")
-                        if not emb:
-                            continue
-                        sim = _dot(emb, proto)
-                        # Reject if another known speaker matches this face significantly better
-                        other_best = max(
-                            (_dot(emb, op) for osid, op in verified_prototypes.items() if osid != spk),
-                            default=-1.0,
-                        )
-                        if sim >= sface_min_sim and sim >= other_best - 0.05 and sim > best_sim:
-                            best_sim = sim
-                            best_tid = j_t
-                    chosen_tid = best_tid
-                elif len(tracks) == 1 and len(verified_prototypes) <= 1:
-                    chosen_tid = 0
-
-                if chosen_tid is not None:
-                    sface_propagated += 1
-                else:
-                    sface_skipped += 1
-
-            if chosen_tid is None:
+                unassigned += 1
+                tid = 0 if len(tracks) == 1 else None
+            if tid is None or not 0 <= int(tid) < len(tracks):
+                skipped += 1
                 continue
-            used_tracks_in_shot.add(chosen_tid)
-            tr_obj = tracks[chosen_tid]
-            tr_boxes = tr_obj["bboxes"]
-            obs_rng = tr_obj.get("obs_range")
-            obs_lo = max(0, int(obs_rng[0]) - 6) if (isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2) else 0
-            obs_hi = (
-                min(len(tr_boxes), int(obs_rng[1]) + 7)
-                if (isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2)
-                else len(tr_boxes)
-            )
+            rendered += 1
+
+            track = tracks[int(tid)]
+            boxes = track["bboxes"]
+            obs_lo, obs_hi = 0, len(boxes)
+            obs_rng = track.get("obs_range")
+            if isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2:
+                obs_lo = max(0, int(obs_rng[0]) - 6)
+                obs_hi = min(len(boxes), int(obs_rng[1]) + 7)
             for u_abs, v_abs in sp["spans"]:
-                ru = max(obs_lo, u_abs - s0)
-                rv = min(obs_hi, v_abs - s0)
-                if ru < 0 or rv > len(tr_boxes) or rv - ru < 4:
+                ru, rv = max(obs_lo, u_abs - s0), min(obs_hi, v_abs - s0)
+                if rv - ru < 4:
                     continue
-                cu_abs, cv_abs = s0 + ru, s0 + rv
+                f0, f1 = s0 + ru, s0 + rv
                 render_jobs.append(
                     {
                         "shot_id": sid,
-                        "track_id": chosen_tid,
-                        "speaker_id": spk,
+                        "track_id": int(tid),
+                        "speaker_id": sp["speaker_id"],
                         "audio_key": sp["audio_key"],
-                        "f0": int(cu_abs),
-                        "f1": int(cv_abs),
-                        "bboxes": tr_boxes[ru:rv],
-                        "fade_start": (cu_abs > 0) and (cu_abs not in cut_set),
-                        "fade_end": (cv_abs < n_frames) and (cv_abs not in cut_set),
+                        "f0": int(f0),
+                        "f1": int(f1),
+                        "bboxes": boxes[ru:rv],
+                        "fade_start": f0 > 0 and f0 not in cut_set,
+                        "fade_end": f1 < n_frames and f1 not in cut_set,
                     }
                 )
 
-    render_jobs.sort(key=lambda r: (int(r["f0"]), int(r["f1"]), str(r.get("speaker_id", ""))))
-    stats = {
-        "vision_prototypes": sorted(verified_prototypes.keys()),
-        "vision_rendered_shots": vision_rendered,
-        "vision_skipped_shots": vision_skipped,
-        "sface_propagated_shots": sface_propagated,
-        "sface_skipped_shots": sface_skipped,
+    render_jobs.sort(key=lambda r: (r["f0"], r["f1"], str(r["speaker_id"])))
+    return render_jobs, {
+        "rendered_pairs": rendered,
+        "skipped_pairs": skipped,
+        "unassigned_pairs": unassigned,
         "routed_spans": len(render_jobs),
     }
-    return render_jobs, stats

@@ -79,6 +79,16 @@ dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out output
 
 An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB. Stage 1 separates vocals, background, and room noise (RoFormer + BF16 Resemble-Enhance), builds dual-threshold hysteresis vocal activity windows that preserve soft laughs and vocal reactions next to loud shouting, and tracks faces and lip activity at 25 fps (RetinaFace-R34 + OC-SORT + Light-ASD). Stage 2 sends a proxy to Vertex AI Gemini 4 Hydrogen for speaker-aware translation, vocal reaction tagging (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing. Stage 3 synthesizes voices, Stage 4 routes spans to face tracks via Light-ASD (escalating only ambiguous shots to Hydrogen Vision), and Stage 5 renders lip-sync and remuxes audio.
 
+| Stage | One job | Start reading at |
+|---|---|---|
+| 1 Prepare | Split voices from background, track faces | `stage1_prepare/gpu_stems.py`, `gpu_active_speaker.py` |
+| 2 Direct | Turn the clip into a timed, cast, translated script (one Vertex call) | `stage2_direct/director.py` |
+| 3 Voice | Turn the script into mixed audio | `stage3_voice/synthesize.py` |
+| 4 Route | Decide which face says which line | `stage4_route/route.py` |
+| 5 Lip-Sync | Re-render the mouths and remux | `stage5_lipsync/gpu_tbdub.py` |
+
+`dubsync/pipeline.py` calls them in that order, one function per stage. Each output folder caches cloned voices, spoken lines, and timing rewrites under `voice/`, so `--script` re-runs pay only for what you edited. Delete `voice/anchor_cache/` to get a fresh take of a voice.
+
 ## 2. Fitting the voice in 32 GB
 
 Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load, and direct cross-lingual cloning bleeds the source accent into the target language.

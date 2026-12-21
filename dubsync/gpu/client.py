@@ -6,7 +6,6 @@ or invokes `DubSyncWorker` directly in-process when running on a local CUDA GPU.
 
 from __future__ import annotations
 
-import base64
 import json
 import urllib.error
 import urllib.request
@@ -14,25 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dubsync.config import Settings
-
-
-def _b64e(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii") if data else ""
-
-
-def _b64d(s: str | None) -> bytes:
-    return base64.b64decode(s) if s else b""
-
-
-def _from_json_safe(obj: Any) -> Any:
-    """Restore base64-wrapped bytes (`{"__b64__": ...}`) inside JSON responses."""
-    if isinstance(obj, dict):
-        if len(obj) == 1 and "__b64__" in obj and isinstance(obj["__b64__"], str):
-            return _b64d(obj["__b64__"])
-        return {k: _from_json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_from_json_safe(v) for v in obj]
-    return obj
+from dubsync.gpu.wire import _b64d, _b64e, _from_json_safe
 
 
 @dataclass
@@ -50,29 +31,6 @@ class GPUClient:
     request_timeout_s: float = 1800.0
     _worker: Any = None
 
-    def _http_json(
-        self,
-        url: str,
-        *,
-        method: str = "POST",
-        payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-        timeout_s: float = 120.0,
-    ) -> dict[str, Any]:
-        hdrs = dict(headers or {})
-        data: bytes | None = None
-        if payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            hdrs.setdefault("Content-Type", "application/json")
-        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(f"GPU worker HTTP {exc.code} on {method} {url}: {body}") from exc
-
     def _rpc(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.worker_url:
             raise RuntimeError(
@@ -81,42 +39,37 @@ class GPUClient:
             )
         base = self.worker_url.rstrip("/")
         url = base if base.endswith("/rpc") else f"{base}/rpc"
-        hdrs = {"Authorization": f"Bearer {self.worker_token}"} if self.worker_token else {}
-        out = self._http_json(
-            url,
-            method="POST",
-            payload={"action": action, "payload": payload},
-            headers=hdrs,
-            timeout_s=self.request_timeout_s,
-        )
+        headers = {"Content-Type": "application/json"}
+        if self.worker_token:
+            headers["Authorization"] = f"Bearer {self.worker_token}"
+        body = json.dumps({"action": action, "payload": payload}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"GPU worker HTTP {exc.code} on '{action}': {detail}") from exc
+        out = json.loads(raw) if raw.strip() else {}
         if not out.get("ok", True):
             raise RuntimeError(f"GPU worker '{action}' failed: {out.get('error')}")
         return out
 
-    def prepare(
-        self,
-        video_bytes: bytes,
-        *,
-        stage_job_id: str,
-        det_max_width: int = 640,
-        already_25fps: bool = False,
-    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+    def _rpc_with_staged_video(
+        self, action: str, payload: dict[str, Any], video_field: str, video_bytes: bytes
+    ) -> dict[str, Any]:
+        """Use the media Stage 1 staged on the worker; upload the video only if the worker lost it (restart)."""
+        try:
+            return self._rpc(action, payload)
+        except RuntimeError as exc:
+            if not video_bytes or "missing for job" not in str(exc).lower():
+                raise
+        return self._rpc(action, {**payload, video_field: _b64e(video_bytes)})
+
+    def prepare(self, video_bytes: bytes, *, stage_job_id: str) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         if self._worker is not None:
-            return self._worker.prepare_media_and_stems(
-                video_bytes,
-                det_max_width=det_max_width,
-                already_25fps=already_25fps,
-                stage_job_id=stage_job_id,
-            )
-        out = self._rpc(
-            "prepare",
-            {
-                "det_max_width": det_max_width,
-                "already_25fps": already_25fps,
-                "stage_job_id": stage_job_id,
-                "video_b64": _b64e(video_bytes),
-            },
-        )
+            return self._worker.prepare_media_and_stems(video_bytes, stage_job_id=stage_job_id)
+        out = self._rpc("prepare", {"stage_job_id": stage_job_id, "video_b64": _b64e(video_bytes)})
         return (
             _b64d(out.get("bg_flac_b64")),
             dict(out.get("stems_stats") or {}),
@@ -149,9 +102,7 @@ class GPUClient:
             "stage_job_id": stage_job_id,
             "tau": tau,
         }
-        if fallback_video_bytes:
-            payload["fallback_video_b64"] = _b64e(fallback_video_bytes)
-        out = self._rpc("convert_voices", payload)
+        out = self._rpc_with_staged_video("convert_voices", payload, "fallback_video_b64", fallback_video_bytes)
         converted = {k: _b64d(v) for k, v in (out.get("converted_b64") or {}).items()}
         return converted, dict(out.get("stats") or {})
 
@@ -192,25 +143,14 @@ class GPUClient:
                 **kwargs,
             )
 
-        def _call(use_video_fallback: bool) -> dict[str, Any]:
-            payload: dict[str, Any] = {
-                "render_jobs": render_jobs,
-                "audio_bytes_map_b64": {k: _b64e(v) for k, v in audio_bytes_map.items()},
-                "stage_job_id": stage_job_id,
-                "export_alpha_overlays": bool(export_alpha_overlays),
-                "source_fps_str": str(source_fps_str or ""),
-            }
-            if use_video_fallback and video_bytes:
-                payload["video_b64"] = _b64e(video_bytes)
-            return self._rpc("render", payload)
-
-        try:
-            out = _call(use_video_fallback=False)
-        except Exception as exc:
-            if video_bytes and ("staged 25fps" in str(exc).lower() or "missing for job" in str(exc).lower()):
-                out = _call(use_video_fallback=True)
-            else:
-                raise
+        payload = {
+            "render_jobs": render_jobs,
+            "audio_bytes_map_b64": {k: _b64e(v) for k, v in audio_bytes_map.items()},
+            "stage_job_id": stage_job_id,
+            "export_alpha_overlays": bool(export_alpha_overlays),
+            "source_fps_str": str(source_fps_str or ""),
+        }
+        out = self._rpc_with_staged_video("render", payload, "video_b64", video_bytes)
         return _b64d(out.get("mp4_b64")), dict(_from_json_safe(out.get("stats") or {}))
 
     def reset_timeline(self) -> None:

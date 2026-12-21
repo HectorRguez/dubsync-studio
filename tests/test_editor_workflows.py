@@ -300,9 +300,9 @@ def test_pipeline_plan_only_then_script_resume_uses_vtt_refs_and_cache(
             estimated_cost_usd=0.01,
         )
 
-    def _fake_voice_synth(segments, bg_wav, work_dir, *, hybrid_anchor_builder, hybrid_batch_synthesizer, **kwargs):
+    def _fake_voice_synth(segments, bg_wav, work_dir, *, engine, **kwargs):
         anc_wav = _make_sine_wav(work_dir / "anc.wav", dur_s=0.5)
-        anchors, _ = hybrid_anchor_builder({"SPEAKER_00": (anc_wav, "Hola")}, segments)
+        anchors, _ = engine.convert_anchors({"SPEAKER_00": (anc_wav, "Hola")})
         from dubsync.stage3_voice.batching import TTSBatch
 
         batches = [
@@ -318,24 +318,20 @@ def test_pipeline_plan_only_then_script_resume_uses_vtt_refs_and_cache(
                 segments=list(segments),
             )
         ]
-        paths, _ = hybrid_batch_synthesizer(anchors, batches, "pass1")
+        paths, _ = engine.synthesize_batches(anchors, batches, "pass1")
         dub_wav = _make_sine_wav(work_dir / "dubbed_audio.wav", dur_s=1.2)
         dry_wav = _make_sine_wav(work_dir / "dubbed_vocals_dry.wav", dur_s=1.2)
         return VoiceResult(
             dubbed_audio_wav=dub_wav,
             dubbed_vocals_dry_wav=dry_wav,
             speaker_dry_tracks={"SPEAKER_00": dry_wav},
-            speaker_dry_tracks_by_id={"SPEAKER_00": dry_wav},
             aligned_clips=[AlignedClip(index=0, start_s=0.1, end_s=0.9, audio_path=paths[0], speaker_id="SPEAKER_00")],
             segment_placements={0: (0.1, 0.9)},
             updated_segment_texts={},
-            estimated_cost_usd=0.0,
-            voice_cloning_stats={"usd": 0.0},
         )
 
     monkeypatch.setattr(pipe_mod, "run_hydrogen_director", _fake_director)
     monkeypatch.setattr(pipe_mod, "run_voice_synthesis", _fake_voice_synth)
-    monkeypatch.setattr(pipe_mod, "precreate_vertex_voices", lambda *a, **k: ({}, 0.0))
 
     settings = Settings()
     work = tmp_path / "run_out"

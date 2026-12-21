@@ -94,3 +94,22 @@ def test_asd_first_routing_resolves_clear_speaker_and_flags_ambiguous_shot() -> 
     assert len(jobs) == 2
     assert rstats["routed_spans"] == 2
     assert jobs[0]["audio_key"] == "spk0.wav" and jobs[1]["audio_key"] == "spk1.wav"
+
+
+def test_unassigned_pairs_render_only_when_the_shot_has_one_face() -> None:
+    def _shot(sid: int, n_tracks: int) -> dict:
+        s0 = sid * 50
+        return {
+            "shot_id": sid,
+            "s0": s0,
+            "s1": s0 + 50,
+            "tracks": [{"track_id": t, "bboxes": [[0, 0, 50, 50]] * 50} for t in range(n_tracks)],
+            "active_speakers": [
+                {"speaker_id": "SPEAKER_00", "audio_key": "a.wav", "spans": [(s0 + 5, s0 + 45)], "total_f": 40}
+            ],
+        }
+
+    shots = [_shot(0, 1), _shot(1, 2), _shot(2, 1)]
+    jobs, stats = resolve_render_jobs_from_vision(shots, {(2, "SPEAKER_00"): None}, total_frames=150)
+    assert [(j["shot_id"], j["track_id"]) for j in jobs] == [(0, 0)]
+    assert stats == {"rendered_pairs": 1, "skipped_pairs": 2, "unassigned_pairs": 2, "routed_spans": 1}

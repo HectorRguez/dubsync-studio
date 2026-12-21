@@ -9,7 +9,6 @@ Security design:
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import threading
@@ -17,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from dubsync.gpu.weights import ensure_all_weights
+from dubsync.gpu.wire import _b64d, _b64e, _to_json_safe
 from dubsync.gpu.worker import DubSyncWorker
 
 _SINGLETON_LOCK = threading.Lock()
@@ -35,29 +35,6 @@ def get_worker() -> DubSyncWorker:
         return _SINGLETON_WORKER
 
 
-def _b64e(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii") if data else ""
-
-
-def _b64d(s: str | None) -> bytes:
-    return base64.b64decode(s) if s else b""
-
-
-def _to_json_safe(obj: Any) -> Any:
-    """Recursively convert numpy types and raw bytes (e.g. contact-sheet JPEG thumbs) to JSON-safe dicts."""
-    if isinstance(obj, bytes):
-        return {"__b64__": _b64e(obj)}
-    if isinstance(obj, dict):
-        return {str(k): _to_json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_to_json_safe(v) for v in obj]
-    if hasattr(obj, "tolist"):
-        return obj.tolist()
-    if hasattr(obj, "item"):
-        return obj.item()
-    return obj
-
-
 def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | None = None) -> dict[str, Any]:
     """Dispatch a single JSON RPC action to the local RTX 5090 worker."""
     act = str(action or "").strip().lower()
@@ -73,10 +50,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
         if not video_bytes:
             raise ValueError("prepare requires `video_b64`")
         bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(
-            video_bytes,
-            det_max_width=int(payload.get("det_max_width", 640)),
-            already_25fps=bool(payload.get("already_25fps", False)),
-            stage_job_id=payload.get("stage_job_id"),
+            video_bytes, stage_job_id=str(payload["stage_job_id"])
         )
         return {
             "ok": True,
@@ -95,7 +69,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
         converted, stats = w.convert_voices_batch(
             payload.get("speaker_ref_windows") or {},
             clips_by_spk,
-            stage_job_id=payload.get("stage_job_id"),
+            stage_job_id=str(payload["stage_job_id"]),
             fallback_video_bytes=fb_bytes,
             tau=float(payload.get("tau", 0.3)),
         )
@@ -126,9 +100,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: DubSyncWorker | Non
             video_bytes,
             payload.get("render_jobs") or [],
             audio_map,
-            stage_job_id=payload.get("stage_job_id"),
-            already_25fps=bool(payload.get("already_25fps", False)),
-            seed=int(payload.get("seed", 42)),
+            stage_job_id=str(payload["stage_job_id"]),
             export_alpha_overlays=bool(payload.get("export_alpha_overlays", False)),
             source_fps_str=str(payload.get("source_fps_str") or ""),
         )
