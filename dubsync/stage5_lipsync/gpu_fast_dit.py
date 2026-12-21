@@ -26,14 +26,18 @@ def build_fast_dit_engine(pipeline, text_emb):
     dit.to(device=device, dtype=dtype).eval()
     text_emb = dit.text_embedding(text_emb.to(device=device, dtype=dtype))
 
-    @torch.library.custom_op("dubsync::sage2pp_fp8", mutates_args=())
-    def _sage2pp_op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    @torch.library.custom_op(
+        "dubsync::sage2pp_fp8",
+        mutates_args=(),
+        schema="(Tensor q, Tensor k, Tensor v) -> Tensor",
+    )
+    def _sage2pp_op(q, k, v):
         return sageattn_qk_int8_pv_fp8_cuda(
             q, k, v, tensor_layout="HND", is_causal=False, pv_accum_dtype="fp32+fp32"
         ).contiguous()
 
     @_sage2pp_op.register_fake
-    def _sage2pp_fake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def _sage2pp_fake(q, k, v):
         return torch.empty(q.shape, dtype=q.dtype, device=q.device)
 
     # Quantize all large projections (>=1024) in the 30 DiT blocks with INT8 W8A8
