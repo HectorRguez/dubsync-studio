@@ -77,13 +77,13 @@ dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out output
   </picture>
 </p>
 
-An MP4 enters and a lip-synced MP4 with soft subtitles leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB. Stage 1 separates vocals, background, and room noise (RoFormer + BF16 Resemble-Enhance) while tracking faces and lip activity at 25 fps (RetinaFace-R34 + OC-SORT + Light-ASD). Stage 2 sends a proxy to Vertex AI Gemini 4 Hydrogen for speaker-aware translation and syllable-budgeted phrasing. Stage 3 synthesizes voices, Stage 4 routes spans to face tracks via Light-ASD (escalating only ambiguous shots to Hydrogen Vision), and Stage 5 renders lip-sync and remuxes audio.
+An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB. Stage 1 separates vocals, background, and room noise (RoFormer + BF16 Resemble-Enhance), builds dual-threshold hysteresis vocal activity windows that preserve soft laughs and vocal reactions next to loud shouting, and tracks faces and lip activity at 25 fps (RetinaFace-R34 + OC-SORT + Light-ASD). Stage 2 sends a proxy to Vertex AI Gemini 4 Hydrogen for speaker-aware translation, vocal reaction tagging (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing. Stage 3 synthesizes voices, Stage 4 routes spans to face tracks via Light-ASD (escalating only ambiguous shots to Hydrogen Vision), and Stage 5 renders lip-sync and remuxes audio.
 
 ## 2. Fitting the voice in 32 GB
 
 Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load, and direct cross-lingual cloning bleeds the source accent into the target language.
 
-We prevent accent bleed by generating one native target-language anchor per speaker and transferring only the actor's timbre with MIT OpenVoice v2 (~131 MB VRAM), gated by a 50 ms `+6 dB` vocal-vs-background SNR check so noise never leaks into the voice reference. Synthesis runs on `audio.cpp` (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
+We prevent accent bleed by generating one native target-language anchor per speaker and transferring only the actor's timbre with MIT OpenVoice v2 (~131 MB VRAM), selecting calm baseline speaker references (filtering out shouting, vocal spikes, and cross-speaker overlap) gated by a 50 ms `+6 dB` vocal-vs-background SNR check so neither noise nor shouted pitch shifts bias the cloned voice. Synthesis runs on `audio.cpp` (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
 
 ## 3. Fitting lip-sync in 32 GB
 

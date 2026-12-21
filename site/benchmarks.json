@@ -1,6 +1,6 @@
 {
   "cdnBase": "https://storage.googleapis.com/dubsync-studio-showcase/videos",
-  "generatedAt": "2026-12-21T09:15:00Z",
+  "generatedAt": "2026-12-21T19:16:00Z",
   "demo": {
     "title": "Tears of Steel",
     "poster": "posters/01_tears_of_steel.webp",
@@ -8,8 +8,8 @@
     "defaultTrackId": "es",
     "tracks": [
       { "id": "en", "label": "Original", "file": "01_tears_of_steel_en_original.mp4" },
-      { "id": "es", "label": "Español", "file": "01_tears_of_steel_es.mp4" },
-      { "id": "fr", "label": "Français", "file": "01_tears_of_steel_fr.mp4" }
+      { "id": "es", "label": "Español", "file": "01_tears_of_steel_es.mp4?v=2" },
+      { "id": "fr", "label": "Français", "file": "01_tears_of_steel_fr.mp4?v=2" }
     ]
   },
   "summary": {
@@ -46,7 +46,7 @@
           "tier": "Ours · 1× RTX 5090",
           "released": "Sep–Nov 2026 (TBDub V1.1 / Drama 3 / Hydrogen)",
           "highlight": true,
-          "file": "01_tears_of_steel_es.mp4",
+          "file": "01_tears_of_steel_es.mp4?v=2",
           "ready": true,
           "durationS": 28.0,
           "costUsd": 0.042,
@@ -181,8 +181,8 @@
       "defaultIndex": 1,
       "tracks": [
         { "lang": "Original (EN)", "code": "EN", "file": "01_tears_of_steel_en_original.mp4" },
-        { "lang": "Spanish", "code": "ES", "file": "01_tears_of_steel_es.mp4" },
-        { "lang": "French", "code": "FR", "file": "01_tears_of_steel_fr.mp4" }
+        { "lang": "Spanish", "code": "ES", "file": "01_tears_of_steel_es.mp4?v=2" },
+        { "lang": "French", "code": "FR", "file": "01_tears_of_steel_fr.mp4?v=2" }
       ]
     },
     {
