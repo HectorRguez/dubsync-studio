@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from dubsync.common.ffmpeg import BT709_FILTER, BT709_FLAGS
 from dubsync.config import FPS, gpu_cost_usd
 from dubsync.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
 from dubsync.stage4_lipsync.gpu_composite import (
@@ -411,9 +412,9 @@ def _build_h264_encode_cmd(enc_name: str, w: int, h: int, fps: int, crf: int, ou
             "-profile:v", "high", "-level", "4.1",
             "-g", str(fps), "-no-scenecut", "1",
             "-video_track_timescale", "12800",
-            "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+            "-vf", BT709_FILTER,
             "-pix_fmt", "yuv420p",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+            *BT709_FLAGS,
             str(out_path),
         ]
     return [
@@ -424,9 +425,9 @@ def _build_h264_encode_cmd(enc_name: str, w: int, h: int, fps: int, crf: int, ou
         "-profile:v", "high", "-level", "4.1",
         "-g", str(fps), "-keyint_min", str(fps), "-sc_threshold", "0",
         "-video_track_timescale", "12800",
-        "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+        "-vf", BT709_FILTER,
         "-pix_fmt", "yuv420p",
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        *BT709_FLAGS,
         str(out_path),
     ]
 
@@ -665,7 +666,7 @@ def _encode_rgba_frames_prores4444(
     vf_parts: list[str] = []
     if target_fps_str and target_fps_str.strip() not in ("", "25", "25/1", "25.0"):
         vf_parts.append(f"fps={target_fps_str.strip()}")
-    vf_parts.append("scale=out_color_matrix=bt709:out_range=tv")
+    vf_parts.append(BT709_FILTER)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-r", str(int(src_fps)),
@@ -673,7 +674,7 @@ def _encode_rgba_frames_prores4444(
         "-vf", ",".join(vf_parts),
         "-c:v", "prores_ks", "-profile:v", "4444",
         "-pix_fmt", "yuva444p10le", "-alpha_bits", "16", "-vendor", "apl0",
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        *BT709_FLAGS,
         str(out_mov),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)

@@ -170,7 +170,7 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
         subprocess.check_output(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,pix_fmt,r_frame_rate,color_space",
+                "-show_entries", "stream=codec_name,pix_fmt,r_frame_rate,color_space,color_primaries,color_transfer",
                 "-of", "json", str(mov),
             ],
             text=True,
@@ -179,7 +179,7 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
     assert probe["codec_name"] == "prores"
     assert probe["pix_fmt"] in ("yuva444p10le", "yuva444p12le")
     assert probe["r_frame_rate"] == "24000/1001"
-    assert probe["color_space"] == "bt709"
+    assert probe["color_space"] == probe["color_primaries"] == probe["color_transfer"] == "bt709"
 
 
 def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None:
