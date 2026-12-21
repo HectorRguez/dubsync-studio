@@ -1,125 +1,115 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DubSync Studio: multi-speaker dubbing and lip-sync on one RTX 5090</title>
-  <meta name="description" content="Open-source multi-speaker video dubbing with voice cloning and neural lip-sync, running locally on a single NVIDIA RTX 5090 (32 GB). Watch it side by side with paid services.">
-  <meta name="color-scheme" content="dark light">
+  <title>DubSync Studio</title>
+  <meta name="description" content="Open-source multi-speaker video dubbing and neural lip-sync on a single NVIDIA RTX 5090.">
+  <meta name="color-scheme" content="dark">
   <meta property="og:type" content="website">
   <meta property="og:title" content="DubSync Studio">
-  <meta property="og:description" content="Multi-speaker video dubbing and neural lip-sync on a single RTX 5090. Compare it frame by frame with paid services.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090b10'/%3E%3Crect x='6' y='9' width='14' height='5' rx='1.5' fill='%23818cf8'/%3E%3Crect x='12' y='18' width='14' height='5' rx='1.5' fill='%23e8ebf4'/%3E%3C/svg%3E">
+  <meta property="og:description" content="Open-source multi-speaker video dubbing and neural lip-sync on a single NVIDIA RTX 5090.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
-  <script>
-    try {
-      var t = localStorage.getItem('dubsync:theme');
-      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
 </head>
 <body>
-  <a class="skip" href="#compare">Skip to the comparison</a>
+  <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
 
-  <header class="top">
-    <a class="wordmark" href="#top">
-      <svg viewBox="0 0 20 16" width="20" height="16" aria-hidden="true"><rect x="0" y="1" width="13" height="5" rx="1.5" fill="var(--accent)"/><rect x="7" y="10" width="13" height="5" rx="1.5" fill="currentColor"/></svg>
+  <header class="top glass">
+    <a class="brand" href="#demo">
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="ds-logo-g" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#818cf8"/>
+            <stop offset="1" stop-color="#4f46e5"/>
+          </linearGradient>
+          <mask id="ds-logo-m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+            <rect width="64" height="64" fill="#fff"/>
+            <path d="M1 32H13C16 32 16 34.5 19 34.5C22.25 34.5 22.25 27.5 25.5 27.5C28.75 27.5 28.75 38 32 38C35.25 38 35.25 27.5 38.5 27.5C41.75 27.5 41.75 34.5 45 34.5C48 34.5 48 32 51 32H63" stroke="#000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </mask>
+        </defs>
+        <path mask="url(#ds-logo-m)" fill="url(#ds-logo-g)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z"/>
+      </svg>
       DubSync Studio
     </a>
     <nav aria-label="Sections">
-      <a class="nav-jump" href="#compare">Compare</a>
-      <a class="nav-jump" href="#languages">Languages</a>
+      <a href="#compare">Compare</a>
+      <a href="#languages">Languages</a>
       <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
     </nav>
-    <button class="theme-toggle" id="theme-toggle" type="button"></button>
   </header>
 
-  <main id="top">
-    <section class="hero wrap">
-      <div class="lanes" id="lanes">
-        <div class="lane is-on">
-          <button class="lane-code" type="button" aria-pressed="true" aria-label="Highlight the English line">EN</button>
-          <h1 class="lane-text" lang="en">Multi-speaker dubbing and lip-sync on a single RTX 5090.</h1>
+  <main>
+    <section id="demo" aria-label="Demo">
+      <h1 class="vh">DubSync Studio</h1>
+      <div class="player player--demo" data-demo-stage>
+        <div class="stage">
+          <video data-demo-video playsinline preload="metadata"></video>
+          <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
+          <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
+          <div class="hud glass-dark fade">
+            <button class="hb" data-demo-play type="button"></button>
+            <span class="t num" data-demo-cur>0:00</span>
+            <input data-demo-seek data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
+            <span class="t num" data-demo-dur>0:27</span>
+            <button class="hb" data-demo-mute type="button"></button>
+            <button class="hb" data-demo-fs type="button"></button>
+          </div>
         </div>
-        <div class="lane">
-          <button class="lane-code" type="button" aria-pressed="false" aria-label="Highlight the Spanish line">ES</button>
-          <p class="lane-text" lang="es">Doblaje a varias voces y sincronización labial en una sola RTX 5090.</p>
-        </div>
-        <div class="lane">
-          <button class="lane-code" type="button" aria-pressed="false" aria-label="Highlight the French line">FR</button>
-          <p class="lane-text" lang="fr">Doublage à plusieurs voix et synchronisation labiale sur une seule RTX 5090.</p>
-        </div>
-      </div>
-
-      <div class="hero-body">
-        <div>
-          <p class="lede">DubSync Studio translates a video, clones each speaker's voice and redraws their lips to match the new language. The whole open-weight pipeline runs locally on one 32 GB consumer graphics card.</p>
-          <p class="actions">
-            <a class="btn btn--primary" href="#compare">Watch the comparison</a>
-            <a class="btn" href="https://github.com/HectorRguez/dubsync-studio">Read the code on GitHub</a>
-          </p>
-        </div>
-        <dl class="specs" id="specs">
-          <div><dt>Hardware</dt><dd data-sum="hardware">—</dd></div>
-          <div><dt>Rented GPU, all-in</dt><dd data-sum="rented">—</dd></div>
-          <div><dt>Your own GPU, API costs only</dt><dd data-sum="own">—</dd></div>
-          <div><dt>Warm turnaround</dt><dd data-sum="warm">—</dd></div>
-        </dl>
       </div>
     </section>
 
-    <section class="section" id="compare">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Compare against paid setups</h2>
-          <div>
-            <p>The same clip, dubbed into the same language by each service. Switch tracks while it plays: the picture holds its frame, so what changes is the voice, the lips and the bill.</p>
+    <section id="compare" aria-label="Compare">
+      <h2 class="sec-head">Compare</h2>
+      <div class="player" data-stage>
+        <div class="clips glass-dark seg fade" data-clips role="group" aria-label="Clip"><span class="thumb"></span></div>
+        <div class="stage">
+          <video data-video playsinline preload="none"></video>
+          <button class="stage-hit" data-bigplay type="button"></button>
+          <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
+          <div class="hud glass-dark fade">
+            <button class="hb" data-play type="button"></button>
+            <span class="t num" data-cur>0:00</span>
+            <input data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
+            <span class="t num" data-dur>0:00</span>
+            <button class="hb" data-mute type="button"></button>
+            <button class="hb" data-fs type="button"></button>
           </div>
         </div>
-        <div id="compare-root"><p class="loading">Loading the comparison…</p></div>
+      </div>
+
+      <div class="tracks glass seg scroll-x" data-tracks role="group" aria-label="Track"><span class="thumb"></span></div>
+
+      <div class="sheet glass">
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Provider</th>
+                <th scope="col">Released</th>
+                <th scope="col" class="num">Clip</th>
+                <th scope="col" class="num">$/min</th>
+                <th scope="col" class="num">Time</th>
+                <th scope="col" class="num">Duration / Drift</th>
+              </tr>
+            </thead>
+            <tbody data-table></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <section class="section" id="languages">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Explore different languages</h2>
-          <div>
-            <p>Multi-speaker clips from public-domain and Creative Commons footage, dubbed by DubSync Studio. Switch between the original and each dub at any point in the clip.</p>
-          </div>
-        </div>
-        <div class="reels" id="languages-root">
-          <p class="loading">Loading the clips…</p>
-          <aside class="run">
-            <h3>Dub your own clip</h3>
-            <p>The pipeline is open source under Apache-2.0. An MP4 goes in, and a lip-synced MP4 with soft subtitles comes out. After the Docker quickstart, one command runs every stage:</p>
-            <pre><code>dubsync input.mp4 --src en --tgt es --out outputs/demo</code></pre>
-            <p><a href="https://github.com/HectorRguez/dubsync-studio#quickstart">Follow the quickstart on GitHub</a></p>
-          </aside>
-        </div>
-      </div>
+    <section id="languages">
+      <h2 class="sec-head">Languages</h2>
+      <div class="langs" data-langs data-pills="media"></div>
     </section>
   </main>
 
-  <footer class="foot">
-    <div class="wrap foot-grid">
-      <div>
-        <p class="foot-name">DubSync Studio</p>
-        <p>Code licensed under Apache-2.0. Model weights carry their own licenses.</p>
-        <p id="foot-measured"></p>
-        <p><a href="https://github.com/HectorRguez/dubsync-studio">github.com/HectorRguez/dubsync-studio</a></p>
-      </div>
-      <div>
-        <p class="foot-name">Footage</p>
-        <ul class="credits" id="foot-credits"></ul>
-        <p>HeyGen, ElevenLabs and Sync.so are trademarks of their owners. Their outputs appear here for comparison only.</p>
-      </div>
-    </div>
-  </footer>
+  <footer>Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a></footer>
 
   <script src="app.js" defer></script>
 </body>

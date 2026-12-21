@@ -1,6 +1,12 @@
 {
   "cdnBase": "https://storage.googleapis.com/dubsync-studio-showcase/videos",
-  "generatedAt": "2026-12-20T22:56:30Z",
+  "generatedAt": "2026-12-21T09:15:00Z",
+  "demo": {
+    "title": "DubSync Studio — Tears of Steel Demo",
+    "file": "dubsync_commercial.mp4?v=3",
+    "poster": "posters/overview.webp",
+    "durationS": 27.68
+  },
   "summary": {
     "hardware": "1× NVIDIA RTX 5090 (32 GB)",
     "dubsyncSelfHostedPerMinUsd": 0.09,
