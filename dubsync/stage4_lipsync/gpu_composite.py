@@ -1,4 +1,4 @@
-"""Stage 5 (GPU) — 1.26x mouth-centered framing, bbox smoothing, and eye-protected OKLab V3_CRISP compositing."""
+"""Stage 4 (GPU) — 1.26x mouth-centered framing, bbox smoothing, and eye-protected OKLab V3_CRISP compositing."""
 
 from __future__ import annotations
 
@@ -218,7 +218,7 @@ def _build_straight_alpha_frame(
 
 
 # ==============================================================================
-# STAGE 4 GPU POST-PROCESSING v3:
+# GPU POST-PROCESSING v3:
 #   1. Confidence-Weighted Local OKLab Illumination Match (zero dark-wall halo)
 #   2. Model-Driven Soft Residual Change-Map Gating (zero hardcoded anatomy, mic-safe)
 #   3. Frame-Border-Aware Edge Taper (zero fade on video edges)

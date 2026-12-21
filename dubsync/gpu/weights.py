@@ -149,7 +149,7 @@ def ensure_drama3_weights() -> Path:
 
 
 def ensure_tbdub_weights() -> tuple[Path, Path]:
-    """Ensure ALL Stage 5 TBDub V1.1 Teacher + Wan2.2_VAE + HuBERT weights exist."""
+    """Ensure ALL Stage 4 TBDub V1.1 Teacher + Wan2.2_VAE + HuBERT weights exist."""
     from huggingface_hub import hf_hub_download
 
     tbdub_dir = models_root() / "tbdub"

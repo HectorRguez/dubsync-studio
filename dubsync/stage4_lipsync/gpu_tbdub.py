@@ -1,4 +1,4 @@
-"""Stage 5 (GPU) — TBDub V1.1 Teacher (8-step 3->2->1 CFG = 17 NFEs) + Active-RMS HuBERT + NVENC."""
+"""Stage 4 (GPU) — TBDub V1.1 Teacher (8-step 3->2->1 CFG = 17 NFEs) + Active-RMS HuBERT + NVENC."""
 
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ from typing import Any
 
 from dubsync.config import FPS, gpu_cost_usd
 from dubsync.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
-from dubsync.stage5_lipsync.gpu_composite import (
+from dubsync.stage4_lipsync.gpu_composite import (
     _build_straight_alpha_frame,
     _crop_virtual_padded,
     _paste_virtual_padded,
 )
-from dubsync.stage5_lipsync.gpu_vae import (
+from dubsync.stage4_lipsync.gpu_vae import (
     _fast_vae_decode_streaming_gpu,
     _fast_vae_encode_gpu,
     _patch_wan_vae_for_rtx5090,
@@ -712,7 +712,7 @@ def _run_tbdub_slice_impl(
     t_total0 = time.monotonic()
     total_frames = len(frames_rgb)
     if total_frames == 0:
-        raise RuntimeError("Stage 5 decoded 0 frames from the 25 fps clip.")
+        raise RuntimeError("Stage 4 decoded 0 frames from the 25 fps clip.")
     frame_h, frame_w = frames_rgb[0].shape[:2]
 
     with tempfile.TemporaryDirectory(prefix="dubsync_slice_") as tmp:

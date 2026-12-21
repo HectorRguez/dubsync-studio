@@ -1,4 +1,4 @@
-"""Stage 5 (GPU) — Optimized RTX 5090 (sm_120) FastDiT engine.
+"""Stage 4 (GPU) — Optimized RTX 5090 (sm_120) FastDiT engine.
 
 Empirically optimal Blackwell `sm_120` configuration:
   - Native cuBLASLt FP8 rowwise dynamic quantization (`torch._scaled_mm` with fused bias/dequant epilogue)

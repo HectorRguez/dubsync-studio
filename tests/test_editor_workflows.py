@@ -21,8 +21,8 @@ from dubsync.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
 from dubsync.config import Settings
 from dubsync.pipeline import run_dubbing_pipeline
 from dubsync.stage2_direct.proxies import _longest_edge_scale_filter, transcode_director_proxy
-from dubsync.stage5_lipsync.gpu_composite import _build_straight_alpha_frame
-from dubsync.stage5_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
+from dubsync.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
+from dubsync.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
 from dubsync.types import AlignedClip, DubOptions, SpeechSegment
 
 

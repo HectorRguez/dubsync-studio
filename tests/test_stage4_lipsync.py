@@ -1,12 +1,12 @@
-"""Stage 5 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
+"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
 
 from __future__ import annotations
 
 import numpy as np
 
-from dubsync.stage5_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
-from dubsync.stage5_lipsync.gpu_fast_dit import build_tbdub_rope_tables
-from dubsync.stage5_lipsync.gpu_tbdub import (
+from dubsync.stage4_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
+from dubsync.stage4_lipsync.gpu_fast_dit import build_tbdub_rope_tables
+from dubsync.stage4_lipsync.gpu_tbdub import (
     TBDUB_NUM_STEPS,
     TBDUB_SIGMA_SHIFT,
     _compute_span_preroll,
@@ -85,7 +85,7 @@ def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
 
 def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` (full + frame_range) roundtrip cleanly."""
-    from dubsync.stage5_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
+    from dubsync.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
 
     h, w, n_frames = 64, 96, 20
     frames = []

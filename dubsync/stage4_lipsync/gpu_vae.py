@@ -1,4 +1,4 @@
-"""Stage 5 (GPU) — Optimized Wan2.2_VAE encode and zero-roundtrip streaming chunk_t=4 decode."""
+"""Stage 4 (GPU) — Optimized Wan2.2_VAE encode and zero-roundtrip streaming chunk_t=4 decode."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import sys
 import time
 import types
 
-from dubsync.stage5_lipsync.gpu_composite import _gpu_seamless_composite_span_gpu
+from dubsync.stage4_lipsync.gpu_composite import _gpu_seamless_composite_span_gpu
 
 _COMPILED_RMS_3D = None
 _COMPILED_RMS_SILU_3D = None
