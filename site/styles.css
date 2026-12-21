@@ -483,10 +483,8 @@ a.tag--key:hover{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1px rgb
 .hud input{flex:1;margin:0 8px}
 
 /* provider switcher */
-.tracks{display:flex;width:max-content;max-width:100%;margin:18px auto 0;padding:5px;border-radius:999px}
-.tracks .opt{flex:none;padding:9px 17px;border-radius:999px;font-size:14px;font-weight:500;color:var(--ink-2);white-space:nowrap;transition:color .2s}
-.tracks .opt:hover{color:var(--ink)}
-.tracks .opt[aria-pressed="true"]{color:var(--ink)}
+/* sits inside the player like the hero language switcher (.hero-langs) */
+.tracks .opt{padding:8px 15px}
 .tracks .opt.is-ours[aria-pressed="true"]{color:var(--accent)}
 .sheet tbody tr.is-ours .p-name{color:var(--accent)}
 
@@ -578,10 +576,9 @@ footer a:hover{color:var(--ink)}
   .hero-frame{width:var(--w)}
   .hero-glow{filter:blur(48px) saturate(115%);opacity:.26}
   .stage--cinema{aspect-ratio:16/9}
-  .stage-hit .glyph{top:calc(50% - 24px);width:48px;height:48px;font-size:22px}
-  .stage-hit--hero .glyph{top:calc(50% - 4px);width:46px;height:46px;font-size:21px}
+  .stage-hit .glyph{top:calc(50% - 3px);width:40px;height:40px;font-size:19px}
   .hero-langs{top:8px;max-width:calc(100% - 16px);padding:3px}
-  .hero-langs .opt{padding:6px 12px;font-size:12.5px}
+  .hero-langs .opt,.tracks .opt{padding:6px 12px;font-size:12.5px}
 
   .sec-head{margin-left:2px;margin-right:2px}
 

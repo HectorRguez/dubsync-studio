@@ -215,10 +215,9 @@
     fsBtn.setAttribute('data-fs', '');
     fsBtn.innerHTML = ICON.full;
     hud.append(playBtn, curEl, seekEl, durEl, muteBtn, fsBtn);
-    stage.append(video, bigplay, msg, hud);
     player.append(stage);
 
-    const tracksEl = el('div', 'tracks glass seg scroll-x');
+    const tracksEl = el('div', 'tracks hero-langs glass-dark seg scroll-x');
     tracksEl.setAttribute('role', 'group');
     tracksEl.setAttribute('aria-label', (CLIP_NAMES[clipKey(clip.id)] || clip.title) + ' provider');
     tracksEl.append(el('span', 'thumb'));
@@ -241,7 +240,8 @@
     scroller.append(table);
     sheet.append(scroller);
 
-    block.append(head, player, tracksEl, sheet);
+    stage.append(video, bigplay, msg, tracksEl, hud);
+    block.append(head, player, sheet);
 
     let track = clip.tracks.find((t) => t.id === clip.defaultTrackId) || clip.tracks[0];
     video.poster = posterFor(clipKey(clip.id));

@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=11">
+  <link rel="stylesheet" href="styles.css?v=12">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -60,7 +60,7 @@
   <section id="demo" class="hero" aria-label="Demo">
     <h1 class="vh">DubSync Studio</h1>
     <p class="lede">
-      Dub video into another language.
+      Open-source video dubbing.
       <span>Same voices. Same timing. Lips in sync.</span>
     </p>
 
@@ -198,13 +198,13 @@
             </li>
             <li>
               <span class="note-keys"><span class="trk trk-v2">V2</span></span>
-              <h3>Lip-sync overlays</h3>
-              <p>ProRes 4444 alpha, one per shot. Toggle with <kbd>D</kbd> or <span class="keys"><kbd>Shift</kbd><kbd>E</kbd></span>.</p>
+              <h3>Lip-sync patches</h3>
+              <p>One per shot. Toggle with <kbd>D</kbd> or <span class="keys"><kbd>Shift</kbd><kbd>E</kbd></span>.</p>
             </li>
             <li>
               <span class="note-keys"><span class="trk trk-a1">A1</span><span class="trk trk-a2">A2</span><span class="trk trk-a3">A3</span></span>
               <h3>Separate audio</h3>
-              <p>Music &amp; SFX, plus each speaker. 48&nbsp;kHz / 24-bit.</p>
+              <p>Music &amp; SFX, plus one track per speaker.</p>
             </li>
             <li>
               <span class="note-keys">
@@ -220,7 +220,7 @@
           <p class="nle-foot">
             <a class="dl" href="https://storage.googleapis.com/dubsync-studio-showcase/downloads/tears_of_steel_resolve_bundle.zip">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>
-              Download the sample DaVinci Resolve bundle
+              Download the sample bundle
             </a>
             <span class="dl-file">tears_of_steel_resolve_bundle.zip</span>
           </p>
@@ -258,7 +258,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><rect class="pg-lane" x="24" y="20" width="152" height="24" rx="7"/><rect class="pg-lane" x="24" y="48" width="152" height="24" rx="7"/><rect class="pg-lane" x="24" y="76" width="152" height="24" rx="7"/><path class="k-a2" d="M33 29.5V34.5M38 25.9V38.1M43 23.9V40.1M48 23.9V40.1M53 25.9V38.1M58 29.5V34.5M63 30.5V33.5M68 30.5V33.5M73 30V34M78 27.1V36.9M83 25.4V38.6M88 25.4V38.6M93 27.1V36.9M98 30V34M103 30.5V33.5M108 28.5V35.5M113 24.4V39.6M118 24.4V39.6M123 28.5V35.5M128 30.5V33.5M133 30.5V33.5M138 29.9V34.1M143 27.4V36.6M148 27.4V36.6M153 29.9V34.1M158 30.5V33.5M163 30.5V33.5"/><path class="k-a1" d="M33 53.7V66.3M38 54.8V65.2M43 54.5V65.5M48 52.9V67.1M53 53.4V66.6M58 53.6V66.4M63 52.4V67.6M68 56.7V63.3M73 56.8V63.2M78 52.2V67.8M83 53.7V66.3M88 52.7V67.3M93 55.2V64.8M98 53.7V66.3M103 55.9V64.1M108 55.7V64.3M113 55.4V64.6M118 57V63M123 56.5V63.5M128 53.4V66.6M133 54.8V65.2M138 54V66M143 51.9V68.1M148 56.5V63.5M153 55.6V64.4M158 52.8V67.2M163 54.2V65.8"/><path class="k-dim" d="M33 85.4V90.6M38 86.3V89.7M43 86.3V89.7M48 85.9V90.1M53 86.4V89.6M58 86.5V89.5M63 85.1V90.9M68 86.1V89.9M73 84.6V91.4M78 86.4V89.6M83 85.7V90.3M88 85.1V90.9M93 85.7V90.3M98 85.4V90.6M103 86.1V89.9M108 85.2V90.8M113 85.8V90.2M118 85.9V90.1M123 86.5V89.5M128 85.7V90.3M133 84.7V91.3M138 86.2V89.8M143 85.1V90.9M148 86.5V89.5M153 85.6V90.4M158 85.5V90.5M163 85.1V90.9"/></svg></div>
               <div class="pstep-txt">
                 <h3>Prepare</h3>
-                <p>3-pass stems &amp; denoise, hysteresis vocal windows, 25&nbsp;fps face tracking with active-speaker scoring.</p>
+                <p>Splits voices from music and noise, keeps soft laughs, and tracks every face to find who is speaking.</p>
                 <ul class="tags">
                   <li><a class="tag" href="https://github.com/nomadkaraoke/python-audio-separator" target="_blank" rel="noopener" title="GitHub: nomadkaraoke/python-audio-separator"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>python-audio-separator</a></li>
                   <li><a class="tag" href="https://huggingface.co/ResembleAI/resemble-enhance" target="_blank" rel="noopener" title="Hugging Face: ResembleAI/resemble-enhance"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>Resemble-Enhance</a></li>
@@ -272,7 +272,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><circle class="f-a2" cx="38" cy="34" r="5"/><circle class="f-a3" cx="38" cy="60" r="5"/><circle class="f-a2" cx="38" cy="86" r="5"/><path class="k-text" d="M56 34H98M108 34H152M56 60H84M94 60H130M140 60H162M56 86H104"/><rect class="k-ink" x="114" y="78" width="46" height="16" rx="8"/></svg></div>
               <div class="pstep-txt">
                 <h3>Direct</h3>
-                <p>Multimodal translation, speaker casting, calm clone refs &amp; vocal reaction tags.</p>
+                <p>Translates from the video, casts each speaker, picks a calm clip to clone, and tags laughs and sighs.</p>
                 <ul class="tags">
                   <li><span class="tag">Gemini 4 Hydrogen</span></li>
                   <li><span class="tag">Vertex AI</span></li>
@@ -283,7 +283,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><rect class="pg-lane" x="18" y="20" width="58" height="30" rx="9"/><rect class="pg-lane" x="18" y="70" width="58" height="30" rx="9"/><path class="k-a2" d="M27 32V38M32 28V42M37 25V45M42 30V40M47 27V43M52 31V39M57 26V44M62 29V41M67 32V38"/><path class="k-a1" d="M27 81V89M32 76V94M37 79V91M42 75V95M47 82V88M52 78V92M57 76V94M62 80V90M67 82V88"/><path class="k-dim" d="M76 35C92 35 90 60 104 60M76 85C92 85 90 60 104 60"/><path class="k-a2 k-bold" d="M114 52V68M120 42V78M126 30V90M132 38V82M138 26V94M144 46V74M150 34V86M156 28V92M162 42V78M168 50V70M174 55V65"/></svg></div>
               <div class="pstep-txt">
                 <h3>Voice</h3>
-                <p><strong>OpenVoice v2</strong> moves only the actor’s timbre onto a native target-language anchor, so no source accent bleeds through. Fish Audio Drama&nbsp;3 then performs the line.</p>
+                <p><strong>OpenVoice v2</strong> moves only the actor’s timbre onto a native target-language anchor, so no source accent bleeds through. Drama&nbsp;3 then performs the line.</p>
                 <ul class="tags">
                   <li><a class="tag tag--key" href="https://huggingface.co/myshell-ai/OpenVoiceV2" target="_blank" rel="noopener" title="Hugging Face: myshell-ai/OpenVoiceV2"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>OpenVoiceV2</a></li>
                   <li><a class="tag" href="https://github.com/myshell-ai/OpenVoice" target="_blank" rel="noopener" title="GitHub: myshell-ai/OpenVoice"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>OpenVoice code</a></li>
@@ -297,7 +297,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><rect class="k-ink" x="40" y="18" width="120" height="84" rx="12"/><circle class="k-ink" cx="100" cy="50" r="19"/><path class="k-ink" d="M62 102c4-22 72-22 76 0"/><rect class="k-am f-am" x="82" y="52" width="36" height="20" rx="6"/><path class="k-am" d="M91 60q9 6 18 0"/></svg></div>
               <div class="pstep-txt">
                 <h3>Lip-Sync &amp; Export</h3>
-                <p>Each line is matched to its on-screen speaker, then 17-NFE diffusion lip-sync and MP4 or NLE export.</p>
+                <p>Matches each line to its on-screen speaker, syncs the lips with diffusion, and exports MP4 or an NLE bundle.</p>
                 <ul class="tags">
                   <li><a class="tag" href="https://github.com/TaoLiveAIGC/TBDub" target="_blank" rel="noopener" title="GitHub: TaoLiveAIGC/TBDub"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>TBDub</a></li>
                   <li><a class="tag" href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B" target="_blank" rel="noopener" title="Hugging Face: Wan-AI/Wan2.2-TI2V-5B"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>Wan2.2 VAE</a></li>
@@ -357,6 +357,6 @@
     </p>
   </footer>
 
-  <script src="app.js?v=11" defer></script>
+  <script src="app.js?v=12" defer></script>
 </body>
 </html>
