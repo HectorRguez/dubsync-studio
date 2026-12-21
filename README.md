@@ -63,7 +63,7 @@ dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out output
 ## Details
 
 - [1. Pipeline](#1-pipeline)
-- [2. Fitting the voice in 32 GB](#2-fitting-the-voice-in-32-gb)
+- [2. Zero-bleed voice cloning in 32 GB](#2-zero-bleed-voice-cloning-in-32-gb)
 - [3. Fitting lip-sync in 32 GB](#3-fitting-lip-sync-in-32-gb)
 - [4. Stage breakdown](#4-stage-breakdown)
 
@@ -77,23 +77,28 @@ dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out output
   </picture>
 </p>
 
-An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB. Stage 1 separates vocals, background, and room noise (RoFormer + BF16 Resemble-Enhance), builds dual-threshold hysteresis vocal activity windows that preserve soft laughs and vocal reactions next to loud shouting, and tracks faces and lip activity at 25 fps (RetinaFace-R34 + OC-SORT + Light-ASD). Stage 2 sends a proxy to Vertex AI Gemini 4 Hydrogen for speaker-aware translation, vocal reaction tagging (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing. Stage 3 synthesizes voices, Stage 4 routes spans to face tracks via Light-ASD (escalating only ambiguous shots to Hydrogen Vision), and Stage 5 renders lip-sync and remuxes audio.
+An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB:
 
-| Stage | One job | Start reading at |
-|---|---|---|
-| 1 Prepare | Split voices from background, track faces | `stage1_prepare/gpu_stems.py`, `gpu_active_speaker.py` |
-| 2 Direct | Turn the clip into a timed, cast, translated script (one Vertex call) | `stage2_direct/director.py` |
-| 3 Voice | Turn the script into mixed audio | `stage3_voice/synthesize.py` |
-| 4 Route | Decide which face says which line | `stage4_route/route.py` |
-| 5 Lip-Sync | Re-render the mouths and remux | `stage5_lipsync/gpu_tbdub.py` |
+1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), and 25 fps face tracking with active-speaker scoring.
+2. **Direct** — Multimodal translation with speaker casting, calm baseline clone references, vocal reaction tags (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing.
+3. **Voice** — Native target-language anchors with **OpenVoice v2** zero-accent-bleed timbre transfer, expressive synthesis in **Fish Audio Drama 3**, and loudness-balanced mixing with a local vocal-over-BG intelligibility floor.
+4. **Lip-Sync & Export** — Automatic active-speaker face matching (overlapping in the background behind Voice), scheduled 17-NFE diffusion lip-sync, audio remux, and optional NLE bundle export.
 
-`dubsync/pipeline.py` calls them in that order, one function per stage. Each output folder caches cloned voices, spoken lines, and timing rewrites under `voice/`, so `--script` re-runs pay only for what you edited. Delete `voice/anchor_cache/` to get a fresh take of a voice.
+Each output folder caches cloned voices, spoken lines, and timing rewrites under `voice/`, so `--script` re-runs pay only for what you edited (delete `voice/anchor_cache/` for a fresh voice take).
 
-## 2. Fitting the voice in 32 GB
+### Current stack
 
-Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load, and direct cross-lingual cloning bleeds the source accent into the target language.
+- **Music, crowd & noise separation:** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer) and [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance)
+- **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
+- **Transcription, translation, casting & vocal cues:** Gemini 4 Hydrogen (Vertex AI)
+- **Voice cloning & dubbing:** [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed) and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
+- **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 
-We prevent accent bleed by generating one native target-language anchor per speaker and transferring only the actor's timbre with MIT OpenVoice v2 (~131 MB VRAM), selecting calm baseline speaker references (filtering out shouting, vocal spikes, and cross-speaker overlap) from the 3-pass denoised vocal stem so neither background noise nor shouted pitch shifts bias the cloned voice. Synthesis runs on `audio.cpp` (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
+## 2. Zero-bleed voice cloning in 32 GB
+
+Direct cross-lingual voice cloning (feeding an English actor's voice straight into a multilingual TTS model) bleeds the source accent into the target language—softening Spanish trilled `r`s or French vowels—while Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load.
+
+We solve accent bleed with a two-step anchor built around MIT **[OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2)** (~131 MB VRAM): first we generate one short native target-language anchor per speaker (locking authentic native phonetics and cadence), then **OpenVoice v2** transfers *only* the original actor's vocal timbre onto that native anchor using calm baseline reference windows selected from the 3-pass denoised vocal stem (filtering out shouting, vocal spikes, and cross-speaker overlap so neither background noise nor shouted pitch shifts bias the clone). That timbre-matched native anchor then drives expressive multilingual synthesis on [`audio.cpp`](https://github.com/0xShug0/audio.cpp) running **[Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF)** (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
 
 ## 3. Fitting lip-sync in 32 GB
 

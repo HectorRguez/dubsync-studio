@@ -385,7 +385,8 @@
 
     /* ---------- languages ---------- */
     const langsEl = $('[data-langs]');
-    DATA.languages.forEach((l) => {
+    const compared = new Set(DATA.comparisons.map((c) => clipKey(c.id)));
+    DATA.languages.filter((l) => !compared.has(l.id)).forEach((l) => {
       const name = CLIP_NAMES[l.id] || l.title;
       const tile = el('article', 'tile');
       const media = el('div', 'tile-media');
