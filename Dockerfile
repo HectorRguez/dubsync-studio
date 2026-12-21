@@ -26,7 +26,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DUBSYNC_WORKER_PORT=8080 \
     AUDIOCPP_SERVER_BIN=/usr/local/bin/audiocpp_server \
     TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
-    TORCHINDUCTOR_AUTOGRAD_CACHE=1
+    TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.12 python3.12-venv python3.12-dev python3-pip \
@@ -42,15 +43,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch==2.11.0 torchvision torchaudio
 
-# Python runtime dependencies for Stages 1, 3, and 5
+# Python runtime dependencies for Stages 1, 3, and 5 (including audio-separator, OpenVoice v2, and TBDub/DiffSynth)
 RUN pip install \
     "audio-separator[gpu]>=0.30.0" \
+    "onnxruntime-gpu" \
+    "audioread>=3.0.1" \
     "torchao>=0.18.0" \
+    "diffusers>=0.32.0" \
+    "accelerate>=1.0.0" \
     "huggingface_hub>=0.28.0" \
+    "hf_transfer" \
     "safetensors>=0.4.5" \
-    "transformers>=4.48.0" \
+    "transformers>=4.48.0,<6.0.0" \
+    "sentencepiece>=0.2.0" \
+    "protobuf>=4.25.8,<6" \
+    "modelscope>=1.20.0" \
     "einops>=0.8.0" \
     "opencv-python-headless>=4.10.0" \
+    "scikit-image>=0.24.0" \
+    "imageio>=2.35.0" \
+    "imageio-ffmpeg>=0.5.0" \
+    "ffmpeg-python>=0.2.0" \
+    "ftfy>=6.2.0" \
+    "regex>=2024.11.6" \
+    "tqdm>=4.66.0" \
+    "ninja" \
+    "packaging" \
     "scipy>=1.14.0" \
     "soundfile>=0.12.1" \
     "librosa>=0.10.2" \
