@@ -11,17 +11,17 @@ from __future__ import annotations
 
 import concurrent.futures
 import gc
-import json
 import os
 import shutil
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from dubsync.common.ffmpeg import normalize_video_to_25fps_bt709
+from dubsync.config import gpu_cost_usd
+from dubsync.gpu.timeline import GanttRecorder
 from dubsync.gpu.weights import (
     AUDIOCPP_SERVER_BIN,
     drama3_gguf_path,
@@ -35,14 +35,10 @@ from dubsync.gpu.weights import (
 from dubsync.stage1_prepare.gpu_active_speaker import _LightASDScorer, _extract_tracks_and_asd_gpu
 from dubsync.stage1_prepare.gpu_faces import _RetinaFaceGPU
 from dubsync.stage1_prepare.gpu_stems import _build_stems_separators, _run_stems_impl
-from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, GanttRecorder, clean_text_for_drama3
+from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
 from dubsync.stage3_voice.gpu_openvoice import _OpenVoiceV2Converter
 from dubsync.stage5_lipsync.gpu_fast_dit import build_fast_dit_engine
 from dubsync.stage5_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tbdub_pipeline, _run_tbdub_slice_impl
-
-
-def _hourly_rate_per_s() -> float:
-    return float(os.environ.get("DUBSYNC_GPU_HOURLY_USD", "1.89")) / 3600.0
 
 
 class DubSyncWorker:
@@ -54,7 +50,6 @@ class DubSyncWorker:
         self._active_engine: str = "idle"
         self._stems_seps: Any = None
         self._tbdub_pipeline: Any = None
-        self._tbdub_prompt_emb: Any = None
         self._tbdub_fast_fn: Any = None
         self._drama3_engine: AudioCppDrama3Engine | None = None
         self._base_tmp = Path(tempfile.mkdtemp(prefix="dubsync_worker_"))
@@ -87,7 +82,6 @@ class DubSyncWorker:
     def _free_local_torch(self) -> None:
         self._stems_seps = None
         self._tbdub_fast_fn = None
-        self._tbdub_prompt_emb = None
         self._tbdub_pipeline = None
         gc.collect()
         try:
@@ -167,99 +161,80 @@ class DubSyncWorker:
             self._recent_job_ids.remove(stage_job_id)
         return existed
 
+    def _stage_job(self, stage_job_id: str, video_bytes: bytes = b"") -> tuple[Path, Path, Path, Path]:
+        """Job files on local NVMe: `(source, 25 fps video, clean vocals 44.1 kHz, clean vocals 16 kHz)`."""
+        job_dir = self._local_jobs_dir / stage_job_id
+        source_mp4 = job_dir / "source.mp4"
+        if video_bytes:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            source_mp4.write_bytes(video_bytes)
+        return (
+            source_mp4,
+            job_dir / "source_25fps.mp4",
+            job_dir / "clean_vocals_44k.wav",
+            job_dir / "clean_vocals_16k.wav",
+        )
+
     # ------------------------------------------------------------------
-    # Stage 1: Stems + Denoise + SNR Gate || 25fps NVENC + RetinaFace + OC-SORT -> Light-ASD
+    # Stage 1: Stems + Denoise || 25fps NVENC + RetinaFace + OC-SORT -> Light-ASD
     # ------------------------------------------------------------------
     def prepare_media_and_stems(
         self,
         video_bytes: bytes,
         *,
-        det_max_width: int = 640,
-        already_25fps: bool = False,
-        stage_job_id: str | None = None,
+        stage_job_id: str,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         t0 = time.monotonic()
-        if stage_job_id:
-            if stage_job_id not in self._recent_job_ids:
-                self._recent_job_ids.append(stage_job_id)
-            self._prune_local_jobs(keep=3)
+        if stage_job_id not in self._recent_job_ids:
+            self._recent_job_ids.append(stage_job_id)
+        self._prune_local_jobs(keep=3)
+        source_mp4, video_25fps, clean_vox_44k, clean_vox_16k = self._stage_job(stage_job_id, video_bytes)
 
         with self._gpu_lock:
             self._prepare_for_engine("stems")
 
-            with tempfile.TemporaryDirectory(prefix="dubsync_prep_") as tmp:
-                work = Path(tmp)
-                job_dir = (self._local_jobs_dir / stage_job_id) if stage_job_id else work
-                job_dir.mkdir(parents=True, exist_ok=True)
-                clean_vox_16k = job_dir / "clean_vocals_16k.wav"
-                clean_vox_44k = job_dir / "clean_vocals_44k.wav"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                # Start 25fps NVENC normalization IMMEDIATELY so it overlaps with RoFormer + Resemble loading!
+                f_norm = pool.submit(normalize_video_to_25fps_bt709, source_mp4, video_25fps)
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    # Start 25fps NVENC normalization IMMEDIATELY so it overlaps with RoFormer + Resemble loading!
-                    f_norm = pool.submit(
-                        normalize_video_to_25fps_bt709,
-                        video_bytes,
-                        already_25fps=already_25fps,
-                        stage_job_id=stage_job_id,
-                        local_stage_dir=self._local_jobs_dir,
-                        fallback_work_dir=work,
-                    )
-
-                    ensure_stems_weights()
-                    if self._stems_seps is None:
-                        with self._recorder.span(
-                            stage="Stage 1 Prepare",
-                            sub_stage="Load RoFormer + Resemble",
-                            engine="prepare",
-                            phase="load",
-                        ):
-                            self._stems_seps = _build_stems_separators(
-                                "RTX-5090",
-                                str(self._base_tmp / "stems_p1"),
-                                str(self._base_tmp / "stems_p2"),
-                                str(self._base_tmp / "stems_p3"),
-                            )
-
+                ensure_stems_weights()
+                if self._stems_seps is None:
                     with self._recorder.span(
                         stage="Stage 1 Prepare",
-                        sub_stage="3-pass Stems+Denoise || 25fps NVENC + RetinaFace/OC-SORT -> Light-ASD",
+                        sub_stage="Load RoFormer + Resemble",
                         engine="prepare",
-                        phase="compute",
+                        phase="load",
                     ):
-                        f_stems = pool.submit(
-                            _run_stems_impl,
-                            video_bytes,
-                            "RTX-5090",
-                            preloaded_seps=self._stems_seps,
-                            return_flac_bg_only=True,
-                            save_clean_vocals_16k_path=clean_vox_16k,
-                            save_clean_vocals_44k_path=clean_vox_44k,
-                        )
-                        _in_mp4, video_25fps, norm_s = f_norm.result()
-                        stems_box: dict[str, Any] = {}
+                        self._stems_seps = _build_stems_separators()
 
-                        def _wait_clean_vocals() -> Path | None:
-                            if "res" not in stems_box:
-                                stems_box["res"] = f_stems.result()
-                            return clean_vox_16k if clean_vox_16k.exists() else None
+                with self._recorder.span(
+                    stage="Stage 1 Prepare",
+                    sub_stage="3-pass Stems+Denoise || 25fps NVENC + RetinaFace/OC-SORT -> Light-ASD",
+                    engine="prepare",
+                    phase="compute",
+                ):
+                    f_stems = pool.submit(
+                        _run_stems_impl,
+                        source_mp4,
+                        self._stems_seps,
+                        clean_vocals_44k_path=clean_vox_44k,
+                        clean_vocals_16k_path=clean_vox_16k,
+                    )
+                    norm_s = f_norm.result()
 
-                        retina_p, asd_p, _ = ensure_vision_asd_weights()
-                        retinaface = _RetinaFaceGPU(retina_p, max_width=det_max_width)
-                        light_asd = _LightASDScorer(asd_p, device="cuda:0")
-                        try:
-                            raw_tracks = _extract_tracks_and_asd_gpu(
-                                str(video_25fps),
-                                retinaface,
-                                light_asd,
-                                clean_vox_16k,
-                                fps=25.0,
-                                wait_clean_vocals_fn=_wait_clean_vocals,
-                            )
-                        finally:
-                            del retinaface, light_asd
-                        if "res" not in stems_box:
-                            stems_box["res"] = f_stems.result()
-                        _, bg_flac, stems_stats = stems_box["res"]
+                    def _wait_clean_vocals() -> Path | None:
+                        f_stems.result()
+                        return clean_vox_16k if clean_vox_16k.exists() else None
+
+                    retina_p, asd_p, _ = ensure_vision_asd_weights()
+                    raw_tracks = _extract_tracks_and_asd_gpu(
+                        str(video_25fps),
+                        _RetinaFaceGPU(retina_p, max_width=640),
+                        _LightASDScorer(asd_p, device="cuda:0"),
+                        fps=25.0,
+                        wait_clean_vocals_fn=_wait_clean_vocals,
+                    )
+                    bg_flac, stems_stats = f_stems.result()
 
             with self._recorder.span(stage="Swap", sub_stage="Release Stage 1 VRAM", engine="prepare", phase="unload"):
                 self._free_local_torch()
@@ -270,7 +245,7 @@ class DubSyncWorker:
         wall_s = round(time.monotonic() - t0, 2)
         raw_tracks["stats"]["wall_s"] = wall_s
         stems_stats["combined_prepare_s"] = wall_s
-        stems_stats["usd"] = round(wall_s * _hourly_rate_per_s(), 5)
+        stems_stats["usd"] = gpu_cost_usd(wall_s)
         print(
             f"[DubSyncWorker/prepare] {raw_tracks['total_frames']}f in {wall_s:.2f}s "
             f"(stems={stems_stats['total_s']}s, norm={norm_s:.2f}s, shots={len(raw_tracks['shots'])})",
@@ -286,7 +261,7 @@ class DubSyncWorker:
         speaker_ref_windows: dict[str, list[list[float]]],
         clips_by_speaker: dict[str, list[tuple[str, bytes]]],
         *,
-        stage_job_id: str | None = None,
+        stage_job_id: str,
         fallback_video_bytes: bytes = b"",
         tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
@@ -307,46 +282,33 @@ class DubSyncWorker:
                     keep_drama3_hot = False
             if not keep_drama3_hot:
                 self._prepare_for_engine("openvoice")
-            with tempfile.TemporaryDirectory(prefix="dubsync_ov2_") as tmp:
-                work = Path(tmp)
-                clean_44k = (self._local_jobs_dir / stage_job_id / "clean_vocals_44k.wav") if stage_job_id else None
-                if clean_44k is None or not clean_44k.exists():
-                    if not fallback_video_bytes:
-                        raise FileNotFoundError(
-                            f"Staged clean_vocals_44k.wav missing for job '{stage_job_id}' and no fallback video given."
-                        )
-                    if keep_drama3_hot:
-                        self._prepare_for_engine("openvoice")
-                        keep_drama3_hot = False
-                    ensure_stems_weights()
-                    clean_44k = work / "fallback_clean_44k.wav"
-                    _run_stems_impl(
-                        fallback_video_bytes,
-                        "RTX-5090",
-                        return_flac_bg_only=True,
-                        save_clean_vocals_44k_path=clean_44k,
-                    )
-                    self._free_local_torch()
+            _, _, clean_44k, _ = self._stage_job(stage_job_id)
+            if not clean_44k.exists():
+                if not fallback_video_bytes:
+                    raise FileNotFoundError(f"Staged clean_vocals_44k.wav missing for job '{stage_job_id}'.")
+                # The worker restarted after Stage 1: separate the vocals again.
+                self._prepare_for_engine("openvoice")
+                keep_drama3_hot = False
+                ensure_stems_weights()
+                source_mp4, *_ = self._stage_job(stage_job_id, fallback_video_bytes)
+                _run_stems_impl(source_mp4, _build_stems_separators(), clean_vocals_44k_path=clean_44k)
+                self._free_local_torch()
 
-                with self._recorder.span(stage="Stage 3a Anchor", sub_stage="OpenVoice v2", engine="openvoice", phase="compute"):
-                    ov_repo, ov_cfg, ov_ckpt = ensure_openvoice_v2_weights()
-                    converter = _OpenVoiceV2Converter(ov_repo, ov_cfg, ov_ckpt, device="cuda:0")
-                    try:
-                        converted_map, stats = converter.convert_speaker_clips(
-                            clean_44k,
-                            speaker_ref_windows,
-                            clips_by_speaker,
-                            tau=tau,
-                        )
-                    finally:
-                        del converter
-                        self._free_local_torch()
-                        if not keep_drama3_hot:
-                            self._active_engine = "idle"
+            with self._recorder.span(stage="Stage 3a Anchor", sub_stage="OpenVoice v2", engine="openvoice", phase="compute"):
+                converter = _OpenVoiceV2Converter(*ensure_openvoice_v2_weights(), device="cuda:0")
+                try:
+                    converted_map, stats = converter.convert_speaker_clips(
+                        clean_44k, speaker_ref_windows, clips_by_speaker, tau=tau
+                    )
+                finally:
+                    del converter
+                    self._free_local_torch()
+                    if not keep_drama3_hot:
+                        self._active_engine = "idle"
 
         wall_s = round(time.monotonic() - t0, 2)
         stats["wall_s"] = wall_s
-        stats["usd"] = round(wall_s * _hourly_rate_per_s(), 5)
+        stats["usd"] = gpu_cost_usd(wall_s)
         return converted_map, stats
 
     # ------------------------------------------------------------------
@@ -452,7 +414,7 @@ class DubSyncWorker:
             "clips_synthesized": len(synth_wavs),
             "clips_failed": failed,
             "wall_s": wall_s,
-            "usd": round(wall_s * _hourly_rate_per_s(), 5),
+            "usd": gpu_cost_usd(wall_s),
         }
         print(
             f"[DubSyncWorker/drama3] {len(synth_wavs)}/{len(jobs)} clips in {wall_s:.2f}s (failed={len(failed)})",
@@ -461,14 +423,14 @@ class DubSyncWorker:
         return synth_wavs, stats
 
     # ------------------------------------------------------------------
-    # Stage 5: TBDub V1.1 Lip-Sync (INT8 W8A8 + Sage2++ + default compile + Wan2.2_VAE)
+    # Stage 5: TBDub V1.1 Lip-Sync (FP8 weights + Sage2++ + default compile + Wan2.2_VAE)
     # ------------------------------------------------------------------
     def _ensure_tbdub_loaded(self) -> None:
         if self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
             return
         with self._recorder.span(stage="Stage 5 Lip-Sync", sub_stage="Load TBDub V1.1 + Wan2.2_VAE", engine="tbdub", phase="load"):
-            self._tbdub_pipeline, self._tbdub_prompt_emb, _ = _load_tbdub_pipeline()
-            self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, self._tbdub_prompt_emb)
+            self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline()
+            self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb)
 
     def run_lipsync_slice(
         self,
@@ -476,55 +438,42 @@ class DubSyncWorker:
         render_jobs: list[dict[str, Any]],
         audio_bytes_map: dict[str, bytes],
         *,
-        stage_job_id: str | None = None,
-        already_25fps: bool = False,
-        seed: int = 42,
+        stage_job_id: str,
         export_alpha_overlays: bool = False,
         source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
-        with self._gpu_lock:
-            local_v25: str | None = None
-            if stage_job_id:
-                cand = self._local_jobs_dir / stage_job_id / "source_25fps.mp4"
-                if cand.exists():
-                    local_v25 = str(cand)
+        t0 = time.monotonic()
+        _, video_25fps, _, _ = self._stage_job(stage_job_id)
+        if not video_25fps.exists():
+            if not video_bytes:
+                raise FileNotFoundError(f"Staged 25fps video missing for job '{stage_job_id}'.")
+            source_mp4, *_ = self._stage_job(stage_job_id, video_bytes)
+            normalize_video_to_25fps_bt709(source_mp4, video_25fps)
 
-            # Overlap staged 25fps video decode with TBDub + Wan2.2_VAE model load when cold!
-            predecoded_frames = None
-            dec_fut: concurrent.futures.Future | None = None
-            dec_pool: concurrent.futures.ThreadPoolExecutor | None = None
-            if local_v25 is not None and (self._tbdub_pipeline is None or self._tbdub_fast_fn is None):
-                dec_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                dec_fut = dec_pool.submit(_decode_video_frames_rgb, Path(local_v25))
-            try:
+        # Decode before taking the GPU lock: it overlaps the background TBDub load that holds the lock.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            decoding = pool.submit(_decode_video_frames_rgb, video_25fps)
+            with self._gpu_lock:
                 self._prepare_for_engine("tbdub")
                 self._ensure_tbdub_loaded()
-                if dec_fut is not None:
-                    predecoded_frames = dec_fut.result()
-            finally:
-                if dec_pool is not None:
-                    dec_pool.shutdown(wait=False)
-
-            with self._recorder.span(
-                stage="Stage 5 Lip-Sync",
-                sub_stage=f"TBDub FP8+Sage2++ ({len(render_jobs)} spans)",
-                engine="tbdub",
-                phase="compute",
-                meta={"spans": len(render_jobs)},
-            ):
-                mp4_bytes, stats = _run_tbdub_slice_impl(
-                    b"" if local_v25 is not None else video_bytes,
-                    render_jobs,
-                    audio_bytes_map,
-                    gpu_key="RTX-5090",
-                    mode="fast_fp8_sage2pp_compile",
-                    already_25fps=already_25fps,
-                    seed=seed,
-                    stage_job_id=stage_job_id,
-                    preloaded=(self._tbdub_pipeline, self._tbdub_prompt_emb, self._tbdub_fast_fn),
-                    local_v25_path=local_v25,
-                    export_alpha_overlays=export_alpha_overlays,
-                    source_fps_str=source_fps_str,
-                    predecoded_frames=predecoded_frames,
-                )
+                frames_rgb = decoding.result()
+                ready_s = round(time.monotonic() - t0, 2)
+                with self._recorder.span(
+                    stage="Stage 5 Lip-Sync",
+                    sub_stage=f"TBDub FP8+Sage2++ ({len(render_jobs)} spans)",
+                    engine="tbdub",
+                    phase="compute",
+                    meta={"spans": len(render_jobs)},
+                ):
+                    mp4_bytes, stats = _run_tbdub_slice_impl(
+                        frames_rgb,
+                        render_jobs,
+                        audio_bytes_map,
+                        pipeline=self._tbdub_pipeline,
+                        fast_model_fn=self._tbdub_fast_fn,
+                        export_alpha_overlays=export_alpha_overlays,
+                        source_fps_str=source_fps_str,
+                    )
+        wall_s = round(time.monotonic() - t0, 2)
+        stats.update(load_and_decode_s=ready_s, wall_total_s=wall_s, actual_run_usd=gpu_cost_usd(wall_s))
         return mp4_bytes, stats

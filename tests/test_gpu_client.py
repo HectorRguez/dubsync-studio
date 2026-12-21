@@ -18,6 +18,7 @@ class _StubWorker:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.fail_first_render = True
+        self.vocals_staged = True
 
     def prepare_media_and_stems(self, video_bytes: bytes, **kwargs: Any):
         self.calls.append(f"prepare:{len(video_bytes)}:{kwargs.get('stage_job_id')}")
@@ -27,7 +28,10 @@ class _StubWorker:
         }
 
     def convert_voices_batch(self, refs, clips, **kwargs):
-        self.calls.append("convert_voices")
+        video = kwargs["fallback_video_bytes"]
+        self.calls.append(f"convert_voices:{len(video)}")
+        if not self.vocals_staged and not video:
+            raise FileNotFoundError("Staged clean_vocals_44k.wav missing for job 'j1'.")
         return {"anchor_SPEAKER_00": b"RIFF_anchor"}, {"usd": 0.005}
 
     def synthesize_drama3_batch(self, refs, jobs):
@@ -111,6 +115,15 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry() -> None:
         assert mp4 == b"MP4_BYTES_OUT"
         assert rstats["spans_rendered"] == 1
         assert "render:0:1" in stub.calls and "render:8:1" in stub.calls
+
+        # Voice conversion uploads the video only when the worker lost its staged vocals
+        clips = {"SPEAKER_00": [("anchor_SPEAKER_00", b"RIFF")]}
+        for staged, expected in ((True, ["convert_voices:0"]), (False, ["convert_voices:0", "convert_voices:8"])):
+            stub.calls.clear()
+            stub.vocals_staged = staged
+            out, _ = client.convert_voices({}, clips, stage_job_id="j1", fallback_video_bytes=b"VIDEO123")
+            assert out == {"anchor_SPEAKER_00": b"RIFF_anchor"}
+            assert stub.calls == expected
     finally:
         srv.shutdown()
         srv.server_close()

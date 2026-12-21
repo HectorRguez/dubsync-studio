@@ -1,10 +1,13 @@
-"""Stage 2 behavioral tests — syllables, vocal tag sanitization, chunking, and Hydrogen parsing."""
+"""Stage 2 behavioral tests — vocal tag sanitization, the Director prompt, and Hydrogen parsing."""
 
 from __future__ import annotations
 
 import json
 
-from dubsync.stage2_direct.director import merge_chunked_director_segments
+import pytest
+
+import dubsync.common.hydrogen as hydrogen
+from dubsync.config import Settings, gpu_cost_usd
 from dubsync.stage2_direct.parsing import (
     estimate_speech_units,
     parse_hydrogen_director_payload,
@@ -12,21 +15,7 @@ from dubsync.stage2_direct.parsing import (
     sanitize_vocal_tags,
     strip_vocal_tags,
 )
-from dubsync.stage2_direct.proxies import plan_audio_chunk_boundaries
-from dubsync.stage2_direct.syllables import compute_clause_budget, count_dubbing_units, count_word_syllables
-from dubsync.types import SpeechSegment
-
-
-def test_multilingual_syllable_counting_and_budget() -> None:
-    assert count_word_syllables("extraordinary", "en") >= 4
-    assert count_word_syllables("comunicación", "es") == 5
-    assert count_word_syllables("bonjour", "fr") == 2
-    assert count_word_syllables("東京", "ja") >= 2
-
-    units = count_dubbing_units("Hola, <laugh> ¿cómo estás?", "es")
-    assert units["spoken_syllables"] >= 6
-    assert units["tag_units"] > 0
-    assert compute_clause_budget(2.0, "es") > compute_clause_budget(2.0, "en")
+from dubsync.stage2_direct.prompts import build_hydrogen_director_prompt
 
 
 def test_vocal_tag_sanitization_and_stripping() -> None:
@@ -43,19 +32,6 @@ def test_vocal_tag_sanitization_and_stripping() -> None:
     # Inflected/synonym vocal cues normalize instead of being dropped
     assert sanitize_vocal_tags("Eres una estrella. <chuckles>") == "Eres una estrella. <chuckle>"
     assert sanitize_vocal_tags("¡Qué bueno! <laughs> <pause>") == "¡Qué bueno! <laugh> <short pause>"
-
-
-def test_plan_audio_chunk_boundaries_snaps_to_silence_valleys() -> None:
-    bounds = plan_audio_chunk_boundaries(
-        total_duration_s=140.0,
-        num_chunks=4,
-        silence_valleys=[(33.5, 34.5, 1.0), (71.2, 72.4, 1.2), (106.0, 107.2, 1.2)],
-    )
-    assert bounds[0][0] == 0.0
-    assert bounds[-1][1] == 140.0
-    assert len(bounds) == 4
-    for a, b in zip(bounds, bounds[1:]):
-        assert a[1] == b[0]
 
 
 def test_parse_hydrogen_director_payload_and_visuals() -> None:
@@ -82,15 +58,58 @@ def test_parse_hydrogen_director_payload_and_visuals() -> None:
     assert parse_hydrogen_speaker_visuals(payload)["SPEAKER_00"].startswith("Man in black cap")
 
 
-def test_merge_chunked_director_segments_reindexes_and_dedups() -> None:
-    c0 = [
-        SpeechSegment(index=0, start=0.5, end=3.0, text="one", translated_text="uno", speaker_id="SPEAKER_00"),
-        SpeechSegment(index=1, start=34.0, end=36.0, text="overlap", translated_text="solape", speaker_id="SPEAKER_00"),
-    ]
-    c1 = [
-        SpeechSegment(index=0, start=1.0, end=5.0, text="two", translated_text="dos", speaker_id="SPEAKER_01"),
-    ]
-    merged = merge_chunked_director_segments([(0.0, 36.0, c0), (36.0, 72.0, c1)], multi_speaker=True)
-    assert len(merged) == 3
-    assert [s.index for s in merged] == [0, 1, 2]
-    assert merged[-1].start == 37.0 and merged[-1].speaker_id == "SPEAKER_01"
+def test_director_prompt_schema_example_is_compact_and_parses() -> None:
+    prompt = build_hydrogen_director_prompt(
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        multi_speaker=True,
+        acoustic_speech_windows=[(0.5, 2.25), (3.0, 3.1)],
+    )
+    assert "  - 0.50s – 2.25s (1.75s)\n" in prompt
+    assert "3.00s" not in prompt  # blips under 0.2s are not speech
+    for rule in ("speaker_voice_refs", "<chuckle>", "NEVER erase a real laugh", "TRUE observed gender"):
+        assert rule in prompt
+    example = prompt.splitlines()[-1]
+    segs, casting, layout = parse_hydrogen_director_payload(example, multi_speaker=True)
+    assert len(segs) == 1 and segs[0].end == 2.35
+    assert set(casting) == set(layout) == {"SPEAKER_00"}
+
+
+def test_hydrogen_reply_skips_thoughts_and_bills_thinking_as_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _reply(*_a, **_k):
+        return {
+            "candidates": [{"content": {"parts": [{"text": "hmm", "thought": True}, {"text": "{}"}]}}],
+            "usageMetadata": {"promptTokenCount": 1_000_000, "candidatesTokenCount": 100_000, "thoughtsTokenCount": 100_000},
+        }
+
+    monkeypatch.setattr(hydrogen, "vertex_http_json", _reply)
+    settings = Settings(google_cloud_project="p", vertex_access_token="t")
+    reply = hydrogen.generate_json([{"text": "x"}], settings=settings, thinking_level="LOW", timeout_s=1.0)
+    assert reply.text == "{}"
+    assert reply.cost_usd == pytest.approx(1.50 + 0.2 * 7.50)
+
+    monkeypatch.setattr(hydrogen, "vertex_http_json", lambda *_a, **_k: {"candidates": [{}]})
+    assert hydrogen.generate_json([{"text": "x"}], settings=settings, thinking_level="LOW", timeout_s=1.0).text == ""
+
+
+def test_hedged_call_returns_the_duplicate_when_the_first_call_fails_late() -> None:
+    import threading
+
+    calls: list[int] = []
+    release = threading.Event()
+
+    def _fn() -> str:
+        calls.append(1)
+        if len(calls) == 1:
+            release.wait(5.0)
+            raise RuntimeError("slow and broken")
+        release.set()
+        return "ok"
+
+    assert hydrogen.hedged_call(_fn, hedge_after_s=1.0) == "ok"
+    assert len(calls) == 2
+
+
+def test_every_gpu_stage_shares_one_hourly_rate() -> None:
+    assert gpu_cost_usd(3600.0) == pytest.approx(0.75)

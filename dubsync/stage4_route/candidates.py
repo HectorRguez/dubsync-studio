@@ -13,11 +13,9 @@ from dubsync.types import SpeechSegment
 
 def build_speaker_render_turns(
     segments: Sequence[SpeechSegment],
-    speaker_layout: dict[str, float] | None = None,
     *,
     total_frames: int,
     fps: float = 25.0,
-    multi_speaker: bool = False,
     pad_s: float = 0.28,
     merge_gap_s: float = 1.00,
 ) -> list[dict]:
@@ -28,7 +26,6 @@ def build_speaker_render_turns(
       - `src_turns`: unpadded original `[seg.start, seg.end]` source speech spans so Light-ASD
         evaluates strictly over original spoken frames (never padded silent tails).
     """
-    del speaker_layout, multi_speaker
     if total_frames <= 0 or not segments:
         return []
 

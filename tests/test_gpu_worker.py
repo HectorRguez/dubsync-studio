@@ -1,0 +1,107 @@
+"""GPU worker orchestration tests (models stubbed, no CUDA): staging, restart recovery, and decode overlap."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+
+import dubsync.gpu.worker as worker_mod
+from dubsync.gpu.worker import DubSyncWorker
+
+
+@pytest.fixture
+def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[DubSyncWorker]:
+    def _normalize(source: Path, out_mp4: Path) -> float:
+        out_mp4.write_bytes(b"25fps:" + source.read_bytes())
+        return 0.1
+
+    def _render(frames: list, jobs: list, audio: dict, **kwargs: Any) -> tuple[bytes, dict[str, Any]]:
+        return b"|".join(frames), {"spans_rendered": len(jobs)}
+
+    monkeypatch.setattr(worker_mod, "normalize_video_to_25fps_bt709", _normalize)
+    monkeypatch.setattr(worker_mod, "_decode_video_frames_rgb", lambda path: [path.read_bytes()])
+    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda: ("pipeline", "prompt"))
+    monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda pipeline, prompt: "fast_fn")
+    monkeypatch.setattr(worker_mod, "_run_tbdub_slice_impl", _render)
+    w = DubSyncWorker()
+    yield w
+    w.shutdown()
+
+
+def test_render_needs_staged_video_and_recovers_from_an_upload(worker: DubSyncWorker) -> None:
+    with pytest.raises(FileNotFoundError, match="missing for job 'j1'"):
+        worker.run_lipsync_slice(b"", [], {}, stage_job_id="j1")
+    out, stats = worker.run_lipsync_slice(b"VIDEO", [{}], {}, stage_job_id="j1")
+    assert out == b"25fps:VIDEO" and stats["spans_rendered"] == 1
+    # The upload is staged, so the next call needs no video.
+    assert worker.run_lipsync_slice(b"", [], {}, stage_job_id="j1")[0] == b"25fps:VIDEO"
+
+
+def test_render_decodes_while_a_background_load_still_holds_the_gpu(
+    worker: DubSyncWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decoded = threading.Event()
+    monkeypatch.setattr(worker_mod, "_decode_video_frames_rgb", lambda path: (decoded.set(), [b"f"])[1])
+    worker._gpu_lock.acquire()
+    try:
+        t = threading.Thread(target=worker.run_lipsync_slice, args=(b"V", [], {}), kwargs={"stage_job_id": "j"})
+        t.start()
+        assert decoded.wait(5.0)
+        assert t.is_alive()  # rendering itself still waits for the GPU
+    finally:
+        worker._gpu_lock.release()
+    t.join(5.0)
+    assert not t.is_alive()
+
+
+def test_prepare_stages_files_that_voice_conversion_reuses(
+    worker: DubSyncWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    separations: list[bytes] = []
+    used_vocals: list[bytes] = []
+
+    def _stems(source: Path, separators: Any, *, clean_vocals_44k_path: Path, clean_vocals_16k_path: Path | None = None):
+        separations.append(source.read_bytes())
+        clean_vocals_44k_path.write_bytes(b"clean:" + source.read_bytes())
+        if clean_vocals_16k_path is not None:
+            clean_vocals_16k_path.write_bytes(b"16k")
+        return b"bg", {"total_s": 1.0}
+
+    def _tracks(video: str, *_models: Any, fps: float, wait_clean_vocals_fn: Any) -> dict[str, Any]:
+        assert Path(video).exists() and wait_clean_vocals_fn().exists()
+        return {"total_frames": 25, "shots": [], "stats": {}}
+
+    class _Converter:
+        def __init__(self, *_a: Any, **_k: Any) -> None: ...
+
+        def convert_speaker_clips(self, vocals: Path, refs: Any, clips: Any, *, tau: float):
+            used_vocals.append(vocals.read_bytes())
+            return {"anchor": b"cloned"}, {}
+
+    monkeypatch.setattr(worker_mod, "ensure_stems_weights", lambda: None)
+    monkeypatch.setattr(worker_mod, "ensure_vision_asd_weights", lambda: (None, None, None))
+    monkeypatch.setattr(worker_mod, "ensure_openvoice_v2_weights", lambda: ())
+    monkeypatch.setattr(worker_mod, "_build_stems_separators", lambda: ())
+    monkeypatch.setattr(worker_mod, "_run_stems_impl", _stems)
+    monkeypatch.setattr(worker_mod, "_extract_tracks_and_asd_gpu", _tracks)
+    monkeypatch.setattr(worker_mod, "_RetinaFaceGPU", lambda *a, **k: None)
+    monkeypatch.setattr(worker_mod, "_LightASDScorer", lambda *a, **k: None)
+    monkeypatch.setattr(worker_mod, "_OpenVoiceV2Converter", _Converter)
+
+    bg, stats, tracks = worker.prepare_media_and_stems(b"VIDEO", stage_job_id="j1")
+    assert bg == b"bg" and tracks["total_frames"] == 25 and stats["usd"] >= 0.0
+    converted, _ = worker.convert_voices_batch({}, {}, stage_job_id="j1")
+    assert converted == {"anchor": b"cloned"} and used_vocals == [b"clean:VIDEO"]
+    assert len(separations) == 1
+
+    # Worker restarted: without the video it says so, with the video it separates the vocals again.
+    with pytest.raises(FileNotFoundError, match="missing for job 'j2'"):
+        worker.convert_voices_batch({}, {}, stage_job_id="j2")
+    worker.convert_voices_batch({}, {}, stage_job_id="j2", fallback_video_bytes=b"AGAIN")
+    assert separations == [b"VIDEO", b"AGAIN"] and used_vocals[-1] == b"clean:AGAIN"
+
+    assert worker.cleanup_job("j1") is True
+    assert not (worker._local_jobs_dir / "j1").exists()

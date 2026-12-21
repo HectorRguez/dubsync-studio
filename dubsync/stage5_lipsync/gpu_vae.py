@@ -6,10 +6,7 @@ import sys
 import time
 import types
 
-from dubsync.stage5_lipsync.gpu_composite import (
-    _gpu_seamless_composite_span,
-    _gpu_seamless_composite_span_gpu,
-)
+from dubsync.stage5_lipsync.gpu_composite import _gpu_seamless_composite_span_gpu
 
 _COMPILED_RMS_3D = None
 _COMPILED_RMS_SILU_3D = None
@@ -165,8 +162,7 @@ def _fast_vae_decode_streaming_gpu(
     *,
     motion_drop_frames: int = 5,
     chunk_t: int = 4,
-    apply_post: bool = True,
-) -> tuple[list, list | None, float, float]:
+) -> tuple[list, list, float, float]:
     """Continuous `feat_cache` streaming Wan2.2_VAE decode + zero-roundtrip GPU V3_CRISP.
 
     Keeps decoded frames in compact `uint8` on GPU (no per-chunk GPU->CPU->GPU roundtrip or
@@ -249,23 +245,15 @@ def _fast_vae_decode_streaming_gpu(
             gen_u8_chunks_gpu.append(pad_t)
 
         if not gen_u8_chunks_gpu:
-            return [], ([] if apply_post else None), t_vae, 0.0
+            return [], [], t_vae, 0.0
 
         gen_u8_gpu = torch.cat(gen_u8_chunks_gpu, dim=0)  # [span_len, 3, 512, 512] uint8 on GPU
         del gen_u8_chunks_gpu
 
-        if apply_post:
-            tp0 = time.monotonic()
-            out_frames, out_masks = _gpu_seamless_composite_span_gpu(
-                gen_u8_gpu, span_ref_np, span_bboxes, full_w, full_h
-            )
-            torch.cuda.synchronize()
-            t_post = time.monotonic() - tp0
-        else:
-            u8_cpu = gen_u8_gpu.permute(0, 2, 3, 1).contiguous().cpu().numpy()
-            out_frames = [u8_cpu[j] for j in range(u8_cpu.shape[0])]
-            out_masks = None
-            t_post = 0.0
+        tp0 = time.monotonic()
+        out_frames, out_masks = _gpu_seamless_composite_span_gpu(gen_u8_gpu, span_ref_np, span_bboxes, full_w, full_h)
+        torch.cuda.synchronize()
+        t_post = time.monotonic() - tp0
         del gen_u8_gpu
 
     return out_frames, out_masks, t_vae, t_post

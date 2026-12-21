@@ -14,16 +14,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from dubsync.common.ffmpeg import normalize_video_to_25fps_bt709
-from dubsync.config import FPS, RTX5090_EST_USD_PER_HR
+from dubsync.config import FPS, gpu_cost_usd
 from dubsync.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
 from dubsync.stage5_lipsync.gpu_composite import (
     _build_straight_alpha_frame,
     _crop_virtual_padded,
     _paste_virtual_padded,
-    _smooth_track_bboxes,
 )
-from dubsync.stage5_lipsync.gpu_fast_dit import build_fast_dit_engine
 from dubsync.stage5_lipsync.gpu_vae import (
     _fast_vae_decode_streaming_gpu,
     _fast_vae_encode_gpu,
@@ -57,7 +54,6 @@ def _compute_span_preroll(
     f1: int,
     *,
     max_preroll: int = 5,
-    audio_offset_frames: int = 0,
     fps: float = 25.0,
 ) -> tuple[int, float, float]:
     """Compute audio-driven warm-up pre-roll frames and exact WAV slice window `[start_s, dur_s)`.
@@ -66,7 +62,7 @@ def _compute_span_preroll(
     of real preceding dubbed audio lets TBDub transition away from its frozen `ref[0]` motion_latents BEFORE frame
     `f0` and gives HuBERT 200ms of true left co-articulation context at the cut boundary.
     """
-    audio_f0 = max(0, int(f0) + int(audio_offset_frames))
+    audio_f0 = max(0, int(f0))
     preroll = min(max(0, int(max_preroll)), audio_f0)
     wav_start_s = (audio_f0 - preroll) / float(fps)
     wav_dur_s = (max(0, int(f1) - int(f0)) + preroll) / float(fps)
@@ -128,15 +124,6 @@ def _extract_hubert_from_audio_16k(pipeline, audio_16k, *, offload_after: bool =
     return out
 
 
-def _extract_hubert_active_rms(pipeline, wav_path: str, *, offload_after: bool = True):
-    """Extract 50-fps HuBERT features using active-speech RMS normalization (zero silence-padding boost)."""
-    sys.path.insert(0, "/opt/TBDub")
-    from diffsynth.thirdparties.utils import load_audio
-
-    audio = load_audio(wav_path, sr=pipeline.hubert_processor.sample_rate)
-    return _extract_hubert_from_audio_16k(pipeline, audio, offload_after=offload_after)
-
-
 def _decode_audio_to_16k_mono_f32(audio_path: str):
     """Decode an audio file (FLAC/Opus/M4A/WAV) once to 16 kHz mono float32 NumPy array via FFmpeg pipe."""
     import numpy as np
@@ -158,16 +145,13 @@ def _run_fast_tbdub_span(
     fast_model_fn,
     span_rgb: list,
     span_bboxes: list[list[int]],
-    span_wav: str,
     *,
-    mode: str = "fast_fp8_sage2pp_compile",
+    hubert_feats,
+    audio_num_samples_16k: int,
     seed: int = 42,
-    apply_post: bool = True,
     preroll_frames: int = 0,
     preroll_rgb: list | None = None,
     preroll_bboxes: list[list[int]] | None = None,
-    precomputed_hubert=None,
-    audio_num_samples_16k: int | None = None,
     cpu_pool: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> tuple[list, list, list[float], float, float]:
     """Run one shot-clean lip-sync span using TBDub V1.1 Teacher (8-step 3->2->1 CFG, 17 NFEs) + Wan2.2_VAE + V3_CRISP."""
@@ -180,7 +164,7 @@ def _run_fast_tbdub_span(
         get_xt_from_x0,
         replace_latent_borders,
     )
-    from video_utils import get_audio_length, get_total_length, make_pingpong_indices
+    from video_utils import make_pingpong_indices
 
     CLIP_NUM_FRAMES = 77
     MOTION_NUM_FRAMES = 5
@@ -211,15 +195,8 @@ def _run_fast_tbdub_span(
         work_ref_np = span_ref_np
     work_len = len(work_ref_np)
 
-    if audio_num_samples_16k is not None:
-        audio_length = max(1, int(audio_num_samples_16k * 25.0 / 16000.0))
-        num_clips_audio = max(1, (audio_length + stride - 1) // stride)
-        total_length = num_clips_audio * stride
-    else:
-        total_length = get_total_length(
-            span_wav, clip_num_frames=CLIP_NUM_FRAMES, motion_num_frames=MOTION_NUM_FRAMES
-        )
-        audio_length = get_audio_length(span_wav)
+    audio_length = max(1, int(audio_num_samples_16k * 25.0 / 16000.0))
+    total_length = max(1, (audio_length + stride - 1) // stride) * stride
     real_length = min(work_len, audio_length, total_length)
     num_clips = max(1, (real_length + stride - 1) // stride)
     required_video_length = num_clips * stride
@@ -234,7 +211,6 @@ def _run_fast_tbdub_span(
 
     # ---- GPU-NATIVE FAST PATH ----
     with torch.inference_mode():
-        hubert_full = precomputed_hubert if precomputed_hubert is not None else _extract_hubert_active_rms(pipeline, span_wav)
         pipeline.scheduler.set_timesteps(TBDUB_NUM_STEPS, denoising_strength=1.0, shift=TBDUB_SIGMA_SHIFT)
         timesteps = pipeline.scheduler.timesteps
         num_train_ts = float(pipeline.scheduler.num_train_timesteps)
@@ -288,7 +264,7 @@ def _run_fast_tbdub_span(
             latents[:, :, :MOTION_LATENT_NUM_FRAMES] = motion_latents
 
             audio_feats = (
-                pipeline.hubert_processor.crop_overlap_audio_window(hubert_full, int(audio_start))
+                pipeline.hubert_processor.crop_overlap_audio_window(hubert_feats, int(audio_start))
                 .unsqueeze(0)
                 .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
             )
@@ -365,7 +341,7 @@ def _run_fast_tbdub_span(
             clip_times.append(round(dt_c, 3))
             if clip_idx == 0 or (clip_idx + 1) % 10 == 0 or (clip_idx + 1) == num_clips:
                 print(
-                    f"  [tbdub/{mode}/teacher-{TBDUB_NUM_STEPS}s-sched321] "
+                    f"  [tbdub/teacher-{TBDUB_NUM_STEPS}s-sched321] "
                     f"clip {clip_idx + 1}/{num_clips} in {dt_c:.2f}s",
                     flush=True,
                 )
@@ -392,10 +368,9 @@ def _run_fast_tbdub_span(
         full_h,
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
         chunk_t=vae_chunk_t,
-        apply_post=apply_post,
     )
     print(
-        f"  [tbdub/{mode}] Streaming Wan2.2_VAE decode ({int(full_latents.shape[2])} latents, chunk_t={vae_chunk_t}): "
+        f"  [tbdub] Streaming Wan2.2_VAE decode ({int(full_latents.shape[2])} latents, chunk_t={vae_chunk_t}): "
         f"vae={vae_s:.2f}s, gpu_post={post_s:.2f}s",
         flush=True,
     )
@@ -624,38 +599,6 @@ def _decode_video_frames_rgb(
     return frames_cv
 
 
-def _encode_rgb_frames_mp4(
-    comp_frames_rgb: list,
-    out_path: Path,
-    fps: int = 25,
-    *,
-    crf: int = 18,
-) -> tuple[str, float]:
-    """Encode RGB24 frames to a clean BT.709 H.264 MP4 stream via Blackwell NVENC (auto-fallback to libx264)."""
-    h, w = comp_frames_rgb[0].shape[:2]
-    encoder_plans = [
-        ("h264_nvenc", _build_h264_encode_cmd("h264_nvenc", w, h, fps, crf, out_path)),
-        ("libx264", _build_h264_encode_cmd("libx264", w, h, fps, crf, out_path)),
-    ]
-    last_err = ""
-    for enc_name, cmd in encoder_plans:
-        t0 = time.monotonic()
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        try:
-            for fr in comp_frames_rgb:
-                proc.stdin.write(memoryview(fr))
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait()
-        if rc == 0 and out_path.exists() and out_path.stat().st_size > 1000:
-            return enc_name, time.monotonic() - t0
-        last_err = f"{enc_name}(rc={rc}): {stderr_out.strip()[:240]}"
-    raise RuntimeError(f"H.264 encoding failed: {last_err}")
-
-
 def _load_tbdub_pipeline():
     """Load TBDub V1.1 Teacher (Apache 2.0) BF16 weights 100% GPU-resident."""
     import argparse
@@ -676,7 +619,6 @@ def _load_tbdub_pipeline():
     # Ensure upstream DiffSynth DiT uses exact BF16 SDPA on 8-token audio cross-attention
     _tbdub_dit_mod.SAGE_ATTN_AVAILABLE = False
 
-    t0 = time.monotonic()
     # offload_dtype=None disables DiffSynth AutoWrappedModule wrappers -> direct PyTorch C++ modules on GPU!
     vram_cfg = {
         "offload_dtype": None,
@@ -706,8 +648,7 @@ def _load_tbdub_pipeline():
     prompt_embedding = torch.load(
         str(models_dir / "null_prompt_emb.pt"), map_location="cuda:0", weights_only=True
     )
-    return pipeline, prompt_embedding, time.monotonic() - t0
-
+    return pipeline, prompt_embedding
 
 
 def _encode_rgba_frames_prores4444(
@@ -751,110 +692,34 @@ def _encode_rgba_frames_prores4444(
 
 
 def _run_tbdub_slice_impl(
-    video_slice_bytes: bytes,
-    local_render_jobs: list[dict],
-    audio_slice_bytes_map: dict[str, bytes],
+    frames_rgb: list,
+    render_jobs: list[dict],
+    audio_bytes_map: dict[str, bytes],
     *,
-    mode: str = "fast_fp8_sage2pp_compile",
-    gpu_key: str = "RTX-5090",
+    pipeline,
+    fast_model_fn,
     seed: int = 42,
-    already_25fps: bool = True,
-    chunk_index: int = 0,
-    stage_job_id: str | None = None,
-    frame_range: tuple[int, int] | None = None,
-    preloaded: tuple | None = None,
-    local_v25_path: str | None = None,
-    audio_offset_frames: int = 0,
     export_alpha_overlays: bool = False,
     source_fps_str: str = "",
-    predecoded_frames: list | None = None,
 ) -> tuple[bytes, dict]:
-    """Render ONE shot-aligned `[c0, c1)` slice (or full video when `K=1`) on a warm GPU container.
+    """Lip-sync every render job into the decoded 25 fps clip and return `(mp4_bytes, stats)`.
 
-    Checks `local_v25_path` (instant local NVMe SSD hit) before falling back to `video_slice_bytes`.
     Overlaps span CPU paste + ProRes 4444 alpha export + streaming NVENC encoding behind GPU DiT/VAE.
+    Consumes `frames_rgb`: entries are set to `None` once encoded, which frees host RAM as it goes.
     """
     import numpy as np
-    import torch
 
     t_total0 = time.monotonic()
-    t_start_epoch = round(time.time(), 3)
-    FPS = 25
-    gpu_name = torch.cuda.get_device_name(0)
+    total_frames = len(frames_rgb)
+    if total_frames == 0:
+        raise RuntimeError("Stage 5 decoded 0 frames from the 25 fps clip.")
+    frame_h, frame_w = frames_rgb[0].shape[:2]
 
-    if preloaded is not None:
-        pipeline, _prompt_embedding, fast_model_fn = preloaded[:3]
-        load_s = 0.0
-    else:
-        pipeline, prompt_embedding, load_s = _load_tbdub_pipeline()
-        fast_model_fn = build_fast_dit_engine(pipeline, prompt_embedding)
-
-    with tempfile.TemporaryDirectory(prefix=f"dubsync_slice_{chunk_index}_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dubsync_slice_") as tmp:
         work = Path(tmp)
-        norm_s = 0.0
-        t_dec0 = time.monotonic()
-        frames_rgb: list[np.ndarray | None]
-
-        if predecoded_frames is not None:
-            frames_rgb = list(predecoded_frames)
-        elif stage_job_id and not video_slice_bytes:
-            staged_v25: Path | None = None
-            if local_v25_path and Path(local_v25_path).exists():
-                staged_v25 = Path(local_v25_path)
-            if staged_v25 is None:
-                raise FileNotFoundError(
-                    f"Staged 25fps video missing for job '{stage_job_id}'; resend with video_slice_bytes."
-                )
-            frames_rgb = _decode_video_frames_rgb(staged_v25, frame_range=frame_range)
-        else:
-            in_mp4 = work / "slice_in.mp4"
-            in_mp4.write_bytes(video_slice_bytes)
-            if already_25fps:
-                video_25fps = in_mp4
-            else:
-                t_norm0 = time.monotonic()
-                video_25fps = work / "slice_25fps.mp4"
-                enc_norm = "h264_nvenc" if _probe_nvenc_available() else "libx264"
-                if enc_norm == "h264_nvenc":
-                    norm_cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(in_mp4), "-an",
-                        "-vf", f"fps={FPS},scale=out_color_matrix=bt709:out_range=tv",
-                        "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "15", "-pix_fmt", "yuv420p",
-                        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                        str(video_25fps),
-                    ]
-                else:
-                    norm_cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(in_mp4), "-an",
-                        "-vf", f"fps={FPS},scale=out_color_matrix=bt709:out_range=tv",
-                        "-c:v", "libx264", "-crf", "15", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                        str(video_25fps),
-                    ]
-                subprocess.run(norm_cmd, check=True)
-                norm_s = time.monotonic() - t_norm0
-            frames_rgb = _decode_video_frames_rgb(video_25fps, frame_range=frame_range)
-
-        decode_s = time.monotonic() - t_dec0
-        total_frames = len(frames_rgb)
-        if total_frames == 0:
-            raise RuntimeError(f"Chunk {chunk_index}: decoded 0 frames")
-        assert frames_rgb[0] is not None
-        frame_h, frame_w = frames_rgb[0].shape[:2]
-
         audio_pcm_16k: dict[str, np.ndarray] = {}
-        for key, b in audio_slice_bytes_map.items():
-            # Accept compact Opus/Ogg, AAC/M4A, FLAC, or WAV audio slices transparently!
-            if len(b) >= 4 and b[:4] == b"OggS":
-                ap = work / f"{key}.ogg"
-            elif len(b) >= 4 and b[:4] == b"fLaC":
-                ap = work / f"{key}.flac"
-            elif len(b) >= 8 and b[4:8] == b"ftyp":
-                ap = work / f"{key}.m4a"
-            else:
-                ap = work / key
+        for key, b in audio_bytes_map.items():
+            ap = work / Path(key).name  # FFmpeg detects WAV/FLAC from the content
             ap.write_bytes(b)
             # Decode each unique audio track ONCE to 16 kHz mono float32 in memory (zero per-span ffmpeg!)
             audio_pcm_16k[key] = _decode_audio_to_16k_mono_f32(str(ap))
@@ -863,15 +728,13 @@ def _run_tbdub_slice_impl(
         valid_spans: list[tuple[int, dict, int, int, list[list[int]], int, np.ndarray]] = []
         frame_last_read: dict[int, int] = {}
         frame_last_write: dict[int, int] = {}
-        for si, rj in enumerate(local_render_jobs):
+        for si, rj in enumerate(render_jobs):
             f0 = max(0, min(total_frames, int(rj["f0"])))
             f1 = max(f0, min(total_frames, int(rj["f1"])))
             span_bboxes = rj["bboxes"][: max(0, f1 - f0)]
             if f1 - f0 < 2 or len(span_bboxes) < (f1 - f0):
                 continue
-            preroll_f, wav_start_s, wav_dur_s = _compute_span_preroll(
-                f0, f1, max_preroll=5, audio_offset_frames=audio_offset_frames, fps=float(FPS)
-            )
+            preroll_f, wav_start_s, wav_dur_s = _compute_span_preroll(f0, f1, max_preroll=5, fps=float(FPS))
             pcm_full = audio_pcm_16k[rj["audio_key"]]
             s0 = max(0, int(round(wav_start_s * 16000.0)))
             s_len = max(1, int(round(wav_dur_s * 16000.0)))
@@ -903,7 +766,7 @@ def _run_tbdub_slice_impl(
         spans_rendered = 0
         cpu_workers = min(8, max(2, os.cpu_count() or 4))
 
-        raw_out = work / f"slice_{chunk_index:02d}.mp4"
+        raw_out = work / "lipsync.mp4"
         streamer = _StreamingVideoEncoder(raw_out, frame_w, frame_h, fps=FPS, crf=18)
         streamed_up_to = 0
 
@@ -953,14 +816,12 @@ def _run_tbdub_slice_impl(
                         fast_model_fn,
                         frames_rgb[f0:f1],
                         span_bboxes,
-                        "",
-                        mode=mode,
+                        hubert_feats=hubert_by_si.pop(si),
+                        audio_num_samples_16k=int(len(pcm_slice)),
                         seed=seed,
                         preroll_frames=preroll_f,
                         preroll_rgb=pre_rgb,
                         preroll_bboxes=pre_bb,
-                        precomputed_hubert=hubert_by_si.pop(si, None),
-                        audio_num_samples_16k=int(len(pcm_slice)),
                         cpu_pool=cpu_pool,
                     )
                     clip_times.extend(ctimes)
@@ -1058,40 +919,26 @@ def _run_tbdub_slice_impl(
         out_bytes = raw_out.read_bytes()
 
     total_s = time.monotonic() - t_total0
-    rate_s = RTX5090_EST_USD_PER_HR / 3600.0
-    steady = clip_times[1:] if len(clip_times) > 1 else clip_times
-    avg_clip_s = sum(steady) / max(1, len(steady)) if steady else 0.0
+    steady = clip_times[1:] or clip_times
     stats = {
-        "chunk_index": chunk_index,
-        "task_id": os.environ.get("HOSTNAME") or "local",
-        "start_epoch": t_start_epoch,
-        "gpu_key": gpu_key,
-        "gpu_name": gpu_name,
-        "mode": mode,
         "tbdub_variant": f"teacher_{TBDUB_NUM_STEPS}s_sched_321_wan22_vae",
         "encoder": enc_name,
         "frames": total_frames,
         "spans_rendered": spans_rendered,
         "num_clips": len(clip_times),
-        "load_s": round(load_s, 2),
-        "norm_s": round(norm_s, 2),
-        "decode_s": round(decode_s, 2),
         "first_clip_s": round(clip_times[0], 3) if clip_times else 0.0,
-        "steady_dit_s_per_clip": round(avg_clip_s, 3),
+        "steady_dit_s_per_clip": round(sum(steady) / max(1, len(steady)), 3),
         "vae_total_s": round(vae_total_s, 3),
         "post_total_s": round(post_total_s, 2),
         "encode_s": round(enc_s, 2),
         "wall_total_s": round(total_s, 2),
-        "actual_run_usd": round(total_s * rate_s, 5),
+        "actual_run_usd": gpu_cost_usd(total_s),
         "alpha_overlays": alpha_overlays_out,
     }
     print(
-        f"[slice:{chunk_index}/{gpu_key}/{mode}] {total_frames}f, {spans_rendered} spans, {len(clip_times)} clips "
+        f"[tbdub] {total_frames}f, {spans_rendered} spans, {len(clip_times)} clips "
         f"in {total_s:.2f}s (1st={stats['first_clip_s']}s, dit={stats['steady_dit_s_per_clip']}s, "
         f"vae={stats['vae_total_s']}s, post={stats['post_total_s']}s, enc={stats['encode_s']}s, ${stats['actual_run_usd']:.4f})",
         flush=True,
     )
     return out_bytes, stats
-
-
-# ==============================================================================

@@ -63,9 +63,9 @@ def ensure_stems_weights() -> Path:
     return stems_dir
 
 
-def ensure_vision_asd_weights(tbdub_dir: Path | None = None) -> tuple[Path, Path, Path]:
+def ensure_vision_asd_weights() -> tuple[Path, Path, Path]:
     """Ensure RetinaFace-R34, Light-ASD, and Resemble-Enhance speech denoiser weights exist."""
-    dst_dir = tbdub_dir or (models_root() / "tbdub")
+    dst_dir = models_root() / "tbdub"
     dst_dir.mkdir(parents=True, exist_ok=True)
     retina_path = dst_dir / "retinaface_r34.pth"
     asd_path = dst_dir / "light_asd_talkset.model"
@@ -182,8 +182,8 @@ def ensure_all_weights() -> dict[str, float | int]:
     t0 = time.monotonic()
     inductor_cache_dir()
     ensure_stems_weights()
-    tbdub_dir, _ = ensure_tbdub_weights()
-    retina_p, asd_p, den_p = ensure_vision_asd_weights(tbdub_dir)
+    ensure_tbdub_weights()
+    retina_p, asd_p, den_p = ensure_vision_asd_weights()
     _, _, ov_ckpt = ensure_openvoice_v2_weights()
     gguf_path = ensure_drama3_weights()
     return {

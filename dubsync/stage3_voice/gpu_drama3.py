@@ -12,7 +12,6 @@ import os
 import re
 import signal
 import subprocess
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,17 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-
-def _nvidia_smi_used_gb() -> float:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=5,
-        ).strip()
-        return round(float(out.splitlines()[0].strip()) / 1024.0, 2)
-    except Exception:
-        return 0.0
+from dubsync.gpu.timeline import GanttRecorder
 
 
 def _stop_proc_group(proc: subprocess.Popen[Any] | None, *, grace_s: float = 5.0) -> None:
@@ -112,76 +101,6 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
         if style_clean and not t.lower().startswith(f"[{style_clean.lower()}]"):
             t = f"[{style_clean}] {t}"
     return t
-
-
-class GanttRecorder:
-    """Thread-safe timeline recorder for single-GPU stage profiling."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._t0 = time.monotonic()
-        self._events: list[dict[str, Any]] = []
-
-    def reset(self) -> None:
-        with self._lock:
-            self._t0 = time.monotonic()
-            self._events.clear()
-
-    def now_s(self) -> float:
-        return round(time.monotonic() - self._t0, 3)
-
-    def record(
-        self,
-        *,
-        stage: str,
-        sub_stage: str,
-        engine: str,
-        phase: str,
-        start_s: float,
-        end_s: float,
-        vram_gb: float | None = None,
-        meta: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        ev = {
-            "stage": stage,
-            "sub_stage": sub_stage,
-            "engine": engine,
-            "phase": phase,
-            "start_s": round(start_s, 3),
-            "end_s": round(end_s, 3),
-            "duration_s": round(max(0.0, end_s - start_s), 3),
-            "vram_gb": round(float(vram_gb), 2) if vram_gb is not None else _nvidia_smi_used_gb(),
-            "meta": dict(meta or {}),
-        }
-        with self._lock:
-            self._events.append(ev)
-        return ev
-
-    def span(self, *, stage: str, sub_stage: str, engine: str, phase: str, meta: dict[str, Any] | None = None):
-        recorder = self
-
-        class _SpanCtx:
-            def __enter__(self_ctx):
-                self_ctx._s0 = recorder.now_s()
-                return self_ctx
-
-            def __exit__(self_ctx, _exc_type, _exc, _tb):
-                recorder.record(
-                    stage=stage,
-                    sub_stage=sub_stage,
-                    engine=engine,
-                    phase=phase,
-                    start_s=self_ctx._s0,
-                    end_s=recorder.now_s(),
-                    meta=meta,
-                )
-                return False
-
-        return _SpanCtx()
-
-    def snapshot(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return list(self._events)
 
 
 @dataclass

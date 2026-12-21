@@ -8,29 +8,21 @@ import json
 import math
 import shutil
 import time
-import warnings
 import wave
 from pathlib import Path
 from typing import Callable, Sequence
 
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore", DeprecationWarning)
-    try:
-        import audioop  # type: ignore
-    except ImportError:
-        audioop = None  # type: ignore
-
 from dubsync.common.ffmpeg import probe_media_duration, run_ffmpeg
-from dubsync.common.vertex import resolve_gcp_access_token, vertex_api_base, vertex_http_json
+from dubsync.common.hydrogen import HydrogenReply, generate_json
+from dubsync.common.pcm import loud_windows, read_pcm16, write_pcm16
 from dubsync.config import Settings
-from dubsync.stage2_direct.director import _hedged_call
 from dubsync.stage2_direct.parsing import (
     _LANG_NAMES,
     _extract_json_payload,
-    estimate_speech_units,
     get_speech_pace,
     sanitize_vocal_tags,
 )
+
 
 def compute_bounded_atempo(
     actual_duration_s: float,
@@ -90,6 +82,12 @@ def fast_wav_duration(wav_path: Path) -> float | None:
     return None
 
 
+def wav_duration(wav_path: Path, *, ffprobe_bin: str = "ffprobe") -> float:
+    """Duration of any audio file: WAV header when possible, `ffprobe` otherwise."""
+    fast = fast_wav_duration(wav_path)
+    return fast if fast is not None else probe_media_duration(wav_path, ffprobe_bin=ffprobe_bin)
+
+
 def _strip_runaway_silence_tail(
     wav_path: Path,
     *,
@@ -101,47 +99,13 @@ def _strip_runaway_silence_tail(
 
     Returns True if the file was truncated cleanly.
     """
-    try:
-        with wave.open(str(wav_path), "rb") as wf:
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            n_frames = wf.getnframes()
-            if sw != 2 or sr <= 0 or n_frames <= 0:
-                return False
-            raw = wf.readframes(n_frames)
-    except Exception:
+    pcm = read_pcm16(wav_path)
+    if pcm is None:
         return False
-
-    win_frames = max(1, int(sr * 0.05))  # 50ms windows
-    thresh_rms = 10.0 ** (silence_db / 20.0)
-    bytes_per_win = win_frames * ch * 2
-    n_wins = (len(raw) + bytes_per_win - 1) // bytes_per_win
-
-    is_loud: list[bool] = []
-    if audioop is not None:
-        thresh_int = thresh_rms * 32768.0
-        for wi in range(n_wins):
-            chunk_b = raw[wi * bytes_per_win : (wi + 1) * bytes_per_win]
-            if not chunk_b:
-                is_loud.append(False)
-            else:
-                is_loud.append(audioop.rms(chunk_b, 2) >= thresh_int)
-    else:
-        samples = array.array("h")
-        samples.frombytes(raw)
-        step = win_frames * ch
-        for wi in range(n_wins):
-            chunk = samples[wi * step : (wi + 1) * step]
-            if not chunk:
-                is_loud.append(False)
-                continue
-            acc = 0.0
-            for v in chunk:
-                fv = v / 32768.0
-                acc += fv * fv
-            rms = math.sqrt(acc / len(chunk))
-            is_loud.append(rms >= thresh_rms)
+    raw, ch, sr = pcm
+    n_frames = len(raw) // (ch * 2)
+    is_loud = loud_windows(raw, max(1, int(sr * 0.05)) * ch * 2, silence_db)  # 50 ms windows
+    n_wins = len(is_loud)
 
     first_loud = next((i for i, flag in enumerate(is_loud) if flag), None)
     if first_loud is None:
@@ -183,11 +147,7 @@ def _strip_runaway_silence_tail(
         for c in range(ch):
             trimmed[base + c] = int(round(trimmed[base + c] * gain))
 
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(ch)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(trimmed.tobytes())
+    write_pcm16(wav_path, trimmed.tobytes(), channels=ch, sample_rate=sr)
     return True
 
 
@@ -203,47 +163,14 @@ def _compress_internal_pauses_wav(
     Uses a conservative `-46 dB` threshold (so soft trailing consonants are untouched) and a
     smooth `15 ms` cosine crossfade across every splice to eliminate clicks or abrupt cutoffs.
     """
-    try:
-        with wave.open(str(wav_path), "rb") as wf:
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            n_frames = wf.getnframes()
-            if sw != 2 or sr <= 0 or n_frames <= 0:
-                return False
-            raw = wf.readframes(n_frames)
-    except Exception:
+    pcm = read_pcm16(wav_path)
+    if pcm is None:
         return False
-
+    raw, ch, sr = pcm
     win_ms = 0.02  # 20ms windows for crisp consonant preservation
     win_frames = max(1, int(sr * win_ms))
-    bytes_per_win = win_frames * ch * 2
-    n_wins = (len(raw) + bytes_per_win - 1) // bytes_per_win
-    thresh_rms = 10.0 ** (silence_db / 20.0)
-
-    is_loud: list[bool] = []
-    if audioop is not None:
-        thresh_int = thresh_rms * 32768.0
-        for wi in range(n_wins):
-            chunk_b = raw[wi * bytes_per_win : (wi + 1) * bytes_per_win]
-            if not chunk_b:
-                is_loud.append(False)
-            else:
-                is_loud.append(audioop.rms(chunk_b, 2) >= thresh_int)
-    else:
-        samples = array.array("h")
-        samples.frombytes(raw)
-        step = win_frames * ch
-        for wi in range(n_wins):
-            chunk = samples[wi * step : (wi + 1) * step]
-            if not chunk:
-                is_loud.append(False)
-                continue
-            acc = 0.0
-            for v in chunk:
-                fv = v / 32768.0
-                acc += fv * fv
-            is_loud.append(math.sqrt(acc / len(chunk)) >= thresh_rms)
+    is_loud = loud_windows(raw, win_frames * ch * 2, silence_db)
+    n_wins = len(is_loud)
 
     keep_pause_wins = max(2, int(round(max_pause_s / win_ms)))
     cf_frames = max(1, int(round(crossfade_s * sr)))
@@ -301,11 +228,7 @@ def _compress_internal_pauses_wav(
     if not changed or len(out_samples) < int(sr * 0.08 * ch):
         return False
 
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(ch)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(out_samples.tobytes())
+    write_pcm16(wav_path, out_samples.tobytes(), channels=ch, sample_rate=sr)
     return True
 
 
@@ -314,13 +237,11 @@ def trim_tts_silence(
     output_wav: Path,
     *,
     threshold_db: float = -50.0,
-    min_silence_s: float = 0.03,
     lead_pad_s: float = 0.020,
     tail_pad_s: float = 0.045,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
     """Trim leading/trailing silence while preserving natural consonant decay (`45 ms` tail pad) and smooth edges."""
-    del min_silence_s  # kept in signature for backwards compatibility
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     # Normalize to 44.1 kHz mono PCM16 first (handles any input sample rate/channel layout cleanly)
     run_ffmpeg(
@@ -340,70 +261,36 @@ def trim_tts_silence(
     # Strip runaway dead-silence + EOS click tails (e.g. 159s silence + 0.1s click) before edge trim
     _strip_runaway_silence_tail(output_wav)
 
-    try:
-        with wave.open(str(output_wav), "rb") as wf:
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            n_frames = wf.getnframes()
-            raw = wf.readframes(n_frames) if (sw == 2 and sr > 0 and n_frames > 0) else b""
-    except Exception:
-        raw = b""
+    pcm = read_pcm16(output_wav)
+    if pcm is None:
+        return output_wav
+    raw, ch, sr = pcm
+    n_frames = len(raw) // (ch * 2)
+    win_frames = max(1, int(round(sr * 0.010)))  # 10 ms windows
+    loud = [i for i, flag in enumerate(loud_windows(raw, win_frames * ch * 2, threshold_db)) if flag]
+    if not loud:
+        return output_wav
 
-    if raw and sr > 0:
-        win_frames = max(1, int(round(sr * 0.010)))  # 10 ms windows
-        bytes_per_win = win_frames * ch * 2
-        n_wins = (len(raw) + bytes_per_win - 1) // bytes_per_win
-        thresh_rms = 10.0 ** (float(threshold_db) / 20.0)
-        first_loud: int | None = None
-        last_loud: int | None = None
-        if audioop is not None:
-            thresh_int = thresh_rms * 32768.0
-            for wi in range(n_wins):
-                chunk_b = raw[wi * bytes_per_win : (wi + 1) * bytes_per_win]
-                if chunk_b and audioop.rms(chunk_b, 2) >= thresh_int:
-                    if first_loud is None:
-                        first_loud = wi
-                    last_loud = wi
-        else:
-            samps = array.array("h")
-            samps.frombytes(raw)
-            step = win_frames * ch
-            for wi in range(n_wins):
-                chunk = samps[wi * step : (wi + 1) * step]
-                if not chunk:
-                    continue
-                acc = sum((v / 32768.0) ** 2 for v in chunk)
-                if math.sqrt(acc / len(chunk)) >= thresh_rms:
-                    if first_loud is None:
-                        first_loud = wi
-                    last_loud = wi
+    start_f = max(0, loud[0] * win_frames - int(round(max(0.0, lead_pad_s) * sr)))
+    end_f = min(n_frames, (loud[-1] + 1) * win_frames + int(round(max(0.0, tail_pad_s) * sr)))
+    if end_f - start_f < int(0.05 * sr):
+        return output_wav
 
-        if first_loud is not None and last_loud is not None:
-            lead_frames = int(round(max(0.0, lead_pad_s) * sr))
-            tail_frames = int(round(max(0.0, tail_pad_s) * sr))
-            start_f = max(0, first_loud * win_frames - lead_frames)
-            end_f = min(n_frames, (last_loud + 1) * win_frames + tail_frames)
-            if end_f - start_f >= int(0.05 * sr):
-                samps = array.array("h")
-                samps.frombytes(raw[start_f * ch * 2 : end_f * ch * 2])
-                kept_frames = len(samps) // ch
-                fade_in_f = min(int(round(0.006 * sr)), kept_frames // 4)
-                fade_out_f = min(int(round(0.018 * sr)), kept_frames // 4)
-                for fi in range(fade_in_f):
-                    g = fi / float(max(1, fade_in_f))
-                    for c_i in range(ch):
-                        samps[fi * ch + c_i] = int(round(samps[fi * ch + c_i] * g))
-                for fi in range(fade_out_f):
-                    g = (fade_out_f - 1 - fi) / float(max(1, fade_out_f))
-                    idx_f = kept_frames - fade_out_f + fi
-                    for c_i in range(ch):
-                        samps[idx_f * ch + c_i] = int(round(samps[idx_f * ch + c_i] * g))
-                with wave.open(str(output_wav), "wb") as wf:
-                    wf.setnchannels(ch)
-                    wf.setsampwidth(2)
-                    wf.setframerate(sr)
-                    wf.writeframes(samps.tobytes())
+    samps = array.array("h")
+    samps.frombytes(raw[start_f * ch * 2 : end_f * ch * 2])
+    kept_frames = len(samps) // ch
+    fade_in_f = min(int(round(0.006 * sr)), kept_frames // 4)
+    fade_out_f = min(int(round(0.018 * sr)), kept_frames // 4)
+    for fi in range(fade_in_f):
+        g = fi / float(max(1, fade_in_f))
+        for c_i in range(ch):
+            samps[fi * ch + c_i] = int(round(samps[fi * ch + c_i] * g))
+    for fi in range(fade_out_f):
+        g = (fade_out_f - 1 - fi) / float(max(1, fade_out_f))
+        idx_f = kept_frames - fade_out_f + fi
+        for c_i in range(ch):
+            samps[idx_f * ch + c_i] = int(round(samps[idx_f * ch + c_i] * g))
+    write_pcm16(output_wav, samps.tobytes(), channels=ch, sample_rate=sr)
     return output_wav
 
 
@@ -429,9 +316,7 @@ def calibrate_anchor_pace(
 
     Returns `(old_dur_s, new_dur_s, applied_atempo)`.
     """
-    dur0 = fast_wav_duration(anchor_wav)
-    if dur0 is None:
-        dur0 = probe_media_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
+    dur0 = wav_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
     if dur0 <= 0.35 or speech_units <= 2.0 or target_units_per_s <= 0.5:
         return round(float(dur0), 3), round(float(dur0), 3), 1.0
 
@@ -478,7 +363,7 @@ def calibrate_anchor_pace(
         ffmpeg_bin=ffmpeg_bin,
     )
     tmp_wav.replace(anchor_wav)
-    dur_final = fast_wav_duration(anchor_wav) or probe_media_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
+    dur_final = wav_duration(anchor_wav, ffprobe_bin=ffprobe_bin)
     return round(dur0, 3), round(float(dur_final), 3), round(float(ratio), 3)
 
 
@@ -492,26 +377,20 @@ def fit_segment_to_window(
     max_duration_s: float | None = None,
     emergency_max_atempo: float = 1.38,
     energy_offset_db: float = 0.0,
-    already_trimmed: bool = False,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> tuple[Path, float]:
-    """Trim TTS silence, apply per-clause energy offset, and align tightly to original window.
+    """Align one silence-trimmed clip tightly to its original window, with an optional energy offset.
 
     When `max_duration_s` is provided (strict non-overlap slot cap), overlong clauses first
     squeeze long internal pauses, then permit bounded emergency `atempo` up to
     `emergency_max_atempo`, and finally apply a smooth `atrim`+`afade` safety cap so a clause
     can never bleed over the next speaker or turn.
     """
-    trimmed_wav = output_wav.with_name(f"{output_wav.stem}_trimmed.wav")
-    if already_trimmed:
-        shutil.copy2(input_wav, trimmed_wav)
-    else:
-        trim_tts_silence(input_wav, trimmed_wav, ffmpeg_bin=ffmpeg_bin)
+    trimmed_wav = output_wav.with_name(f"{output_wav.stem}_trimmed.wav")  # scratch copy: pause squeeze edits it
+    shutil.copy2(input_wav, trimmed_wav)
 
-    actual_duration_s = fast_wav_duration(trimmed_wav)
-    if actual_duration_s is None:
-        actual_duration_s = probe_media_duration(trimmed_wav, ffprobe_bin=ffprobe_bin)
+    actual_duration_s = wav_duration(trimmed_wav, ffprobe_bin=ffprobe_bin)
 
     # If the clip would overflow its hard slot cap even at normal max_atempo, tighten long internal pauses first
     if max_duration_s is not None and max_duration_s > 0.08 and actual_duration_s > max_duration_s * max_atempo:
@@ -579,18 +458,15 @@ def rewrite_mismatched_batches_with_hydrogen(
     accent_style_prompt: str = "",
     settings: Settings,
     log_cb: Callable[[str], None] | None = None,
-) -> tuple[dict[int, str], float, dict[str, int]]:
+) -> tuple[dict[int, str], float]:
     """Closed-loop text-only Gemini 4 Hydrogen (`LOW`) rewrite for Pass-1 out-of-band TTS batches.
 
     Takes exact measured Pass-1 TTS durations and each cast voice's true speech rate, then
     rewrites ONLY the flagged short/long batches in ONE fast (~2.5-4s, ~$0.005) text-only JSON call.
-    Returns `(rewrites_by_batch_index, estimated_cost_usd, usage)`.
+    Returns `(rewrites_by_batch_index, estimated_cost_usd)`.
     """
-    if not flagged_batches :
-        return {}, 0.0, {}
-    project_id = settings.google_cloud_project.strip()
-    if not project_id:
-        return {}, 0.0, {}
+    if not flagged_batches or not settings.google_cloud_project.strip():
+        return {}, 0.0
 
     tgt_name = _LANG_NAMES.get(target_lang.lower(), target_lang)
     pace = get_speech_pace(target_lang)
@@ -617,15 +493,8 @@ def rewrite_mismatched_batches_with_hydrogen(
         )
 
     t0 = time.monotonic()
-    token = resolve_gcp_access_token(settings.vertex_access_token)
-    model_id = settings.vertex_hydrogen_model
-    location = settings.vertex_location
-    url = (
-        f"{vertex_api_base(location)}/v1beta1/projects/{project_id}/locations/{location}"
-        f"/publishers/google/models/{model_id}:generateContent"
-    )
 
-    def _rewrite_group(group: list[dict]) -> tuple[dict[int, str], int, int, int]:
+    def _rewrite_group(group: list[dict]) -> tuple[dict[int, str], HydrogenReply]:
         g_prompt = (
             f"You are a precision dubbing script doctor refining {tgt_name} ({accent}) dubbing lines after "
             "actual Stage 3 TTS timing measurement.\n"
@@ -652,25 +521,13 @@ def rewrite_mismatched_batches_with_hydrogen(
             "Keep internal reasoning ultra-brief (under 25 words; do not compare multiple drafts). "
             'Output ONLY compact minified single-line JSON (no indentation) matching: {"rewrites":[{"batch_index":0,"translated_text":"..."}]}'
         )
-        req_body = {
-            "contents": [{"role": "user", "parts": [{"text": g_prompt}]}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "thinkingConfig": {"thinkingLevel": "LOW"},
-            },
-        }
-        resp = _hedged_call(
-            lambda: vertex_http_json(url, method="POST", payload=req_body, access_token=token, timeout_s=35.0),
-            hedge_after_s=5.5,
-        )  # type: ignore[assignment]
-        parts = resp.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        content = next((str(p.get("text", "")) for p in parts if p.get("text") and not p.get("thought")), "")
-        if not content:
-            content = next((str(p.get("text", "")) for p in parts if p.get("text")), "")
-        if not content:
-            raise RuntimeError(f"Hydrogen duration feedback returned empty text: {json.dumps(resp)[:300]}")
+        reply = generate_json(
+            [{"text": g_prompt}], settings=settings, thinking_level="LOW", timeout_s=35.0, hedge_after_s=5.5
+        )
+        if not reply.text:
+            raise RuntimeError(f"Hydrogen duration feedback returned empty text [{reply.describe()}]")
 
-        parsed = _extract_json_payload(content)
+        parsed = _extract_json_payload(reply.text)
         raw_list = parsed.get("rewrites", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
         allowed_indices = {int(it["batch_index"]) for it in group}
         g_rewrites: dict[int, str] = {}
@@ -686,13 +543,7 @@ def rewrite_mismatched_batches_with_hydrogen(
             txt = sanitize_vocal_tags(str(entry.get("translated_text") or "").strip())
             if txt:
                 g_rewrites[b_idx] = txt
-        ru = resp.get("usageMetadata") or {}
-        return (
-            g_rewrites,
-            int(ru.get("promptTokenCount", 0) or 0),
-            int(ru.get("candidatesTokenCount", 0) or 0),
-            int(ru.get("thoughtsTokenCount", 0) or 0),
-        )
+        return g_rewrites, reply
 
     # Split flagged sets into <=4 parallel mini-batches of <=2 items each -> ~5-7s on Hydrogen!
     if len(items_payload) <= 2:
@@ -701,28 +552,14 @@ def rewrite_mismatched_batches_with_hydrogen(
         n_groups = min(4, (len(items_payload) + 1) // 2)
         groups = [items_payload[i::n_groups] for i in range(n_groups)]
 
-    rewrites: dict[int, str] = {}
-    in_tok = 0
-    out_tok = 0
-    think_tok = 0
-    if len(groups) == 1:
-        g_rw, gi, go, gt = _rewrite_group(groups[0])
-        rewrites.update(g_rw)
-        in_tok, out_tok, think_tok = gi, go, gt
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as fpool:
-            for g_rw, gi, go, gt in fpool.map(_rewrite_group, groups):
-                rewrites.update(g_rw)
-                in_tok += gi
-                out_tok += go
-                think_tok += gt
-
-    est_usd = round((in_tok * 1.50 + (out_tok + think_tok) * 7.50) / 1_000_000.0, 5)
-    usage = {"prompt_tokens": in_tok, "output_tokens": out_tok, "thinking_tokens": think_tok}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        results = list(pool.map(_rewrite_group, groups))
+    rewrites = {idx: txt for group_rewrites, _ in results for idx, txt in group_rewrites.items()}
+    est_usd = round(sum(reply.cost_usd for _, reply in results), 5)
     if log_cb:
         log_cb(
             f"Hydrogen closed-loop feedback ({len(groups)} grp) rewrote {len(rewrites)}/{len(flagged_batches)} out-of-band "
-            f"batch(es) in {time.monotonic() - t0:.1f}s [in={in_tok}, out={out_tok}, think={think_tok}, ~${est_usd:.4f}]."
+            f"batch(es) in {time.monotonic() - t0:.1f}s [~${est_usd:.4f}]."
         )
-    return rewrites, est_usd, usage
+    return rewrites, est_usd
 

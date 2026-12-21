@@ -164,10 +164,8 @@ class _RetinaFaceGPU:
         low_thresh: float = 0.25,
         nms_thresh: float = 0.40,
         max_faces: int = 8,
-        already_resized: bool = False,
     ) -> list[list[tuple]]:
-        """Run GPU RetinaFace on a batch of BGR frames -> list of `[(cx, cy, x1, y1, x2, y2, score), ...]`."""
-        import cv2
+        """Run GPU RetinaFace on BGR frames already sized to `detect_dims()` -> list of `[(cx, cy, x1, y1, x2, y2, score), ...]`."""
         import numpy as np
         import torch
 
@@ -181,16 +179,7 @@ class _RetinaFaceGPU:
         priors = self._get_priors(det_h, det_w)
         min_face_px = max(32.0, float(min(full_w, full_h)) * 0.045)
 
-        if already_resized:
-            resized = bgr_frames
-        else:
-            resized = [
-                cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
-                if (det_w != full_w or det_h != full_h)
-                else bgr
-                for bgr in bgr_frames
-            ]
-        batch_u8 = np.stack(resized, axis=0)  # [B, H, W, 3] BGR
+        batch_u8 = np.stack(bgr_frames, axis=0)  # [B, H, W, 3] BGR
 
         with torch.inference_mode():
             t_in = torch.from_numpy(batch_u8).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float()

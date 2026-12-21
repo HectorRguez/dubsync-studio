@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import gc
 import math
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-from dubsync.config import RTX5090_EST_USD_PER_HR
-from dubsync.gpu.weights import ensure_openvoice_v2_weights, models_root
 
 class _OpenVoiceV2Converter:
     """MIT-licensed OpenVoice v2 ToneColorConverter hosted directly inside DubSyncWorker (~131 MB VRAM).
@@ -246,16 +241,5 @@ class _OpenVoiceV2Converter:
             "speakers_cloned": speakers_cloned,
             "speakers_skipped": speakers_skipped,
             "clips_converted": clips_converted,
-            "usd": round(wall_s * (RTX5090_EST_USD_PER_HR / 3600.0), 5),
         }
         return converted_clips, stats
-_DRAMA3_INLINE_CUE_MAP: dict[str, str] = {
-    "laugh": "[laugh]",
-    "chuckle": "[chuckle]",
-    "sigh": "[sigh]",
-    "gasp": "[gasp]",
-    "breath": "[breath]",
-    "short pause": "[short pause]",
-}
-_DRAMA3_SCOPED_TAGS: frozenset[str] = frozenset({"whisper", "emphasis"})
-

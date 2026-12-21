@@ -12,12 +12,23 @@ VERTEX_HYDROGEN_MODEL = "gemini-4-hydrogen"
 VERTEX_THINKING_LEVEL = "MEDIUM"
 VERTEX_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 
+# Vertex AI list prices (USD per million tokens; thinking tokens bill as output)
+HYDROGEN_USD_PER_M_INPUT = 1.50
+HYDROGEN_USD_PER_M_OUTPUT = 7.50
+TTS_USD_PER_M_INPUT = 0.50
+TTS_USD_PER_M_AUDIO = 10.0
+
 AUDIO_TARGET_LUFS = -16.0
 AUDIO_ATEMPO_MIN = 0.95
 AUDIO_ATEMPO_MAX = 1.18
-AUDIO_BG_GAIN_DB = -2.0
 FPS = 25
-RTX5090_EST_USD_PER_HR = 0.75
+# One GPU price for every stage's cost estimate (override with DUBSYNC_GPU_HOURLY_USD)
+RTX5090_EST_USD_PER_HR = float(os.environ.get("DUBSYNC_GPU_HOURLY_USD", "0.75"))
+
+
+def gpu_cost_usd(wall_s: float) -> float:
+    """Estimated GPU cost of `wall_s` seconds."""
+    return round(wall_s * RTX5090_EST_USD_PER_HR / 3600.0, 5)
 
 
 def _load_dotenv(env_path: Path) -> None:
@@ -52,7 +63,6 @@ class Settings:
     audio_target_lufs: float = AUDIO_TARGET_LUFS
     audio_atempo_min: float = AUDIO_ATEMPO_MIN
     audio_atempo_max: float = AUDIO_ATEMPO_MAX
-    audio_bg_gain_db: float = AUDIO_BG_GAIN_DB
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
 
