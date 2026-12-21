@@ -91,11 +91,13 @@ RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAtt
        pip install --no-build-isolation --no-deps . \
     && rm -rf /tmp/SageAttention
 
-# 0xShug0/audio.cpp compiled for Blackwell sm_120 (Fish Audio Drama 3 GGUF engine)
+# 0xShug0/audio.cpp compiled for Blackwell sm_120 (Fish Audio Drama 3 GGUF engine, portable CPU flags)
 RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /tmp/audio.cpp \
     && cmake -S /tmp/audio.cpp -B /tmp/audio.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
+        -DGGML_NATIVE=OFF \
+        -DGGML_AVX2=ON \
         -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
         -DAUDIOCPP_BUILD_SERVER=ON \
     && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
