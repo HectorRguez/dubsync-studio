@@ -2,10 +2,16 @@
   "cdnBase": "https://storage.googleapis.com/dubsync-studio-showcase/videos",
   "generatedAt": "2026-12-21T09:15:00Z",
   "demo": {
-    "title": "DubSync Studio — Tears of Steel Demo",
-    "file": "dubsync_commercial.mp4?v=3",
-    "poster": "posters/overview.webp",
-    "durationS": 27.68
+    "title": "Tears of Steel",
+    "poster": "posters/01_tears_of_steel.webp",
+    "durationS": 28.0,
+    "defaultTrackId": "es",
+    "tracks": [
+      { "id": "en", "label": "Original", "file": "01_tears_of_steel_en_original.mp4" },
+      { "id": "es", "label": "Español", "file": "01_tears_of_steel_es.mp4" },
+      { "id": "fr", "label": "Français", "file": "01_tears_of_steel_fr.mp4" },
+      { "id": "masks", "label": "Masks", "file": "01_tears_of_steel_masks.mp4" }
+    ]
   },
   "summary": {
     "hardware": "1× NVIDIA RTX 5090 (32 GB)",

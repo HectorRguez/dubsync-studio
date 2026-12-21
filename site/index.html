@@ -19,35 +19,14 @@
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
 
-  <header class="top glass">
-    <a class="brand" href="#demo">
-      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="ds-logo-g" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
-            <stop stop-color="#818cf8"/>
-            <stop offset="1" stop-color="#4f46e5"/>
-          </linearGradient>
-          <mask id="ds-logo-m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
-            <rect width="64" height="64" fill="#fff"/>
-            <path d="M1 32H13C16 32 16 34.5 19 34.5C22.25 34.5 22.25 27.5 25.5 27.5C28.75 27.5 28.75 38 32 38C35.25 38 35.25 27.5 38.5 27.5C41.75 27.5 41.75 34.5 45 34.5C48 34.5 48 32 51 32H63" stroke="#000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-          </mask>
-        </defs>
-        <path mask="url(#ds-logo-m)" fill="url(#ds-logo-g)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z"/>
-      </svg>
-      DubSync Studio
-    </a>
-    <nav aria-label="Sections">
-      <a href="#compare">Compare</a>
-      <a href="#languages">Languages</a>
-      <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
-    </nav>
-  </header>
-
   <main>
     <section id="demo" aria-label="Demo">
       <h1 class="vh">DubSync Studio</h1>
+      <div class="hero-bar">
+        <div class="hero-langs glass seg scroll-x" data-demo-tracks role="group" aria-label="Language"><span class="thumb"></span></div>
+      </div>
       <div class="player player--demo" data-demo-stage>
-        <div class="stage">
+        <div class="stage stage--cinema">
           <video data-demo-video playsinline preload="metadata"></video>
           <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
           <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
@@ -55,7 +34,7 @@
             <button class="hb" data-demo-play type="button"></button>
             <span class="t num" data-demo-cur>0:00</span>
             <input data-demo-seek data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
-            <span class="t num" data-demo-dur>0:27</span>
+            <span class="t num" data-demo-dur>0:28</span>
             <button class="hb" data-demo-mute type="button"></button>
             <button class="hb" data-demo-fs type="button"></button>
           </div>
@@ -90,7 +69,6 @@
             <thead>
               <tr>
                 <th scope="col">Provider</th>
-                <th scope="col">Released</th>
                 <th scope="col" class="num">Clip</th>
                 <th scope="col" class="num">$/min</th>
                 <th scope="col" class="num">Time</th>
@@ -109,7 +87,25 @@
     </section>
   </main>
 
-  <footer>Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a></footer>
+  <footer>
+    <span class="foot-brand">
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="ds-logo-g" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#818cf8"/>
+            <stop offset="1" stop-color="#4f46e5"/>
+          </linearGradient>
+          <mask id="ds-logo-m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+            <rect width="64" height="64" fill="#fff"/>
+            <path d="M1 32H13C16 32 16 34.5 19 34.5C22.25 34.5 22.25 27.5 25.5 27.5C28.75 27.5 28.75 38 32 38C35.25 38 35.25 27.5 38.5 27.5C41.75 27.5 41.75 34.5 45 34.5C48 34.5 48 32 51 32H63" stroke="#000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </mask>
+        </defs>
+        <path mask="url(#ds-logo-m)" fill="url(#ds-logo-g)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z"/>
+      </svg>
+      DubSync Studio
+    </span>
+    · Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
+  </footer>
 
   <script src="app.js" defer></script>
 </body>

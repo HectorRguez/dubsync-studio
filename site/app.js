@@ -181,14 +181,18 @@
     fill('[data-mute], [data-demo-mute]', ICON.sound + ICON.muted);
     fill('[data-fs], [data-demo-fs]', ICON.full);
 
-    /* ---------- hero demo video ---------- */
-    if (DATA.demo) {
+    /* ---------- interactive hero switcher ---------- */
+    if (DATA.demo && Array.isArray(DATA.demo.tracks) && DATA.demo.tracks.length) {
       const dStage = $('[data-demo-stage]');
       const dVideo = $('[data-demo-video]');
+      const dTracksEl = $('[data-demo-tracks]');
+      let dTrack = DATA.demo.tracks.find((t) => t.id === DATA.demo.defaultTrackId) || DATA.demo.tracks[0];
+
       dVideo.poster = DATA.demo.poster || posterFor('01_tears_of_steel');
-      dVideo.src = url(DATA.demo.file);
+      dVideo.src = url(dTrack.file);
       dVideo.dataset.src = dVideo.src;
       $$('[data-ambient]').forEach((n) => { n.style.backgroundImage = `url("${dVideo.poster}")`; });
+
       const paintDemo = wireHudPlayer(
         dStage,
         dVideo,
@@ -198,8 +202,24 @@
         $('[data-demo-dur]'),
         $('[data-demo-mute]'),
         $('[data-demo-fs]'),
-        () => DATA.demo.durationS || 27.68,
+        () => DATA.demo.durationS || 28.0,
       );
+
+      DATA.demo.tracks.forEach((t) => {
+        const b = el('button', 'opt');
+        b.type = 'button';
+        b.dataset.id = t.id;
+        b.setAttribute('aria-pressed', String(t.id === dTrack.id));
+        if (t.highlight) b.classList.add('is-ours');
+        b.append(el('span', 'opt-t', t.label));
+        b.addEventListener('click', () => {
+          if (t === dTrack) return;
+          dTrack = t;
+          press(dTracksEl, b);
+          swap(dStage, dVideo, url(dTrack.file));
+        });
+        dTracksEl.append(b);
+      });
       paintDemo();
     }
 
@@ -227,38 +247,30 @@
 
     function renderTable() {
       tbody.textContent = '';
-      clip.tracks.forEach((t) => {
-        const tr = el('tr');
-        tr.dataset.track = t.id;
-        if (t.highlight) tr.classList.add('is-ours');
-        if (t.id === track.id) tr.classList.add('is-active');
+      clip.tracks
+        .filter((t) => t.id !== 'original')
+        .forEach((t) => {
+          const tr = el('tr');
+          tr.dataset.track = t.id;
+          if (t.highlight) tr.classList.add('is-ours');
+          if (t.id === track.id) tr.classList.add('is-active');
 
-        const th = el('th', 'c-provider');
-        th.scope = 'row';
-        th.append(el('span', 'p-name', t.provider), el('span', 'p-tier', t.tier));
+          const th = el('th', 'c-provider');
+          th.scope = 'row';
+          th.append(el('span', 'p-name', t.provider), el('span', 'p-tier', t.tier));
 
-        const rel = el('td', 'c-released');
-        String(t.released).split(' + ').forEach((part) => {
-          const m = part.match(/^(.*?)\s*\((.*)\)$/);
-          const line = el('span', 'r-line');
-          line.append(el('span', 'r-when', m ? m[1] : part));
-          if (m) line.append(' ', el('span', 'r-what', m[2]));
-          rel.append(line);
+          const drift = t.durationS - clip.sourceDurationS;
+          const dur = el('td', 'num c-duration');
+          dur.append(el('span', 'd-len', secs(t.durationS)));
+          const d = el('span', 'd-drift', (drift > 0.004 ? '+' : drift < -0.004 ? '−' : '') + secs(Math.abs(drift)));
+          if (Math.abs(drift) < 0.005) d.classList.add('is-zero');
+          dur.append(' ', d);
+
+          const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
+          tr.append(th, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
+          tr.addEventListener('click', () => selectTrack(t.id));
+          tbody.append(tr);
         });
-
-        const isSource = t.id === 'original';
-        const drift = t.durationS - clip.sourceDurationS;
-        const dur = el('td', 'num c-duration');
-        dur.append(el('span', 'd-len', secs(t.durationS)));
-        const d = el('span', 'd-drift', isSource ? '—' : (drift > 0.004 ? '+' : drift < -0.004 ? '−' : '') + secs(Math.abs(drift)));
-        if (isSource || Math.abs(drift) < 0.005) d.classList.add('is-zero');
-        dur.append(' ', d);
-
-        const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
-        tr.append(th, rel, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
-        tr.addEventListener('click', () => selectTrack(t.id));
-        tbody.append(tr);
-      });
     }
 
     function selectTrack(id) {
