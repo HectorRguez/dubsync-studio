@@ -577,7 +577,7 @@ def run_voice_synthesis(
                 trimmed_durs[b_idx] = d
         timings["pass1_trim_s"] = round(time.monotonic() - t_trim0, 2)
 
-        if enable_duration_feedback and not settings.mock_pipeline:
+        if enable_duration_feedback:
             base_rate = get_speech_pace(target_lang).units_per_s
             rates_by_spk: dict[str, list[float]] = {}
             units_by_batch: dict[int, float] = {}
