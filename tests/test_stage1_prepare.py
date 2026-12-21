@@ -54,6 +54,32 @@ def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:
     assert 2.7 <= windows[1][0] <= 2.9 and 4.3 <= windows[1][1] <= 4.5
 
 
+def test_extract_vocal_windows_preserves_quiet_chuckle_despite_later_shouting() -> None:
+    # 10 seconds @ 25 fps = 250 frames:
+    # - 0.72s-2.56s (f18-f64): normal dialogue (-15 dB)
+    # - 2.60s-2.80s (f65-f70): brief pause (-46 dB)
+    # - 2.84s-3.40s (f71-f85): quiet chuckle (-34 dB to -30 dB)
+    # - 3.44s-5.08s (f86-f127): pure silence (-55 dB)
+    # - 6.00s-9.00s (f150-f225): loud shouting (-9 dB, drives p95 up to -9 dB!)
+    env = [-55.0] * 250
+    for i in range(18, 64):
+        env[i] = -15.0
+    for i in range(64, 71):
+        env[i] = -46.0
+    for i in range(71, 86):
+        env[i] = -34.0 if i % 2 == 0 else -30.0
+    for i in range(150, 225):
+        env[i] = -9.0
+
+    windows = extract_vocal_windows_from_envelope(env, fps=25.0)
+    assert len(windows) == 2
+    # Window 0 must extend past the quiet chuckle (~3.40s) instead of truncating at 2.56s
+    assert 0.68 <= windows[0][0] <= 0.76
+    assert windows[0][1] >= 3.36
+    # Loud shouting window stays cleanly separate (silence 3.44s-5.96s excluded)
+    assert 5.95 <= windows[1][0] <= 6.05
+
+
 def test_build_speaker_reference_windows_excludes_overlaps() -> None:
     segs = [
         SpeechSegment(index=0, start=0.0, end=5.0, text="a", speaker_id="SPEAKER_00", speaker_slot="left"),
@@ -70,6 +96,28 @@ def test_build_speaker_reference_windows_excludes_overlaps() -> None:
     profiles = build_speaker_profiles(segs, multi_speaker=True)
     assert profiles["SPEAKER_00"].speaker_slot == "left"
     assert profiles["SPEAKER_01"].speaker_slot == "right"
+
+
+def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -> None:
+    segs = [
+        SpeechSegment(index=0, start=0.72, end=2.56, text="You're ready.", speaker_id="SPEAKER_00", delivery_style="Warm encouraging", energy_offset_db=0.5),
+        SpeechSegment(index=1, start=5.12, end=6.20, text="How's it looking?", speaker_id="SPEAKER_00", delivery_style="Urgent radio check-in", energy_offset_db=1.0),
+        SpeechSegment(index=2, start=11.0, end=24.0, text="Go go go!", speaker_id="SPEAKER_00", delivery_style="Intense hyped-up shouting", energy_offset_db=1.5),
+    ]
+    # 1. Explicit Stage 2 calm speaker_voice_refs wins directly
+    refs_pref = build_speaker_reference_windows(segs, preferred_voice_refs={"SPEAKER_00": [0.72, 2.56]})
+    assert refs_pref["SPEAKER_00"] == [[0.77, 2.51]]
+
+    # 2. Without preferred_voice_refs, shouting & radio lines are filtered out in favor of calm speech
+    refs_calm = build_speaker_reference_windows(segs)
+    assert len(refs_calm["SPEAKER_00"]) == 1
+    assert refs_calm["SPEAKER_00"][0][1] <= 2.60
+
+    # 3. Graceful fallback if all segments are shouting (never empty)
+    only_shout = [segs[2]]
+    refs_fb = build_speaker_reference_windows(only_shout, max_total_s=8.0)
+    assert len(refs_fb["SPEAKER_00"]) == 1
+    assert refs_fb["SPEAKER_00"][0][1] - refs_fb["SPEAKER_00"][0][0] <= 8.01
 
 
 def test_ocsort_tracks_two_distinct_faces_across_frames() -> None:

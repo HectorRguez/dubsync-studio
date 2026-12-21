@@ -119,6 +119,24 @@ ALLOWED_SCOPED_TAGS: tuple[str, ...] = (
     "emphasis",
 )
 _ALLOWED_VOCAL_TAG_SET = frozenset(ALLOWED_VOCAL_TAGS)
+_VOCAL_TAG_ALIASES: dict[str, str] = {
+    "laughs": "laugh",
+    "laughing": "laugh",
+    "laughter": "laugh",
+    "giggle": "chuckle",
+    "giggles": "chuckle",
+    "chuckles": "chuckle",
+    "chuckling": "chuckle",
+    "snicker": "chuckle",
+    "sighs": "sigh",
+    "sighing": "sigh",
+    "gasps": "gasp",
+    "gasping": "gasp",
+    "breaths": "breath",
+    "inhale": "breath",
+    "exhale": "breath",
+    "pause": "short pause",
+}
 _ALLOWED_SCOPED_TAG_SET = frozenset(ALLOWED_SCOPED_TAGS)
 _ANGLE_TAG_RE = re.compile(r"<([^<>]{1,32})>")
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -135,8 +153,9 @@ def sanitize_vocal_tags(text: str) -> str:
 
     def _repl(match: re.Match[str]) -> str:
         inner = _MULTI_SPACE_RE.sub(" ", match.group(1)).strip().lower()
-        if inner in _ALLOWED_VOCAL_TAG_SET:
-            return f"<{inner}>"
+        canonical = _VOCAL_TAG_ALIASES.get(inner, inner)
+        if canonical in _ALLOWED_VOCAL_TAG_SET:
+            return f"<{canonical}>"
         is_close = inner.startswith("/")
         tag_name = inner[1:].strip() if is_close else inner
         if tag_name in balanced_scoped:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from dubsync.types import FaceSlot, SpeechSegment
 
@@ -67,48 +67,156 @@ def detect_overlapping_intervals(segments: Sequence[SpeechSegment]) -> list[tupl
     return _merge_intervals(overlaps)
 
 
+_STRAINED_STYLE_RE = None
+
+
+def _is_strained_reference_segment(seg: SpeechSegment) -> bool:
+    """True when a segment is shouting, radio-distorted, whispered, or laughing (poor timbre ref)."""
+    import re
+
+    global _STRAINED_STYLE_RE
+    if _STRAINED_STYLE_RE is None:
+        _STRAINED_STYLE_RE = re.compile(
+            r"\b(?:shout\w*|scream\w*|yell\w*|roar\w*|radio|walkie|phone|whisper\w*|laugh\w*|chuckl\w*|cry\w*|sob\w*|cheer\w*|hype\w*)\b",
+            re.IGNORECASE,
+        )
+    if abs(float(seg.energy_offset_db or 0.0)) >= 1.2:
+        return True
+    style = (seg.delivery_style or "").strip()
+    if style and _STRAINED_STYLE_RE.search(style):
+        return True
+    txt = f"{seg.text or ''} {seg.translated_text or ''}".lower()
+    if any(tag in txt for tag in ("<laugh>", "<chuckle>", "<gasp>", "<whisper>")):
+        return True
+    return False
+
+
+def _segment_active_rms_db(
+    seg: SpeechSegment,
+    env_10hz_db: Sequence[float] | None,
+) -> float | None:
+    if not env_10hz_db:
+        return None
+    i0 = max(0, min(len(env_10hz_db) - 1, int(math.floor(float(seg.start) * 10.0))))
+    i1 = max(i0 + 1, min(len(env_10hz_db), int(math.ceil(float(seg.end) * 10.0))))
+    active = sorted(float(v) for v in env_10hz_db[i0:i1] if float(v) > -48.0)
+    if not active:
+        return None
+    return active[int(round((len(active) - 1) * 0.75))]
+
+
+def _subtract_overlaps(
+    span: tuple[float, float],
+    overlaps: Sequence[tuple[float, float]],
+    *,
+    edge_trim_s: float = 0.05,
+    min_seg_s: float = 0.35,
+) -> list[tuple[float, float]]:
+    pieces = [(float(span[0]), float(span[1]))]
+    for ov_s, ov_e in overlaps:
+        next_pieces: list[tuple[float, float]] = []
+        for a, b in pieces:
+            if ov_e <= a or ov_s >= b:
+                next_pieces.append((a, b))
+            else:
+                if ov_s > a:
+                    next_pieces.append((a, ov_s))
+                if ov_e < b:
+                    next_pieces.append((ov_e, b))
+        pieces = next_pieces
+    out: list[tuple[float, float]] = []
+    for a, b in pieces:
+        if b - a > 0.60:
+            a += edge_trim_s
+            b -= edge_trim_s
+        if b - a >= min_seg_s:
+            out.append((round(a, 3), round(b, 3)))
+    return out
+
+
 def build_speaker_reference_windows(
     segments: Sequence[SpeechSegment],
     *,
-    max_total_s: float = 20.0,
+    max_total_s: float = 10.0,
     min_seg_s: float = 0.35,
     edge_trim_s: float = 0.05,
+    preferred_voice_refs: Mapping[str, Sequence[float]] | None = None,
+    source_vocal_rms_10hz_db: Sequence[float] | None = None,
 ) -> dict[str, list[list[float]]]:
-    """Select up to `max_total_s` of clean non-overlapping source intervals per speaker for voice timbre extraction."""
+    """Select clean, calm, non-overlapping baseline intervals per speaker for voice timbre cloning.
+
+    Priority per speaker:
+      1. `preferred_voice_refs[spk]` chosen by Stage 2 Director (clipped against cross-speaker overlaps)
+         whenever it yields >= 1.0s of clean speech — avoids polluting timbre with shouting or radio lines.
+      2. Non-overlapping calm segments (excluding shouting/radio/whisper/laugh metadata and acoustic
+         loudness spikes > +4 dB above that speaker's median active RMS).
+      3. Graceful fallback to all non-overlapping segments if a speaker has < 1.0s of calm speech.
+    """
     if not segments:
         return {}
 
     overlaps = detect_overlapping_intervals(segments)
     grouped = group_segments_by_speaker(segments)
+    pref_map = preferred_voice_refs or {}
     out: dict[str, list[list[float]]] = {}
 
     for spk_id, spk_segs in grouped.items():
-        clean_pieces: list[tuple[float, float]] = []
+        # 1. Prefer Stage 2 Director's explicit calm baseline span when valid & non-overlapping
+        raw_pref = pref_map.get(spk_id)
+        if raw_pref is not None and len(raw_pref) >= 2:
+            try:
+                pa, pb = float(raw_pref[0]), float(raw_pref[1])
+            except (TypeError, ValueError):
+                pa, pb = 0.0, 0.0
+            if pb - pa >= 1.0:
+                pref_pieces = _subtract_overlaps(
+                    (pa, min(pb, pa + max_total_s)),
+                    overlaps,
+                    edge_trim_s=edge_trim_s,
+                    min_seg_s=min_seg_s,
+                )
+                if sum(b - a for a, b in pref_pieces) >= 1.0:
+                    out[spk_id] = [[a, b] for a, b in pref_pieces]
+                    continue
+
+        # 2. Score segments to prefer calm unstrained baseline speech over shouting/radio/laughter
+        seg_rms: dict[int, float] = {}
+        if source_vocal_rms_10hz_db:
+            for seg in spk_segs:
+                val = _segment_active_rms_db(seg, source_vocal_rms_10hz_db)
+                if val is not None:
+                    seg_rms[seg.index] = val
+        rms_vals = sorted(seg_rms.values())
+        med_rms_db = rms_vals[len(rms_vals) // 2] if len(rms_vals) >= 2 else None
+
+        calm_pieces: list[tuple[float, float]] = []
+        fallback_pieces: list[tuple[float, float]] = []
         for seg in spk_segs:
-            pieces = [(float(seg.start), float(seg.end))]
-            for ov_s, ov_e in overlaps:
-                next_pieces: list[tuple[float, float]] = []
-                for a, b in pieces:
-                    if ov_e <= a or ov_s >= b:
-                        next_pieces.append((a, b))
-                    else:
-                        if ov_s > a:
-                            next_pieces.append((a, ov_s))
-                        if ov_e < b:
-                            next_pieces.append((ov_e, b))
-                pieces = next_pieces
-            for a, b in pieces:
-                if b - a > 0.60:
-                    a += edge_trim_s
-                    b -= edge_trim_s
-                if b - a >= min_seg_s:
-                    clean_pieces.append((round(a, 3), round(b, 3)))
+            pieces = _subtract_overlaps(
+                (float(seg.start), float(seg.end)),
+                overlaps,
+                edge_trim_s=edge_trim_s,
+                min_seg_s=min_seg_s,
+            )
+            if not pieces:
+                continue
+            loud_spike = (
+                med_rms_db is not None
+                and seg.index in seg_rms
+                and (seg_rms[seg.index] - med_rms_db) > 4.0
+            )
+            if _is_strained_reference_segment(seg) or loud_spike:
+                fallback_pieces.extend(pieces)
+            else:
+                calm_pieces.extend(pieces)
+
+        source_pool = calm_pieces if sum(b - a for a, b in calm_pieces) >= 1.0 else (calm_pieces + fallback_pieces)
 
         # Prefer longest clean utterances first up to max_total_s, then sort chronologically
-        clean_pieces.sort(key=lambda iv: iv[1] - iv[0], reverse=True)
+        source_pool.sort(key=lambda iv: iv[1] - iv[0], reverse=True)
         picked: list[tuple[float, float]] = []
         acc = 0.0
-        for a, b in clean_pieces:
+        for a, b in source_pool:
             if acc >= max_total_s:
                 break
             take = min(b - a, max_total_s - acc)
@@ -173,48 +281,64 @@ def extract_vocal_windows_from_envelope(
     *,
     fps: float = 25.0,
     min_window_s: float = 0.30,
-    merge_gap_s: float = 0.28,
+    merge_gap_s: float = 0.35,
 ) -> list[tuple[float, float]]:
-    """Extract clean foreground speech intervals `[(start_s, end_s), ...]` from a 25 fps vocal envelope.
+    """Extract clean foreground speech + vocal-reaction intervals `[(start_s, end_s), ...]` from a 25 fps vocal envelope.
 
-    Uses an adaptive `max(-58 dB, p95 - 22 dB)` threshold so loud action movies (`p95 ~ -11 dB`)
-    and quiet broadcasts (`p95 ~ -33 dB`) both yield exact vocal activity spans (zero extra ML models).
-    Fed directly into Stage 2 Hydrogen Director as its acoustic timeline ruler so timestamps and
-    syllable budgets are natively accurate with zero post-hoc boundary patching.
+    Uses dual-threshold hysteresis (`core_db = max(-58, p95 - 22)` for definite speech,
+    `tail_db = max(-58, p95 - 30)` for soft vocal reactions like chuckles, laughs, sighs, or whispers
+    attached to speech) so loud shouting later in a clip never clips quiet laughs earlier in the clip,
+    while pure music/SFX silence remains excluded.
     """
     if not vocal_rms_db or fps <= 0:
         return []
 
     n_f = len(vocal_rms_db)
-    sorted_db = sorted(float(x) for x in vocal_rms_db)
+    vals = [float(x) for x in vocal_rms_db]
+    sorted_db = sorted(vals)
     p95_db = sorted_db[int(0.95 * (n_f - 1))]
     if p95_db < -60.0:
         return []
 
-    thresh_db = max(-58.0, p95_db - 22.0)
-    raw_sp = [float(d) >= thresh_db for d in vocal_rms_db]
+    core_db = max(-58.0, p95_db - 22.0)
+    tail_db = max(-58.0, p95_db - 30.0)
 
-    spans: list[list[float]] = []
+    # First mark frames above the softer vocal-tail floor, then keep any merged span that
+    # contains at least one core speech frame (or is itself a sustained vocal burst >= min_window_s).
+    # This avoids gating out soft chuckles/sighs (-30 to -35 dB) next to speech when shouting
+    # raises clip-wide p95, without letting quiet background bleed create false windows.
+    raw_spans: list[list[float]] = []
     in_sp = False
     st_f = 0
-    for f_idx, active in enumerate(raw_sp):
+    has_core = False
+    for f_idx, db in enumerate(vals):
+        active = db >= tail_db
         if active and not in_sp:
             in_sp = True
             st_f = f_idx
+            has_core = db >= core_db
+        elif active and in_sp:
+            if db >= core_db:
+                has_core = True
         elif not active and in_sp:
             in_sp = False
-            spans.append([st_f / float(fps), f_idx / float(fps)])
+            raw_spans.append([st_f / float(fps), f_idx / float(fps), 1.0 if has_core else 0.0])
     if in_sp:
-        spans.append([st_f / float(fps), n_f / float(fps)])
+        raw_spans.append([st_f / float(fps), n_f / float(fps), 1.0 if has_core else 0.0])
 
     merged: list[list[float]] = []
-    for a, b in spans:
+    for a, b, core_flag in raw_spans:
         if merged and (a - merged[-1][1]) < merge_gap_s:
             merged[-1][1] = b
+            merged[-1][2] = max(merged[-1][2], core_flag)
         else:
-            merged.append([a, b])
+            merged.append([a, b, core_flag])
 
-    return [(round(a, 2), round(b, 2)) for a, b in merged if (b - a) >= min_window_s]
+    return [
+        (round(a, 2), round(b, 2))
+        for a, b, core_flag in merged
+        if core_flag > 0.0 and (b - a) >= min_window_s
+    ]
 
 
 def extract_clean_vocal_windows(
@@ -224,7 +348,7 @@ def extract_clean_vocal_windows(
     ffmpeg_bin: str = "ffmpeg",
     fps: float = 25.0,
     min_window_s: float = 0.30,
-    merge_gap_s: float = 0.28,
+    merge_gap_s: float = 0.35,
 ) -> list[tuple[float, float]]:
     """Measure the exact 25 fps clean-vocal speech windows (`orig_audio - bg_stem`) for Stage 2 input."""
     import array

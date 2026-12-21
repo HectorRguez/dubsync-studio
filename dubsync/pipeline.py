@@ -160,6 +160,7 @@ def run_dubbing_pipeline(
         # STAGE 2: DIRECT (Gemini 4 Hydrogen ASR, casting, visuals, translation) OR SCRIPT VTT RESUME
         # ==================================================================
         vtt_ref_windows: dict[str, list[list[float]]] = {}
+        director_voice_refs: dict[str, list[float]] = {}
         if parsed_script is not None:
             segments = list(parsed_script.segments)
             speaker_casting = dict(parsed_script.speaker_casting)
@@ -218,6 +219,7 @@ def run_dubbing_pipeline(
             segments = list(dir_res.segments)
             speaker_casting = dict(dir_res.speaker_casting)
             speaker_visuals = dict(dir_res.speaker_visuals)
+            director_voice_refs = dict(dir_res.speaker_voice_refs)
             metrics["timings"]["director_s"] = round(time.monotonic() - t2, 2)
             metrics["costs_usd"]["director"] = dir_res.estimated_cost_usd
             log(
@@ -225,8 +227,13 @@ def run_dubbing_pipeline(
                 f"({len(segments)} segments, {len(speaker_casting)} speakers)."
             )
 
-        # Always emit a standard editable WebVTT script with original-audio speaker clone refs
-        planned_ref_windows = vtt_ref_windows or build_speaker_reference_windows(segments, max_total_s=20.0)
+        # Always emit a standard editable WebVTT script with calm baseline original-audio speaker clone refs
+        planned_ref_windows = vtt_ref_windows or build_speaker_reference_windows(
+            segments,
+            max_total_s=10.0,
+            preferred_voice_refs=director_voice_refs,
+            source_vocal_rms_10hz_db=source_vocal_rms_10hz,
+        )
         write_dub_script_vtt(
             script_vtt_out,
             segments,
@@ -290,9 +297,14 @@ def run_dubbing_pipeline(
             native_anchors: dict[str, tuple[Path, str]],
             ordered_segs: list[SpeechSegment],
         ) -> tuple[dict[str, tuple[bytes, str]], dict[str, Any]]:
-            # Prefer explicit VTT `NOTE speaker ... | ref: ...` windows so editing cue timings
-            # never corrupts the original-audio speaker clone extraction; fall back per speaker.
-            derived_windows = build_speaker_reference_windows(ordered_segs, max_total_s=20.0)
+            # Prefer explicit VTT `NOTE speaker ... | ref: ...` windows, then Stage 2 calm baseline
+            # `speaker_voice_refs` / calm-filtered segments so shouting never pollutes voice cloning.
+            derived_windows = build_speaker_reference_windows(
+                ordered_segs,
+                max_total_s=10.0,
+                preferred_voice_refs=director_voice_refs,
+                source_vocal_rms_10hz_db=source_vocal_rms_10hz,
+            )
             ref_windows = dict(derived_windows)
             for spk, wins in vtt_ref_windows.items():
                 if wins:

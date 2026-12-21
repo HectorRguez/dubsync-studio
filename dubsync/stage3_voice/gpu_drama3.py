@@ -107,9 +107,9 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
     t = re.sub(r"<\s*([^<>]{1,32})\s*>", _repl, t)
     t = re.sub(r"\s+", " ", t).strip()
     style = str(delivery_style or "").strip()
-    if style and not t.startswith("["):
+    if style:
         style_clean = re.sub(r"[\[\]]", "", style).strip()
-        if style_clean:
+        if style_clean and not t.lower().startswith(f"[{style_clean.lower()}]"):
             t = f"[{style_clean}] {t}"
     return t
 

@@ -64,6 +64,8 @@ def test_coalesce_tts_batches_and_drama3_tag_mapping() -> None:
 
     assert "[laughing]" in clean_text_for_drama3("Wait <laugh> really?", delivery_style="warm")
     assert clean_text_for_drama3("Hello", delivery_style="calm").startswith("[calm]")
+    assert clean_text_for_drama3("<chuckle> Hello", delivery_style="warm") == "[warm] [chuckle] Hello"
+    assert clean_text_for_drama3("Eres una estrella. <chuckle>", delivery_style="warm") == "[warm] Eres una estrella. [chuckle]"
     assert "<laugh>" not in _clean_text_for_drama3("Hi <laugh> there")
 
 

@@ -40,6 +40,10 @@ def test_vocal_tag_sanitization_and_stripping() -> None:
     assert "<" not in stripped and "really" in stripped
     assert estimate_speech_units("Hello <laugh> world", "en") > estimate_speech_units("Hello world", "en")
 
+    # Inflected/synonym vocal cues normalize instead of being dropped
+    assert sanitize_vocal_tags("Eres una estrella. <chuckles>") == "Eres una estrella. <chuckle>"
+    assert sanitize_vocal_tags("¡Qué bueno! <laughs> <pause>") == "¡Qué bueno! <laugh> <short pause>"
+
 
 def test_plan_audio_chunk_boundaries_snaps_to_silence_valleys() -> None:
     bounds = plan_audio_chunk_boundaries(
