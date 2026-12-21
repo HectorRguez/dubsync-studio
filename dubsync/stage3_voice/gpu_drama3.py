@@ -59,11 +59,20 @@ def _stop_proc_group(proc: subprocess.Popen[Any] | None, *, grace_s: float = 5.0
                 pass
 
 
-def _wait_http_ready(url: str, *, timeout_s: float = 300.0, proc: subprocess.Popen[Any] | None = None) -> None:
+def _wait_http_ready(
+    url: str,
+    *,
+    timeout_s: float = 300.0,
+    proc: subprocess.Popen[Any] | None = None,
+    log_path: Path | None = None,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
-            raise RuntimeError(f"audiocpp_server exited prematurely with rc={proc.returncode}")
+            tail = ""
+            if log_path is not None and log_path.exists():
+                tail = "\n" + log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+            raise RuntimeError(f"audiocpp_server exited prematurely with rc={proc.returncode}{tail}")
         try:
             with urllib.request.urlopen(url, timeout=3.0) as resp:
                 if 200 <= resp.status < 300:
@@ -206,17 +215,26 @@ class AudioCppDrama3Engine:
         return {
             "host": "127.0.0.1",
             "port": int(self.port),
+            "backend": "cuda",
+            "threads": int(self.threads),
             "voice_dir": str(self.voice_dir or Path("/tmp/dubsync_audiocpp_voices")),
             "models": [
                 {
                     "id": self.served_model_name,
+                    "family": "fish_drama3",
                     "path": str(self.model_path),
-                    "type": "fish_drama3",
+                    "task": "clon",
+                    "mode": "offline",
                     "session_options": {
-                        "device": "cuda",
-                        "threads": int(self.threads),
-                        "fish_drama3.context_length": int(self.context_length),
                         "moe_cpu_expert_layers": 0,
+                        "fish_drama3.context_length": int(self.context_length),
+                        "fish_drama3.perf_mode": "cuda_perf",
+                    },
+                    "default_request_options": {
+                        "max_tokens": 1024,
+                        "temperature": self.temperature,
+                        "top_p": self.top_p,
+                        "top_k": self.top_k,
                     },
                 }
             ],
@@ -265,7 +283,12 @@ class AudioCppDrama3Engine:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            _wait_http_ready(f"{self.base_url}/v1/models", timeout_s=timeout_s, proc=self._proc)
+            _wait_http_ready(
+                f"{self.base_url}/health",
+                timeout_s=timeout_s,
+                proc=self._proc,
+                log_path=log_path,
+            )
         self.state = "awake"
 
     def unload(self, recorder: GanttRecorder) -> None:

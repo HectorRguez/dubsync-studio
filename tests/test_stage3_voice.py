@@ -127,8 +127,12 @@ def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
 def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     eng = AudioCppDrama3Engine(model_path="/models/drama3.gguf", port=8012)
     cfg = eng.build_server_config()
-    opts = cfg["models"][0]["session_options"]
-    assert opts["device"] == "cuda"
+    assert cfg["backend"] == "cuda"
+    assert 8 <= cfg["threads"] <= 16
+    model = cfg["models"][0]
+    assert model["family"] == "fish_drama3"
+    assert model["task"] == "clon"
+    opts = model["session_options"]
     assert opts["moe_cpu_expert_layers"] == 0
     assert opts["fish_drama3.context_length"] == 4096
-    assert 8 <= opts["threads"] <= 16
+    assert opts["fish_drama3.perf_mode"] == "cuda_perf"
