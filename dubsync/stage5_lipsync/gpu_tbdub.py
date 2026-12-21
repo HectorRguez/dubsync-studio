@@ -419,8 +419,7 @@ def _load_tbdub_pipeline():
     # Disable cudnn.benchmark so variable-length Wan2.2 3D VAE tail chunks never stall 10-15s autotuning Conv3D!
     torch.backends.cudnn.benchmark = False
 
-    models_dir = ensure_tbdub_weights()
-    hubert_dir = models_dir / "hubert-large-ll60k"
+    models_dir, hubert_dir = ensure_tbdub_weights()
     dit_path = models_dir / TBDUB_TEACHER_CKPT
     sys.path.insert(0, "/opt/TBDub")
     from diffsynth.core import ModelConfig
