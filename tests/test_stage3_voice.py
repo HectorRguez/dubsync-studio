@@ -126,6 +126,35 @@ def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
     assert abs((fast_wav_duration(out) or 0.0) - 3.0) < 0.15
 
 
+def test_assemble_timeline_and_mix_preserves_intelligibility_over_loud_bg(tmp_path: Path) -> None:
+    """A softer secondary speaker over loud music must stay clearly above the local BG level."""
+    from dubsync.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _percentile_active_rms_db, _read_pcm16_stereo
+
+    # Dubbed clip at ~-16 dB RMS; loud background music at ~-18 dB RMS (amp=0.18 -> ~-18 dB RMS)
+    c0 = _write_tone_wav(tmp_path / "barley.wav", sr=44100, tone_s=1.2, amp=0.22)
+    bg = _write_tone_wav(tmp_path / "loud_bg.wav", sr=44100, tone_s=3.0, amp=0.18)
+    out = tmp_path / "master.wav"
+    dry = tmp_path / "dry.wav"
+    assemble_timeline_and_mix(
+        [AlignedClip(index=0, start_s=0.5, end_s=1.7, audio_path=c0, speaker_id="SPEAKER_01")],
+        total_duration_s=3.0,
+        output_wav=out,
+        dry_vocals_out=dry,
+        bg_stem_wav=bg,
+        mix_room_tone=True,
+        normalize_loudness=False,
+        # Original vocal was ~-19 dB (only ~1 dB below/near the -18 dB BG)
+        source_vocal_rms_10hz_db=[-19.0] * 30,
+    )
+    dry_bins = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(dry))
+    bg_bins = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(bg))
+    dry_db = _percentile_active_rms_db(dry_bins[5:17], active_floor_db=-48.0, pct=0.75)
+    bg_db = _percentile_active_rms_db(bg_bins[5:17], active_floor_db=-55.0, pct=0.75)
+    assert dry_db is not None and bg_db is not None
+    # Vocal-over-BG floor keeps the dubbed line at least ~+2.5 dB above the local BG stem
+    assert dry_db >= bg_db + 2.5
+
+
 def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     eng = AudioCppDrama3Engine(model_path="/models/drama3.gguf", port=8012)
     cfg = eng.build_server_config()

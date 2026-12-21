@@ -1,11 +1,10 @@
-"""Stage 1 behavioral tests — SNR reference gate, vocal windows, OC-SORT, MFCC, and scene cuts."""
+"""Stage 1 behavioral tests — vocal windows, calm baseline refs, OC-SORT, MFCC, and scene cuts."""
 
 from __future__ import annotations
 
 import numpy as np
 
 from dubsync.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
-from dubsync.stage1_prepare.gpu_stems import _apply_vocal_snr_reference_gate
 from dubsync.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
 from dubsync.stage1_prepare.windows import (
     build_speaker_profiles,
@@ -13,32 +12,6 @@ from dubsync.stage1_prepare.windows import (
     extract_vocal_windows_from_envelope,
 )
 from dubsync.types import SpeechSegment
-
-
-def test_vocal_snr_reference_gate_strips_noise_bursts_and_keeps_speech() -> None:
-    sr = 44100
-    n = sr * 2  # 2 seconds stereo
-    t = np.linspace(0.0, 2.0, n, endpoint=False, dtype=np.float32)
-
-    # First 1.0s: strong foreground speech (+20 dB above BG); second 1.0s: loud shutter/BG bleed (SNR <= 0 dB)
-    vox = np.zeros((n, 2), dtype=np.float32)
-    bg = np.zeros((n, 2), dtype=np.float32)
-    speech = 0.25 * np.sin(2.0 * np.pi * 220.0 * t[:sr])
-    bleed = 0.08 * np.sin(2.0 * np.pi * 800.0 * t[sr:])
-    vox[:sr, 0] = vox[:sr, 1] = speech
-    vox[sr:, 0] = vox[sr:, 1] = bleed
-    bg[:sr, 0] = bg[:sr, 1] = 0.02 * np.sin(2.0 * np.pi * 110.0 * t[:sr])
-    bg[sr:, 0] = bg[sr:, 1] = 0.20 * np.sin(2.0 * np.pi * 800.0 * t[sr:])
-
-    gated, stats = _apply_vocal_snr_reference_gate(vox, bg, sr, frame_ms=50.0, min_snr_db=6.0)
-    assert stats["applied"] is True
-    assert stats["gated_active_frames"] >= 15
-    assert stats["kept_active_frames"] >= 15
-    # Speech half preserved; low-SNR bleed half heavily attenuated
-    speech_rms = float(np.sqrt(np.mean(gated[: int(0.85 * sr)] ** 2)))
-    bleed_rms = float(np.sqrt(np.mean(gated[int(1.15 * sr) :] ** 2)))
-    assert speech_rms > 0.12
-    assert bleed_rms < 0.01
 
 
 def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:

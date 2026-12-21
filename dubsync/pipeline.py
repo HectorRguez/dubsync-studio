@@ -1,7 +1,7 @@
 """End-to-end 5-stage DubSync pipeline orchestrator.
 
 Reads top to bottom in plain order:
-  Stage 1 (Prepare):  Stems + Denoise + 50 ms +6 dB SNR gate || 25 fps NVENC + RetinaFace/OC-SORT -> Light-ASD
+  Stage 1 (Prepare):  3-pass Stems + Resemble Denoise || 25 fps NVENC + RetinaFace/OC-SORT -> Light-ASD
   Stage 2 (Direct):   Gemini 4 Hydrogen ASR, casting, visuals, and syllable-budgeted translation
   Stage 3 (Voice):    Setup B (Vertex native anchor -> OpenVoice v2 -> audio.cpp Drama 3 + Pass-2 feedback -> Mix)
   Stage 4 (Route):    Light-ASD first + Gemini 4 Hydrogen Vision contact-sheet tiebreak (overlaps Stage 3)
@@ -122,7 +122,7 @@ def run_dubbing_pipeline(
 
     try:
         # ==================================================================
-        # STAGE 1: PREPARE (Stems + Denoise + SNR gate || 25fps + RetinaFace/OC-SORT + Light-ASD)
+        # STAGE 1: PREPARE (3-pass Stems + Resemble Denoise || 25fps + RetinaFace/OC-SORT + Light-ASD)
         # ==================================================================
         log(f"Stage 1 (Prepare): separating stems and tracking faces on {gpu.backend_name}...")
         t1 = time.monotonic()

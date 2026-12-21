@@ -145,14 +145,17 @@ def _fast_mix_pcm_timeline(
     output_wav: Path,
     sample_rate: int = 44100,
     source_vocal_rms_10hz_db: Sequence[float] | None = None,
+    bg_rms_10hz_db: Sequence[float] | None = None,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
     """Single C-speed PCM16 stereo timeline mixer (~0.09s for 140s).
 
     When `source_vocal_rms_10hz_db` (10 Hz RMS envelope of Stage 1 denoised original vocals) is
     provided, each dubbed clip's 75th-percentile active RMS is matched to its original window's
-    75th-percentile active RMS (`[-12.0, +10.0] dB`, gently damped `0.85x` for quieter speakers,
-    peak-protected below `-1.0 dBFS`), faithfully preserving shouting vs. subtle/distant mics.
+    75th-percentile active RMS (`[-6.0, +10.0] dB`, gently damped `0.85x` for quieter speakers,
+    peak-protected below `-1.0 dBFS`). When `bg_rms_10hz_db` is also provided, a local
+    vocal-over-BG intelligibility floor (`local_bg_db + 3.0 dB`) prevents softer speakers from
+    being buried under loud music/SFX stems.
     """
     total_frames = max(1, int(round(total_duration_s * sample_rate)))
     frame_bytes = 4  # stereo PCM16
@@ -182,6 +185,7 @@ def _fast_mix_pcm_timeline(
                 spk_gain[sid] = max(0.70, min(1.50, target_rms / smed))
 
     env_bins = [float(v) for v in source_vocal_rms_10hz_db] if use_env_match and source_vocal_rms_10hz_db is not None else []
+    bg_bins = [float(v) for v in bg_rms_10hz_db] if bg_rms_10hz_db is not None else []
     for clip, raw in loaded_clips:
         if use_env_match and env_bins:
             i0 = max(0, min(len(env_bins) - 1, int(math.floor(clip.start_s * 10.0))))
@@ -193,11 +197,19 @@ def _fast_mix_pcm_timeline(
                 pct=0.75,
             )
             if orig_db is not None and dub_db is not None:
-                delta_db = orig_db - dub_db
+                target_db = orig_db
+                if bg_bins:
+                    b0 = max(0, min(len(bg_bins) - 1, int(math.floor(clip.start_s * 10.0))))
+                    b1 = max(b0 + 1, min(len(bg_bins), int(math.ceil(clip.end_s * 10.0))))
+                    local_bg_db = _percentile_active_rms_db(bg_bins[b0:b1], active_floor_db=-55.0, pct=0.75)
+                    # Keep audible speakers clearly intelligible (+3 dB) above loud background music/SFX
+                    if local_bg_db is not None and orig_db >= local_bg_db - 2.0:
+                        target_db = max(target_db, local_bg_db + 3.0)
+                delta_db = target_db - dub_db
                 if delta_db > 0.0:
                     applied_db = min(10.0, delta_db)
                 else:
-                    applied_db = max(-12.0, 0.85 * delta_db)
+                    applied_db = max(-6.0, 0.85 * delta_db)
                 raw = _apply_gain_peak_safe_pcm16(raw, applied_db, peak_ceiling=0.891)
         else:
             g_spk = spk_gain.get(clip.speaker_id, 1.0)
@@ -339,12 +351,20 @@ def assemble_timeline_and_mix(
         )
     else:
         raw_mix_wav = output_wav.with_name(f"{output_wav.stem}_raw_timeline.wav")
+        bg_rms_10hz: list[float] | None = None
+        if use_env_match and has_bg and bg_stem_wav is not None:
+            try:
+                bg_raw = _read_pcm16_stereo(bg_stem_wav, sample_rate=44100, ffmpeg_bin=ffmpeg_bin)
+                bg_rms_10hz = _pcm16_stereo_10hz_rms_db(bg_raw, sample_rate=44100)
+            except Exception:
+                bg_rms_10hz = None
         _fast_mix_pcm_timeline(
             clips,
             total_duration_s=duration,
             output_wav=raw_mix_wav,
             sample_rate=44100,
             source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
+            bg_rms_10hz_db=bg_rms_10hz,
             ffmpeg_bin=ffmpeg_bin,
         )
 

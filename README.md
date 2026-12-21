@@ -83,7 +83,7 @@ An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci R
 
 Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load, and direct cross-lingual cloning bleeds the source accent into the target language.
 
-We prevent accent bleed by generating one native target-language anchor per speaker and transferring only the actor's timbre with MIT OpenVoice v2 (~131 MB VRAM), selecting calm baseline speaker references (filtering out shouting, vocal spikes, and cross-speaker overlap) gated by a 50 ms `+6 dB` vocal-vs-background SNR check so neither noise nor shouted pitch shifts bias the cloned voice. Synthesis runs on `audio.cpp` (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
+We prevent accent bleed by generating one native target-language anchor per speaker and transferring only the actor's timbre with MIT OpenVoice v2 (~131 MB VRAM), selecting calm baseline speaker references (filtering out shouting, vocal spikes, and cross-speaker overlap) from the 3-pass denoised vocal stem so neither background noise nor shouted pitch shifts bias the cloned voice. Synthesis runs on `audio.cpp` (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
 
 ## 3. Fitting lip-sync in 32 GB
 
