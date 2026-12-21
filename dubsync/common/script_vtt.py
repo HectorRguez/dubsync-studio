@@ -7,7 +7,7 @@ plain text editors while carrying everything Stages 3–5 need with zero sidecar
 - Header `NOTE dubsync: v1 | src=... | tgt=... | accent=...`
 - Per-speaker `NOTE speaker SPEAKER_XX | ref: MM:SS.mmm-MM:SS.mmm, ... | voice: ... | visual: ...`
   (original-audio reference windows decouple voice cloning from any cue timing edits!)
-- Per-cue `NOTE source: ... | style: ... | energy: +1.5dB | slot: left | vocal: ...`
+- Per-cue `NOTE source: <original line>` paired directly above `style: ... | energy: ... | slot: ... | vocal: ...`
 - Standard `<v SPEAKER_XX>clean dialogue</v>` cues (100% clean subtitle display).
 """
 
@@ -167,20 +167,26 @@ def write_dub_script_vtt(
     for idx, seg in enumerate(segments, start=1):
         raw_target = (seg.translated_text if seg.translated_text is not None else seg.text).strip()
         clean_target = _clean_text(raw_target) or raw_target
-        note_parts: list[str] = []
-        if (seg.text or "").strip():
-            note_parts.append(f"source: {_escape_note_val(seg.text)}")
+        source_line = _escape_note_val(seg.text) if (seg.text or "").strip() else ""
+        meta_parts: list[str] = []
         if (seg.delivery_style or "").strip():
-            note_parts.append(f"style: {_escape_note_val(seg.delivery_style)}")
+            meta_parts.append(f"style: {_escape_note_val(seg.delivery_style)}")
         if abs(float(seg.energy_offset_db or 0.0)) >= 0.05:
-            note_parts.append(f"energy: {float(seg.energy_offset_db):+.1f}dB")
+            meta_parts.append(f"energy: {float(seg.energy_offset_db):+.1f}dB")
         if seg.speaker_slot in ("left", "right"):
-            note_parts.append(f"slot: {seg.speaker_slot}")
+            meta_parts.append(f"slot: {seg.speaker_slot}")
         if raw_target != clean_target and "<" in raw_target:
-            note_parts.append(f"vocal: {_escape_note_val(raw_target)}")
+            meta_parts.append(f"vocal: {_escape_note_val(raw_target)}")
 
-        if note_parts:
-            lines.append("NOTE " + " | ".join(note_parts))
+        if source_line and meta_parts:
+            lines.append(f"NOTE source: {source_line}")
+            lines.append(" | ".join(meta_parts))
+            lines.append("")
+        elif source_line:
+            lines.append(f"NOTE source: {source_line}")
+            lines.append("")
+        elif meta_parts:
+            lines.append("NOTE " + " | ".join(meta_parts))
             lines.append("")
 
         lines.append(str(idx))

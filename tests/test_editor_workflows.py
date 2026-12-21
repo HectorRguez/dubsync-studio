@@ -90,9 +90,24 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
     )
 
     raw_text = vtt.read_text(encoding="utf-8")
-    # Cue body itself stays free of `<sigh>` so NLE subtitle tracks stay clean
+    # Cue body itself stays free of `<sigh>` so NLE subtitle tracks stay clean,
+    # and `NOTE source:` sits cleanly on its own line above `style:` for easy bilingual QC.
     assert "<v SPEAKER_00>¡No podemos volver atrás ahora!</v>" in raw_text
     assert "NOTE speaker SPEAKER_00 | ref: 00:00.800-00:04.200, 00:11.500-00:16.900" in raw_text
+    assert "NOTE source: We can't go back now!\nstyle: urgent, shouting | energy: +1.5dB | slot: left" in raw_text
+
+    # Legacy single-line `NOTE source: ... | style: ...` remains backward-compatible
+    legacy_vtt = tmp_path / "legacy.vtt"
+    legacy_vtt.write_text(
+        raw_text.replace(
+            "NOTE source: We can't go back now!\nstyle: ",
+            "NOTE source: We can't go back now! | style: ",
+        ),
+        encoding="utf-8",
+    )
+    parsed_legacy = parse_dub_script_vtt(legacy_vtt)
+    assert parsed_legacy.segments[0].text == "We can't go back now!"
+    assert parsed_legacy.segments[0].delivery_style == "urgent, shouting"
 
     parsed = parse_dub_script_vtt(vtt)
     assert parsed.source_lang == "en"
