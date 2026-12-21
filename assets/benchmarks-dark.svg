@@ -41,7 +41,7 @@
   </g>
   <text x="34" y="79.0" font-size="12.5" font-weight="700" fill="#c9d1d9">HeyGen API · Precision</text>
   <text x="34" y="94.0" font-size="10.5" fill="#8b949e">high-fidelity dub + lip-sync</text>
-  <rect x="260.0" y="68.0" width="544.0" height="28.0" rx="5" fill="#00b4f0" />
+  <rect x="260.0" y="68.0" width="544.0" height="28.0" rx="5" fill="#7c5cff" />
   <text x="795.0" y="86.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$1.50 / min</text>
 
   <!-- Row 3: Rask AI Creator Pro ($0.99 / min) -->
@@ -68,7 +68,7 @@
   </g>
   <text x="34" y="183.0" font-size="12.5" font-weight="700" fill="#c9d1d9">HeyGen API · Speed</text>
   <text x="34" y="198.0" font-size="10.5" fill="#8b949e">standard dub + lip-sync</text>
-  <rect x="260.0" y="172.0" width="293.8" height="28.0" rx="5" fill="#198bb5" />
+  <rect x="260.0" y="172.0" width="293.8" height="28.0" rx="5" fill="#c06eff" />
   <text x="544.8" y="190.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$0.81 / min</text>
 
   <!-- Row 5: DubSync Studio ($0.09 / min) -->
@@ -87,6 +87,6 @@
   </g>
   <text x="34" y="235.0" font-size="12.5" font-weight="700" fill="#ffffff">DubSync Studio (ours)</text>
   <text x="34" y="250.0" font-size="10.5" fill="#8b949e">self-hosted RTX 5090 + Vertex AI</text>
-  <rect x="260.0" y="224.0" width="32.6" height="28.0" rx="5" fill="#818cf8" />
-  <text x="301.6" y="242.0" font-size="11.5" font-weight="700" fill="#a5b4fc">$0.09 / min</text>
+  <rect x="260.0" y="224.0" width="32.6" height="28.0" rx="5" fill="#2ea06d" />
+  <text x="301.6" y="242.0" font-size="11.5" font-weight="700" fill="#3fb984">$0.09 / min</text>
 </svg>

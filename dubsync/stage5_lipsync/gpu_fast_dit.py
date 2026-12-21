@@ -12,6 +12,59 @@ import sys
 import time
 
 
+def build_tbdub_rope_tables(freqs_0, freqs_1, freqs_2, *, f: int = 20, h: int = 16, w: int = 16):
+    """Build 3D RoPE `(cos, sin)` of shape `[1, 2*f*h*w, 1, C]` for TBDub `[ref_latents, tgt_latents]`.
+
+    Reference tokens share temporal positions `[0..f-1]` with target tokens while occupying shifted
+    spatial positions `[h..2h-1, w..2w-1]` so every target frame attends 1:1 to its reference face.
+    Accepts either `torch.Tensor` (GPU runtime) or `numpy.ndarray` (CPU unit tests).
+    """
+    import numpy as np
+
+    if isinstance(freqs_0, np.ndarray):
+        ref_freqs = np.concatenate(
+            [
+                np.broadcast_to(freqs_0[:f].reshape(f, 1, 1, -1), (f, h, w, freqs_0.shape[-1])),
+                np.broadcast_to(freqs_1[h : 2 * h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1])),
+                np.broadcast_to(freqs_2[w : 2 * w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1])),
+            ],
+            axis=-1,
+        )
+        tgt_freqs = np.concatenate(
+            [
+                np.broadcast_to(freqs_0[:f].reshape(f, 1, 1, -1), (f, h, w, freqs_0.shape[-1])),
+                np.broadcast_to(freqs_1[:h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1])),
+                np.broadcast_to(freqs_2[:w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1])),
+            ],
+            axis=-1,
+        )
+        freqs_c = np.concatenate([ref_freqs, tgt_freqs], axis=0).reshape(1, 2 * f * h * w, 1, -1)
+        return np.ascontiguousarray(freqs_c.real, dtype=np.float32), np.ascontiguousarray(
+            freqs_c.imag, dtype=np.float32
+        )
+
+    import torch
+
+    ref_freqs = torch.cat(
+        [
+            freqs_0[:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            freqs_1[h : 2 * h].view(1, h, 1, -1).expand(f, h, w, -1),
+            freqs_2[w : 2 * w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ],
+        dim=-1,
+    )
+    tgt_freqs = torch.cat(
+        [
+            freqs_0[:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            freqs_1[:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            freqs_2[:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ],
+        dim=-1,
+    )
+    freqs_c = torch.cat([ref_freqs, tgt_freqs], dim=0).reshape(1, 2 * f * h * w, 1, -1)
+    return freqs_c.real.float().contiguous(), freqs_c.imag.float().contiguous()
+
+
 def build_fast_dit_engine(pipeline, text_emb):
     """Build compiled INT8 W8A8 + SageAttention 2++ FastDiT forward function for TBDub V1.1 Teacher."""
     import torch
@@ -46,18 +99,10 @@ def build_fast_dit_engine(pipeline, text_emb):
     for blk in dit.blocks:
         quantize_(blk, q_cfg, filter_fn=filt)
 
-    # Precompute FP32 real RoPE cos/sin for 40x16x16 = 10,240 tokens
-    f_tot, hh, ww = 40, 16, 16
-    freqs_c = torch.cat(
-        [
-            dit.freqs[0][:f_tot].view(f_tot, 1, 1, -1).expand(f_tot, hh, ww, -1),
-            dit.freqs[1][:hh].view(1, hh, 1, -1).expand(f_tot, hh, ww, -1),
-            dit.freqs[2][:ww].view(1, 1, ww, -1).expand(f_tot, hh, ww, -1),
-        ],
-        dim=-1,
-    ).reshape(f_tot * hh * ww, 1, -1).to(device)
-    freqs_cos = freqs_c.real.float().contiguous()
-    freqs_sin = freqs_c.imag.float().contiguous()
+    # Precompute FP32 real 3D RoPE cos/sin for fixed TBDub shape (f=20, h=16, w=16 -> 10,240 tokens).
+    freqs_cos, freqs_sin = build_tbdub_rope_tables(dit.freqs[0], dit.freqs[1], dit.freqs[2])
+    freqs_cos = freqs_cos.to(device=device)
+    freqs_sin = freqs_sin.to(device=device)
 
     class FastDiTBlock(nn.Module):
         def __init__(self, orig_block, txt_emb):

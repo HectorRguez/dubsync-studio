@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from dubsync.stage5_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
+from dubsync.stage5_lipsync.gpu_fast_dit import build_tbdub_rope_tables
 from dubsync.stage5_lipsync.gpu_tbdub import (
     TBDUB_NUM_STEPS,
     TBDUB_SIGMA_SHIFT,
@@ -60,3 +61,23 @@ def test_smooth_track_bboxes_and_virtual_crop() -> None:
         assert w == h and w % 2 == 0 and w >= 250
         assert sbox[0] <= rbox[0] and sbox[2] >= rbox[2]
         assert sbox[1] <= rbox[1] and sbox[3] >= rbox[3]
+
+
+def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
+    """Guard against the RoPE regression where ref & target got separate temporal indices [0..2f-1]."""
+    f, h, w = 4, 3, 3
+    c_t, c_h, c_w = 4, 6, 6
+    f0 = np.exp(1j * np.outer(np.arange(2 * f, dtype=np.float32), np.linspace(0.1, 1.0, c_t)))
+    f1 = np.exp(1j * np.outer(np.arange(2 * h, dtype=np.float32), np.linspace(0.1, 1.0, c_h)))
+    f2 = np.exp(1j * np.outer(np.arange(2 * w, dtype=np.float32), np.linspace(0.1, 1.0, c_w)))
+
+    cos, sin = build_tbdub_rope_tables(f0, f1, f2, f=f, h=h, w=w)
+    assert cos.shape == (1, 2 * f * h * w, 1, c_t + c_h + c_w)
+    assert sin.shape == cos.shape
+
+    half = f * h * w
+    # Temporal slice [0:c_t] must match 1:1 between ref tokens and target tokens for every frame
+    assert np.allclose(cos[0, :half, 0, :c_t], cos[0, half:, 0, :c_t])
+    assert np.allclose(sin[0, :half, 0, :c_t], sin[0, half:, 0, :c_t])
+    # Spatial slices [c_t:] must be shifted ([h..2h-1, w..2w-1] vs [0..h-1, 0..w-1]) so ref != tgt spatially
+    assert not np.allclose(cos[0, :half, 0, c_t:], cos[0, half:, 0, c_t:])
