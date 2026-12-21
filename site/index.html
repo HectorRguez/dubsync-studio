@@ -14,71 +14,35 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="styles.css?v=5">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
 
-  <main>
-    <section id="demo" aria-label="Demo">
-      <h1 class="vh">DubSync Studio</h1>
-      <div class="hero-bar">
-        <div class="hero-langs glass seg scroll-x" data-demo-tracks role="group" aria-label="Language"><span class="thumb"></span></div>
-      </div>
-      <div class="player player--demo" data-demo-stage>
-        <div class="stage stage--cinema">
-          <video data-demo-video playsinline preload="metadata"></video>
-          <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
-          <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
-          <div class="hud glass-dark fade">
-            <button class="hb" data-demo-play type="button"></button>
-            <span class="t num" data-demo-cur>0:00</span>
-            <input data-demo-seek data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
-            <span class="t num" data-demo-dur>0:28</span>
-            <button class="hb" data-demo-mute type="button"></button>
-            <button class="hb" data-demo-fs type="button"></button>
-          </div>
+  <section id="demo" class="hero-bleed" aria-label="Demo">
+    <h1 class="vh">DubSync Studio</h1>
+    <div class="player player--demo" data-demo-stage>
+      <div class="stage stage--cinema">
+        <div class="hero-langs glass-dark seg scroll-x" data-demo-tracks role="group" aria-label="Language"><span class="thumb"></span></div>
+        <video data-demo-video playsinline preload="metadata"></video>
+        <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
+        <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
+        <div class="hud glass-dark fade">
+          <button class="hb" data-demo-play type="button"></button>
+          <span class="t num" data-demo-cur>0:00</span>
+          <input data-demo-seek data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
+          <span class="t num" data-demo-dur>0:28</span>
+          <button class="hb" data-demo-mute type="button"></button>
+          <button class="hb" data-demo-fs type="button"></button>
         </div>
       </div>
-    </section>
+    </div>
+  </section>
 
+  <main>
     <section id="compare" aria-label="Compare">
       <h2 class="sec-head">Compare</h2>
-      <div class="player" data-stage>
-        <div class="clips glass-dark seg fade" data-clips role="group" aria-label="Clip"><span class="thumb"></span></div>
-        <div class="stage">
-          <video data-video playsinline preload="none"></video>
-          <button class="stage-hit" data-bigplay type="button"></button>
-          <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
-          <div class="hud glass-dark fade">
-            <button class="hb" data-play type="button"></button>
-            <span class="t num" data-cur>0:00</span>
-            <input data-seek type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
-            <span class="t num" data-dur>0:00</span>
-            <button class="hb" data-mute type="button"></button>
-            <button class="hb" data-fs type="button"></button>
-          </div>
-        </div>
-      </div>
-
-      <div class="tracks glass seg scroll-x" data-tracks role="group" aria-label="Track"><span class="thumb"></span></div>
-
-      <div class="sheet glass">
-        <div class="scroll-x">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Provider</th>
-                <th scope="col" class="num">Clip</th>
-                <th scope="col" class="num">$/min</th>
-                <th scope="col" class="num">Time</th>
-                <th scope="col" class="num">Duration / Drift</th>
-              </tr>
-            </thead>
-            <tbody data-table></tbody>
-          </table>
-        </div>
-      </div>
+      <div class="compare-stack" data-compare-list></div>
     </section>
 
     <section id="languages">
@@ -107,6 +71,6 @@
     · Apache-2.0 · <a href="https://github.com/HectorRguez/dubsync-studio">GitHub</a>
   </footer>
 
-  <script src="app.js?v=3" defer></script>
+  <script src="app.js?v=5" defer></script>
 </body>
 </html>

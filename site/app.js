@@ -47,7 +47,7 @@
     muted: svg('ic-muted', '<path class="i-fill" d="M4.5 9.6h3l4.2-3.5v11.8l-4.2-3.5h-3z"/><path class="i-line" d="M15.8 9.6l4.8 4.8M20.6 9.6l-4.8 4.8"/>'),
     full: svg('ic-full', '<path class="i-line" d="M5 9.5V5h4.5M14.5 5H19v4.5M19 14.5V19h-4.5M9.500 19H5v-4.5"/>'),
   };
-  const fill = (sel, html) => $$(sel).forEach((n) => { n.innerHTML = html; });
+  const fill = (sel, html, root = document) => $$(sel, root).forEach((n) => { n.innerHTML = html; });
 
   const players = [];
   function wire(wrap, video, labelEl, name) {
@@ -86,14 +86,6 @@
       try { video.currentTime = Math.min(at, Math.max(0, (video.duration || at) - 0.15)); } catch (e) {}
       if (wasPlaying) video.play().catch(() => {});
     }, { once: true });
-    video.load();
-  }
-  function reset(wrap, video, src, poster) {
-    video.pause();
-    wrap.classList.remove('is-started', 'is-playing', 'is-error');
-    video.dataset.src = src;
-    video.poster = poster;
-    video.src = src;
     video.load();
   }
 
@@ -172,16 +164,145 @@
     return paint;
   }
 
+  function buildComparisonCard(clip, url) {
+    const block = el('article', 'cmp-block');
+    const head = el('div', 'cmp-head');
+    head.append(
+      el('h3', 'cmp-title', CLIP_NAMES[clipKey(clip.id)] || clip.title),
+      el('span', 'cmp-dur num', clock(clip.sourceDurationS)),
+    );
+
+    const player = el('div', 'player');
+    const stage = el('div', 'stage');
+    const video = el('video');
+    video.playsInline = true;
+    video.preload = 'none';
+    const bigplay = el('button', 'stage-hit');
+    bigplay.type = 'button';
+    bigplay.innerHTML = `<span class="glyph">${ICON.play}${ICON.pause}</span>`;
+    const msg = el('p', 'stage-msg', 'This video could not load. Check your connection and press play again.');
+
+    const hud = el('div', 'hud glass-dark fade');
+    const playBtn = el('button', 'hb');
+    playBtn.type = 'button';
+    playBtn.innerHTML = ICON.play + ICON.pause;
+    const curEl = el('span', 't num', '0:00');
+    const seekEl = el('input');
+    seekEl.type = 'range';
+    seekEl.min = '0';
+    seekEl.max = '1000';
+    seekEl.step = '1';
+    seekEl.value = '0';
+    seekEl.setAttribute('data-seek', '');
+    seekEl.setAttribute('aria-label', 'Seek');
+    const durEl = el('span', 't num', clock(clip.sourceDurationS));
+    const muteBtn = el('button', 'hb');
+    muteBtn.type = 'button';
+    muteBtn.setAttribute('data-mute', '');
+    muteBtn.innerHTML = ICON.sound + ICON.muted;
+    const fsBtn = el('button', 'hb');
+    fsBtn.type = 'button';
+    fsBtn.setAttribute('data-fs', '');
+    fsBtn.innerHTML = ICON.full;
+    hud.append(playBtn, curEl, seekEl, durEl, muteBtn, fsBtn);
+    stage.append(video, bigplay, msg, hud);
+    player.append(stage);
+
+    const tracksEl = el('div', 'tracks glass seg scroll-x');
+    tracksEl.setAttribute('role', 'group');
+    tracksEl.setAttribute('aria-label', (CLIP_NAMES[clipKey(clip.id)] || clip.title) + ' provider');
+    tracksEl.append(el('span', 'thumb'));
+
+    const sheet = el('div', 'sheet glass');
+    const scroller = el('div', 'scroll-x');
+    const table = el('table');
+    table.innerHTML = `
+      <thead>
+        <tr>
+          <th scope="col">Provider</th>
+          <th scope="col" class="num">Clip</th>
+          <th scope="col" class="num">$/min</th>
+          <th scope="col" class="num">Time</th>
+          <th scope="col" class="num">Duration / Drift</th>
+        </tr>
+      </thead>`;
+    const tbody = el('tbody');
+    table.append(tbody);
+    scroller.append(table);
+    sheet.append(scroller);
+
+    block.append(head, player, tracksEl, sheet);
+
+    let track = clip.tracks.find((t) => t.id === clip.defaultTrackId) || clip.tracks[0];
+    video.poster = posterFor(clipKey(clip.id));
+    video.src = url(track.file);
+    video.dataset.src = video.src;
+
+    const paintTime = wireHudPlayer(
+      player, video, [playBtn, bigplay], seekEl, curEl, durEl, muteBtn, fsBtn,
+      () => track.durationS,
+    );
+
+    function selectTrack(id) {
+      const next = clip.tracks.find((t) => t.id === id);
+      if (!next || next === track) return;
+      track = next;
+      press(tracksEl, $(`.opt[data-id="${id}"]`, tracksEl));
+      $$('tr', tbody).forEach((tr) => tr.classList.toggle('is-active', tr.dataset.track === id));
+      swap(player, video, url(track.file));
+      paintTime();
+    }
+
+    clip.tracks.forEach((t) => {
+      const b = el('button', 'opt');
+      b.type = 'button';
+      b.dataset.id = t.id;
+      b.setAttribute('aria-pressed', String(t.id === track.id));
+      if (t.highlight) b.classList.add('is-ours');
+      b.append(el('span', 'opt-t', TRACK_NAMES[t.id] || t.provider));
+      b.addEventListener('click', () => selectTrack(t.id));
+      tracksEl.append(b);
+    });
+
+    clip.tracks
+      .filter((t) => t.id !== 'original')
+      .forEach((t) => {
+        const tr = el('tr');
+        tr.dataset.track = t.id;
+        if (t.highlight) tr.classList.add('is-ours');
+        if (t.id === track.id) tr.classList.add('is-active');
+
+        const th = el('th', 'c-provider');
+        th.scope = 'row';
+        th.append(el('span', 'p-name', t.provider), el('span', 'p-tier', t.tier));
+
+        const drift = t.durationS - clip.sourceDurationS;
+        const dur = el('td', 'num c-duration');
+        dur.append(el('span', 'd-len', secs(t.durationS)));
+        const d = el('span', 'd-drift', (drift > 0.004 ? '+' : drift < -0.004 ? '−' : '') + secs(Math.abs(drift)));
+        if (Math.abs(drift) < 0.005) d.classList.add('is-zero');
+        dur.append(' ', d);
+
+        const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
+        tr.append(th, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
+        tr.addEventListener('click', () => selectTrack(t.id));
+        tbody.append(tr);
+      });
+
+    paintTime();
+    return block;
+  }
+
   function boot(DATA) {
     const CDN = String(DATA.cdnBase || '').replace(/\/+$/, '');
     const url = (file) => CDN + '/' + file;
 
-    fill('[data-play], [data-demo-play]', ICON.play + ICON.pause);
-    fill('[data-bigplay], [data-demo-bigplay]', `<span class="glyph">${ICON.play}${ICON.pause}</span>`);
-    fill('[data-mute], [data-demo-mute]', ICON.sound + ICON.muted);
-    fill('[data-fs], [data-demo-fs]', ICON.full);
+    fill('[data-demo-play]', ICON.play + ICON.pause);
+    fill('[data-demo-bigplay]', `<span class="glyph">${ICON.play}${ICON.pause}</span>`);
+    fill('[data-demo-mute]', ICON.sound + ICON.muted);
+    fill('[data-demo-fs]', ICON.full);
 
-    /* ---------- interactive hero switcher ---------- */
+    /* ---------- screen-wide interactive hero ---------- */
     if (DATA.demo && Array.isArray(DATA.demo.tracks) && DATA.demo.tracks.length) {
       const dStage = $('[data-demo-stage]');
       const dVideo = $('[data-demo-video]');
@@ -210,7 +331,6 @@
         b.type = 'button';
         b.dataset.id = t.id;
         b.setAttribute('aria-pressed', String(t.id === dTrack.id));
-        if (t.highlight) b.classList.add('is-ours');
         b.append(el('span', 'opt-t', t.label));
         b.addEventListener('click', () => {
           if (t === dTrack) return;
@@ -223,100 +343,11 @@
       paintDemo();
     }
 
-    /* ---------- compare ---------- */
-    const stage = $('[data-stage]');
-    const video = $('[data-video]');
-    const clipsEl = $('[data-clips]');
-    const tracksEl = $('[data-tracks]');
-    const tbody = $('[data-table]');
-
-    let clip = DATA.comparisons[0];
-    let track = clip.tracks.find((t) => t.id === clip.defaultTrackId) || clip.tracks[0];
-
-    const paintTime = wireHudPlayer(
-      stage,
-      video,
-      $$('[data-play], [data-bigplay]'),
-      $('[data-seek]', stage),
-      $('[data-cur]'),
-      $('[data-dur]'),
-      $('[data-mute]'),
-      $('[data-fs]'),
-      () => track.durationS,
-    );
-
-    function renderTable() {
-      tbody.textContent = '';
-      clip.tracks
-        .filter((t) => t.id !== 'original')
-        .forEach((t) => {
-          const tr = el('tr');
-          tr.dataset.track = t.id;
-          if (t.highlight) tr.classList.add('is-ours');
-          if (t.id === track.id) tr.classList.add('is-active');
-
-          const th = el('th', 'c-provider');
-          th.scope = 'row';
-          th.append(el('span', 'p-name', t.provider), el('span', 'p-tier', t.tier));
-
-          const drift = t.durationS - clip.sourceDurationS;
-          const dur = el('td', 'num c-duration');
-          dur.append(el('span', 'd-len', secs(t.durationS)));
-          const d = el('span', 'd-drift', (drift > 0.004 ? '+' : drift < -0.004 ? '−' : '') + secs(Math.abs(drift)));
-          if (Math.abs(drift) < 0.005) d.classList.add('is-zero');
-          dur.append(' ', d);
-
-          const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
-          tr.append(th, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
-          tr.addEventListener('click', () => selectTrack(t.id));
-          tbody.append(tr);
-        });
-    }
-
-    function selectTrack(id) {
-      const next = clip.tracks.find((t) => t.id === id);
-      if (!next || next === track) return;
-      track = next;
-      press(tracksEl, $(`.opt[data-id="${id}"]`, tracksEl));
-      $$('tr', tbody).forEach((tr) => tr.classList.toggle('is-active', tr.dataset.track === id));
-      swap(stage, video, url(track.file));
-      paintTime();
-    }
-
-    function selectClip(id) {
-      clip = DATA.comparisons.find((c) => c.id === id) || DATA.comparisons[0];
-      track = clip.tracks.find((t) => t.id === clip.defaultTrackId) || clip.tracks[0];
-      const poster = posterFor(clipKey(clip.id));
-      reset(stage, video, url(track.file), poster);
-      press(clipsEl, $(`.opt[data-id="${clip.id}"]`, clipsEl));
-
-      $$('.opt', tracksEl).forEach((b) => b.remove());
-      clip.tracks.forEach((t) => {
-        const b = el('button', 'opt');
-        b.type = 'button';
-        b.dataset.id = t.id;
-        b.setAttribute('aria-pressed', String(t.id === track.id));
-        if (t.highlight) b.classList.add('is-ours');
-        b.append(el('span', 'opt-t', TRACK_NAMES[t.id] || t.provider));
-        b.addEventListener('click', () => selectTrack(t.id));
-        tracksEl.append(b);
-      });
-      syncThumb(tracksEl);
-      renderTable();
-      paintTime();
-    }
-
+    /* ---------- stacked comparisons ---------- */
+    const compareList = $('[data-compare-list]');
     DATA.comparisons.forEach((c) => {
-      const b = el('button', 'opt');
-      b.type = 'button';
-      b.dataset.id = c.id;
-      b.setAttribute('aria-pressed', 'false');
-      b.append(el('span', 'opt-t', CLIP_NAMES[clipKey(c.id)] || c.title), ' ', el('span', 'opt-d num', clock(c.sourceDurationS)));
-      b.addEventListener('click', () => { if (c !== clip) selectClip(c.id); });
-      clipsEl.append(b);
+      compareList.append(buildComparisonCard(c, url));
     });
-
-    selectClip(clip.id);
 
     /* ---------- languages ---------- */
     const langsEl = $('[data-langs]');
