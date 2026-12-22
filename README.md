@@ -118,4 +118,4 @@ On a 2 m 20 s 3-speaker 1080p video (56 lip-sync clips), a warm run finishes in 
 
 ## License
 
-Code in this repository is licensed under Apache-2.0 ([LICENSE](LICENSE)). Third-party model weights and upstream libraries carry their own licenses; see [LICENSES.md](LICENSES.md) before commercial redistribution.
+Code in this repository is licensed under the MIT License ([LICENSE](LICENSE)). Downloaded model weights keep their own upstream licenses—notably [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) uses a community/research license with a commercial revenue threshold.

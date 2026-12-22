@@ -7,7 +7,7 @@ name = "libredub"
 version = "2.0.0"
 description = "Single-GPU (16 GB+) video dubbing and visual lip-sync pipeline"
 readme = "README.md"
-license = "Apache-2.0"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
