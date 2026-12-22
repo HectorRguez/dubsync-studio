@@ -2,7 +2,7 @@
 
 Open-source single-GPU pipeline for multi-speaker video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export—driven by your coding agent with **zero external LLM API keys**.
 
-Commercial dubbing APIs charge **$0.81–$4.89/min**, while open-weight stacks split models across 80 GB datacenter GPUs. LibreDub fits the entire open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—onto one **16 GB+ NVIDIA GPU** (**RTX 5060 Ti / 4080 / 3090 / 4090 / 5090 / L4**) and lets **your coding agent** (Claude Code, Codex, Antigravity, Cursor) direct the dubbing, refine timing, and resolve ambiguous faces directly.
+Commercial dubbing APIs charge **$0.81–$6.89/min**, while open-weight stacks split models across 80 GB datacenter GPUs. LibreDub fits the entire open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—onto one **16 GB+ NVIDIA GPU** (**RTX 5060 Ti / 4080 / 3090 / 4090 / 5090 / L4**) and lets **your coding agent** (Claude Code, Codex, Antigravity, Cursor) direct the dubbing, refine timing, and resolve ambiguous faces directly.
 
 - **On a rented Vast.ai GPU:** **~$0.03–$0.06/min** GPU-only (**$0** external LLM API cost; verified **$0.030/min** on a $0.14/hr RTX 5060 Ti 16 GB).
 - **On your own 16 GB+ NVIDIA GPU:** **$0/min**.
@@ -11,7 +11,7 @@ Commercial dubbing APIs charge **$0.81–$4.89/min**, while open-weight stacks s
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub self-hosted $0.03–$0.09/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so Pro $6.89/min (off scale); ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on Vast.ai GPU with no API key ~$0.03–$0.06/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -86,7 +86,7 @@ Ask your agent to show `dub_script.vtt` for review before rendering, or request 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="LibreDub pipeline on a single NVIDIA GPU plus LLM API: Prepare (4.4–5.5 GiB VRAM), Direct (0 GiB local), Voice with OpenVoice v2 and audio.cpp Drama 3 (13.7–25.0 GiB), Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (8.9–18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
+    <img alt="4-stage LibreDub pipeline on a single 16 GB+ NVIDIA GPU driven by your coding agent: Prepare (4.4 GiB VRAM), Direct (coding agent, 0 GiB), Voice with OpenVoice v2 and audio.cpp Drama 3 (13.7–25.0 GiB), Lip-Sync and Export with TBDub 17-NFE DiT and Wan2.2 VAE (8.9–18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -100,11 +100,11 @@ An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci R
 | **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti (16 GB) | Drama 3 `moe_cpu=26` + `mmap` · `B=1` sequential CFG · VAE↔DiT CPU swap · `chunk_t=1` | **13.70 GiB** *(Stage 4 DiT: 7.6 GiB, VAE: 8.9 GiB)* |
 
 1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), 25 fps face tracking with active-speaker scoring, and optional `Whisper large-v3-turbo` ASR (`--with-whisper`, for agents without native audio input).
-2. **Direct** — Multimodal translation with speaker casting, calm baseline clone references, vocal reaction tags (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing.
-3. **Voice** — Native target-language anchors with **OpenVoice v2** zero-accent-bleed timbre transfer, expressive synthesis in **Fish Audio Drama 3**, and loudness-balanced mixing with a local vocal-over-BG intelligibility floor.
-4. **Lip-Sync & Export** — Automatic active-speaker face matching (overlapping in the background behind Voice), scheduled 17-NFE diffusion lip-sync, audio remux, and optional NLE bundle export.
+2. **Direct** — Your coding agent reads `proxy.mp4` (or `transcript.json` + `contact_sheet.jpg`), translates to syllable budget, casts each speaker, picks calm baseline clone references, and tags delivery cues (`<laugh>`, `<chuckle>`, `<sigh>`).
+3. **Voice** — Native target-language anchors via **Fish Audio Drama 3**'s default voice + **OpenVoice v2** zero-accent-bleed timbre transfer, expressive synthesis in **Drama 3**, loudness-balanced mixing with a vocal-over-BG intelligibility floor, plus `timing_report.json` and `ambiguous_shots.jpg` for agent review.
+4. **Lip-Sync & Export** — Automatic Light-ASD face matching (plus any agent `face_overrides.json`), scheduled 17-NFE diffusion lip-sync, audio remux, and optional NLE bundle export.
 
-Each output folder caches cloned voices, spoken lines, and timing rewrites under `voice/`, so `--script` re-runs pay only for what you edited (delete `voice/anchor_cache/` for a fresh voice take).
+Each output folder caches cloned voices and spoken lines under `voice/`, so re-running `libredub voice` after editing `dub_script.vtt` pays only for what you edited (delete `voice/anchor_cache/` for a fresh voice take).
 
 ### Current stack
 
@@ -128,7 +128,7 @@ Baseline 12-step TBDub V1.1 runs 36 DiT evaluations per 5-second clip in BF16: *
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/lipsync-waterfall-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/lipsync-waterfall-light.svg" />
-    <img alt="Stage 5 TBDub DiT latency per 5-second clip on RTX 5090: T12_B3 36-NFE BF16 baseline 13.37 s/clip; T12 25-NFE scheduled 7.96 s/clip; T8 17-NFE FP8 + SageAttention 2++ 6.91 s/clip; T8 17-NFE INT8 W8A8 + SageAttention 2++ 6.41 s/clip (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
+    <img alt="Stage 4 TBDub DiT latency per 5-second clip on RTX 5090: T12_B3 36-NFE BF16 baseline 13.37 s/clip; T12 25-NFE scheduled 7.96 s/clip; T8 17-NFE FP8 + SageAttention 2++ 6.91 s/clip; T8 17-NFE INT8 W8A8 + SageAttention 2++ 6.41 s/clip (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -140,11 +140,11 @@ Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/gantt-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/gantt-light.svg" />
-    <img alt="End-to-end Gantt stage breakdown for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm wall clock, 6.25 min per video min): Stage 1 Prepare 1m 20s (GPU 4.4 GiB); Stage 2 Direct 1m 13s (Vertex AI); Stage 3 Voice 1m 22s (GPU 24.98 GiB); Stage 4 Route 8s running in parallel behind Stage 3; Stage 5 Lip-Sync 10m 29s (TBDub DiT 6m 05s, Wan2.2 VAE 1m 56s, I/O and NVENC 2m 28s, GPU 18.9 GiB); Stage 5b Remux 12s (CPU FFmpeg)." src="assets/gantt-light.svg" width="100%" />
+    <img alt="End-to-end Gantt stage breakdown for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm wall clock, 6.25 min per video min): Stage 1 Prepare 1m 20s (GPU 4.4 GiB); Stage 2 Direct 1m 13s (coding agent); Stage 3 Voice 1m 22s (GPU 24.98 GiB); Face Route 8s; Stage 4 Lip-Sync 10m 29s (TBDub DiT 6m 05s, Wan2.2 VAE 1m 56s, I/O and NVENC 2m 28s, GPU 18.9 GiB); Remux 12s (CPU FFmpeg)." src="assets/gantt-light.svg" width="100%" />
   </picture>
 </p>
 
-On a 2 m 20 s three-speaker 1080p podcast (56 lip-sync clips), the warm end-to-end run finishes in **14 m 35 s** (**~6.25 min per minute of video**, **5.16 active GPU min**). Stage 4 routing runs in parallel behind Stage 3 voice synthesis, and Stage 5 lip-sync accounts for 72% of total wall time (TBDub DiT `6 m 05 s`, `Wan2.2_VAE` `1 m 56 s`, Blackwell `h264_nvenc` `4.9 s`).
+On a 2 m 20 s three-speaker 1080p podcast (56 lip-sync clips), the warm end-to-end run finishes in **14 m 35 s** (**~6.25 min per minute of video**, **5.16 active GPU min**). Stage 4 lip-sync accounts for 72% of total wall time (TBDub DiT `6 m 05 s`, `Wan2.2_VAE` `1 m 56 s`, Blackwell `h264_nvenc` `4.9 s`).
 
 
 ## License
