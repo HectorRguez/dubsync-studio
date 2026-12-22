@@ -122,7 +122,7 @@ An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci R
 | **24 GB Ampere** (`sm_86`) | RTX 3090 (24 GB) | Drama 3 `moe_cpu=10` + `mmap` · OV2 on CPU · INT8 W8A8 + Sage2 Triton · `chunk_t=2` | **20.75 GiB** |
 | **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti (16 GB) | Drama 3 `moe_cpu=26` + `mmap` · `B=1` sequential CFG · VAE↔DiT CPU swap · `chunk_t=1` | **13.70 GiB** *(Stage 4 DiT: 7.6 GiB, VAE: 8.9 GiB)* |
 
-1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), and 25 fps face tracking with active-speaker scoring.
+1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), 25 fps face tracking with active-speaker scoring, and optional `Whisper large-v3-turbo` ASR (`--with-whisper`, for agents without native audio input).
 2. **Direct** — Multimodal translation with speaker casting, calm baseline clone references, vocal reaction tags (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing.
 3. **Voice** — Native target-language anchors with **OpenVoice v2** zero-accent-bleed timbre transfer, expressive synthesis in **Fish Audio Drama 3**, and loudness-balanced mixing with a local vocal-over-BG intelligibility floor.
 4. **Lip-Sync & Export** — Automatic active-speaker face matching (overlapping in the background behind Voice), scheduled 17-NFE diffusion lip-sync, audio remux, and optional NLE bundle export.
@@ -131,9 +131,9 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 
 ### Current stack
 
-- **Music, crowd & noise separation:** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer) and [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance)
+- **Music, crowd & noise separation (+ optional ASR):** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer), [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance), and optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (Stage 1 `--with-whisper` for agents without native audio)
 - **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
-- **Transcription, translation, casting & vocal cues:** Your coding agent via [`AGENTS.md`](AGENTS.md) / `libredub guide` (with optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) + Stage 1 vocal-tail diff for text+image agents), or standalone OpenRouter / OpenAI-compatible / Vertex AI
+- **Translation, casting & vocal cues:** Your coding agent via [`AGENTS.md`](AGENTS.md) / `libredub guide`, or standalone OpenRouter / OpenAI-compatible / Vertex AI
 - **Voice cloning & dubbing:** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (zero-key local native anchors), [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed), and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 

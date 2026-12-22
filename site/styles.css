@@ -415,6 +415,7 @@ main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-r
 .pipe-facts div{display:flex;align-items:baseline;gap:8px;white-space:nowrap}
 .pipe-facts dt{font-size:12.5px;color:var(--ink-3)}
 .pipe-facts dd{font-size:14px;font-weight:600;color:var(--ink)}
+.pipe-facts dd span{font-weight:500;color:var(--ink-2)}
 
 .pipe-flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .pstep{position:relative;display:flex;flex-direction:column;min-width:0}
@@ -623,10 +624,11 @@ footer a:hover{color:var(--ink)}
   .install-meta{padding-left:12px;padding-right:12px;font-size:11.5px}
   .install-meta dt{width:44px}
   /* pipeline bar: both rows stay on one line each; the longest stack link fits its column */
-  .gpu{gap:7px;font-size:13.5px}
-  .gpu small{font-size:11px}
-  .pipe-facts div{gap:7px}
+  .gpu{gap:6px;font-size:13px}
+  .gpu small{font-size:10.5px}
+  .pipe-facts div{gap:6px}
   .pipe-facts dt{font-size:12px}
-  .pipe-facts dd{font-size:13px}
+  .pipe-facts dt span{display:none}
+  .pipe-facts dd{font-size:12px}
   .pcell{width:80px;height:80px}
 }
