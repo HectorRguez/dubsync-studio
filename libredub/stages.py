@@ -3,7 +3,7 @@
 Allows any coding agent (Claude Code, Codex, Antigravity, Cursor) to orchestrate the GPU pipeline
 directly with zero external LLM API keys:
   1. `run_prepare_stage`: Stage 1 GPU stems + face tracking + proxy MP4 + shot overview + optional Whisper.
-  2. `run_voice_stage`:   Stage 3 zero-key Kokoro/OpenVoice v2/Drama 3 synthesis + `timing_report.json` +
+  2. `run_voice_stage`:   Stage 3 zero-key Drama 3 + OpenVoice v2 synthesis + `timing_report.json` +
                           `ambiguous_shots.jpg` when Light-ASD needs visual tiebreak.
   3. `run_render_stage`:  Stage 4 TBDub lip-sync + remux + subtitles + optional DaVinci Resolve / Premiere bundle.
 """

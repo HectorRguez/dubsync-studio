@@ -1,4 +1,4 @@
-"""Tests for the zero-API-key agent CLI workflow (`prepare` / `voice` / `render` / `guide`, vocal-tail diff, Kokoro anchors)."""
+"""Tests for the zero-API-key agent CLI workflow (`prepare` / `voice` / `render` / `guide`, vocal-tail diff, Drama 3 anchors)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from libredub.config import Settings
 from libredub.gpu.client import GPUClient
 from libredub.guide import AGENT_GUIDE
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
-from libredub.stage3_voice.anchors import pick_kokoro_voice
+from libredub.stage3_voice.anchors import format_drama3_anchor_input
 from libredub.stages import parse_face_overrides, run_prepare_stage, run_render_stage, run_voice_stage
 from libredub.types import SpeechSegment
 
@@ -89,17 +89,21 @@ def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None
     assert tails[0]["after_word"] == "star."
 
 
-def test_zero_api_key_defaults_to_kokoro_anchors() -> None:
+def test_zero_api_key_defaults_to_drama3_anchors() -> None:
     s = Settings()
     assert s.llm_provider == ""
     assert s.has_llm_backend is False
-    assert s.anchor_provider == "kokoro"
-    assert s.active_anchor_model == "kokoro-82m"
+    assert s.anchor_provider == "drama3"
+    assert s.active_anchor_model == "drama-3"
 
-    assert pick_kokoro_voice("es", "Spain (Castilian Madrid)", "Warm male baritone", "SPEAKER_00") == ("e", "em_alex")
-    assert pick_kokoro_voice("es", "Spain", "Young woman bright voice", "SPEAKER_00") == ("e", "ef_dora")
-    assert pick_kokoro_voice("en", "British RP", "Older woman", "SPEAKER_00") == ("b", "bf_emma")
-    assert pick_kokoro_voice("fr", "Parisian", "Male speaker", "SPEAKER_00") == ("f", "ff_siwis")
+    prompt = format_drama3_anchor_input(
+        "Claro que estás listo.",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        casting="Warm male baritone",
+    )
+    assert prompt.startswith("[Warm male baritone, native Spain (Castilian Madrid) accent, calm steady conversational voice]")
+    assert prompt.endswith("Claro que estás listo.")
 
 
 def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> None:
@@ -216,10 +220,10 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
         speaker_ref_windows={"SPEAKER_00": [[0.2, 1.5]]},
     )
 
-    # 3. Voice (zero external API keys -> Kokoro anchor via worker RPC + timing_report + ambiguous_shots)
+    # 3. Voice (zero external API keys -> Drama 3 default voice anchor via worker RPC + timing_report + ambiguous_shots)
     v_res = run_voice_stage(src_mp4, script_vtt, work_dir, settings, gpu_client=gpu)
     assert worker.anchor_calls == 1
-    assert v_res["anchor_provider"] == "kokoro"
+    assert v_res["anchor_provider"] == "drama3"
     assert v_res["api_cost_usd"] == 0.0
     assert v_res["flagged_timing_count"] == 1
     assert v_res["timing_report_json"] and Path(v_res["timing_report_json"]).exists()

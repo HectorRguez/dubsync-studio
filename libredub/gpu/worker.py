@@ -298,7 +298,7 @@ class LibreDubWorker:
         return bg_flac, stems_stats, raw_tracks
 
     # ------------------------------------------------------------------
-    # Stage 3a (CPU): Zero-API-key Kokoro-82M Native Anchor TTS
+    # Stage 3a (zero-API-key): Drama 3 default native voice anchor
     # ------------------------------------------------------------------
     def synthesize_anchor_local(
         self,
@@ -309,15 +309,59 @@ class LibreDubWorker:
         casting: str = "",
         speaker_id: str = "SPEAKER_00",
     ) -> bytes:
-        from libredub.stage3_voice.anchors import synthesize_kokoro_anchor_bytes
+        from libredub.stage3_voice.anchors import format_drama3_anchor_input
 
-        return synthesize_kokoro_anchor_bytes(
+        prompt_text = format_drama3_anchor_input(
             text,
             target_lang=target_lang,
             accent=accent,
             casting=casting,
-            speaker_id=speaker_id,
         )
+        if not prompt_text:
+            raise ValueError(f"Empty anchor text for {speaker_id}")
+
+        with self._gpu_lock:
+            self._prepare_for_engine("drama3")
+            ensure_drama3_weights()
+            assert self._drama3_engine is not None
+            self._drama3_engine.ensure_awake(self._recorder)
+
+            payload = {
+                "model": self._drama3_engine.api_model_name,
+                "input": prompt_text,
+                "response_format": "wav",
+                "options": {
+                    "temperature": self._drama3_engine.temperature,
+                    "top_p": self._drama3_engine.top_p,
+                    "top_k": self._drama3_engine.top_k,
+                    "max_tokens": 1024,
+                },
+            }
+            with self._recorder.span(
+                stage="Stage 3a Anchor",
+                sub_stage=f"audio.cpp Drama 3 default voice ({speaker_id})",
+                engine="audiocpp_drama3",
+                phase="compute",
+            ):
+                import httpx
+
+                with httpx.Client(
+                    base_url=self._drama3_engine.base_url,
+                    timeout=httpx.Timeout(180.0, connect=10.0),
+                ) as http_client:
+                    last_err = ""
+                    for attempt in range(2):
+                        try:
+                            resp = http_client.post("/v1/audio/speech", json=payload)
+                            resp.raise_for_status()
+                            wav_out = resp.content
+                            if len(wav_out) < 200:
+                                raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
+                            return wav_out
+                        except Exception as exc:
+                            last_err = str(exc)
+                            time.sleep(0.5 * (attempt + 1))
+                    raise RuntimeError(f"Drama 3 default-voice anchor failed for {speaker_id}: {last_err}")
 
     # ------------------------------------------------------------------
     # Stage 3a: OpenVoice v2 Native Anchor Timbre Adaptation

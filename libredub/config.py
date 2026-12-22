@@ -19,7 +19,7 @@ OPENROUTER_LLM_MODEL = "google/gemini-4-hydrogen"
 OPENROUTER_ANCHOR_MODEL = "openai/gpt-audio-mini"
 OPENAI_ANCHOR_MODEL = "gpt-audio-mini"
 OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
-KOKORO_ANCHOR_MODEL = "kokoro-82m"
+DRAMA3_ANCHOR_MODEL = "drama-3"
 
 # Fallback list prices (USD per million tokens; OpenRouter also returns exact usage.cost)
 HYDROGEN_USD_PER_M_INPUT = 1.50
@@ -120,10 +120,10 @@ class Settings:
 
     @property
     def anchor_provider(self) -> str:
-        """Active Stage 3a native-anchor backend: `'kokoro'`, `'openai_speech'`, `'openai_audio'`, or `'vertex'`."""
+        """Active Stage 3a native-anchor backend: `'drama3'`, `'openai_speech'`, `'openai_audio'`, or `'vertex'`."""
         override = self.anchor_provider_override.strip().lower()
-        if override in ("kokoro", "local"):
-            return "kokoro"
+        if override in ("drama3", "drama-3", "local"):
+            return "drama3"
         if override in ("openai_speech", "openai_audio", "vertex"):
             return override
         if self.tts_base_url.strip():
@@ -132,13 +132,13 @@ class Settings:
             return "openai_audio"
         if self.google_cloud_project.strip():
             return "vertex"
-        # Zero-API-key default for agent-directed CLI mode: local Apache-2.0 Kokoro-82M!
-        return "kokoro"
+        # Zero-API-key default for agent-directed CLI mode: Drama 3 default native voice on the GPU worker!
+        return "drama3"
 
     @property
     def active_anchor_model(self) -> str:
-        if self.anchor_provider == "kokoro":
-            return self.anchor_model.strip() or KOKORO_ANCHOR_MODEL
+        if self.anchor_provider == "drama3":
+            return self.anchor_model.strip() or DRAMA3_ANCHOR_MODEL
         if self.anchor_provider == "openai_speech":
             return self.tts_model.strip() or OPENAI_TTS_MODEL
         if self.anchor_provider == "openai_audio":

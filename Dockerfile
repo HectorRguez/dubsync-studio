@@ -34,7 +34,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.12 python3.12-venv python3.12-dev python3-pip \
-    git git-lfs ffmpeg espeak-ng libsndfile1 libsox-dev libgl1 libglib2.0-0 \
+    git git-lfs ffmpeg libsndfile1 libsox-dev libgl1 libglib2.0-0 \
     build-essential cmake ninja-build curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
@@ -74,7 +74,6 @@ RUN pip install \
     "packaging" \
     "scipy>=1.14.0" \
     "soundfile>=0.12.1" \
-    "kokoro>=0.9.4" \
     "librosa>=0.10.2" \
     "pydub>=0.25.1" \
     "Pillow>=10.4.0" \

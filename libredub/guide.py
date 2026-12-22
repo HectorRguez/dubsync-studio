@@ -4,7 +4,7 @@ from __future__ import annotations
 
 AGENT_GUIDE = """# LibreDub — Agent Workflow Guide
 
-You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRouter, OpenAI, or Google Cloud API key is required—you orchestrate the GPU stages directly via `libredub prepare`, `libredub voice`, and `libredub render`, while local Kokoro-82M + OpenVoice v2 + Fish Audio Drama 3 + TBDub V1.1 handle all audio and lip-sync on one 16 GB+ NVIDIA GPU.
+You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRouter, OpenAI, or Google Cloud API key is required—you orchestrate the GPU stages directly via `libredub prepare`, `libredub voice`, and `libredub render`, while local OpenVoice v2 + Fish Audio Drama 3 + TBDub V1.1 handle all audio and lip-sync on one 16 GB+ NVIDIA GPU.
 
 ## 0. Pick Hardware & Start the GPU Worker
 
@@ -77,7 +77,7 @@ Rules for high-quality dubbing:
 
 ## 3. Voice, Timing Refinement & Face Check
 
-Run Stage 3 (uses local Apache-2.0 **Kokoro-82M** + **OpenVoice v2** + **Fish Audio Drama 3** — `$0` external API keys):
+Run Stage 3 (uses local **Fish Audio Drama 3** default native voice + **OpenVoice v2** timbre transfer — `$0` external API keys):
 ```bash
 libredub voice "<video>" --script "<work_dir>/dub_script.vtt" --out "<work_dir>"
 ```

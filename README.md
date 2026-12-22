@@ -47,7 +47,7 @@ libredub guide   # prints the exact same workflow as AGENTS.md
 What [`AGENTS.md`](AGENTS.md) guides your agent to do:
 1. **Hardware routing:** uses your local 16 GB+ NVIDIA GPU via Docker if present—or asks before renting a cheap **Vast.ai** GPU (`$0.14–$0.75/hr`), tunnels the worker over SSH, and destroys the instance as soon as the render finishes.
 2. **Self-selecting audio ears:** agents with native audio/video (e.g. Gemini / Antigravity) watch `proxy.mp4` directly (0 extra weights); text+image agents (e.g. Claude Code, Codex) pass `--with-whisper` to run local `whisper-large-v3-turbo` on music-stripped vocals plus deterministic **vocal-tail detection** (flagging untranscribed laughs and chuckles with zero extra models).
-3. **Zero external API keys:** your agent authors `dub_script.vtt`, refines only the lines flagged in `voice/timing_report.json`, resolves any `ambiguous_shots.jpg` directly, and Stage 3 synthesizes native voice anchors locally via Apache-2.0 **Kokoro-82M**.
+3. **Zero external API keys:** your agent authors `dub_script.vtt`, refines only the lines flagged in `voice/timing_report.json`, resolves any `ambiguous_shots.jpg` directly, and Stage 3 synthesizes native voice anchors directly with **Fish Audio Drama 3**'s default voice + **OpenVoice v2** timbre transfer (no extra TTS model required).
 
 ### Composable CLI Stages
 
@@ -55,7 +55,7 @@ What [`AGENTS.md`](AGENTS.md) guides your agent to do:
 # 1. Separate stems, track faces, write proxy.mp4 (add --with-whisper for text+image agents)
 libredub prepare film.mp4 --out outputs/demo --src en [--with-whisper]
 
-# 2. Synthesize voices from your agent/user-authored dub_script.vtt (zero API keys via Kokoro-82M)
+# 2. Synthesize voices from your agent/user-authored dub_script.vtt (zero API keys via Drama 3 + OpenVoice v2)
 libredub voice film.mp4 --script outputs/demo/dub_script.vtt --out outputs/demo
 
 # 3. Render lip-sync, remux audio + subtitles, and optionally export a Resolve / Premiere bundle
@@ -72,7 +72,7 @@ export OPENROUTER_API_KEY=sk-or-...   # or any OpenAI-compatible endpoint / GOOG
 libredub film.mp4 --src en --tgt es
 ```
 
-- **Any OpenAI-compatible endpoint:** set `LIBREDUB_LLM_BASE_URL`, `LIBREDUB_LLM_API_KEY` (or `OPENAI_API_KEY`), and `LIBREDUB_LLM_MODEL` (defaults to `google/gemini-4-hydrogen` on OpenRouter). Native voice anchors default to local **Kokoro-82M** when no API key is set, or `LIBREDUB_ANCHOR_MODEL` / `LIBREDUB_TTS_BASE_URL` / Vertex AI when configured.
+- **Any OpenAI-compatible endpoint:** set `LIBREDUB_LLM_BASE_URL`, `LIBREDUB_LLM_API_KEY` (or `OPENAI_API_KEY`), and `LIBREDUB_LLM_MODEL` (defaults to `google/gemini-4-hydrogen` on OpenRouter). Native voice anchors default to local **Drama 3** when no API key is set, or `LIBREDUB_ANCHOR_MODEL` / `LIBREDUB_TTS_BASE_URL` / Vertex AI when configured.
 - **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" ghcr.io/hectorrguez/libredub:latest`, then run `pip install -e .` and pass `--worker-url http://127.0.0.1:8080`.
 - **Build locally from source:** `docker build -t ghcr.io/hectorrguez/libredub:latest .`
 
@@ -134,7 +134,7 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 - **Music, crowd & noise separation (+ optional ASR):** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer), [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance), and optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (Stage 1 `--with-whisper` for agents without native audio)
 - **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
 - **Translation, casting & vocal cues:** Your coding agent via [`AGENTS.md`](AGENTS.md) / `libredub guide`, or standalone OpenRouter / OpenAI-compatible / Vertex AI
-- **Voice cloning & dubbing:** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (zero-key local native anchors), [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed), and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
+- **Voice cloning & dubbing:** [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed) and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 
 ## 2. Zero-bleed voice cloning (16–32 GB)

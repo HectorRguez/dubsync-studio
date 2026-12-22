@@ -100,20 +100,12 @@ class GPUClient:
         casting: str = "",
         speaker_id: str = "SPEAKER_00",
     ) -> bytes:
-        """Synthesize a native target-language anchor WAV via Kokoro-82M (local or on remote GPU worker)."""
+        """Synthesize a native target-language anchor WAV via Drama 3's default voice on the GPU worker."""
         if self._worker is not None:
             fn = getattr(self._worker, "synthesize_anchor_local", None)
-            if callable(fn):
-                return fn(
-                    text,
-                    target_lang=target_lang,
-                    accent=accent,
-                    casting=casting,
-                    speaker_id=speaker_id,
-                )
-            from libredub.stage3_voice.anchors import synthesize_kokoro_anchor_bytes
-
-            return synthesize_kokoro_anchor_bytes(
+            if not callable(fn):
+                raise RuntimeError("Local GPU worker does not implement `synthesize_anchor_local`.")
+            return fn(
                 text,
                 target_lang=target_lang,
                 accent=accent,
