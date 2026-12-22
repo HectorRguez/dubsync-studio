@@ -177,18 +177,12 @@
     return paint;
   }
 
-  function buildComparisonCard(clip, url) {
-    const block = el('article', 'cmp-block');
-    const head = el('div', 'cmp-head');
-    head.append(
-      el('h3', 'cmp-title', CLIP_NAMES[clipKey(clip.id)] || clip.title),
-      el('span', 'cmp-dur num', clock(clip.sourceDurationS)),
-    );
-
+  // One player for every clip below the hero: stage, centre play button, HUD and an in-player switcher.
+  // `tracks` is [{ id, src, durationS, ours, label(btn) }]; `onSelect(track)` runs after a switch.
+  function buildPlayer({ posterKey, aspect, durationS, tracks, startId, switcherClass, switcherLabel, onSelect }) {
     const player = el('div', 'player');
     const stage = el('div', 'stage');
-    const initAr = CLIP_ASPECTS[clipKey(clip.id)];
-    if (initAr) stage.style.setProperty('--ar', initAr);
+    if (aspect) stage.style.setProperty('--ar', aspect);
     const video = el('video');
     video.playsInline = true;
     video.preload = 'none';
@@ -215,7 +209,7 @@
     seekEl.value = '0';
     seekEl.setAttribute('data-seek', '');
     seekEl.setAttribute('aria-label', 'Seek');
-    const durEl = el('span', 't num', clock(clip.sourceDurationS));
+    const durEl = el('span', 't num', clock(durationS));
     const muteBtn = el('button', 'hb');
     muteBtn.type = 'button';
     muteBtn.setAttribute('data-mute', '');
@@ -225,12 +219,60 @@
     fsBtn.setAttribute('data-fs', '');
     fsBtn.innerHTML = ICON.full;
     hud.append(playBtn, curEl, seekEl, durEl, muteBtn, fsBtn);
+
+    const tracksEl = el('div', switcherClass);
+    tracksEl.setAttribute('role', 'group');
+    tracksEl.setAttribute('aria-label', switcherLabel);
+    tracksEl.append(el('span', 'thumb'));
+
+    stage.append(video, bigplay, msg, tracksEl, hud);
     player.append(stage);
 
-    const tracksEl = el('div', 'tracks hero-langs glass-dark seg scroll-x');
-    tracksEl.setAttribute('role', 'group');
-    tracksEl.setAttribute('aria-label', (CLIP_NAMES[clipKey(clip.id)] || clip.title) + ' provider');
-    tracksEl.append(el('span', 'thumb'));
+    let track = tracks.find((t) => t.id === startId) || tracks[0];
+    video.poster = posterFor(posterKey);
+    video.src = track.src;
+    video.dataset.src = video.src;
+
+    const paintTime = wireHudPlayer(
+      player, video, [playBtn, bigplay], seekEl, curEl, durEl, muteBtn, fsBtn,
+      () => track.durationS || durationS,
+    );
+
+    function select(id) {
+      const next = tracks.find((t) => t.id === id);
+      if (!next || next === track) return;
+      track = next;
+      press(tracksEl, $(`.opt[data-id="${id}"]`, tracksEl));
+      swap(player, video, track.src);
+      paintTime();
+      if (onSelect) onSelect(track);
+    }
+
+    tracks.forEach((t) => {
+      const b = el('button', 'opt');
+      b.type = 'button';
+      b.dataset.id = t.id;
+      b.setAttribute('aria-pressed', String(t === track));
+      if (t.ours) b.classList.add('is-ours');
+      t.label(b);
+      b.addEventListener('click', () => select(t.id));
+      tracksEl.append(b);
+    });
+
+    paintTime();
+    return { player, select, current: () => track };
+  }
+
+  const clipHead = (name, duration) => {
+    const head = el('div', 'cmp-head');
+    head.append(el('h3', 'cmp-title', name), el('span', 'cmp-dur num', duration));
+    return head;
+  };
+
+  function buildComparisonCard(clip, url) {
+    const key = clipKey(clip.id);
+    const name = CLIP_NAMES[key] || clip.title;
+    const block = el('article', 'cmp-block');
 
     const sheet = el('div', 'sheet glass');
     const scroller = el('div', 'scroll-x');
@@ -250,39 +292,23 @@
     scroller.append(table);
     sheet.append(scroller);
 
-    stage.append(video, bigplay, msg, tracksEl, hud);
-    block.append(head, player, sheet);
-
-    let track = clip.tracks.find((t) => t.id === clip.defaultTrackId) || clip.tracks[0];
-    video.poster = posterFor(clipKey(clip.id));
-    video.src = url(track.file);
-    video.dataset.src = video.src;
-
-    const paintTime = wireHudPlayer(
-      player, video, [playBtn, bigplay], seekEl, curEl, durEl, muteBtn, fsBtn,
-      () => track.durationS,
-    );
-
-    function selectTrack(id) {
-      const next = clip.tracks.find((t) => t.id === id);
-      if (!next || next === track) return;
-      track = next;
-      press(tracksEl, $(`.opt[data-id="${id}"]`, tracksEl));
-      $$('tr', tbody).forEach((tr) => tr.classList.toggle('is-active', tr.dataset.track === id));
-      swap(player, video, url(track.file));
-      paintTime();
-    }
-
-    clip.tracks.forEach((t) => {
-      const b = el('button', 'opt');
-      b.type = 'button';
-      b.dataset.id = t.id;
-      b.setAttribute('aria-pressed', String(t.id === track.id));
-      if (t.highlight) b.classList.add('is-ours');
-      b.append(el('span', 'opt-t', TRACK_NAMES[t.id] || t.provider));
-      b.addEventListener('click', () => selectTrack(t.id));
-      tracksEl.append(b);
+    const p = buildPlayer({
+      posterKey: key,
+      aspect: CLIP_ASPECTS[key],
+      durationS: clip.sourceDurationS,
+      tracks: clip.tracks.map((t) => ({
+        id: t.id,
+        src: url(t.file),
+        durationS: t.durationS,
+        ours: t.highlight,
+        label: (b) => b.append(el('span', 'opt-t', TRACK_NAMES[t.id] || t.provider)),
+      })),
+      startId: clip.defaultTrackId,
+      switcherClass: 'tracks hero-langs glass-dark seg scroll-x',
+      switcherLabel: name + ' provider',
+      onSelect: (t) => $$('tr', tbody).forEach((tr) => tr.classList.toggle('is-active', tr.dataset.track === t.id)),
     });
+    block.append(clipHead(name, clock(clip.sourceDurationS)), p.player, sheet);
 
     clip.tracks
       .filter((t) => t.id !== 'original')
@@ -290,7 +316,7 @@
         const tr = el('tr');
         tr.dataset.track = t.id;
         if (t.highlight) tr.classList.add('is-ours');
-        if (t.id === track.id) tr.classList.add('is-active');
+        if (t.id === p.current().id) tr.classList.add('is-active');
 
         const th = el('th', 'c-provider');
         th.scope = 'row';
@@ -305,11 +331,35 @@
 
         const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
         tr.append(th, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
-        tr.addEventListener('click', () => selectTrack(t.id));
+        tr.addEventListener('click', () => p.select(t.id));
         tbody.append(tr);
       });
 
-    paintTime();
+    return block;
+  }
+
+  // Extra samples use the same player; the switcher picks the language.
+  function buildSampleCard(sample, url) {
+    const name = CLIP_NAMES[sample.id] || sample.title;
+    const [m, s] = String(sample.durationLabel || '').split(':').map(Number);
+    const durationS = isFinite(m) && isFinite(s) ? m * 60 + s : 0;
+    const idOf = (t) => String(t.code).toLowerCase();
+    const start = sample.tracks[sample.defaultIndex] || sample.tracks[0];
+    const block = el('article', 'sample-block');
+    const p = buildPlayer({
+      posterKey: sample.id,
+      aspect: CLIP_ASPECTS[sample.id],
+      durationS,
+      tracks: sample.tracks.map((t) => ({
+        id: idOf(t),
+        src: url(t.file),
+        label: (b) => langLabel(b, t.code, /^original/i.test(t.lang)),
+      })),
+      startId: idOf(start),
+      switcherClass: 'hero-langs glass-dark seg scroll-x',
+      switcherLabel: name + ' language',
+    });
+    block.append(clipHead(name, sample.durationLabel || clock(durationS)), p.player);
     return block;
   }
 
@@ -396,50 +446,7 @@
     /* ---------- languages ---------- */
     const langsEl = $('[data-langs]');
     const compared = new Set(DATA.comparisons.map((c) => clipKey(c.id)));
-    DATA.languages.filter((l) => !compared.has(l.id)).forEach((l) => {
-      const name = CLIP_NAMES[l.id] || l.title;
-      const tile = el('article', 'tile');
-      const media = el('div', 'tile-media');
-      const v = el('video');
-      v.playsInline = true;
-      v.preload = 'none';
-      v.poster = posterFor(l.id);
-      const start = l.tracks[l.defaultIndex] || l.tracks[0];
-      v.dataset.src = url(start.file);
-      v.src = url(start.file);
-
-      const play = el('button', 'tile-play');
-      play.type = 'button';
-      play.innerHTML = `<span class="glyph">${ICON.play}${ICON.pause}</span>`;
-      play.addEventListener('click', () => toggle(v));
-      const bar = el('div', 'tile-bar');
-      bar.append(el('i'));
-      const msg = el('p', 'stage-msg', 'This video could not load. Check your connection and press play again.');
-      media.append(v, play, bar, msg);
-      wire(tile, v, play, name);
-      v.addEventListener('timeupdate', () => {
-        if (isFinite(v.duration) && v.duration > 0) bar.style.setProperty('--p', (v.currentTime / v.duration) * 100 + '%');
-      });
-
-      const pills = el('div', 'hero-langs glass-dark seg scroll-x');
-      pills.setAttribute('role', 'group');
-      pills.setAttribute('aria-label', name + ' language');
-      pills.append(el('span', 'thumb'));
-      l.tracks.forEach((t) => {
-        const b = el('button', 'opt');
-        b.type = 'button';
-        langLabel(b, t.code, /^original/i.test(t.lang));
-        b.setAttribute('aria-pressed', String(t === start));
-        b.addEventListener('click', () => { press(pills, b); swap(tile, v, url(t.file)); });
-        pills.append(b);
-      });
-
-      const meta = el('div', 'tile-meta');
-      meta.append(el('h3', 'tile-title', name));
-      media.append(pills);
-      tile.append(media, meta);
-      langsEl.append(tile);
-    });
+    DATA.languages.filter((l) => !compared.has(l.id)).forEach((l) => langsEl.append(buildSampleCard(l, url)));
 
     const ready = () => {
       syncAllThumbs();
