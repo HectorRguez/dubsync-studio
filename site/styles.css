@@ -398,9 +398,6 @@ main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-r
 .pipe-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 24px;padding:9px 12px 17px}
 .gpu{display:inline-flex;align-items:center;gap:9px;font:600 14.5px/1 var(--display);letter-spacing:-.014em;color:var(--ink);white-space:nowrap}
 .gpu svg{flex:none;color:var(--ink-2)}
-.gpu small{font:500 12px/1 var(--mono);letter-spacing:0;color:var(--ink-3)}
-.pipe-facts{font-size:14px;font-weight:600;color:var(--ink);white-space:nowrap}
-.pipe-facts span{font-weight:500;color:var(--ink-2)}
 
 .pipe-flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .pstep{position:relative;display:flex;flex-direction:column;min-width:0}
@@ -598,9 +595,6 @@ footer a:hover{color:var(--ink)}
   .install-cmd{font-size:10.5px}
   .install-meta{padding-left:12px;padding-right:12px;font-size:11.5px}
   .install-meta dt{width:60px}
-  /* pipeline bar: both rows stay on one line each; the longest stack link fits its column */
   .gpu{gap:6px;font-size:13px}
-  .gpu small{font-size:10.5px}
-  .pipe-facts{font-size:12px}
   .pcell{width:80px;height:80px}
 }
