@@ -1,4 +1,4 @@
-# LibreDub — Local Single-GPU RTX 5090 (32 GB Blackwell sm_120) Image
+# LibreDub — Local Single-GPU Image (24 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5090 sm_120)
 #
 # Run a video directly in-process:
 #   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
@@ -9,17 +9,21 @@
 # Or keep a warm local HTTP worker running:
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" \
 #     ghcr.io/hectorrguez/dubsync-studio:latest
+#
+# Override target architectures for a single-GPU build (e.g. Blackwell only):
+#   docker build --build-arg CUDA_ARCH=120 --build-arg TORCH_CUDA_ARCH_LIST=12.0 .
 
 FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04
 
-ARG CUDA_ARCH=120
+ARG CUDA_ARCH="86;89;120"
+ARG TORCH_CUDA_ARCH_LIST="8.6;8.9;12.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
-    TORCH_CUDA_ARCH_LIST="12.0" \
+    TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \
     CUDA_HOME=/usr/local/cuda \
     LIBREDUB_MODELS_DIR=/models \
     LIBREDUB_WORKER_PORT=8080 \
@@ -38,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /opt/venv/bin/libredub /usr/local/bin/libredub \
     && pip install --upgrade pip setuptools wheel
 
-# PyTorch 2.11 + CUDA 12.8 (sm_120 Blackwell)
+# PyTorch 2.11 + CUDA 12.8 (supports Ampere sm_86, Ada sm_89, Hopper sm_90, Blackwell sm_120)
 RUN pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch==2.11.0 torchvision torchaudio
 
@@ -83,21 +87,21 @@ RUN git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub \
     && rm -rf /opt/TBDub/.git \
     && pip install --no-deps -e /opt/TBDub || true
 
-# SageAttention 2++ compiled for Blackwell sm_120
+# SageAttention 2++ compiled for target CUDA architectures (TORCH_CUDA_ARCH_LIST)
 RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
     && cd /tmp/SageAttention \
     && EXT_PARALLEL=2 NVCC_APPEND_FLAGS="--threads 2" MAX_JOBS=4 \
        pip install --no-build-isolation --no-deps . \
     && rm -rf /tmp/SageAttention
 
-# 0xShug0/audio.cpp compiled for Blackwell sm_120 (Fish Audio Drama 3 GGUF engine, portable CPU flags)
+# 0xShug0/audio.cpp compiled for target CUDA architectures (Fish Audio Drama 3 GGUF engine, portable CPU flags)
 RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /tmp/audio.cpp \
     && cmake -S /tmp/audio.cpp -B /tmp/audio.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
         -DGGML_NATIVE=OFF \
         -DGGML_AVX2=ON \
-        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
         -DAUDIOCPP_BUILD_SERVER=ON \
     && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
     && install -m 0755 /tmp/audio.cpp/build/bin/audiocpp_server /usr/local/bin/audiocpp_server \
