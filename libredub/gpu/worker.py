@@ -1,10 +1,10 @@
-"""Single-GPU RTX 5090 (32 GB Blackwell sm_120) worker lifecycle manager.
+"""Single-GPU worker lifecycle manager (24 GB+ CUDA GPUs: RTX 3090, RTX 4090, L4, RTX 5090).
 
-Orchestrates sequential VRAM handoffs across one GPU:
+Orchestrates sequential VRAM handoffs across one GPU using auto-detected `GPUProfile`:
   1. Stage 1 Prepare: 3-pass RoFormer + BF16 Resemble || NVENC 25fps + RetinaFace/OC-SORT -> Light-ASD -> free VRAM.
-  2. Stage 3a Anchor: OpenVoice v2 timbre adaptation -> free VRAM.
-  3. Stage 3c Voice:  audio.cpp Drama 3 (24.98 GiB, stays HOT across Hydrogen Pass-2) -> unload.
-  4. Stage 4 Lip-Sync:  TBDub V1.1 Teacher (Native FP8 + Sage2++ + shared compile + Wan2.2_VAE chunk_t=4, <=16.1 GiB).
+  2. Stage 3a Anchor: OpenVoice v2 timbre adaptation (runs on CPU when Drama 3 is hot on <=26 GB GPUs).
+  3. Stage 3c Voice:  audio.cpp Drama 3 (auto-scales `moe_cpu_expert_layers` & `context_length` to VRAM) -> unload.
+  4. Stage 4 Lip-Sync:  TBDub V1.1 Teacher (auto-selects FP8/INT8/BF16 + SageAttention/SDPA + Wan2.2_VAE chunk_t).
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from typing import Any
 
 from libredub.common.ffmpeg import normalize_video_to_25fps_bt709
 from libredub.config import gpu_cost_usd
+from libredub.gpu.profile import GPUProfile, detect_gpu_profile
 from libredub.gpu.timeline import GanttRecorder
 from libredub.gpu.weights import (
     AUDIOCPP_SERVER_BIN,
@@ -42,11 +43,12 @@ from libredub.stage4_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tb
 
 
 class LibreDubWorker:
-    """Single-GPU RTX 5090 worker managing Stage 1, Stage 3, and Stage 4 sequentially."""
+    """Single-GPU worker managing Stage 1, Stage 3, and Stage 4 sequentially across 24 GB+ CUDA GPUs."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, gpu_profile: GPUProfile | None = None) -> None:
         self._gpu_lock = threading.Lock()
         self._recorder = GanttRecorder()
+        self._gpu_profile: GPUProfile | None = gpu_profile
         self._active_engine: str = "idle"
         self._stems_seps: Any = None
         self._tbdub_pipeline: Any = None
@@ -57,19 +59,32 @@ class LibreDubWorker:
         self._local_jobs_dir.mkdir(parents=True, exist_ok=True)
         self._recent_job_ids: list[str] = []
 
+    def _get_profile(self) -> GPUProfile:
+        if self._gpu_profile is None:
+            self._gpu_profile = detect_gpu_profile()
+        return self._gpu_profile
+
     def startup(self) -> None:
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_cache_dir())
+        profile = self._get_profile()
+        if profile.is_low_vram:
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(inductor_cache_dir(profile))
         os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
         os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] = "1"
-        self._drama3_engine = AudioCppDrama3Engine(
+        self._drama3_engine = AudioCppDrama3Engine.from_gpu_profile(
+            profile,
             model_path=str(drama3_gguf_path()),
             server_bin=AUDIOCPP_SERVER_BIN,
             port=8012,
             voice_dir=self._base_tmp / "audiocpp_voices",
         )
         print(
-            f"[LibreDubWorker] Ready on RTX 5090 (models={models_root()}, "
-            f"audiocpp_threads={self._drama3_engine.threads})",
+            f"[LibreDubWorker] Ready on {profile.name} ({profile.total_vram_gib:.1f} GiB, {profile.arch_tag}) "
+            f"models={models_root()}, audiocpp_threads={self._drama3_engine.threads}, "
+            f"drama3_cpu_moe={self._drama3_engine.moe_cpu_expert_layers}, "
+            f"drama3_ctx={self._drama3_engine.context_length}, "
+            f"dit={profile.dit_linear_precision}+{profile.dit_attention_backend}, "
+            f"vae_chunk_t={profile.vae_chunk_t}",
             flush=True,
         )
 
@@ -266,43 +281,55 @@ class LibreDubWorker:
         tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         t0 = time.monotonic()
+        profile = self._get_profile()
         with self._gpu_lock:
-            # OpenVoice v2 uses only ~131 MB (~0.3 GiB peak). If Drama 3 was preloaded behind Stage 2
-            # and >= 2.0 GiB VRAM is free on the 32 GB RTX 5090, keep Drama 3 HOT instead of unloading!
+            # OpenVoice v2 is only ~131 MB. When Drama 3 was preloaded behind Stage 2:
+            #   - On <=26 GiB GPUs (RTX 4090 / 3090 / L4): run OpenVoice v2 on CPU (~1s, 0 VRAM)
+            #     so Drama 3 stays hot without risking OOM or a 10s unload/reload cycle!
+            #   - On >26 GiB GPUs (RTX 5090 32 GB+): keep Drama 3 hot and run on cuda:0 if >=2 GiB free.
             keep_drama3_hot = False
+            openvoice_device = "cuda:0"
             if self._active_engine == "drama3":
-                try:
-                    import torch
+                if profile.openvoice_cpu_when_drama3_hot:
+                    keep_drama3_hot = True
+                    openvoice_device = "cpu"
+                else:
+                    try:
+                        import torch
 
-                    if torch.cuda.is_available():
-                        free_b, _ = torch.cuda.mem_get_info(0)
-                        if free_b >= 2 * (1024**3):
-                            keep_drama3_hot = True
-                except Exception:
-                    keep_drama3_hot = False
+                        if torch.cuda.is_available():
+                            free_b, _ = torch.cuda.mem_get_info(0)
+                            if free_b >= 2 * (1024**3):
+                                keep_drama3_hot = True
+                    except Exception:
+                        keep_drama3_hot = False
             if not keep_drama3_hot:
                 self._prepare_for_engine("openvoice")
             _, _, clean_44k, _ = self._stage_job(stage_job_id)
             if not clean_44k.exists():
                 if not fallback_video_bytes:
                     raise FileNotFoundError(f"Staged clean_vocals_44k.wav missing for job '{stage_job_id}'.")
-                # The worker restarted after Stage 1: separate the vocals again.
+                # The worker restarted after Stage 1: separate the vocals again (unloads Drama 3 if needed).
                 self._prepare_for_engine("openvoice")
                 keep_drama3_hot = False
+                openvoice_device = "cuda:0"
                 ensure_stems_weights()
                 source_mp4, *_ = self._stage_job(stage_job_id, fallback_video_bytes)
                 _run_stems_impl(source_mp4, _build_stems_separators(), clean_vocals_44k_path=clean_44k)
                 self._free_local_torch()
 
             with self._recorder.span(stage="Stage 3a Anchor", sub_stage="OpenVoice v2", engine="openvoice", phase="compute"):
-                converter = _OpenVoiceV2Converter(*ensure_openvoice_v2_weights(), device="cuda:0")
+                converter = _OpenVoiceV2Converter(*ensure_openvoice_v2_weights(), device=openvoice_device)
                 try:
                     converted_map, stats = converter.convert_speaker_clips(
                         clean_44k, speaker_ref_windows, clips_by_speaker, tau=tau
                     )
                 finally:
                     del converter
-                    self._free_local_torch()
+                    if openvoice_device.startswith("cuda"):
+                        self._free_local_torch()
+                    else:
+                        gc.collect()
                     if not keep_drama3_hot:
                         self._active_engine = "idle"
 
@@ -428,9 +455,10 @@ class LibreDubWorker:
     def _ensure_tbdub_loaded(self) -> None:
         if self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
             return
+        profile = self._get_profile()
         with self._recorder.span(stage="Stage 4 Lip-Sync", sub_stage="Load TBDub V1.1 + Wan2.2_VAE", engine="tbdub", phase="load"):
-            self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline()
-            self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb)
+            self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline(gpu_profile=profile)
+            self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb, gpu_profile=profile)
 
     def run_lipsync_slice(
         self,
@@ -458,12 +486,14 @@ class LibreDubWorker:
                 self._ensure_tbdub_loaded()
                 frames_rgb = decoding.result()
                 ready_s = round(time.monotonic() - t0, 2)
+                lin_tag = getattr(self._tbdub_fast_fn, "linear_backend", "fp8_rowwise")
+                attn_tag = getattr(self._tbdub_fast_fn, "attention_backend", "sage2pp")
                 with self._recorder.span(
                     stage="Stage 4 Lip-Sync",
-                    sub_stage=f"TBDub FP8+Sage2++ ({len(render_jobs)} spans)",
+                    sub_stage=f"TBDub {lin_tag}+{attn_tag} ({len(render_jobs)} spans)",
                     engine="tbdub",
                     phase="compute",
-                    meta={"spans": len(render_jobs)},
+                    meta={"spans": len(render_jobs), "linear": lin_tag, "attention": attn_tag},
                 ):
                     mp4_bytes, stats = _run_tbdub_slice_impl(
                         frames_rgb,
@@ -473,6 +503,7 @@ class LibreDubWorker:
                         fast_model_fn=self._tbdub_fast_fn,
                         export_alpha_overlays=export_alpha_overlays,
                         source_fps_str=source_fps_str,
+                        gpu_profile=self._get_profile(),
                     )
         wall_s = round(time.monotonic() - t0, 2)
         stats.update(load_and_decode_s=ready_s, wall_total_s=wall_s, actual_run_usd=gpu_cost_usd(wall_s))

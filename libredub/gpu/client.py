@@ -27,7 +27,7 @@ class GPUClient:
 
     worker_url: str = ""
     worker_token: str = ""
-    backend_name: str = "local_rtx5090"
+    backend_name: str = "local_gpu"
     request_timeout_s: float = 1800.0
     _worker: Any = None
 
@@ -35,7 +35,7 @@ class GPUClient:
         if not self.worker_url:
             raise RuntimeError(
                 "No local CUDA GPU or LIBREDUB_WORKER_URL configured. "
-                "Run inside the CUDA container on an RTX 5090, or set LIBREDUB_WORKER_URL=http://127.0.0.1:8080."
+                "Run inside the CUDA container on a 24 GB+ GPU, or set LIBREDUB_WORKER_URL=http://127.0.0.1:8080."
             )
         base = self.worker_url.rstrip("/")
         url = base if base.endswith("/rpc") else f"{base}/rpc"
@@ -203,21 +203,21 @@ def _has_local_cuda() -> bool:
 
 
 def create_gpu_client(settings: Settings) -> GPUClient:
-    """Create the single-GPU RTX 5090 client (HTTP worker if configured, else local in-process GPU)."""
+    """Create the single-GPU client (HTTP worker if configured, else local in-process GPU)."""
     if settings.worker_url:
         return GPUClient(
             worker_url=settings.worker_url,
             worker_token=settings.worker_token,
-            backend_name="http_rtx5090",
+            backend_name="http_gpu",
         )
     if _has_local_cuda():
         from libredub.gpu.worker import LibreDubWorker
 
         worker = LibreDubWorker()
         worker.startup()
-        return GPUClient(_worker=worker, backend_name="local_rtx5090")
+        return GPUClient(_worker=worker, backend_name="local_gpu")
     raise RuntimeError(
         "No local CUDA GPU detected and LIBREDUB_WORKER_URL is not set. "
-        "Run on a local RTX 5090 (or inside the CUDA Docker image), "
+        "Run on a local 24 GB+ CUDA GPU (or inside the CUDA Docker image), "
         "or point LIBREDUB_WORKER_URL to a running `python -m libredub.gpu.server` instance."
     )

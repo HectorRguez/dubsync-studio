@@ -1,8 +1,11 @@
-"""Stage 3c (GPU) — Native C++/CUDA `0xShug0/audio.cpp` engine for Fish Audio Drama 3 (RTX 5090 32 GB).
+"""Stage 3c (GPU) — Native C++/CUDA `0xShug0/audio.cpp` engine for Fish Audio Drama 3.
 
-Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head, 24.98 GiB VRAM,
-9.6 s cold boot, 5.4x realtime). Isolates the server in its own process group (`start_new_session=True`)
-so shutdown kills ONLY `audiocpp_server` and never touches unrelated GPU processes on the host.
+Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head) on 24 GB+ GPUs.
+Auto-scales `moe_cpu_expert_layers`, `context_length`, and `codec_window_frames` via `GPUProfile`:
+  - 32 GB+ GPUs (RTX 5090): `moe_cpu_expert_layers=0`, `context_length=4096` (~24.98 GiB VRAM, 5.4x RT)
+  - 24 GB GPUs (RTX 4090/3090/L4): `moe_cpu_expert_layers=6..8`, `context_length=2048`, `codec_window_frames=32`
+Isolates the server in its own process group (`start_new_session=True`) so shutdown kills ONLY
+`audiocpp_server` and never touches unrelated GPU processes on the host.
 """
 
 from __future__ import annotations
@@ -17,9 +20,12 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from libredub.gpu.timeline import GanttRecorder
+
+if TYPE_CHECKING:
+    from libredub.gpu.profile import GPUProfile
 
 
 def _stop_proc_group(proc: subprocess.Popen[Any] | None, *, grace_s: float = 5.0) -> None:
@@ -105,14 +111,17 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
 
 @dataclass
 class AudioCppDrama3Engine:
-    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 on RTX 5090 (32 GB)."""
+    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 (24 GB+ GPUs)."""
 
     model_path: str
     server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server"
     port: int = 8012
     served_model_name: str = "fishaudio/drama-3"
     voice_dir: Path | None = None
+    moe_cpu_expert_layers: int = 0
     context_length: int = 4096
+    codec_window_frames: int = 0
+    perf_mode: str = "cuda_perf"
     threads: int = field(default_factory=lambda: min(16, max(8, os.cpu_count() or 8)))
     temperature: float = 0.75
     top_p: float = 0.85
@@ -121,6 +130,28 @@ class AudioCppDrama3Engine:
     _proc: subprocess.Popen[Any] | None = field(default=None, init=False, repr=False)
     _cfg_path: Path | None = field(default=None, init=False, repr=False)
     _log_path: Path | None = field(default=None, init=False, repr=False)
+
+    @classmethod
+    def from_gpu_profile(
+        cls,
+        profile: "GPUProfile",
+        *,
+        model_path: str,
+        server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server",
+        port: int = 8012,
+        voice_dir: Path | None = None,
+    ) -> "AudioCppDrama3Engine":
+        """Create an engine auto-tuned for the detected `GPUProfile`."""
+        return cls(
+            model_path=model_path,
+            server_bin=server_bin,
+            port=port,
+            voice_dir=voice_dir,
+            moe_cpu_expert_layers=profile.drama3_moe_cpu_expert_layers,
+            context_length=profile.drama3_context_length,
+            codec_window_frames=profile.drama3_codec_window_frames,
+            perf_mode=profile.drama3_perf_mode,
+        )
 
     @property
     def base_url(self) -> str:
@@ -131,6 +162,17 @@ class AudioCppDrama3Engine:
         return self.served_model_name
 
     def build_server_config(self) -> dict[str, Any]:
+        session_options: dict[str, Any] = {
+            "moe_cpu_expert_layers": int(self.moe_cpu_expert_layers),
+            "fish_drama3.context_length": int(self.context_length),
+            "fish_drama3.perf_mode": str(self.perf_mode),
+        }
+        if int(self.moe_cpu_expert_layers) > 0:
+            # Read CPU-offloaded expert banks directly from the GGUF mmap (saves 5-12 GB host RAM & speeds boot)
+            session_options["moe_cpu_expert_mmap"] = True
+        if int(self.codec_window_frames) > 0:
+            session_options["fish_drama3.codec_window_frames"] = int(self.codec_window_frames)
+            session_options["fish_drama3.codec_overlap"] = True
         return {
             "host": "127.0.0.1",
             "port": int(self.port),
@@ -144,11 +186,7 @@ class AudioCppDrama3Engine:
                     "path": str(self.model_path),
                     "task": "clon",
                     "mode": "offline",
-                    "session_options": {
-                        "moe_cpu_expert_layers": 0,
-                        "fish_drama3.context_length": int(self.context_length),
-                        "fish_drama3.perf_mode": "cuda_perf",
-                    },
+                    "session_options": session_options,
                     "default_request_options": {
                         "max_tokens": 1024,
                         "temperature": self.temperature,
@@ -187,7 +225,7 @@ class AudioCppDrama3Engine:
         self._log_path = log_path
 
         env = dict(os.environ)
-        env["AUDIOCPP_PERF_MODE"] = "cuda_perf"
+        env["AUDIOCPP_PERF_MODE"] = str(self.perf_mode)
         cmd = self.build_command(cfg_path, log_path)
         with recorder.span(
             stage="Stage 3 Voice",

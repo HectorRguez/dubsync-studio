@@ -162,6 +162,8 @@ def _fast_vae_decode_streaming_gpu(
     *,
     motion_drop_frames: int = 5,
     chunk_t: int = 4,
+    composite_batch_size: int = 64,
+    empty_cache_before_composite: bool = False,
 ) -> tuple[list, list, float, float]:
     """Continuous `feat_cache` streaming Wan2.2_VAE decode + zero-roundtrip GPU V3_CRISP.
 
@@ -236,8 +238,11 @@ def _fast_vae_decode_streaming_gpu(
             pos = end
 
         m.clear_cache()
+        del z_denorm, x
         torch.cuda.synchronize()
         t_vae = time.monotonic() - tv0
+        if empty_cache_before_composite:
+            torch.cuda.empty_cache()
 
         if collected_n < span_len and span_len > 0:
             pad_np = np.stack(span_ref_np[collected_n:span_len], axis=0)
@@ -251,7 +256,14 @@ def _fast_vae_decode_streaming_gpu(
         del gen_u8_chunks_gpu
 
         tp0 = time.monotonic()
-        out_frames, out_masks = _gpu_seamless_composite_span_gpu(gen_u8_gpu, span_ref_np, span_bboxes, full_w, full_h)
+        out_frames, out_masks = _gpu_seamless_composite_span_gpu(
+            gen_u8_gpu,
+            span_ref_np,
+            span_bboxes,
+            full_w,
+            full_h,
+            batch_size=int(composite_batch_size),
+        )
         torch.cuda.synchronize()
         t_post = time.monotonic() - tp0
         del gen_u8_gpu

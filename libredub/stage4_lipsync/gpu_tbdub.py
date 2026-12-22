@@ -16,6 +16,7 @@ from typing import Any
 
 from libredub.common.ffmpeg import BT709_FILTER, BT709_FLAGS
 from libredub.config import FPS, gpu_cost_usd
+from libredub.gpu.profile import GPUProfile, detect_gpu_profile
 from libredub.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
 from libredub.stage4_lipsync.gpu_composite import (
     _build_straight_alpha_frame,
@@ -154,6 +155,7 @@ def _run_fast_tbdub_span(
     preroll_rgb: list | None = None,
     preroll_bboxes: list[list[int]] | None = None,
     cpu_pool: concurrent.futures.ThreadPoolExecutor | None = None,
+    gpu_profile: GPUProfile | None = None,
 ) -> tuple[list, list, list[float], float, float]:
     """Run one shot-clean lip-sync span using TBDub V1.1 Teacher (8-step 3->2->1 CFG, 17 NFEs) + Wan2.2_VAE + V3_CRISP."""
     import numpy as np
@@ -209,6 +211,16 @@ def _run_fast_tbdub_span(
     clip_times: list[float] = []
     latent_segments = []
     prepare_audio_kv = getattr(fast_model_fn, "prepare_clip_audio_kv", None)
+
+    profile = gpu_profile or detect_gpu_profile()
+    onload_dit = getattr(fast_model_fn, "onload_to_gpu", None)
+    offload_dit = getattr(fast_model_fn, "offload_to_cpu", None)
+    should_offload_dit = bool(
+        getattr(fast_model_fn, "offload_dit_for_vae", profile.offload_dit_for_vae)
+        and callable(offload_dit)
+    )
+    if callable(onload_dit):
+        onload_dit()
 
     # ---- GPU-NATIVE FAST PATH ----
     with torch.inference_mode():
@@ -349,17 +361,22 @@ def _run_fast_tbdub_span(
 
             motion_latents = latents[:, :, -MOTION_LATENT_NUM_FRAMES:].clone()
             latent_segments.append(latents if clip_idx == 0 else latents[:, :, MOTION_LATENT_NUM_FRAMES:])
+            del ref_latents, ref_3, ref_2, aud_3, aud_2, audio_feats, audio_kv_cache, noise, latents
             clip_start += stride
 
+        del motion_latents
+
     full_latents = torch.cat(latent_segments, dim=2)
-    # CRITICAL: chunk_t=6 (or chunk_t=4 on 32 GB GPUs) is 100% bit-exact with chunk_t=12 while cutting
-    # peak VRAM by 7.9-12.7 GiB (30.57 GiB @ chunk_t=12 -> 22.63 GiB @ chunk_t=6 -> 17.87 GiB @ chunk_t=4
-    # on RTX 5090) AND slightly faster (2.83s vs 2.99s/clip). Never exceed 12 (2 GiB cuDNN INT32 limit).
-    try:
-        total_vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-    except Exception:
-        total_vram_gib = 96.0
-    vae_chunk_t = 4 if total_vram_gib <= 36.0 else 6
+    del latent_segments
+
+    # Bit-exact causal streaming decode: chunk_t=2 (<=26 GiB), chunk_t=4 (<=36 GiB), chunk_t=6 (>36 GiB).
+    # Never exceed 12 (2 GiB cuDNN INT32 limit).
+    vae_chunk_t = int(profile.vae_chunk_t)
+    if should_offload_dit and callable(offload_dit):
+        offload_dit()
+    elif profile.empty_cache_before_vae:
+        torch.cuda.empty_cache()
+
     out_frames, out_masks, vae_s, post_s = _fast_vae_decode_streaming_gpu(
         pipeline.vae,
         full_latents,
@@ -369,9 +386,14 @@ def _run_fast_tbdub_span(
         full_h,
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
         chunk_t=vae_chunk_t,
+        composite_batch_size=int(profile.composite_batch_size),
+        empty_cache_before_composite=bool(profile.empty_cache_before_vae),
     )
+    del full_latents
+    if profile.empty_cache_before_vae:
+        torch.cuda.empty_cache()
     print(
-        f"  [tbdub] Streaming Wan2.2_VAE decode ({int(full_latents.shape[2])} latents, chunk_t={vae_chunk_t}): "
+        f"  [tbdub] Streaming Wan2.2_VAE decode ({vae_chunk_t=}, offload_dit={should_offload_dit}): "
         f"vae={vae_s:.2f}s, gpu_post={post_s:.2f}s",
         flush=True,
     )
@@ -600,10 +622,13 @@ def _decode_video_frames_rgb(
     return frames_cv
 
 
-def _load_tbdub_pipeline():
-    """Load TBDub V1.1 Teacher (Apache 2.0) BF16 weights 100% GPU-resident."""
+def _load_tbdub_pipeline(*, gpu_profile: GPUProfile | None = None):
+    """Load TBDub V1.1 Teacher (Apache 2.0) BF16 weights (staggered via CPU on <=26 GB GPUs)."""
     import argparse
     import torch
+
+    profile = gpu_profile or detect_gpu_profile()
+    stagger = bool(profile.stagger_tbdub_load)
 
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -620,21 +645,24 @@ def _load_tbdub_pipeline():
     # Ensure upstream DiffSynth DiT uses exact BF16 SDPA on 8-token audio cross-attention
     _tbdub_dit_mod.SAGE_ATTN_AVAILABLE = False
 
-    # offload_dtype=None disables DiffSynth AutoWrappedModule wrappers -> direct PyTorch C++ modules on GPU!
+    # offload_dtype=None disables DiffSynth AutoWrappedModule wrappers -> direct PyTorch C++ modules!
+    # On <=26 GiB GPUs, stage onto CPU first so `build_fast_dit_engine` quantizes DiT block-by-block
+    # (~6.3 GiB) before moving Wan2.2_VAE (+2.8 GiB) onto GPU, keeping load peak <10 GiB.
+    init_dev = "cpu" if stagger else "cuda:0"
     vram_cfg = {
         "offload_dtype": None,
         "offload_device": None,
         "onload_dtype": torch.bfloat16,
-        "onload_device": "cuda:0",
+        "onload_device": init_dev,
         "preparing_dtype": torch.bfloat16,
-        "preparing_device": "cuda:0",
+        "preparing_device": init_dev,
         "computation_dtype": torch.bfloat16,
-        "computation_device": "cuda:0",
+        "computation_device": init_dev,
     }
     dummy_args = argparse.Namespace(audio_feat_window_size=0, num_frames=77)
     pipeline = TBDubPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
-        device="cuda:0",
+        device=init_dev,
         model_configs=[
             ModelConfig(path=str(dit_path), **vram_cfg),
             ModelConfig(path=str(models_dir / "Wan2.2_VAE.pth"), **vram_cfg),
@@ -642,8 +670,12 @@ def _load_tbdub_pipeline():
         args=dummy_args,
         hubert_ckpt_path=str(hubert_dir),
     )
-    pipeline.dit.to(device="cuda:0", dtype=torch.bfloat16).eval()
-    pipeline.vae.to(device="cuda:0", dtype=torch.bfloat16).eval()
+    if stagger:
+        pipeline.dit.to(device="cpu", dtype=torch.bfloat16).eval()
+        pipeline.vae.to(device="cpu", dtype=torch.bfloat16).eval()
+    else:
+        pipeline.dit.to(device="cuda:0", dtype=torch.bfloat16).eval()
+        pipeline.vae.to(device="cuda:0", dtype=torch.bfloat16).eval()
     _patch_wan_vae_for_rtx5090(pipeline.vae)
     pipeline.hubert_processor.to(dtype=torch.float32)
     prompt_embedding = torch.load(
@@ -702,6 +734,7 @@ def _run_tbdub_slice_impl(
     seed: int = 42,
     export_alpha_overlays: bool = False,
     source_fps_str: str = "",
+    gpu_profile: GPUProfile | None = None,
 ) -> tuple[bytes, dict]:
     """Lip-sync every render job into the decoded 25 fps clip and return `(mp4_bytes, stats)`.
 
@@ -824,6 +857,7 @@ def _run_tbdub_slice_impl(
                         preroll_rgb=pre_rgb,
                         preroll_bboxes=pre_bb,
                         cpu_pool=cpu_pool,
+                        gpu_profile=gpu_profile,
                     )
                     clip_times.extend(ctimes)
                     vae_total_s += vs

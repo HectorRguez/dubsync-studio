@@ -1,4 +1,4 @@
-"""Ungated model weight management for the single-GPU RTX 5090 stack.
+"""Ungated model weight management for single-GPU LibreDub (24 GB+ CUDA GPUs).
 
 Uses `LIBREDUB_MODELS_DIR` if set, otherwise `/models` (or `./models` if present).
 """
@@ -11,6 +11,10 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from libredub.gpu.profile import GPUProfile
 
 RETINAFACE_R34_URL = (
     "https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_r34.pth"
@@ -38,14 +42,20 @@ def models_root() -> Path:
     return Path.cwd() / "models"
 
 
+def drama3_gguf_filename() -> str:
+    env_fn = (os.environ.get("LIBREDUB_DRAMA3_GGUF_FILENAME") or "").strip()
+    return env_fn or DRAMA3_GGUF_FILENAME
+
+
 def drama3_gguf_path() -> Path:
     custom = (os.environ.get("LIBREDUB_DRAMA3_GGUF_DIR") or os.environ.get("DUBSYNC_DRAMA3_GGUF_DIR") or "").strip()
     base = Path(custom) if custom else (models_root() / "jmica_gguf")
-    return base / DRAMA3_GGUF_FILENAME
+    return base / drama3_gguf_filename()
 
 
-def inductor_cache_dir() -> Path:
-    p = models_root() / INDUCTOR_CACHE_SUBDIR
+def inductor_cache_dir(profile: "GPUProfile | None" = None) -> Path:
+    subdir = profile.inductor_cache_subdir() if profile is not None else INDUCTOR_CACHE_SUBDIR
+    p = models_root() / subdir
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -142,7 +152,7 @@ def ensure_drama3_weights() -> Path:
     if not gguf_path.exists() or gguf_path.stat().st_size < 10_000_000_000:
         hf_hub_download(
             repo_id=DRAMA3_GGUF_REPO,
-            filename=DRAMA3_GGUF_FILENAME,
+            filename=drama3_gguf_filename(),
             local_dir=str(gguf_path.parent),
         )
     return gguf_path

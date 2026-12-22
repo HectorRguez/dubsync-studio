@@ -23,8 +23,8 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
 
     monkeypatch.setattr(worker_mod, "normalize_video_to_25fps_bt709", _normalize)
     monkeypatch.setattr(worker_mod, "_decode_video_frames_rgb", lambda path: [path.read_bytes()])
-    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda: ("pipeline", "prompt"))
-    monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda pipeline, prompt: "fast_fn")
+    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda **_k: ("pipeline", "prompt"))
+    monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda pipeline, prompt, **_k: "fast_fn")
     monkeypatch.setattr(worker_mod, "_run_tbdub_slice_impl", _render)
     w = LibreDubWorker()
     yield w
