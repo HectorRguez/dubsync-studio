@@ -8,7 +8,7 @@ Runs the full stack on one **16 GB+ NVIDIA GPU** (`RTX 5060 Ti / 4080 / 3090 / 4
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="Cost per minute of dubbed and lip-synced video on a true linear $0–$7 scale: ElevenLabs v2.5 + Sync.so Pro $6.89/min; ElevenLabs Native Lipsync $3.80/min; HeyGen Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen Speed $0.81/min; LibreDub ~$0.06/min on Vast.ai ($0/min on own GPU)." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="Cost per minute of dubbed and lip-synced video on a true linear $0–$4 scale: ElevenLabs Native Lipsync $3.80/min; HeyGen Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen Speed $0.81/min; LibreDub ~$0.06/min on Vast.ai ($0/min on own GPU)." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -37,19 +37,17 @@ To run from any folder instead: `pip install git+https://github.com/HectorRguez/
 Your agent handles GPU routing (local Docker or Vast.ai with auto-destroy), audio input (native video/audio or `--with-whisper`), translation, timing refinement, and face disambiguation across three composable stages:
 
 ```bash
-libredub prepare film.mp4 --out out/ --src en [--with-whisper]   # stems, face tracks, proxy.mp4
-libredub voice   film.mp4 --script out/dub_script.vtt --out out/ # Drama 3 + OpenVoice v2 (cached)
-libredub render  film.mp4 --out out/ [--nle-bundle]              # lip-sync, remux, optional NLE
+libredub prepare film.mp4 --out out/ --src en [--with-whisper]
+libredub voice   film.mp4 --script out/dub_script.vtt --out out/
+libredub render  film.mp4 --out out/ [--nle-bundle]
 ```
 
-## DaVinci Resolve & Premiere Pro (`--nle-bundle`)
+<details>
+<summary><strong>DaVinci Resolve &amp; Premiere Pro export (<code>--nle-bundle</code>)</strong> — editable timeline, ProRes 4444 alpha mouth patches, 48 kHz stems</summary>
 
-Pass `--nle-bundle` for an editable timeline instead of a baked MP4 (re-running `libredub voice` reuses cached voices and unchanged lines):
+Exports `timeline.otio` (Resolve, Premiere 26+) and `timeline_fcp7.xml` (Resolve, Premiere 24/25+) conformed to source FPS: **V1** untouched master, **V2** trimmed ProRes 4444 (`yuva444p10le`) straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle), **A1** 48 kHz 24-bit music/SFX stem, and **A2+** per-speaker dry dialogue stems across landscape, square, and vertical videos. Re-running `libredub voice` reuses cached voices and unchanged lines.
 
-- **`timeline.otio`** (Resolve Free/Studio, Premiere Pro 26+) and **`timeline_fcp7.xml`** (Resolve, Premiere 24/25+), conformed to source FPS.
-- **V1:** untouched master · **V2:** trimmed **ProRes 4444 (`yuva444p10le`)** straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle).
-- **A1:** clean 48 kHz 24-bit music/SFX stem · **A2+:** per-speaker dry dialogue clips + continuous stems in `media/stems/`.
-- Supports landscape (`16:9`, `2.40:1`), square (`1:1`), and vertical (`9:16`) across `.mp4`, `.mov`, `.mkv`, and `.webm`.
+</details>
 
 ## Pipeline & Hardware Auto-Scaling
 
