@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "libredub"
 version = "2.0.0"
-description = "Single-GPU RTX 5090 video dubbing and visual lip-sync pipeline"
+description = "Single-GPU (16 GB+) video dubbing and visual lip-sync pipeline"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

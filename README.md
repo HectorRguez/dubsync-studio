@@ -2,9 +2,9 @@
 
 Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.89 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
 
-Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—on one consumer 32 GB GPU runs out of memory before the second stage loads.
+Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—naively on a consumer GPU runs out of memory before the second stage loads.
 
-The goal of this project is fitting the entire multi-speaker dubbing and lip-sync pipeline onto a single local **NVIDIA RTX 5090 (32 GB)**—bringing cost down to **~$0.09/min** on a rented 5090 (or **~$0.025/min** API-only on your own hardware).
+LibreDub fits the entire multi-speaker dubbing and lip-sync pipeline onto a single local **16 GB+ NVIDIA GPU**—auto-configuring VRAM and kernels across **16 GB** (RTX 5060 Ti, 4060 Ti, 4080, 5080), **24 GB** (RTX 3090, 4090, L4), and **32 GB+** (RTX 5090) cards with zero quality loss—bringing cost down to **~$0.09/min** on a rented RTX 5090 (or **~$0.025/min** API-only on your own hardware).
 
 <p>
   <picture>
@@ -34,7 +34,7 @@ export OPENROUTER_API_KEY=sk-or-...
 libredub film.mp4 --src en --tgt es
 ```
 
-Or run Docker directly on a local RTX 5090 (weights download once into `./models`):
+Or run Docker directly on any local 16 GB+ NVIDIA GPU (weights download once into `./models`):
 
 ```bash
 docker run --rm --gpus all \
@@ -71,22 +71,29 @@ libredub input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out outpu
 
 ## Details
 
-- [1. Pipeline](#1-pipeline)
-- [2. Zero-bleed voice cloning in 32 GB](#2-zero-bleed-voice-cloning-in-32-gb)
-- [3. Fitting lip-sync in 32 GB](#3-fitting-lip-sync-in-32-gb)
+- [1. Pipeline & hardware auto-scaling](#1-pipeline--hardware-auto-scaling)
+- [2. Zero-bleed voice cloning (16–32 GB)](#2-zero-bleed-voice-cloning-1632-gb)
+- [3. Fitting lip-sync in 16–32 GB](#3-fitting-lip-sync-in-1632-gb)
 - [4. Stage breakdown](#4-stage-breakdown)
 
-## 1. Pipeline
+## 1. Pipeline & hardware auto-scaling
 
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="LibreDub pipeline on a single RTX 5090 32 GB GPU plus Vertex AI: Prepare (4.4 GiB VRAM), Direct on Vertex AI (0 GiB), Voice with OpenVoice v2 and audio.cpp Drama 3 (24.98 GiB), Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
+    <img alt="LibreDub pipeline on a single NVIDIA GPU plus LLM API: Prepare (4.4–5.5 GiB VRAM), Direct (0 GiB local), Voice with OpenVoice v2 and audio.cpp Drama 3 (13.7–25.0 GiB), Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (8.9–18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
   </picture>
 </p>
 
-An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`libredub/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB:
+An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`libredub/gpu/worker.py`) runs every GPU stage sequentially, unloads weights between stages, and auto-detects VRAM and CUDA compute capability (`libredub/gpu/profile.py`) so every tier runs losslessly with zero manual flags:
+
+| GPU tier | Tested hardware | Auto-configured kernels & offloading | Measured peak VRAM |
+|---|---|---|---:|
+| **32 GB+** (`sm_120`, `sm_90`) | RTX 5090 (32 GB) | Drama 3 100% GPU (`moe_cpu=0`) · FP8 + SageAttention 2++ · `chunk_t=4` | **24.98 GiB** *(Stage 4: 18.9 GiB)* |
+| **24 GB Ada** (`sm_89`) | RTX 4090 (24 GB), L4 | Drama 3 `moe_cpu=10` + `mmap` · OV2 on CPU · FP8 + Sage2++ · `chunk_t=2` | **20.7 GiB** *(Stage 4: 15.3 GiB)* |
+| **24 GB Ampere** (`sm_86`) | RTX 3090 (24 GB) | Drama 3 `moe_cpu=10` + `mmap` · OV2 on CPU · INT8 W8A8 + Sage2 Triton · `chunk_t=2` | **20.75 GiB** |
+| **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti (16 GB) | Drama 3 `moe_cpu=26` + `mmap` · `B=1` sequential CFG · VAE↔DiT CPU swap · `chunk_t=1` | **13.70 GiB** *(Stage 4 DiT: 7.6 GiB, VAE: 8.9 GiB)* |
 
 1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), and 25 fps face tracking with active-speaker scoring.
 2. **Direct** — Multimodal translation with speaker casting, calm baseline clone references, vocal reaction tags (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing.
@@ -103,13 +110,13 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 - **Voice cloning & dubbing:** [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed) and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 
-## 2. Zero-bleed voice cloning in 32 GB
+## 2. Zero-bleed voice cloning (16–32 GB)
 
-Direct cross-lingual voice cloning (feeding an English actor's voice straight into a multilingual TTS model) bleeds the source accent into the target language—softening Spanish trilled `r`s or French vowels—while Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs a 32 GB card on load.
+Direct cross-lingual voice cloning (feeding an English actor's voice straight into a multilingual TTS model) bleeds the source accent into the target language—softening Spanish trilled `r`s or French vowels—while Fish Audio Drama 3 needs ~46 GiB in FP8, which OOMs consumer cards on load.
 
-We solve accent bleed with a two-step anchor built around MIT **[OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2)** (~131 MB VRAM): first we generate one short native target-language anchor per speaker (locking authentic native phonetics and cadence), then **OpenVoice v2** transfers *only* the original actor's vocal timbre onto that native anchor using calm baseline reference windows selected from the 3-pass denoised vocal stem (filtering out shouting, vocal spikes, and cross-speaker overlap so neither background noise nor shouted pitch shifts bias the clone). That timbre-matched native anchor then drives expressive multilingual synthesis on [`audio.cpp`](https://github.com/0xShug0/audio.cpp) running **[Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF)** (`Q4_K` GGUF with FP32 MoE routers and BF16 head): all experts fit on GPU in **24.98 GiB**, boot in **9.6 s** (`threads=16`), and run at **5.4×** real time.
+We solve accent bleed with a two-step anchor built around MIT **[OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2)** (~131 MB): first we generate one short native target-language anchor per speaker (locking authentic native phonetics and cadence), then **OpenVoice v2** transfers *only* the original actor's vocal timbre onto that native anchor using calm baseline reference windows selected from the 3-pass denoised vocal stem (filtering out shouting, vocal spikes, and cross-speaker overlap so neither background noise nor shouted pitch shifts bias the clone). That timbre-matched native anchor then drives expressive multilingual synthesis on [`audio.cpp`](https://github.com/0xShug0/audio.cpp) running **[Drama 3](https://huggingface.co/Jmica/Drama-3-GGUF)** (`Q4_K` GGUF with FP32 MoE routers and BF16 head): on 32 GB cards all experts stay on GPU (**24.98 GiB**, **9.6 s** cold boot, **5.4×** real time); on 24 GB and 16 GB cards `libredub` automatically offloads 10–26 MoE expert layers via read-only `mmap` (`moe_cpu_expert_mmap=true`) and runs OpenVoice v2 on CPU (~1.5 s, 0 VRAM) so peak VRAM drops to **20.7 GiB** (24 GB) and **13.7 GiB** (16 GB) using the exact same weights.
 
-## 3. Fitting lip-sync in 32 GB
+## 3. Fitting lip-sync in 16–32 GB
 
 Baseline 12-step TBDub V1.1 runs 36 DiT evaluations per 5-second clip in BF16: **13.37 s/clip** on RTX 5090.
 
@@ -121,7 +128,7 @@ Baseline 12-step TBDub V1.1 runs 36 DiT evaluations per 5-second clip in BF16: *
   </picture>
 </p>
 
-Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts evaluations from 36 to **17 NFEs** with 8% higher facial sharpness. Quantizing linear layers to cuBLASLt `INT8 W8A8`, switching self-attention to `SageAttention 2++`, and compiling with `torch.compile` brings the DiT down to **6.41 s/clip** (**2.08×** faster). Decoding through `Wan2.2_VAE` in `chunk_t=4` slices adds **2.25 s/clip** while keeping peak VRAM at **18.9 GiB**.
+Dropping CFG branches as noise decays (`3→2→1` across 8 shifted steps) cuts evaluations from 36 to **17 NFEs** with 8% higher facial sharpness. `FastDiT` automatically picks native FP8 rowwise (`torch._scaled_mm`) + `SageAttention 2++` on Blackwell/Ada (`sm_120`/`sm_89`) or Ampere `INT8 W8A8` (`torch._int_mm`) + `SageAttention 2` Triton on `sm_86`, compiled via a single shared `torch.compile` block kernel (**6.41 s/clip** on RTX 5090, **10.2 s/clip** on RTX 4090). Streaming `Wan2.2_VAE` decoding (`chunk_t=4` on 32 GB, `chunk_t=2` on 24 GB, `chunk_t=1` + VAE↔DiT CPU swap + mathematically identical `B=1` sequential CFG on 16 GB) keeps Stage 4 peak VRAM at **18.9 GiB** (32 GB), **15.3 GiB** (24 GB), and **8.9 GiB** (16 GB).
 
 ## 4. Stage breakdown
 

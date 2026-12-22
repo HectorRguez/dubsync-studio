@@ -1,4 +1,4 @@
-name: Publish RTX 5090 Docker Image
+name: Publish CUDA Docker Image
 
 on:
   push:
@@ -6,13 +6,18 @@ on:
     paths-ignore:
       - "**.md"
       - "assets/**"
+      - "site/**"
       - "LICENSE"
   workflow_dispatch:
     inputs:
       cuda_arch:
-        description: "CUDA arch for audio.cpp / SageAttention (default 120 for RTX 5090)"
+        description: "CUDA archs for audio.cpp (default 86;89;120 for RTX 30/40/50 series & L4)"
         required: false
-        default: "120"
+        default: "86;89;120"
+      torch_cuda_arch_list:
+        description: "TORCH_CUDA_ARCH_LIST for SageAttention (default 8.6;8.9;12.0)"
+        required: false
+        default: "8.6;8.9;12.0"
 
 concurrency:
   group: docker-ghcr-${{ github.ref }}
@@ -72,15 +77,16 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
 
-      - name: Build and push RTX 5090 image
+      - name: Build and push multi-arch CUDA image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           platforms: linux/amd64
           build-args: |
-            CUDA_ARCH=${{ inputs.cuda_arch || '120' }}
+            CUDA_ARCH=${{ inputs.cuda_arch || '86;89;120' }}
+            TORCH_CUDA_ARCH_LIST=${{ inputs.torch_cuda_arch_list || '8.6;8.9;12.0' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=dubsync-5090
-          cache-to: type=gha,mode=max,scope=dubsync-5090
+          cache-from: type=gha,scope=libredub-cuda-multiarch
+          cache-to: type=gha,mode=max,scope=libredub-cuda-multiarch

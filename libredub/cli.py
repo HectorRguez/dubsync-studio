@@ -24,7 +24,7 @@ DEFAULT_ACCENTS: dict[str, str] = {
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="libredub",
-        description="Dub and lip-sync a video on a single local RTX 5090 GPU (in-process or local Docker worker).",
+        description="Dub and lip-sync a video on a single local 16 GB+ NVIDIA GPU (in-process or local Docker worker).",
     )
     parser.add_argument("input", type=Path, help="Input MP4 file")
     parser.add_argument("--src", default="en", help="Source ISO-639-1 language (default: en)")
