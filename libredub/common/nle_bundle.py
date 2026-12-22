@@ -108,7 +108,7 @@ def convert_wav_48k_24bit(src_wav: Path, dst_wav: Path, *, ffmpeg_bin: str = "ff
 
 
 def _rt(value_frames: int, rate: float) -> dict[str, Any]:
-    return {"OTIO_SCHEMA": "RationalTime.1", "rate": round(float(rate), 6), "value": int(value_frames)}
+    return {"OTIO_SCHEMA": "RationalTime.1", "rate": round(float(rate), 6), "value": float(value_frames)}
 
 
 def _tr(start_frames: int, dur_frames: int, rate: float) -> dict[str, Any]:
@@ -122,11 +122,13 @@ def _tr(start_frames: int, dur_frames: int, rate: float) -> dict[str, Any]:
 def _otio_gap(dur_frames: int, rate: float) -> dict[str, Any]:
     return {
         "OTIO_SCHEMA": "Gap.1",
+        "metadata": {},
         "name": "",
         "source_range": _tr(0, dur_frames, rate),
         "effects": [],
         "markers": [],
-        "metadata": {},
+        "enabled": True,
+        "color": None,
     }
 
 
@@ -141,19 +143,25 @@ def _otio_clip(
 ) -> dict[str, Any]:
     avail = max(dur_frames, int(available_frames or dur_frames))
     return {
-        "OTIO_SCHEMA": "Clip.1",
+        "OTIO_SCHEMA": "Clip.2",
+        "metadata": {},
         "name": name,
         "source_range": _tr(src_start_frames, dur_frames, rate),
-        "media_reference": {
-            "OTIO_SCHEMA": "ExternalReference.1",
-            "name": name,
-            "target_url": rel_url,
-            "available_range": _tr(0, avail, rate),
-            "metadata": {},
-        },
         "effects": [],
         "markers": [],
-        "metadata": {},
+        "enabled": True,
+        "color": None,
+        "media_references": {
+            "DEFAULT_MEDIA": {
+                "OTIO_SCHEMA": "ExternalReference.1",
+                "metadata": {},
+                "name": name,
+                "available_range": _tr(0, avail, rate),
+                "available_image_bounds": None,
+                "target_url": rel_url,
+            }
+        },
+        "active_media_reference_key": "DEFAULT_MEDIA",
     }
 
 
@@ -191,12 +199,15 @@ def build_otio_timeline(
     # V1: Untouched original master
     v1_track = {
         "OTIO_SCHEMA": "Track.1",
+        "metadata": {},
         "name": "V1_Original",
-        "kind": "Video",
-        "children": [_otio_clip(Path(source_rel_url).name, source_rel_url, total_frames, rate)],
+        "source_range": None,
         "effects": [],
         "markers": [],
-        "metadata": {},
+        "enabled": True,
+        "color": None,
+        "children": [_otio_clip(Path(source_rel_url).name, source_rel_url, total_frames, rate)],
+        "kind": "Video",
     }
 
     tracks: list[dict[str, Any]] = [v1_track]
@@ -211,12 +222,15 @@ def build_otio_timeline(
         tracks.append(
             {
                 "OTIO_SCHEMA": "Track.1",
+                "metadata": {},
                 "name": "V2_LipSync_Alpha",
-                "kind": "Video",
-                "children": _build_sparse_track_children(v2_items, rate),
+                "source_range": None,
                 "effects": [],
                 "markers": [],
-                "metadata": {},
+                "enabled": True,
+                "color": None,
+                "children": _build_sparse_track_children(v2_items, rate),
+                "kind": "Video",
             }
         )
 
@@ -225,12 +239,15 @@ def build_otio_timeline(
         tracks.append(
             {
                 "OTIO_SCHEMA": "Track.1",
+                "metadata": {},
                 "name": "A1_Music_SFX",
-                "kind": "Audio",
-                "children": [_otio_clip("bg_music_sfx.wav", bg_stem_rel_url, total_frames, rate)],
+                "source_range": None,
                 "effects": [],
                 "markers": [],
-                "metadata": {},
+                "enabled": True,
+                "color": None,
+                "children": [_otio_clip("bg_music_sfx.wav", bg_stem_rel_url, total_frames, rate)],
+                "kind": "Audio",
             }
         )
 
@@ -244,12 +261,15 @@ def build_otio_timeline(
         tracks.append(
             {
                 "OTIO_SCHEMA": "Track.1",
+                "metadata": {},
                 "name": f"A{spk_idx}_{spk_id}",
-                "kind": "Audio",
-                "children": _build_sparse_track_children(spk_items, rate),
+                "source_range": None,
                 "effects": [],
                 "markers": [],
-                "metadata": {},
+                "enabled": True,
+                "color": None,
+                "children": _build_sparse_track_children(spk_items, rate),
+                "kind": "Audio",
             }
         )
 
@@ -261,26 +281,30 @@ def build_otio_timeline(
         markers.append(
             {
                 "OTIO_SCHEMA": "Marker.2",
-                "name": f"{seg.speaker_id}: {txt[:72]}",
-                "color": "BLUE",
-                "marked_range": _tr(int(round(s_t * rate)), 1, rate),
                 "metadata": {},
+                "name": f"{seg.speaker_id}: {txt[:72]}",
+                "marked_range": _tr(int(round(s_t * rate)), 1, rate),
+                "color": "BLUE",
+                "comment": "",
             }
         )
 
     return {
         "OTIO_SCHEMA": "Timeline.1",
+        "metadata": {},
         "name": timeline_name,
         "global_start_time": _rt(0, rate),
         "tracks": {
             "OTIO_SCHEMA": "Stack.1",
+            "metadata": {},
             "name": "tracks",
-            "children": tracks,
+            "source_range": None,
             "effects": [],
             "markers": markers,
-            "metadata": {},
+            "enabled": True,
+            "color": None,
+            "children": tracks,
         },
-        "metadata": {},
     }
 
 
@@ -486,22 +510,23 @@ def write_otioz_bundle(
     otioz_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _zip_info(arcname: str, compress_type: int) -> zipfile.ZipInfo:
-        zi = zipfile.ZipInfo(arcname)
+        import time
+
+        zi = zipfile.ZipInfo(arcname, date_time=time.localtime()[:6])
         zi.compress_type = compress_type
+        zi.create_system = 3  # Unix
         # Ensure owner rw / group+other r permissions so OTIO / Resolve extract readable files.
         zi.external_attr = (0o100644 & 0xFFFF) << 16
         return zi
 
     with zipfile.ZipFile(otioz_path, "w") as zf:
-        zf.writestr(_zip_info("version.txt", zipfile.ZIP_DEFLATED), "1.0.0")
+        zf.writestr(_zip_info("version.txt", zipfile.ZIP_STORED), "1.0.0\n")
         zf.writestr(
-            _zip_info("content.otio", zipfile.ZIP_DEFLATED),
+            _zip_info("content.otio", zipfile.ZIP_STORED),
             json.dumps(bundled, indent=2) + "\n",
         )
         for arc_name, src_path in sorted(media_files.items()):
-            zi = _zip_info(arc_name, zipfile.ZIP_STORED)
-            with src_path.open("rb") as f_in, zf.open(zi, "w") as f_out:
-                shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+            zf.write(src_path, arcname=arc_name, compress_type=zipfile.ZIP_STORED)
 
     return otioz_path
 
@@ -615,6 +640,7 @@ def export_nle_bundle(
         "LibreDub — NLE Delivery Bundle\n"
         "=====================================\n"
         "DaVinci Resolve (Free & Studio): File -> Import -> Timeline -> timeline.otioz (self-contained, zero relink prompts)\n"
+        "                                 (Mac App Store Resolve: move timeline.otioz into ~/Movies first so macOS Sandbox allows extraction)\n"
         "                                 or timeline.otio / timeline_fcp7.xml\n"
         "Adobe Premiere Pro 26+:          File -> Import -> timeline.otio\n"
         "Adobe Premiere Pro 24/25:        File -> Import -> timeline_fcp7.xml\n\n"

@@ -211,8 +211,8 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     for t in otio["tracks"]["children"]:
         assert t["effects"] == []
         for ch in t["children"]:
-            if ch["OTIO_SCHEMA"] == "Clip.1":
-                url = ch["media_reference"]["target_url"]
+            if ch["OTIO_SCHEMA"] == "Clip.2":
+                url = ch["media_references"]["DEFAULT_MEDIA"]["target_url"]
                 assert not url.startswith("file://")
                 assert Path(url).is_absolute() and Path(url).is_file()
 
@@ -220,13 +220,15 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     otioz_path = bundle / "timeline.otioz"
     assert otioz_path.is_file()
     with zipfile.ZipFile(otioz_path, "r") as zf:
-        assert zf.read("version.txt").decode("utf-8") == "1.0.0"
+        assert zf.read("version.txt").decode("utf-8").strip() == "1.0.0"
+        assert zf.getinfo("version.txt").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo("content.otio").compress_type == zipfile.ZIP_STORED
         z_otio = json.loads(zf.read("content.otio").decode("utf-8"))
         names = set(zf.namelist())
         for t in z_otio["tracks"]["children"]:
             for ch in t["children"]:
-                if ch["OTIO_SCHEMA"] == "Clip.1":
-                    rel = ch["media_reference"]["target_url"]
+                if ch["OTIO_SCHEMA"] == "Clip.2":
+                    rel = ch["media_references"]["DEFAULT_MEDIA"]["target_url"]
                     assert rel.startswith("media/") and rel.count("/") == 1
                     assert rel in names
                     assert zf.getinfo(rel).compress_type == zipfile.ZIP_STORED

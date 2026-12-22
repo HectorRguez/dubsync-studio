@@ -39,7 +39,7 @@ libredub render  film.mp4 --out out/ [--nle-bundle]
 <details>
 <summary><strong>DaVinci Resolve &amp; Premiere Pro export (<code>--nle-bundle</code>)</strong> — editable timeline, ProRes 4444 alpha mouth patches, 48 kHz stems</summary>
 
-Exports `timeline.otioz` (self-contained 1-click Resolve bundle), `timeline.otio` (Resolve, Premiere 26+), and `timeline_fcp7.xml` (Resolve, Premiere 24/25+) conformed to source FPS: **V1** untouched master, **V2** trimmed ProRes 4444 (`yuva444p10le`) straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle), **A1** 48 kHz 24-bit music/SFX stem, and **A2+** per-speaker dry dialogue stems across landscape, square, and vertical videos. Re-running `libredub voice` reuses cached voices and unchanged lines.
+Exports `timeline.otioz` (self-contained 1-click Resolve bundle; on Mac App Store Resolve, move it into `~/Movies` first due to the macOS sandbox), `timeline.otio` (Resolve, Premiere 26+), and `timeline_fcp7.xml` (Resolve, Premiere 24/25+) conformed to source FPS: **V1** untouched master, **V2** trimmed ProRes 4444 (`yuva444p10le`) straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle), **A1** 48 kHz 24-bit music/SFX stem, and **A2+** per-speaker dry dialogue stems across landscape, square, and vertical videos. Re-running `libredub voice` reuses cached voices and unchanged lines.
 
 </details>
 
