@@ -52,7 +52,7 @@
           "costUsd": 0.042,
           "costPerMinUsd": 0.09,
           "runtimeS": 175.0,
-          "notes": "Frame-accurate 28.00 s · Castilian Spanish · OpenVoice v2 + audio.cpp Drama 3 + TBDub V1.1 17-NFE. Measured on a rented RTX 5090 with an API director ($0.09/min; ~$0.012 API-only on own GPU). As an agent skill with no API key: ~$0.03–$0.06/min GPU-only on Vast.ai, not re-measured on this clip."
+          "notes": "Frame-accurate 28.00 s · Castilian Spanish · OpenVoice v2 + audio.cpp Drama 3 + TBDub V1.1 17-NFE. Measured on a rented RTX 5090 with an API director ($0.09/min; ~$0.012 API-only on own GPU). Driven by your coding agent with no API key: ~$0.03–$0.06/min GPU-only on Vast.ai, not re-measured on this clip."
         },
         {
           "id": "heygen_precision",
@@ -128,7 +128,7 @@
           "costUsd": 0.21,
           "costPerMinUsd": 0.09,
           "runtimeS": 863.0,
-          "notes": "Frame-accurate 2m 18s · 4 distinct speakers · formal press register. Measured on a rented RTX 5090 with an API director ($0.09/min; ~$0.058 API-only on own GPU). As an agent skill with no API key: ~$0.03–$0.06/min GPU-only on Vast.ai, not re-measured on this clip."
+          "notes": "Frame-accurate 2m 18s · 4 distinct speakers · formal press register. Measured on a rented RTX 5090 with an API director ($0.09/min; ~$0.058 API-only on own GPU). Driven by your coding agent with no API key: ~$0.03–$0.06/min GPU-only on Vast.ai, not re-measured on this clip."
         },
         {
           "id": "heygen_precision",

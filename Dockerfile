@@ -1,6 +1,6 @@
 # LibreDub — Local Single-GPU Image (16 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5060 Ti / 5090 sm_120)
 #
-# Start the GPU worker (used by the LibreDub Agent Skill or --worker-url):
+# Start the GPU worker (used by coding agents or --worker-url):
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" \
 #     ghcr.io/hectorrguez/libredub:latest
 #

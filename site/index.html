@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LibreDub: open-source video dubbing and lip-sync skill</title>
-  <meta name="description" content="LibreDub: an open-source agent skill for video dubbing, lip-sync, and Resolve/Premiere timeline export. Your coding agent directs; a 16 GB+ NVIDIA GPU, local or rented, does the rest.">
+  <title>LibreDub: open-source video dubbing and lip-sync</title>
+  <meta name="description" content="LibreDub: open-source video dubbing, lip-sync, and Resolve/Premiere timeline export. Your coding agent directs via CLI; a 16 GB+ NVIDIA GPU, local or rented, does the rest.">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#05060c">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="LibreDub: open-source video dubbing and lip-sync skill">
-  <meta property="og:description" content="LibreDub: an open-source agent skill for video dubbing, lip-sync, and Resolve/Premiere timeline export. Your coding agent directs; a 16 GB+ NVIDIA GPU, local or rented, does the rest.">
+  <meta property="og:title" content="LibreDub: open-source video dubbing and lip-sync">
+  <meta property="og:description" content="LibreDub: open-source video dubbing, lip-sync, and Resolve/Premiere timeline export. Your coding agent directs via CLI; a 16 GB+ NVIDIA GPU, local or rented, does the rest.">
   <link rel="icon" type="image/svg+xml" href="logo.svg?v=5">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=21">
+  <link rel="stylesheet" href="styles.css?v=22">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -74,8 +74,8 @@
     <div class="install">
       <div class="install-card">
         <div class="install-main">
-          <pre class="install-cmd"><span class="i-line" data-copy-src><span class="i-p" aria-hidden="true">$ </span>npx skills add HectorRguez/<wbr>libredub</span><span class="i-line"><span class="i-p" aria-hidden="true">&gt; </span>Dub film.mp4 into Spanish</span></pre>
-          <button class="install-copy" type="button" data-copy aria-label="Copy the skill install command">Copy</button>
+          <pre class="install-cmd"><span class="i-line" data-copy-src><span class="i-p" aria-hidden="true">$ </span>git clone https://github.com/<wbr>HectorRguez/<wbr>libredub</span><span class="i-line"><span class="i-p" aria-hidden="true">&gt; </span>Dub film.mp4 into Spanish</span></pre>
+          <button class="install-copy" type="button" data-copy aria-label="Copy the clone command">Copy</button>
         </div>
         <dl class="install-meta">
           <div><dt>Needs</dt><dd><span>Coding agent</span> <i>·</i> <span>Local GPU or Vast.ai</span></dd></div>
@@ -274,7 +274,7 @@
                 <h3>Direct</h3>
                 <p>Your coding agent reads the transcript and frames, translates, casts each speaker, and tags laughs.</p>
                 <ul class="tags">
-                  <li><a class="tag" href="https://github.com/HectorRguez/libredub/blob/main/skills/libredub/SKILL.md" target="_blank" rel="noopener" title="GitHub: skills/libredub/SKILL.md"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>SKILL.md</a></li>
+                  <li><a class="tag" href="https://github.com/HectorRguez/libredub/blob/main/AGENTS.md" target="_blank" rel="noopener" title="GitHub: AGENTS.md"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>AGENTS.md</a></li>
                   <li><a class="tag" href="https://huggingface.co/openai/whisper-large-v3-turbo" target="_blank" rel="noopener" title="Hugging Face: openai/whisper-large-v3-turbo"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>Whisper v3 Turbo</a></li>
                 </ul>
               </div>
@@ -345,6 +345,6 @@
     </p>
   </footer>
 
-  <script src="app.js?v=21" defer></script>
+  <script src="app.js?v=22" defer></script>
 </body>
 </html>

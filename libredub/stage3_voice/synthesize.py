@@ -291,7 +291,7 @@ def _duration_feedback(
 
     Returns `(updated_segment_texts, stats, vertex_usd, gpu_usd)`. Rewrites are remembered in
     `voice/rewrites.json`, so a resume keeps the wording of unedited lines instead of asking again.
-    When `skip_rewrite` is True or no external LLM API is configured (Agent Skill mode), writes
+    When `skip_rewrite` is True or no external LLM API is configured (agent-directed CLI mode), writes
     `voice/timing_report.json` so the calling agent can tighten/expand flagged lines in `dub_script.vtt`.
     """
     flagged = _flag_mismatched_takes(takes, options.target_lang)

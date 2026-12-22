@@ -1,14 +1,4 @@
----
-name: libredub
-description: Open-source video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export on a single 16 GB+ NVIDIA GPU (local or rented Vast.ai) with zero external LLM API keys. Use when the user asks to dub, translate, voice-clone, or lip-sync a video into another language.
-license: Apache-2.0
-compatibility: Requires ffmpeg and Python 3.11+ locally; GPU stages run on a local 16 GB+ NVIDIA GPU (Docker) or a rented Vast.ai GPU worker over SSH.
-metadata:
-  version: "2.1.0"
-  repository: "https://github.com/HectorRguez/libredub"
----
-
-# LibreDub
+# LibreDub — Agent Workflow Guide
 
 You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRouter, OpenAI, or Google Cloud API key is required—you orchestrate the GPU stages directly via `libredub prepare`, `libredub voice`, and `libredub render`, while local Kokoro-82M + OpenVoice v2 + Fish Audio Drama 3 + TBDub V1.1 handle all audio and lip-sync on one 16 GB+ NVIDIA GPU.
 
@@ -34,8 +24,11 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
      2. Set `export LIBREDUB_WORKER_URL=http://127.0.0.1:8080` and verify `/health`.
      3. **Billing safety (mandatory):** record the Vast.ai `contract_id` immediately and **ALWAYS destroy the instance** (`DELETE /api/v0/instances/<id>/` or `vastai destroy instance <id>`) as soon as `libredub render` completes or if the job is aborted.
 
-2. **Install the tiny local CLI** if `libredub` is not on `PATH` (only pulls `httpx`, `requests`, `google-auth` — no PyTorch needed locally):
+2. **Install the tiny local CLI** if `libredub` is not on `PATH` (pure Python client—only pulls `httpx`, `requests`, `google-auth`; no PyTorch or NumPy needed locally):
    ```bash
+   # Inside a cloned repo (or create a venv if PEP 668 blocks system pip):
+   pip install -e .
+   # Or from anywhere:
    pip install git+https://github.com/HectorRguez/libredub.git
    ```
 

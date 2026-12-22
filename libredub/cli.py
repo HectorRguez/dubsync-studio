@@ -1,4 +1,4 @@
-"""CLI entrypoint for LibreDub (`libredub clip.mp4 --src en --tgt es`, or `prepare` / `voice` / `render`)."""
+"""CLI entrypoint for LibreDub (`libredub clip.mp4 --src en --tgt es`, or `prepare` / `voice` / `render` / `guide`)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from libredub.config import Settings
+from libredub.guide import AGENT_GUIDE
 from libredub.pipeline import run_dubbing_pipeline
 from libredub.stages import run_prepare_stage, run_render_stage, run_voice_stage
 from libredub.types import DubOptions
@@ -22,7 +23,7 @@ DEFAULT_ACCENTS: dict[str, str] = {
     "it": "Italy (Standard Italian)",
 }
 
-_SUBCOMMANDS = ("prepare", "voice", "render")
+_SUBCOMMANDS = ("prepare", "voice", "render", "guide")
 
 
 def _apply_worker_args(args: argparse.Namespace) -> None:
@@ -35,9 +36,10 @@ def _apply_worker_args(args: argparse.Namespace) -> None:
 def _run_subcommand(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="libredub",
-        description="Composable LibreDub stages for agent skills (`prepare`, `voice`, `render`).",
+        description="Composable LibreDub CLI stages (`prepare`, `voice`, `render`, `guide`).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("guide", help="Print the agent workflow guide (same as repo-root AGENTS.md)")
 
     p_prep = sub.add_parser("prepare", help="Stage 1: stems, face tracks, proxy MP4, and optional Whisper ASR")
     p_prep.add_argument("input", type=Path, help="Input video file")
@@ -79,6 +81,9 @@ def _run_subcommand(argv: list[str]) -> int:
     p_ren.add_argument("--worker-token", default="", help="Bearer token for --worker-url")
 
     args = parser.parse_args(argv)
+    if args.cmd == "guide":
+        print(AGENT_GUIDE, end="", flush=True)
+        return 0
     src_mp4 = args.input.expanduser().resolve()
     if not src_mp4.exists():
         print(f"Error: input file not found: {src_mp4}", file=sys.stderr)
@@ -123,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="libredub",
         description="Dub and lip-sync a video on a single local 16 GB+ NVIDIA GPU (in-process or local Docker worker). "
-        "Also supports composable agent-skill subcommands: `libredub prepare|voice|render`.",
+        "Also supports composable subcommands: `libredub prepare|voice|render|guide`.",
     )
     parser.add_argument("input", type=Path, help="Input MP4 file")
     parser.add_argument("--src", default="en", help="Source ISO-639-1 language (default: en)")

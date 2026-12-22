@@ -132,7 +132,7 @@ class Settings:
             return "openai_audio"
         if self.google_cloud_project.strip():
             return "vertex"
-        # Zero-API-key default for Agent Skill mode: local Apache-2.0 Kokoro-82M!
+        # Zero-API-key default for agent-directed CLI mode: local Apache-2.0 Kokoro-82M!
         return "kokoro"
 
     @property

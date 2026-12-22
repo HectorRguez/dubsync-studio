@@ -1,4 +1,4 @@
-"""Tests for the zero-API-key Agent Skill workflow (`prepare` / `voice` / `render`, vocal-tail diff, Kokoro anchors, SKILL.md)."""
+"""Tests for the zero-API-key agent CLI workflow (`prepare` / `voice` / `render` / `guide`, vocal-tail diff, Kokoro anchors)."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from typing import Any
 
 import pytest
 
+from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
 from libredub.common.script_vtt import write_dub_script_vtt
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
+from libredub.guide import AGENT_GUIDE
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
 from libredub.stage3_voice.anchors import pick_kokoro_voice
 from libredub.stages import parse_face_overrides, run_prepare_stage, run_render_stage, run_voice_stage
@@ -100,8 +102,8 @@ def test_zero_api_key_defaults_to_kokoro_anchors() -> None:
     assert pick_kokoro_voice("fr", "Parisian", "Male speaker", "SPEAKER_00") == ("f", "ff_siwis")
 
 
-def test_composable_skill_stages_end_to_end_zero_api_keys(tmp_path: Path) -> None:
-    """Full Skill loop (`prepare --with-whisper` -> author VTT -> `voice` -> `face_overrides.json` -> `render`) with $0 API keys."""
+def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> None:
+    """Full loop (`prepare --with-whisper` -> author VTT -> `voice` -> `face_overrides.json` -> `render`) with $0 API keys."""
     src_mp4 = _make_mp4(tmp_path / "clip.mp4", duration_s=3.0)
     kf_jpg = _make_jpg_bytes(tmp_path)
     bg_wav = tmp_path / "bg_src.wav"
@@ -111,7 +113,7 @@ def test_composable_skill_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
     # Intentionally short take (0.6s for a 2.2s window) to trigger `timing_report.json`!
     short_take_wav = _make_wav_bytes(0.6, sr=24000, freq=340.0)
 
-    class _SkillStubWorker:
+    class _AgentStubWorker:
         def __init__(self) -> None:
             self.prepared_transcribe = False
             self.anchor_calls = 0
@@ -177,7 +179,7 @@ def test_composable_skill_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
             self.cleaned.append(stage_job_id)
             return True
 
-    worker = _SkillStubWorker()
+    worker = _AgentStubWorker()
     gpu = GPUClient(_worker=worker, backend_name="stub_gpu")
     # Zero API keys configured!
     settings = Settings()
@@ -241,12 +243,11 @@ def test_composable_skill_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
     assert len(worker.cleaned) == 1
 
 
-def test_skill_markdown_frontmatter_follows_agentskills_spec() -> None:
-    skill_md = Path("skills/libredub/SKILL.md").read_text(encoding="utf-8")
-    assert skill_md.startswith("---\n")
-    front = skill_md.split("---", 2)[1]
-    assert "name: libredub" in front
-    assert "description:" in front
-    assert "license: Apache-2.0" in front
+def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None:
+    agents_md = Path("AGENTS.md").read_text(encoding="utf-8")
+    assert agents_md == AGENT_GUIDE
+    assert cli_main(["guide"]) == 0
+    assert capsys.readouterr().out == AGENT_GUIDE
     for cmd in ("libredub prepare", "libredub voice", "libredub render", "--with-whisper", "Vast.ai"):
-        assert cmd in skill_md
+        assert cmd in agents_md
+    assert "skill" not in agents_md.lower()

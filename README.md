@@ -1,6 +1,6 @@
 # LibreDub
 
-Open-source **Agent Skill** and single-GPU pipeline for multi-speaker video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export—with **zero external LLM API keys**.
+Open-source CLI and single-GPU pipeline for multi-speaker video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export—driven by your coding agent with **zero external LLM API keys**, or run standalone.
 
 Commercial dubbing APIs charge **$0.81–$4.89/min**, while open-weight stacks split models across 80 GB datacenter GPUs. LibreDub fits the entire open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—onto one **16 GB+ NVIDIA GPU** (**RTX 5060 Ti / 4080 / 3090 / 4090 / 5090 / L4**) and lets **your coding agent** (Claude Code, Codex, Antigravity, Cursor) direct the dubbing, refine timing, and resolve ambiguous faces directly.
 
@@ -15,7 +15,7 @@ Commercial dubbing APIs charge **$0.81–$4.89/min**, while open-weight stacks s
   </picture>
 </p>
 
-<sub>Published API / plan rates vs. LibreDub (standalone RTX 5090 + API benchmarked at $0.09/min; Agent Skill mode drops to ~$0.03–$0.06/min GPU-only on Vast.ai with $0 API keys, or $0/min on your own GPU).</sub>
+<sub>Published API / plan rates vs. LibreDub (standalone RTX 5090 + API benchmarked at $0.09/min; agent-directed CLI drops to ~$0.03–$0.06/min GPU-only on Vast.ai with $0 API keys, or $0/min on your own GPU).</sub>
 
 ## Samples
 
@@ -25,24 +25,31 @@ https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
 
 Watch all 5 multi-speaker demos and provider comparisons (LibreDub vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/libredub/).
 
-## Quickstart (Agent Skill)
+## Quickstart (Coding Agent — Zero API Keys)
 
-Install the skill into **Claude Code**, **Codex**, **Antigravity**, or **Cursor** and ask your agent to dub any video:
+Clone the repo and open **Claude Code**, **Codex**, **Antigravity**, or **Cursor** inside it (they read [`AGENTS.md`](AGENTS.md) automatically—no global installers or third-party registries):
 
 ```bash
-npx skills add HectorRguez/libredub
+git clone https://github.com/HectorRguez/libredub
+cd libredub
 ```
 
 Then prompt your agent:
 
 > *Dub `film.mp4` into Spanish and export a DaVinci Resolve timeline.*
 
-What the skill ([`skills/libredub/SKILL.md`](skills/libredub/SKILL.md)) does automatically:
+Prefer installing the pure-Python CLI once so your agent can run it from any folder?
+```bash
+pip install git+https://github.com/HectorRguez/libredub.git
+libredub guide   # prints the exact same workflow as AGENTS.md
+```
+
+What [`AGENTS.md`](AGENTS.md) guides your agent to do:
 1. **Hardware routing:** uses your local 16 GB+ NVIDIA GPU via Docker if present—or asks before renting a cheap **Vast.ai** GPU (`$0.14–$0.75/hr`), tunnels the worker over SSH, and destroys the instance as soon as the render finishes.
 2. **Self-selecting audio ears:** agents with native audio/video (e.g. Gemini / Antigravity) watch `proxy.mp4` directly (0 extra weights); text+image agents (e.g. Claude Code, Codex) pass `--with-whisper` to run local `whisper-large-v3-turbo` on music-stripped vocals plus deterministic **vocal-tail detection** (flagging untranscribed laughs and chuckles with zero extra models).
 3. **Zero external API keys:** your agent authors `dub_script.vtt`, refines only the lines flagged in `voice/timing_report.json`, resolves any `ambiguous_shots.jpg` directly, and Stage 3 synthesizes native voice anchors locally via Apache-2.0 **Kokoro-82M**.
 
-### Composable CLI Stages (used by the Skill)
+### Composable CLI Stages
 
 ```bash
 # 1. Separate stems, track faces, write proxy.mp4 (add --with-whisper for text+image agents)
@@ -126,7 +133,7 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 
 - **Music, crowd & noise separation:** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer) and [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance)
 - **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
-- **Transcription, translation, casting & vocal cues:** Your coding agent via [`skills/libredub/SKILL.md`](skills/libredub/SKILL.md) (with optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) + Stage 1 vocal-tail diff for text+image agents), or standalone OpenRouter / OpenAI-compatible / Vertex AI
+- **Transcription, translation, casting & vocal cues:** Your coding agent via [`AGENTS.md`](AGENTS.md) / `libredub guide` (with optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) + Stage 1 vocal-tail diff for text+image agents), or standalone OpenRouter / OpenAI-compatible / Vertex AI
 - **Voice cloning & dubbing:** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (zero-key local native anchors), [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed), and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 

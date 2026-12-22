@@ -1,4 +1,4 @@
-"""Composable stage entrypoints for Agent Skills (`libredub prepare` / `voice` / `render`).
+"""Composable stage entrypoints for agent-driven CLI workflows (`libredub prepare` / `voice` / `render`).
 
 Allows any coding agent (Claude Code, Codex, Antigravity, Cursor) to orchestrate the GPU pipeline
 directly with zero external LLM API keys:
