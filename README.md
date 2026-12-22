@@ -22,19 +22,13 @@ See all 5 multi-speaker demos and commercial comparisons (HeyGen, ElevenLabs + S
 
 ## Quickstart
 
-Clone the repo and open **Claude Code**, **Codex**, **Antigravity**, or **Cursor** inside it—they read [`AGENTS.md`](AGENTS.md) automatically:
+Paste this into **Claude Code**, **Codex**, **Antigravity**, or **Cursor** (your agent reads [`AGENTS.md`](AGENTS.md) and handles setup, GPU routing, and every stage):
 
-```bash
-git clone https://github.com/HectorRguez/libredub && cd libredub
+```text
+Install LibreDub from https://github.com/HectorRguez/libredub, read AGENTS.md, and dub film.mp4 into Spanish.
 ```
 
-Then ask your agent:
-
-> *Dub `film.mp4` into Spanish and export a DaVinci Resolve timeline.*
-
-To run from any folder instead: `pip install git+https://github.com/HectorRguez/libredub.git` (`libredub guide` prints `AGENTS.md`).
-
-Your agent handles GPU routing (local Docker or Vast.ai with auto-destroy), audio input (native video/audio or `--with-whisper`), translation, timing refinement, and face disambiguation across three composable stages:
+Under the hood, your agent checks for a local 16 GB+ NVIDIA GPU (or asks before renting a Vast.ai GPU with auto-destroy), listens directly or passes `--with-whisper`, and runs three composable stages:
 
 ```bash
 libredub prepare film.mp4 --out out/ --src en [--with-whisper]
@@ -49,7 +43,7 @@ Exports `timeline.otio` (Resolve, Premiere 26+) and `timeline_fcp7.xml` (Resolve
 
 </details>
 
-## Pipeline & Hardware Auto-Scaling
+## Pipeline
 
 <p>
   <picture>
@@ -59,14 +53,19 @@ Exports `timeline.otio` (Resolve, Premiere 26+) and `timeline_fcp7.xml` (Resolve
   </picture>
 </p>
 
-One sequential worker (`libredub/gpu/worker.py`) unloads weights between stages and auto-detects VRAM and compute capability (`libredub/gpu/profile.py`) with zero manual flags:
+<details>
+<summary><strong>Hardware auto-scaling &amp; end-to-end runtime (16–32 GB GPUs)</strong> — 2m 55s on RTX 5090, ~4m 43s on RTX 4090, ~7m 52s on RTX 5060 Ti</summary>
 
-| GPU tier | Tested hardware | Auto-configured kernels & offloading | Peak VRAM |
-|---|---|---|---:|
-| **32 GB+** (`sm_120`/`90`) | RTX 5090 | Drama 3 100% GPU (`moe_cpu=0`) · FP8 + Sage2++ · `chunk_t=4` | **24.98 GiB** *(S4: 18.9)* |
-| **24 GB Ada** (`sm_89`) | RTX 4090, L4 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · FP8 + Sage2++ · `chunk_t=2` | **20.70 GiB** *(S4: 15.3)* |
-| **24 GB Ampere** (`sm_86`) | RTX 3090 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · INT8 W8A8 + Sage2 Triton · `chunk_t=2` | **20.75 GiB** |
-| **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti | Drama 3 `moe_cpu=26` + `mmap` · `B=1` CFG · VAE↔DiT swap · `chunk_t=1` | **13.70 GiB** *(S4: 8.9)* |
+One sequential worker (`libredub/gpu/worker.py`) unloads weights between stages and auto-detects VRAM and compute capability (`libredub/gpu/profile.py`) with zero manual flags. End-to-end times below are measured on the 28 s *Tears of Steel* clip (fresh run, local GPU):
+
+| GPU tier | Tested hardware | Auto-configured kernels & offloading | Peak VRAM | End-to-end (28s clip) |
+|---|---|---|---:|---:|
+| **32 GB+** (`sm_120`/`90`) | RTX 5090 | Drama 3 100% GPU (`moe_cpu=0`) · FP8 + Sage2++ · `chunk_t=4` | **24.98 GiB** *(S4: 18.9)* | **2m 55s** (~6.3× RT) |
+| **24 GB Ada** (`sm_89`) | RTX 4090, L4 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · FP8 + Sage2++ · `chunk_t=2` | **20.70 GiB** *(S4: 15.3)* | **~4m 43s** (~10× RT) |
+| **24 GB Ampere** (`sm_86`) | RTX 3090 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · INT8 W8A8 + Sage2 Triton · `chunk_t=2` | **20.75 GiB** | **~6m 36s** (~14× RT) |
+| **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti | Drama 3 `moe_cpu=26` + `mmap` · `B=1` CFG · VAE↔DiT swap · `chunk_t=1` | **13.70 GiB** *(S4: 8.9)* | **~7m 52s** (~17× RT) |
+
+</details>
 
 ### Current Stack
 

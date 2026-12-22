@@ -463,8 +463,8 @@
   const copySrc = $('[data-copy-src]');
   if (copyBtn && copySrc) {
     copyBtn.addEventListener('click', () => {
-      // the install line only, without the "$ " prompt, so it pastes straight into a shell
-      const text = copySrc.textContent.replace(/^\$\s*/, '').replace(/\s+/g, ' ').trim();
+      // strip leading "$ " or "> " prompt glyph so it pastes cleanly into an agent or shell
+      const text = copySrc.textContent.replace(/^[$>]\s*/, '').replace(/\s+/g, ' ').trim();
       const done = () => {
         copyBtn.textContent = 'Copied';
         copyBtn.classList.add('is-done');
