@@ -16,7 +16,6 @@
     dubsync: 'LibreDub',
     heygen_precision: 'HeyGen',
     elevenlabs_lipsync: 'ElevenLabs',
-    elevenlabs_sync2: 'ElevenLabs + Sync v2',
     elevenlabs_sync2_pro: 'ElevenLabs + Sync v2 Pro',
   };
 

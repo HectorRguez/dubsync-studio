@@ -11,7 +11,7 @@ Commercial dubbing APIs charge **$0.81–$6.89/min**, while open-weight stacks s
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so Pro $6.89/min (off scale); ElevenLabs v2.5 + Sync.so $4.89/min (off scale); ElevenLabs Native Lipsync $3.80/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on Vast.ai GPU with no API key ~$0.03–$0.06/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so Pro $6.89/min (off scale); ElevenLabs Native Lipsync $3.80/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on Vast.ai GPU with no API key ~$0.03–$0.06/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
