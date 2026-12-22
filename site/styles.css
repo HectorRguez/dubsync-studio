@@ -58,7 +58,7 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
 }
 
 /* ==========================================================================
-   Apple Liquid Glass Dark · Midnight Indigo canvas · indigo brand accent, used only for the logo and "ours" in the comparisons
+   Apple Liquid Glass Dark · Midnight Indigo canvas · indigo brand accent, used only for the logo, the live-section dot and "ours" in the comparisons
    ========================================================================== */
 :root{
   --bg:#05060c;
@@ -119,16 +119,16 @@ kbd{
   box-shadow:inset 0 1px 0 rgba(255,255,255,.24),0 10px 30px -12px rgba(0,0,0,.62);
 }
 
-/* large slabs + the top banner: gradient hairline rim and a specular sheen layered over the blur */
-.glass-panel,.topbar,.sheet{position:relative;isolation:isolate}
-.glass-panel,.topbar{-webkit-backdrop-filter:blur(30px) saturate(130%);backdrop-filter:blur(30px) saturate(130%)}
-.glass-panel::before,.topbar::before,.sheet::before{
+/* large slabs: gradient hairline rim and a specular sheen layered over the blur */
+.glass-panel,.sheet{position:relative;isolation:isolate}
+.glass-panel{-webkit-backdrop-filter:blur(30px) saturate(130%);backdrop-filter:blur(30px) saturate(130%)}
+.glass-panel::before,.sheet::before{
   content:"";position:absolute;inset:0;z-index:2;border-radius:inherit;padding:1px;pointer-events:none;
   background:linear-gradient(155deg,rgba(255,255,255,.46) 0%,rgba(255,255,255,.12) 18%,rgba(255,255,255,.05) 52%,rgba(255,255,255,.07) 80%,rgba(255,255,255,.24) 100%);
   -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
   -webkit-mask-composite:xor;mask-composite:exclude;
 }
-.glass-panel::after,.topbar::after{
+.glass-panel::after{
   content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none;
   background:
     linear-gradient(90deg,rgba(255,255,255,0) 6%,rgba(255,255,255,.34) 28%,rgba(255,255,255,.52) 50%,rgba(255,255,255,.34) 72%,rgba(255,255,255,0) 94%) 0 0/100% 1px no-repeat,
@@ -140,53 +140,43 @@ kbd{
   box-shadow:0 1px 0 rgba(0,0,0,.5),0 60px 110px -56px rgba(0,0,0,.95),var(--glow);
 }
 
-/* ---------- Liquid Glass top banner ---------- */
+/* ---------- top masthead ---------- */
+/* No container: the wordmark is the page title. Once the page scrolls, content dissolves under a soft fade. */
 .topbar-wrap{
-  position:fixed;left:0;right:0;top:14px;z-index:40;
+  position:fixed;left:0;right:0;top:0;z-index:40;padding-top:20px;
   display:flex;justify-content:center;pointer-events:none;
 }
-.topbar{
-  pointer-events:auto;
-  width:var(--w);height:56px;padding:0 9px 0 18px;border-radius:999px;
-  display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px;
-  -webkit-backdrop-filter:blur(30px) saturate(130%);backdrop-filter:blur(30px) saturate(130%);
-  background:rgba(20,21,32,.58);
-  box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.16),
-    inset 0 -1px 0 rgba(0,0,0,.34),
-    inset 0 -12px 18px -14px rgba(255,255,255,.10),
-    0 1px 1px rgba(0,0,0,.5),
-    0 24px 50px -22px rgba(0,0,0,.9);
+.topbar-wrap::before{
+  content:"";position:absolute;left:0;right:0;top:0;height:118px;pointer-events:none;
+  opacity:0;transition:opacity .3s;
+  background:linear-gradient(180deg,rgba(5,6,12,.97) 0%,rgba(5,6,12,.9) 52%,rgba(5,6,12,0) 100%);
+  -webkit-backdrop-filter:blur(22px);backdrop-filter:blur(22px);
+  -webkit-mask-image:linear-gradient(#000 0%,#000 58%,transparent 100%);mask-image:linear-gradient(#000 0%,#000 58%,transparent 100%);
 }
-/* banner sheen adds a warm amber caustic under the brand mark */
-.topbar::after{
-  background:
-    linear-gradient(90deg,rgba(255,255,255,0) 5%,rgba(255,255,255,.5) 24%,rgba(255,255,255,.72) 50%,rgba(255,255,255,.5) 76%,rgba(255,255,255,0) 95%) 0 0/100% 1px no-repeat,
-    radial-gradient(56% 120% at 50% 0%,rgba(255,255,255,.11),rgba(255,255,255,0) 70%);
-}
-.brand{display:inline-flex;align-items:center;gap:10px;min-width:0;justify-self:start}
-.brand-mark{flex:none;width:26px;height:26px;display:block}
-.brand-name{font:600 15.5px/1 var(--display);letter-spacing:-.02em;color:var(--ink);white-space:nowrap}
+.is-scrolled .topbar-wrap::before{opacity:1}
+.topbar{position:relative;pointer-events:auto;width:var(--w);height:44px;display:flex;align-items:center}
+.brand{display:inline-flex;align-items:center;gap:11px;min-width:0;margin-right:auto}
+.brand-mark{flex:none;width:30px;height:30px;display:block}
+.brand-name{font:600 19px/1 var(--display);letter-spacing:-.028em;color:var(--ink);white-space:nowrap}
 .brand-name i{font-style:normal;font-weight:400;color:var(--ink-2)}
-.nav-links{display:flex;align-items:center;gap:2px}
+.nav-links{display:flex;align-items:center;gap:32px;margin-right:32px}
 .nav-links a{
-  padding:8px 14px;border-radius:999px;font-size:13.5px;font-weight:500;color:var(--ink-2);
-  transition:color .2s,background-color .2s,box-shadow .2s;white-space:nowrap;
+  position:relative;padding:10px 0;font-size:14px;font-weight:500;color:var(--ink-2);
+  transition:color .2s;white-space:nowrap;
 }
-.nav-links a:hover{color:var(--ink)}
-.nav-links a[aria-current="true"]{
-  color:var(--ink);background:rgba(255,255,255,.11);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.2),inset 0 0 0 1px rgba(255,255,255,.05);
+.nav-links a:hover,.nav-links a[aria-current="true"]{color:var(--ink)}
+/* the section in view gets a small indigo dot */
+.nav-links a::after{
+  content:"";position:absolute;left:50%;bottom:0;width:4px;height:4px;margin-left:-2px;border-radius:50%;
+  background:var(--accent);opacity:0;transform:scale(.4);transition:opacity .2s,transform .2s;
 }
+.nav-links a[aria-current="true"]::after{opacity:1;transform:none}
 .nav-cta{
-  justify-self:end;
-  display:inline-flex;align-items:center;gap:8px;height:38px;
-  padding:0 16px 0 13px;border-radius:999px;font-size:13.5px;font-weight:600;color:var(--ink);
-  background:linear-gradient(180deg,rgba(255,255,255,.17),rgba(255,255,255,.07));
-  box-shadow:inset 0 0 0 1px rgba(255,255,255,.13),inset 0 1px 0 rgba(255,255,255,.3),0 6px 14px -8px rgba(0,0,0,.7);
-  transition:background-color .2s;white-space:nowrap;
+  display:inline-flex;align-items:center;gap:7px;padding:10px 0;
+  font-size:14px;font-weight:500;color:var(--ink);white-space:nowrap;
 }
-.nav-cta:hover{background-color:rgba(255,255,255,.08)}
+.nav-cta .ext{flex:none;margin-left:-1px;color:var(--ink-3);transition:color .2s,transform .2s}
+.nav-cta:hover .ext{color:var(--ink);transform:translate(1px,-1px)}
 
 /* ---------- page aura ---------- */
 .ambient{position:absolute;inset:0 0 auto 0;height:900px;overflow:hidden;pointer-events:none;z-index:0;
@@ -195,7 +185,7 @@ kbd{
   background:center/cover no-repeat;filter:blur(120px) saturate(105%);opacity:.14}
 
 /* ---------- 1. hero: contained cinema player ---------- */
-.hero{position:relative;z-index:1;padding-top:98px;overflow-x:clip}
+.hero{position:relative;z-index:1;padding-top:84px;overflow-x:clip}
 /* never taller than the first viewport allows: banner above, switcher and headline below */
 .hero-frame{position:relative;width:var(--w);margin:0 auto}
 /* live ambilight: the low-res canvas mirrors the film and bleeds past the frame */
@@ -583,13 +573,14 @@ footer a:hover{color:var(--ink)}
   :root{--w:calc(100vw - 32px)}
   section[id]{scroll-margin-top:76px}
 
-  .topbar-wrap{top:10px;padding:0 16px}
-  .topbar{height:50px;padding:0 6px 0 14px;grid-template-columns:1fr auto;gap:10px}
+  .topbar-wrap{padding-top:12px}
+  .topbar-wrap::before{height:92px}
+  .topbar{height:40px}
   .nav-links{display:none}
-  .nav-cta{height:38px;padding:0 14px 0 12px}
-  .brand-mark{width:24px;height:24px}
+  .brand-mark{width:26px;height:26px}
+  .brand-name{font-size:17px}
 
-  .hero{padding-top:70px}
+  .hero{padding-top:66px}
   .hero-frame{width:var(--w)}
   .hero-glow{filter:blur(48px) saturate(115%);opacity:.26}
   .stage--cinema{aspect-ratio:16/9}

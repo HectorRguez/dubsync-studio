@@ -505,7 +505,12 @@
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
   }
 
-  /* ---------- top banner: mark the section in view ---------- */
+  /* ---------- masthead: fade content under it once the page has scrolled ---------- */
+  const markScrolled = () => document.documentElement.classList.toggle('is-scrolled', window.scrollY > 8);
+  window.addEventListener('scroll', markScrolled, { passive: true });
+  markScrolled();
+
+  /* ---------- masthead: mark the section in view ---------- */
   const navLinks = $$('[data-nav] a');
   if (navLinks.length && 'IntersectionObserver' in window) {
     const linkFor = (id) => navLinks.find((a) => a.getAttribute('href') === '#' + id);
