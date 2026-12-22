@@ -411,19 +411,11 @@ main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-r
 .gpu{display:inline-flex;align-items:center;gap:9px;font:600 14.5px/1 var(--display);letter-spacing:-.014em;color:var(--ink);white-space:nowrap}
 .gpu svg{flex:none;color:var(--ink-2)}
 .gpu small{font:500 12px/1 var(--mono);letter-spacing:0;color:var(--ink-3)}
-.pipe-facts{display:flex;flex-wrap:wrap;gap:6px 26px}
-.pipe-facts div{display:flex;align-items:baseline;gap:8px;white-space:nowrap}
-.pipe-facts dt{font-size:12.5px;color:var(--ink-3)}
-.pipe-facts dd{font-size:14px;font-weight:600;color:var(--ink)}
-.pipe-facts dd span{font-weight:500;color:var(--ink-2)}
+.pipe-facts{font-size:14px;font-weight:600;color:var(--ink);white-space:nowrap}
+.pipe-facts span{font-weight:500;color:var(--ink-2)}
 
 .pipe-flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 .pstep{position:relative;display:flex;flex-direction:column;min-width:0}
-.pstep:not(:last-child)::after{
-  content:"";position:absolute;top:72px;right:-11px;width:6px;height:6px;pointer-events:none;
-  border-top:1.5px solid rgba(255,255,255,.42);border-right:1.5px solid rgba(255,255,255,.42);
-  transform:translateY(-50%) rotate(45deg);
-}
 .pcell{
   position:relative;flex:none;height:144px;border-radius:18px;overflow:hidden;
   background:
@@ -551,7 +543,6 @@ footer a:hover{color:var(--ink)}
   /* pipeline turns into a vertical run: cell on the left, copy on the right */
   .pipe-flow{grid-template-columns:1fr;gap:10px}
   .pstep{flex-direction:row;gap:18px}
-  .pstep:not(:last-child)::after{display:none}
   .pcell{width:150px;height:auto;min-height:104px}
   .pstep-txt{flex:1;align-self:center;padding:8px 6px 10px 0}
 }
@@ -626,9 +617,6 @@ footer a:hover{color:var(--ink)}
   /* pipeline bar: both rows stay on one line each; the longest stack link fits its column */
   .gpu{gap:6px;font-size:13px}
   .gpu small{font-size:10.5px}
-  .pipe-facts div{gap:6px}
-  .pipe-facts dt{font-size:12px}
-  .pipe-facts dt span{display:none}
-  .pipe-facts dd{font-size:12px}
+  .pipe-facts{font-size:12px}
   .pcell{width:80px;height:80px}
 }
