@@ -68,6 +68,19 @@
           "notes": "Measured $0.70 wallet spend ($1.50/min), 95.3 s turnaround. Stretches clip to 29.25 s (+1.25 s drift); mistranslates gender ('lista')."
         },
         {
+          "id": "elevenlabs_lipsync",
+          "provider": "ElevenLabs",
+          "tier": "Dubbing v2.5 + Eleven Lipsync",
+          "released": "Dec 2026 (v2.5 + eleven_lipsync_v1)",
+          "file": "01_tears_of_steel_elevenlabs_v25_lipsync_es.mp4",
+          "ready": true,
+          "durationS": 28.0,
+          "costUsd": 1.77,
+          "costPerMinUsd": 3.80,
+          "runtimeS": 207.4,
+          "notes": "Native ElevenLabs Dubbing v2.5 (38.9 s) + Eleven Lipsync v1 (155.4 s; 207.4 s total wall). 9,754 credits (~$1.77 at Creator $22/121k ≈ $3.80/min). Returned 24 fps (28.04 s, conformed to 25 fps; constant ~1-frame offset, no drift)."
+        },
+        {
           "id": "elevenlabs_sync2",
           "provider": "ElevenLabs v2.5 + Sync.so",
           "tier": "Dubbing v2.5 + lipsync-2",
@@ -142,6 +155,19 @@
           "costPerMinUsd": 1.50,
           "runtimeS": 504.1,
           "notes": "Measured $3.46 wallet spend ($1.50/min), 8m 24s turnaround. Stretches clip from 138.12 s to 148.78 s (+10.66 s timeline drift)."
+        },
+        {
+          "id": "elevenlabs_lipsync",
+          "provider": "ElevenLabs",
+          "tier": "Dubbing v2.5 + Eleven Lipsync",
+          "released": "Dec 2026 (v2.5 + eleven_lipsync_v1)",
+          "file": "05_wh_press_briefing_elevenlabs_v25_lipsync_es.mp4",
+          "ready": true,
+          "durationS": 138.12,
+          "costUsd": 8.75,
+          "costPerMinUsd": 3.80,
+          "runtimeS": 810.1,
+          "notes": "Native ElevenLabs Dubbing v2.5 (124.2 s) + Eleven Lipsync v1 (606.8 s; 810.1 s total wall). 48,109 credits (~$8.75 at Creator $22/121k ≈ $3.80/min). Returned 24 fps (138.08 s, conformed to 25 fps; constant ~1-frame offset, no drift)."
         },
         {
           "id": "elevenlabs_sync2",
