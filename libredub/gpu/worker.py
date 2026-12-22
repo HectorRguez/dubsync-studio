@@ -139,7 +139,7 @@ class LibreDubWorker:
         """Asynchronously warm the requested GPU engine (`drama3` or `tbdub`) in a background thread.
 
         Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
-        behind Stage 2 Vertex AI Director, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
+        behind Stage 2 directing, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
         Serialized safely by `self._gpu_lock` so active GPU stages never collide.
         """
         tgt = str(target or "").strip().lower()

@@ -11,19 +11,16 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import pytest
 
-from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.ffmpeg import _longest_edge_scale_filter, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import (
     AlphaOverlaySpan,
     export_nle_bundle,
     probe_video_stream_info,
 )
 from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
-from libredub.config import Settings
-from libredub.pipeline import run_dubbing_pipeline
-from libredub.stage2_direct.proxies import _longest_edge_scale_filter, transcode_director_proxy
 from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
 from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
-from libredub.types import AlignedClip, DubOptions, SpeechSegment
+from libredub.types import AlignedClip, SpeechSegment
 
 
 def _make_sine_wav(path: Path, dur_s: float = 1.0, sr: int = 44100) -> Path:
@@ -240,141 +237,3 @@ def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
     info = probe_video_stream_info(proxy)
     assert info.height == 640
     assert info.width == 360
-
-
-def test_pipeline_plan_only_then_script_resume_uses_vtt_refs_and_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import libredub.pipeline as pipe_mod
-    from libredub.stage2_direct.director import DirectorResult
-    from libredub.stage3_voice.synthesize import VoiceResult
-
-    src_mp4 = _make_test_mp4(tmp_path / "clip.mp4", w=320, h=180, fps="25/1", dur_s=1.2)
-    bg_wav_src = _make_sine_wav(tmp_path / "raw_bg.wav", dur_s=1.2)
-    flac_bytes = tmp_path / "raw_bg.flac"
-    run_ffmpeg(["-i", str(bg_wav_src), "-c:a", "flac", str(flac_bytes)])
-    bg_flac_bytes = flac_bytes.read_bytes()
-
-    captured_refs: list[dict] = []
-    drama3_calls: list[int] = []
-    director_calls = [0]
-
-    class _StubGPU:
-        backend_name = "stub_gpu"
-
-        def reset_timeline(self) -> None: ...
-        def get_timeline(self) -> list[dict]: return []
-        def cleanup(self, job_id: str) -> bool: return True
-
-        def prepare(self, video_bytes: bytes, *, stage_job_id: str):
-            return bg_flac_bytes, {"usd": 0.001}, {"total_frames": 30, "shots": [], "cut_indices": [0]}
-
-        def convert_voices(self, ref_windows, clips_by_spk, **kwargs):
-            captured_refs.append(dict(ref_windows))
-            return {k: wav_b for pairs in clips_by_spk.values() for k, wav_b in pairs}, {"usd": 0.0}
-
-        def synthesize_drama3(self, refs, jobs):
-            drama3_calls.append(len(jobs))
-            sample_wav = bg_wav_src.read_bytes()
-            return {j["key"]: sample_wav for j in jobs}, {"usd": 0.0}
-
-        def render(self, render_jobs, audio_map, **kwargs):
-            return b"", {"spans_rendered": 0, "num_clips": 0, "actual_run_usd": 0.0, "alpha_overlays": []}
-
-    def _fake_director(*args, **kwargs):
-        director_calls[0] += 1
-        return DirectorResult(
-            segments=[
-                SpeechSegment(
-                    index=0,
-                    start=0.1,
-                    end=0.9,
-                    text="Hello world",
-                    speaker_id="SPEAKER_00",
-                    translated_text="Hola mundo",
-                    delivery_style="warm",
-                )
-            ],
-            speaker_casting={"SPEAKER_00": "Warm male"},
-            speaker_visuals={"SPEAKER_00": "Man center"},
-            estimated_cost_usd=0.01,
-        )
-
-    def _fake_voice_synth(segments, bg_wav, work_dir, *, engine, **kwargs):
-        anc_wav = _make_sine_wav(work_dir / "anc.wav", dur_s=0.5)
-        anchors, _ = engine.convert_anchors({"SPEAKER_00": (anc_wav, "Hola")})
-        from libredub.stage3_voice.batching import TTSBatch
-
-        batches = [
-            TTSBatch(
-                index=0,
-                speaker_id=segments[0].speaker_id,
-                speaker_slot="auto",
-                start=segments[0].start,
-                end=segments[0].end,
-                text=segments[0].translated_text or "",
-                delivery_style=segments[0].delivery_style,
-                energy_offset_db=0.0,
-                segments=list(segments),
-            )
-        ]
-        paths, _ = engine.synthesize_batches(anchors, batches, "pass1")
-        dub_wav = _make_sine_wav(work_dir / "dubbed_audio.wav", dur_s=1.2)
-        dry_wav = _make_sine_wav(work_dir / "dubbed_vocals_dry.wav", dur_s=1.2)
-        return VoiceResult(
-            dubbed_audio_wav=dub_wav,
-            dubbed_vocals_dry_wav=dry_wav,
-            speaker_dry_tracks={"SPEAKER_00": dry_wav},
-            aligned_clips=[AlignedClip(index=0, start_s=0.1, end_s=0.9, audio_path=paths[0], speaker_id="SPEAKER_00")],
-            segment_placements={0: (0.1, 0.9)},
-            updated_segment_texts={},
-        )
-
-    monkeypatch.setattr(pipe_mod, "run_hydrogen_director", _fake_director)
-    monkeypatch.setattr(pipe_mod, "run_voice_synthesis", _fake_voice_synth)
-
-    settings = Settings()
-    work = tmp_path / "run_out"
-
-    # Pass 1: --plan-only
-    res1 = run_dubbing_pipeline(
-        src_mp4, work, DubOptions(plan_only=True), settings, gpu_client=_StubGPU(), log_cb=lambda _: None
-    )
-    assert director_calls[0] == 1
-    assert res1.script_vtt is not None and res1.script_vtt.exists()
-    assert res1.final_dubbed_mp4 is None
-    assert drama3_calls == []
-
-    # Shift cue timestamps in VTT while keeping header `ref: 00:00.100-00:00.900` intact
-    vtt_txt = res1.script_vtt.read_text(encoding="utf-8")
-    edited_vtt = work / "dub_script_edited.vtt"
-    edited_vtt.write_text(
-        vtt_txt.replace("00:00:00.100 --> 00:00:00.900", "00:00:00.300 --> 00:00:1.100"),
-        encoding="utf-8",
-    )
-
-    # Pass 2: --script + --nle-bundle (skips Stage 2, uses VTT header ref window `[0.1, 0.9]`, populates cache)
-    res2 = run_dubbing_pipeline(
-        src_mp4,
-        work,
-        DubOptions(script_vtt=edited_vtt, nle_bundle=True),
-        settings,
-        gpu_client=_StubGPU(),
-        log_cb=lambda _: None,
-    )
-    assert director_calls[0] == 1  # Stage 2 skipped!
-    # Preserves original VTT header ref window ([0.15, 0.85] after 50ms edge trim), NOT shifted [0.3, 1.1]!
-    assert captured_refs[-1]["SPEAKER_00"] == [[0.15, 0.85]]
-    assert drama3_calls == [1]
-    assert res2.nle_bundle_dir is not None and (res2.nle_bundle_dir / "timeline.otio").exists()
-
-    # Pass 3: Re-run same script -> 100% cache hit, zero new Drama 3 calls!
-    run_dubbing_pipeline(
-        src_mp4,
-        work,
-        DubOptions(script_vtt=edited_vtt, nle_bundle=False),
-        settings,
-        gpu_client=_StubGPU(),
-        log_cb=lambda _: None,
-    )
-    assert drama3_calls == [1]

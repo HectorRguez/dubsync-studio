@@ -1,8 +1,7 @@
 """Stage 4 (CPU) — Decide which on-screen face says which line, before any pixel is rendered.
 
-  `assign_faces`:      match speakers to face tracks from the Stage 1 Light-ASD scores. Only unclear shots cost
-                       one Hydrogen Vision call. Needs the source timing only, so it runs behind Stage 3.
-  `build_render_jobs`: apply those assignments to the final dubbed line timings.
+  `classify_shots_by_asd`: match speakers to face tracks from Stage 1 Light-ASD scores and flag unclear shots.
+  `build_render_jobs`:     apply those assignments (plus any agent `face_overrides.json`) to dubbed line timings.
 """
 
 from __future__ import annotations
@@ -10,11 +9,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
-from libredub.config import FPS, Settings
+from libredub.config import FPS
 from libredub.stage1_prepare.windows import group_segments_by_speaker
-from libredub.stage4_lipsync.vision_tiebreak import break_ties_with_vision
 from libredub.types import SpeechSegment
 
 DRY_MASTER_KEY = "dubbed_vocals_dry.wav"
@@ -27,32 +25,6 @@ class FaceAssignments:
     tracks: dict[tuple[int, str], int | None] = field(default_factory=dict)
     stats: dict[str, int] = field(default_factory=dict)
     cost_usd: float = 0.0
-
-
-def assign_faces(
-    raw_tracks: dict,
-    segments: Sequence[SpeechSegment],
-    *,
-    speaker_visuals: dict[str, str],
-    speaker_casting: dict[str, str],
-    contact_sheet_path: Path,
-    settings: Settings,
-    log: Callable[[str], None],
-) -> FaceAssignments:
-    """Match every speaker to a face per shot: Light-ASD first, Hydrogen Vision only for the unclear shots."""
-    turns = build_speaker_render_turns(segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS)
-    clear, unclear, stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
-    if not unclear:
-        return FaceAssignments(clear, stats)
-    from_vision, usd = break_ties_with_vision(
-        unclear,
-        speaker_visuals=speaker_visuals,
-        speaker_casting=speaker_casting,
-        contact_sheet_path=contact_sheet_path,
-        settings=settings,
-        log=log,
-    )
-    return FaceAssignments({**clear, **from_vision}, stats, usd)
 
 
 def build_render_jobs(

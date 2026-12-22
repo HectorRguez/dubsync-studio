@@ -1,1 +1,1 @@
-"""Shared FFmpeg, Vertex AI, and subtitle helpers."""
+"""Shared FFmpeg, speech, WebVTT, subtitle, and NLE bundle helpers."""

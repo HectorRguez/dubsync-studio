@@ -86,3 +86,42 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
             tmp.replace(out_mp4)
             return time.monotonic() - t0
     raise RuntimeError(f"25 fps normalization failed for {source}: {error}")
+
+
+def _longest_edge_scale_filter(max_dim: int) -> str:
+    """Clamp the longest edge (`max(iw, ih)`) to `max_dim` while keeping both dimensions even."""
+    d = max(160, int(max_dim))
+    return f"scale='if(gte(iw,ih),min({d},iw),-2)':'if(gte(iw,ih),-2,min({d},ih))'"
+
+
+def transcode_director_proxy(
+    source_video: Path,
+    proxy_mp4: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+) -> Path:
+    """Create a compact <=640px (longest edge) H.264 + 96k AAC proxy MP4 for agent inspection."""
+    proxy_mp4.parent.mkdir(parents=True, exist_ok=True)
+    run_ffmpeg(
+        [
+            "-i",
+            str(source_video),
+            "-vf",
+            _longest_edge_scale_filter(640),
+            "-c:v",
+            "libx264",
+            "-crf",
+            "26",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            str(proxy_mp4),
+        ],
+        ffmpeg_bin=ffmpeg_bin,
+    )
+    return proxy_mp4

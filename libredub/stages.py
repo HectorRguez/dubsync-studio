@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from libredub.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg
+from libredub.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import AlphaOverlaySpan, export_nle_bundle, probe_video_stream_info
 from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
 from libredub.common.subtitles import generate_subtitle_files
@@ -25,7 +25,6 @@ from libredub.config import FPS, Settings
 from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.wire import _from_json_safe, _to_json_safe
 from libredub.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
-from libredub.stage2_direct.proxies import transcode_director_proxy
 from libredub.stage3_voice.engine import VoiceEngine
 from libredub.stage3_voice.synthesize import run_voice_synthesis
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
@@ -36,11 +35,7 @@ from libredub.stage4_lipsync.routing import (
     build_speaker_render_turns,
     classify_shots_by_asd,
 )
-from libredub.stage4_lipsync.vision_tiebreak import (
-    break_ties_with_vision,
-    build_contact_sheet_ffmpeg,
-    select_anchor_shots,
-)
+from libredub.stage4_lipsync.vision_tiebreak import build_contact_sheet_ffmpeg, select_anchor_shots
 from libredub.types import AlignedClip, DubOptions, SpeechSegment
 
 
@@ -224,7 +219,6 @@ def run_voice_stage(
     work_dir: Path,
     settings: Settings,
     *,
-    no_rewrite: bool = False,
     gpu_client: GPUClient | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -268,7 +262,6 @@ def run_voice_stage(
         settings=settings,
         log=log,
     )
-    skip_rewrite = bool(no_rewrite or not settings.has_llm_backend)
     voice = run_voice_synthesis(
         parsed.segments,
         bg_wav,
@@ -279,15 +272,12 @@ def run_voice_stage(
         total_duration_s=duration_s,
         source_vocal_rms_10hz_db=vocal_rms_10hz,
         settings=settings,
-        skip_rewrite=skip_rewrite,
         log_cb=log,
     )
 
-    # Apply placements + any Pass-2 text updates
     placed_segments = [
         replace(
             seg,
-            translated_text=voice.updated_segment_texts.get(seg.index, seg.translated_text),
             placed_start=voice.segment_placements.get(seg.index, (seg.placed_start, seg.placed_end))[0],
             placed_end=voice.segment_placements.get(seg.index, (seg.placed_start, seg.placed_end))[1],
         )
@@ -374,10 +364,8 @@ def run_voice_stage(
         ],
         "segment_placements": {str(k): list(v) for k, v in voice.segment_placements.items()},
         "segments": [s.model_dump() for s in placed_segments],
-        "anchor_provider": settings.anchor_provider,
         "anchor_model": settings.active_anchor_model,
         "voice_s": round(time.monotonic() - t0, 2),
-        "api_cost_usd": voice.vertex_cost_usd,
         "gpu_cost_usd": voice.gpu_cost_usd,
         "asd_stats": asd_stats,
     }
@@ -387,9 +375,8 @@ def run_voice_stage(
     summary = {
         "work_dir": str(work_dir),
         "voice_s": voice_state["voice_s"],
-        "anchor_provider": settings.anchor_provider,
+        "anchor_model": settings.active_anchor_model,
         "gpu_cost_usd": voice.gpu_cost_usd,
-        "api_cost_usd": voice.vertex_cost_usd,
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
         "flagged_timing_count": int(voice.feedback_stats.get("flagged_count") or 0),
         "timing_report_json": str(timing_report) if timing_report.exists() else None,
@@ -453,9 +440,9 @@ def run_render_stage(
     duration_s = float(prep_state["duration_s"])
     target_lang = str(vstate.get("target_lang") or "es")
 
-    # Resolve faces: Light-ASD clear + optional agent face_overrides.json + optional LLM Vision fallback
+    # Resolve faces: Light-ASD clear + agent face_overrides.json
     turns = build_speaker_render_turns(segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS)
-    clear, unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    clear, _unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
     overrides: dict[tuple[int, str], int | None] = {}
     ov_path = face_overrides_path or (work_dir / "face_overrides.json")
     if ov_path.exists():
@@ -463,24 +450,7 @@ def run_render_stage(
         log(f"Loaded {len(overrides)} face override(s) from {ov_path.name}.")
 
     merged_tracks = {**clear, **overrides}
-    still_unclear = [
-        c
-        for c in unclear
-        if any((int(c["shot_id"]), str(sp["speaker_id"])) not in merged_tracks for sp in (c.get("active_speakers") or []))
-    ]
-    vision_usd = 0.0
-    if still_unclear and settings.has_llm_backend:
-        from_vision, vision_usd = break_ties_with_vision(
-            still_unclear,
-            speaker_visuals=dict(vstate.get("speaker_visuals") or {}),
-            speaker_casting=dict(vstate.get("speaker_casting") or {}),
-            contact_sheet_path=work_dir / "contact_sheet.jpg",
-            settings=settings,
-            log=log,
-        )
-        merged_tracks.update(from_vision)
-
-    faces = FaceAssignments(tracks=merged_tracks, stats=asd_stats, cost_usd=vision_usd)
+    faces = FaceAssignments(tracks=merged_tracks, stats=asd_stats, cost_usd=0.0)
     render_jobs, job_stats = build_render_jobs(raw_tracks, segments, faces, speaker_dry_tracks)
 
     gpu = gpu_client or create_gpu_client(settings)
@@ -577,9 +547,7 @@ def run_render_stage(
     render_s = round(time.monotonic() - t0, 2)
     costs = {
         "prepare_gpu": round(float(prep_state.get("prepare_gpu_usd") or 0.0), 5),
-        "voice_api": round(float(vstate.get("api_cost_usd") or 0.0), 5),
         "voice_gpu": round(float(vstate.get("gpu_cost_usd") or 0.0), 5),
-        "vision_route": round(vision_usd, 5),
         "render_gpu": round(render_usd, 5),
     }
     costs["total"] = round(sum(costs.values()), 5)

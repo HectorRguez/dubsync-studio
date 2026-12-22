@@ -1,4 +1,4 @@
-"""Standard W3C WebVTT dubbing script writer & parser for `--plan-only` / `--script`.
+"""Standard W3C WebVTT dubbing script writer & parser (`dub_script.vtt`).
 
 Encodes all Stage 2 (Director) metadata cleanly inside standard WebVTT `NOTE` blocks so the
 same `.vtt` file works natively in DaVinci Resolve, Adobe Premiere Pro, Subtitle Edit, and

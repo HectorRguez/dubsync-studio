@@ -6,11 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from libredub.config import Settings
-from libredub.stage4_lipsync import vision_tiebreak
 from libredub.stage4_lipsync.routing import (
     FaceAssignments,
-    assign_faces,
     build_render_jobs,
     build_shot_routing_candidates,
     build_speaker_render_turns,
@@ -134,37 +131,6 @@ def _two_face_clip(left_score: float, right_score: float) -> dict:
 
     shot = {"shot_id": 0, "s0": 0, "s1": 50, "tracks": [_track(0, left_score), _track(1, right_score)]}
     return {"total_frames": 50, "cut_indices": [0], "shots": [shot]}
-
-
-def _assign(raw_tracks: dict, tmp_path: Path) -> FaceAssignments:
-    return assign_faces(
-        raw_tracks,
-        [SpeechSegment(index=0, start=0.2, end=1.8, text="hi", translated_text="hola", speaker_id="SPEAKER_00")],
-        speaker_visuals={"SPEAKER_00": "Red jacket"},
-        speaker_casting={},
-        contact_sheet_path=tmp_path / "contact_sheet.jpg",
-        settings=Settings(google_cloud_project="p"),
-        log=lambda _m: None,
-    )
-
-
-def test_assign_faces_calls_vision_only_for_unclear_shots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    vision_calls: list[list[int]] = []
-
-    def _vision(_sheet: bytes, shots: list[dict], **_kw: object) -> tuple[dict, float]:
-        vision_calls.append([s["shot_id"] for s in shots])
-        return {(0, "SPEAKER_00"): 1}, 0.003
-
-    monkeypatch.setattr(vision_tiebreak, "build_contact_sheet_ffmpeg", lambda *_a, **_k: b"JPEG")
-    monkeypatch.setattr(vision_tiebreak, "assign_shots_with_hydrogen", _vision)
-
-    clear = _assign(_two_face_clip(2.0, -2.0), tmp_path)
-    assert clear.tracks == {(0, "SPEAKER_00"): 0} and clear.cost_usd == 0.0
-    assert vision_calls == [] and not (tmp_path / "contact_sheet.jpg").exists()
-
-    unclear = _assign(_two_face_clip(0.10, 0.05), tmp_path)
-    assert unclear.tracks == {(0, "SPEAKER_00"): 1} and unclear.cost_usd == 0.003
-    assert vision_calls == [[0]] and (tmp_path / "contact_sheet.jpg").read_bytes() == b"JPEG"
 
 
 def test_build_render_jobs_follow_the_dubbed_timing_and_speaker_track(tmp_path: Path) -> None:

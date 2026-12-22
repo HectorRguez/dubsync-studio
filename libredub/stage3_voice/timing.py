@@ -1,27 +1,15 @@
-"""Stage 3 — WAV duration, silence trimming, anchor pace calibration, atempo & Pass-2 duration feedback."""
+"""Stage 3 — WAV duration, silence trimming, anchor pace calibration, and bounded atempo fitting."""
 
 from __future__ import annotations
 
 import array
-import concurrent.futures
-import json
 import math
 import shutil
-import time
 import wave
 from pathlib import Path
-from typing import Callable, Sequence
 
 from libredub.common.ffmpeg import probe_media_duration, run_ffmpeg
-from libredub.common.hydrogen import HydrogenReply, generate_json
 from libredub.common.pcm import loud_windows, read_pcm16, write_pcm16
-from libredub.config import Settings
-from libredub.stage2_direct.parsing import (
-    _LANG_NAMES,
-    _extract_json_payload,
-    get_speech_pace,
-    sanitize_vocal_tags,
-)
 
 
 def compute_bounded_atempo(
@@ -448,118 +436,4 @@ def fit_segment_to_window(
     )
     trimmed_wav.unlink(missing_ok=True)
     return output_wav, ratio
-
-
-def rewrite_mismatched_batches_with_hydrogen(
-    flagged_batches: Sequence[dict],
-    *,
-    target_lang: str,
-    accent: str,
-    accent_style_prompt: str = "",
-    settings: Settings,
-    log_cb: Callable[[str], None] | None = None,
-) -> tuple[dict[int, str], float]:
-    """Closed-loop text-only Gemini 4 Hydrogen (`LOW`) rewrite for Pass-1 out-of-band TTS batches.
-
-    Takes exact measured Pass-1 TTS durations and each cast voice's true speech rate, then
-    rewrites ONLY the flagged short/long batches in ONE fast (~2.5-4s, ~$0.005) text-only JSON call.
-    Returns `(rewrites_by_batch_index, estimated_cost_usd)`.
-    """
-    if not flagged_batches or not settings.has_llm_backend:
-        return {}, 0.0
-
-    tgt_name = _LANG_NAMES.get(target_lang.lower(), target_lang)
-    pace = get_speech_pace(target_lang)
-    short_unit = pace.unit.split(" (")[0]
-    cleaned_style = accent_style_prompt.strip()
-    style_note = f"- Keep this custom dialect/style guidance: {cleaned_style}\n" if cleaned_style else ""
-
-    items_payload = []
-    for item in flagged_batches:
-        items_payload.append(
-            {
-                "batch_index": int(item["batch_index"]),
-                "speaker_id": str(item.get("speaker_id") or "SPEAKER_00"),
-                "direction": str(item["direction"]),
-                "target_duration_s": round(float(item["target_s"]), 2),
-                "measured_tts_duration_s": round(float(item["actual_s"]), 2),
-                "measured_voice_rate_units_per_s": round(float(item.get("voice_units_per_s", pace.units_per_s)), 2),
-                "target_units": int(item["target_units"]),
-                "current_units": round(float(item.get("current_units", 0.0)), 1),
-                "source_text": str(item.get("source_text") or ""),
-                "current_translated_text": str(item.get("current_text") or ""),
-                "delivery_style": str(item.get("delivery_style") or ""),
-            }
-        )
-
-    t0 = time.monotonic()
-
-    def _rewrite_group(group: list[dict]) -> tuple[dict[int, str], HydrogenReply]:
-        g_prompt = (
-            f"You are a precision dubbing script doctor refining {tgt_name} ({accent}) dubbing lines after "
-            "actual Stage 3 TTS timing measurement.\n"
-            "Each item below missed its spoken duration window on Pass 1 (`measured_tts_duration_s` vs "
-            "`target_duration_s`) using this specific voice actor's TRUE measured speaking rate "
-            f"(`measured_voice_rate_units_per_s` {short_unit}/s).\n\n"
-            "REWRITE RULES:\n"
-            "- For `direction: \"expand\"` (Pass 1 finished TOO EARLY, leaving dead air while the speaker's "
-            "mouth keeps moving): rewrite into fuller, richer, 100% natural idiomatic spoken "
-            f"{tgt_name} ({accent}) that reaches `target_units` {short_unit}. Spell out implied meaning, "
-            "restore conversational connectors and natural phrasing from `source_text`, and when the "
-            "original speaker paused or paced thoughtfully you may insert `<short pause>` (~0.30s) or "
-            "`<breath>` (~0.25s) at natural clause boundaries. NEVER invent false facts or robotic filler.\n"
-            "- For `direction: \"tighten\"` (Pass 1 ran TOO LONG, forcing unnatural speedup): rewrite into "
-            f"tighter, punchier, natural idiomatic {tgt_name} ({accent}) near `target_units` {short_unit} "
-            "without dropping core meaning.\n"
-            "- MUST preserve any `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>` tags already present in "
-            "`current_translated_text` (never drop a real laugh or chuckle when tightening or expanding), and ONLY "
-            "ever use these exact angle-bracket tags: `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, "
-            "`<short pause>`. NEVER use `[square brackets]` or trailing `...`.\n"
-            f"{style_note}"
-            "INPUT BATCHES:\n"
-            f"{json.dumps(group, ensure_ascii=False)}\n\n"
-            "Keep internal reasoning ultra-brief (under 25 words; do not compare multiple drafts). "
-            'Output ONLY compact minified single-line JSON (no indentation) matching: {"rewrites":[{"batch_index":0,"translated_text":"..."}]}'
-        )
-        reply = generate_json(
-            [{"text": g_prompt}], settings=settings, thinking_level="LOW", timeout_s=35.0, hedge_after_s=5.5
-        )
-        if not reply.text:
-            raise RuntimeError(f"Hydrogen duration feedback returned empty text [{reply.describe()}]")
-
-        parsed = _extract_json_payload(reply.text)
-        raw_list = parsed.get("rewrites", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-        allowed_indices = {int(it["batch_index"]) for it in group}
-        g_rewrites: dict[int, str] = {}
-        for entry in raw_list:
-            if not isinstance(entry, dict) or "batch_index" not in entry:
-                continue
-            try:
-                b_idx = int(entry["batch_index"])
-            except (TypeError, ValueError):
-                continue
-            if b_idx not in allowed_indices:
-                continue
-            txt = sanitize_vocal_tags(str(entry.get("translated_text") or "").strip())
-            if txt:
-                g_rewrites[b_idx] = txt
-        return g_rewrites, reply
-
-    # Split flagged sets into <=4 parallel mini-batches of <=2 items each -> ~5-7s on Hydrogen!
-    if len(items_payload) <= 2:
-        groups = [items_payload]
-    else:
-        n_groups = min(4, (len(items_payload) + 1) // 2)
-        groups = [items_payload[i::n_groups] for i in range(n_groups)]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        results = list(pool.map(_rewrite_group, groups))
-    rewrites = {idx: txt for group_rewrites, _ in results for idx, txt in group_rewrites.items()}
-    est_usd = round(sum(reply.cost_usd for _, reply in results), 5)
-    if log_cb:
-        log_cb(
-            f"Hydrogen closed-loop feedback ({len(groups)} grp) rewrote {len(rewrites)}/{len(flagged_batches)} out-of-band "
-            f"batch(es) in {time.monotonic() - t0:.1f}s [~${est_usd:.4f}]."
-        )
-    return rewrites, est_usd
 

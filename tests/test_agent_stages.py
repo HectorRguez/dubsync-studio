@@ -91,9 +91,6 @@ def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None
 
 def test_zero_api_key_defaults_to_drama3_anchors() -> None:
     s = Settings()
-    assert s.llm_provider == ""
-    assert s.has_llm_backend is False
-    assert s.anchor_provider == "drama3"
     assert s.active_anchor_model == "drama-3"
 
     prompt = format_drama3_anchor_input(
@@ -220,11 +217,10 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
         speaker_ref_windows={"SPEAKER_00": [[0.2, 1.5]]},
     )
 
-    # 3. Voice (zero external API keys -> Drama 3 default voice anchor via worker RPC + timing_report + ambiguous_shots)
+    # 3. Voice (Drama 3 default voice anchor via worker RPC + timing_report + ambiguous_shots)
     v_res = run_voice_stage(src_mp4, script_vtt, work_dir, settings, gpu_client=gpu)
     assert worker.anchor_calls == 1
-    assert v_res["anchor_provider"] == "drama3"
-    assert v_res["api_cost_usd"] == 0.0
+    assert v_res["anchor_model"] == "drama-3"
     assert v_res["flagged_timing_count"] == 1
     assert v_res["timing_report_json"] and Path(v_res["timing_report_json"]).exists()
     assert v_res["ambiguous_shots_count"] == 1
@@ -240,8 +236,7 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
 
     r_res = run_render_stage(src_mp4, work_dir, settings, gpu_client=gpu)
     assert Path(r_res["final_dubbed_mp4"]).exists()
-    assert r_res["costs_usd"]["voice_api"] == 0.0
-    assert r_res["costs_usd"]["vision_route"] == 0.0
+    assert set(r_res["costs_usd"]) == {"prepare_gpu", "voice_gpu", "render_gpu", "total"}
     assert len(worker.rendered_jobs) == 1
     assert worker.rendered_jobs[0]["track_id"] == 1
     assert len(worker.cleaned) == 1

@@ -61,28 +61,5 @@ class DubOptions:
     mix_room_tone: bool = True
     enable_subtitles: bool = True
     burn_subtitles: bool = False
-    plan_only: bool = False
     script_vtt: Path | None = None
     nle_bundle: bool = False
-
-
-@dataclass(frozen=True)
-class PipelineArtifacts:
-    """Outputs produced by `run_dubbing_pipeline`."""
-
-    source_mp4: Path
-    final_dubbed_mp4: Path | None = None
-    script_vtt: Path | None = None
-    nle_bundle_dir: Path | None = None
-    bg_stem_wav: Path | None = None
-    dubbed_audio_wav: Path | None = None
-    dubbed_vocals_dry_wav: Path | None = None
-    speaker_dry_tracks: dict[str, Path] = field(default_factory=dict)
-    segments: list[SpeechSegment] = field(default_factory=list)
-    speaker_casting: dict[str, str] = field(default_factory=dict)
-    speaker_visuals: dict[str, str] = field(default_factory=dict)
-    subtitles_target_srt: Path | None = None
-    subtitles_target_vtt: Path | None = None
-    subtitles_source_srt: Path | None = None
-    subtitles_source_vtt: Path | None = None
-    metrics: dict[str, Any] = field(default_factory=dict)

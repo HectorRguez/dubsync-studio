@@ -24,7 +24,7 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
      2. Set `export LIBREDUB_WORKER_URL=http://127.0.0.1:8080` and verify `/health`.
      3. **Billing safety (mandatory):** record the Vast.ai `contract_id` immediately and **ALWAYS destroy the instance** (`DELETE /api/v0/instances/<id>/` or `vastai destroy instance <id>`) as soon as `libredub render` completes or if the job is aborted.
 
-2. **Install the tiny local CLI** if `libredub` is not on `PATH` (pure Python client—only pulls `httpx`, `requests`, `google-auth`; no PyTorch or NumPy needed locally):
+2. **Install the tiny local CLI** if `libredub` is not on `PATH` (pure Python client—only pulls `httpx`; no PyTorch or NumPy needed locally):
    ```bash
    # Inside a cloned repo (or create a venv if PEP 668 blocks system pip):
    pip install -e .

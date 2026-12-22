@@ -1,14 +1,8 @@
 # LibreDub — Local Single-GPU Image (16 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5060 Ti / 5090 sm_120)
 #
-# Start the GPU worker (used by coding agents or --worker-url):
+# Start the GPU worker (used by coding agents via `libredub prepare|voice|render`):
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" \
 #     ghcr.io/hectorrguez/libredub:latest
-#
-# Or run standalone in-process (zero external API keys with --script, or with OPENROUTER_API_KEY):
-#   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
-#     -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
-#     ghcr.io/hectorrguez/libredub:latest \
-#     libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 #
 # Override target architectures for a single-GPU build (e.g. Blackwell only):
 #   docker build --build-arg CUDA_ARCH=120 --build-arg TORCH_CUDA_ARCH_LIST=12.0 .
@@ -78,8 +72,6 @@ RUN pip install \
     "pydub>=0.25.1" \
     "Pillow>=10.4.0" \
     "httpx>=0.27.0" \
-    "google-auth>=2.35.0" \
-    "requests>=2.32.0" \
     "triton"
 
 # TBDub V1.1 upstream (Apache 2.0)
