@@ -527,9 +527,11 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
             blk.audio_attn.norm_q = None
 
     if stagger:
-        # Move remaining lightweight DiT modules (patchify, embeddings, head) and Wan2.2_VAE onto GPU
+        # Move remaining lightweight DiT modules (patchify, embeddings, head) onto GPU.
+        # When `offload_vae_for_dit` is enabled (<=18 GiB), keep Wan2.2_VAE on CPU until encode/decode.
         dit.to(device=device, dtype=dtype).eval()
-        pipeline.vae.to(device=device, dtype=dtype).eval()
+        if not profile.offload_vae_for_dit:
+            pipeline.vae.to(device=device, dtype=dtype).eval()
         pipeline.device = "cuda:0"
 
     torch.cuda.empty_cache()
@@ -696,26 +698,41 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         torch.cuda.synchronize(device)
         _is_offloaded[0] = False
 
-    def prepare_clip_audio_kv(dit_model, audio_feats: torch.Tensor) -> dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]]:
-        """Precompute `audio_embeds` and per-block `audio_attn` K/V ONCE per clip for B=3, B=2, B=1."""
+    def prepare_clip_audio_kv(
+        dit_model,
+        audio_feats: torch.Tensor,
+        *,
+        sequential_cfg: bool = False,
+    ) -> dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]]:
+        """Precompute `audio_embeds` and per-block `audio_attn` K/V ONCE per clip.
+
+        Returns `{0: (uncond_B1), 1: (cond_B1)}` when `sequential_cfg=True` (zero B=3/B=2 cache bloat),
+        or `{0, 1, 2, 3}` for batched CFG.
+        """
         aud_pair = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)  # [2, f, s_a, C_a]
         ae2 = dit_model.audio_embedding(aud_pair)  # [2, 20, 8, 3072]
         f_lat, s_a = int(ae2.shape[1]), int(ae2.shape[2])
         ae_flat = ae2.reshape(2 * f_lat, s_a, dim)
 
-        ka_3, va_3 = [], []
-        ka_2, va_2 = [], []
+        ka_0, va_0 = [], []
         ka_1, va_1 = [], []
+        ka_2, va_2 = [], []
+        ka_3, va_3 = [], []
         for k_l, nk_l, v_l in aud_kv_layers:
             ka = nk_l(k_l(ae_flat)).view(2, f_lat, s_a, num_heads, head_dim).transpose(2, 3).contiguous()
             va = v_l(ae_flat).view(2, f_lat, s_a, num_heads, head_dim).transpose(2, 3).contiguous()
-            ka_3.append(ka[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
-            va_3.append(va[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
-            ka_2.append(ka.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
-            va_2.append(va.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
+            ka_0.append(ka[0].contiguous())
+            va_0.append(va[0].contiguous())
             ka_1.append(ka[1].contiguous())
             va_1.append(va[1].contiguous())
-        return {3: (ka_3, va_3), 2: (ka_2, va_2), 1: (ka_1, va_1)}
+            if not sequential_cfg:
+                ka_3.append(ka[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
+                va_3.append(va[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
+                ka_2.append(ka.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
+                va_2.append(va.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
+        if sequential_cfg:
+            return {0: (ka_0, va_0), 1: (ka_1, va_1)}
+        return {3: (ka_3, va_3), 2: (ka_2, va_2), 1: (ka_1, va_1), 0: (ka_0, va_0)}
 
     def fast_model_fn(
         dit_model,
@@ -726,6 +743,7 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         use_motion_latents: bool = True,
         motion_latents_num_frames: int = 2,
         audio_kv_cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] | None = None,
+        audio_kv_key: int | None = None,
         **_kwargs,
     ) -> torch.Tensor:
         if _is_offloaded[0]:
@@ -736,8 +754,9 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         t_mod_2 = dit_model.time_projection(t_emb_2).unflatten(1, (6, dim))
 
         B_sz = int(ref_latents.shape[0])
-        if audio_kv_cache is not None and B_sz in audio_kv_cache:
-            ka_list, va_list = audio_kv_cache[B_sz]
+        cache_key = B_sz if audio_kv_key is None else int(audio_kv_key)
+        if audio_kv_cache is not None and cache_key in audio_kv_cache:
+            ka_list, va_list = audio_kv_cache[cache_key]
         else:
             ae = dit_model.audio_embedding(audio_feats)
             f_lat, s_a = int(ae.shape[1]), int(ae.shape[2])

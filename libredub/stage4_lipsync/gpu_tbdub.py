@@ -219,8 +219,17 @@ def _run_fast_tbdub_span(
         getattr(fast_model_fn, "offload_dit_for_vae", profile.offload_dit_for_vae)
         and callable(offload_dit)
     )
-    if callable(onload_dit):
-        onload_dit()
+    should_offload_vae = bool(profile.offload_vae_for_dit)
+    sequential_cfg = bool(profile.dit_sequential_cfg)
+
+    def _ensure_vae_on(target_dev: str) -> None:
+        cur_dev = next(pipeline.vae.parameters()).device.type
+        want_cuda = target_dev.startswith("cuda")
+        if want_cuda and cur_dev != "cuda":
+            pipeline.vae.to(device="cuda:0", dtype=torch.bfloat16)
+        elif not want_cuda and cur_dev != "cpu":
+            pipeline.vae.to(device="cpu")
+            torch.cuda.empty_cache()
 
     # ---- GPU-NATIVE FAST PATH ----
     with torch.inference_mode():
@@ -239,7 +248,12 @@ def _run_fast_tbdub_span(
             s_clamp_t = torch.tensor([s_clamp_f], device="cuda:0", dtype=torch.bfloat16)
             step_schedules.append((ts_gpu, t_norm_t, s_clamp_t, a_s, _scheduled_cfg_branch(step_i)))
 
-        # Encode initial 5-frame motion video directly on GPU
+        # Ensure VAE is on GPU for encoding. When `should_offload_vae` is True (<=18 GiB GPUs),
+        # keep DiT offloaded while VAE pre-encodes motion_latents + all clip ref_latents (~1.9 MB each)
+        # in ONE pass, then offload VAE to CPU BEFORE onloading/running DiT (zero DiT+VAE overlap!).
+        if should_offload_vae and should_offload_dit and callable(offload_dit):
+            offload_dit()
+        _ensure_vae_on("cuda:0")
         m_arr = np.stack(model_ref_np[:MOTION_NUM_FRAMES], axis=0)  # [5, 512, 512, 3]
         m_ten = (
             torch.from_numpy(m_arr)
@@ -249,8 +263,30 @@ def _run_fast_tbdub_span(
             * (1.0 / 127.5)
             - 1.0
         )
-        motion_latents = _fast_vae_encode_gpu(pipeline.vae, m_ten, chunk_frames=32)  # [1, 48, 2, 32, 32]
+        vae_enc_chunk = 8 if profile.is_ultra_low_vram else 32
+        motion_latents = _fast_vae_encode_gpu(pipeline.vae, m_ten, chunk_frames=vae_enc_chunk)  # [1, 48, 2, 32, 32]
         del m_ten
+
+        preencoded_refs: list[torch.Tensor] | None = None
+        if should_offload_vae:
+            preencoded_refs = []
+            for c_i in range(num_clips):
+                c_st = c_i * stride
+                r_arr = np.stack(model_ref_np[c_st : c_st + CLIP_NUM_FRAMES], axis=0)
+                r_ten = (
+                    torch.from_numpy(r_arr)
+                    .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
+                    .permute(3, 0, 1, 2)
+                    .unsqueeze(0)
+                    * (1.0 / 127.5)
+                    - 1.0
+                )
+                preencoded_refs.append(_fast_vae_encode_gpu(pipeline.vae, r_ten, chunk_frames=vae_enc_chunk))
+                del r_ten
+            _ensure_vae_on("cpu")
+
+        if callable(onload_dit):
+            onload_dit()
 
         clip_start = 0
         for clip_idx in range(num_clips):
@@ -258,17 +294,20 @@ def _run_fast_tbdub_span(
             tc0 = time.monotonic()
             audio_start = clip_start - MOTION_NUM_FRAMES
 
-            ref_arr = np.stack(model_ref_np[clip_start : clip_start + CLIP_NUM_FRAMES], axis=0)
-            ref_ten = (
-                torch.from_numpy(ref_arr)
-                .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
-                .permute(3, 0, 1, 2)
-                .unsqueeze(0)
-                * (1.0 / 127.5)
-                - 1.0
-            )
-            ref_latents = _fast_vae_encode_gpu(pipeline.vae, ref_ten, chunk_frames=32)  # [1, 48, 20, 32, 32]
-            del ref_ten
+            if preencoded_refs is not None:
+                ref_latents = preencoded_refs[clip_idx]
+            else:
+                ref_arr = np.stack(model_ref_np[clip_start : clip_start + CLIP_NUM_FRAMES], axis=0)
+                ref_ten = (
+                    torch.from_numpy(ref_arr)
+                    .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
+                    .permute(3, 0, 1, 2)
+                    .unsqueeze(0)
+                    * (1.0 / 127.5)
+                    - 1.0
+                )
+                ref_latents = _fast_vae_encode_gpu(pipeline.vae, ref_ten, chunk_frames=32)  # [1, 48, 20, 32, 32]
+                del ref_ten
 
             noise = pipeline.generate_noise((1, 48, 20, 32, 32), seed=seed, rand_device="cpu").to(
                 device="cuda:0", dtype=torch.bfloat16, non_blocking=True
@@ -282,16 +321,26 @@ def _run_fast_tbdub_span(
                 .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
             )
 
-            audio_kv_cache = prepare_audio_kv(pipeline.dit, audio_feats) if prepare_audio_kv is not None else None
+            audio_kv_cache = (
+                prepare_audio_kv(pipeline.dit, audio_feats, sequential_cfg=sequential_cfg)
+                if prepare_audio_kv is not None
+                else None
+            )
 
-            ref_3 = torch.cat([torch.zeros_like(ref_latents), ref_latents, ref_latents], dim=0)
-            ref_2 = torch.cat([ref_latents, ref_latents], dim=0)
-            if audio_kv_cache is None:
-                aud_3 = torch.cat([torch.zeros_like(audio_feats), torch.zeros_like(audio_feats), audio_feats], dim=0)
-                aud_2 = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)
+            if sequential_cfg:
+                zero_ref = torch.zeros_like(ref_latents)
+                zero_aud = torch.zeros_like(audio_feats)
+                ref_3 = ref_2 = aud_3 = aud_2 = None
             else:
-                aud_3 = audio_feats
-                aud_2 = audio_feats
+                zero_ref = zero_aud = None
+                ref_3 = torch.cat([torch.zeros_like(ref_latents), ref_latents, ref_latents], dim=0)
+                ref_2 = torch.cat([ref_latents, ref_latents], dim=0)
+                if audio_kv_cache is None:
+                    aud_3 = torch.cat([torch.zeros_like(audio_feats), torch.zeros_like(audio_feats), audio_feats], dim=0)
+                    aud_2 = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)
+                else:
+                    aud_3 = audio_feats
+                    aud_2 = audio_feats
 
             for step_i, (ts_gpu, t_norm_t, s_clamp_t, a_s, step_branch) in enumerate(step_schedules):
                 ref_noised = get_xt_from_x0(ref_latents, noise, s_clamp_t)
@@ -299,34 +348,97 @@ def _run_fast_tbdub_span(
                     latents, ref_noised, start_frame=MOTION_LATENT_NUM_FRAMES, border_width=1
                 )
                 if step_branch == 3:
-                    np_3 = fast_model_fn(
-                        pipeline.dit,
-                        latents=latents,
-                        timestep=ts_gpu,
-                        ref_latents=ref_3,
-                        audio_feats=aud_3,
-                        use_motion_latents=True,
-                        motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
-                        audio_kv_cache=audio_kv_cache,
-                    )
-                    np_nega, np_r, np_ra = np_3.chunk(3, dim=0)
                     r_s = get_ref_guidance_scale_schedule(
                         t_norm_t, float(TBDUB_REF_CFG_SCALE), trans_p1=0.8, trans_p2=0.4, trans_width=0.1
                     )
-                    noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
+                    if sequential_cfg:
+                        np_nega = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=zero_ref,
+                            audio_feats=zero_aud,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                            audio_kv_key=0,
+                        )
+                        np_r = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_latents,
+                            audio_feats=zero_aud,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                            audio_kv_key=0,
+                        )
+                        np_ra = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_latents,
+                            audio_feats=audio_feats,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                            audio_kv_key=1,
+                        )
+                        noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
+                        del np_nega, np_r, np_ra
+                    else:
+                        np_3 = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_3,
+                            audio_feats=aud_3,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                        )
+                        np_nega, np_r, np_ra = np_3.chunk(3, dim=0)
+                        noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
                 elif step_branch == 2:
-                    np_2 = fast_model_fn(
-                        pipeline.dit,
-                        latents=latents,
-                        timestep=ts_gpu,
-                        ref_latents=ref_2,
-                        audio_feats=aud_2,
-                        use_motion_latents=True,
-                        motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
-                        audio_kv_cache=audio_kv_cache,
-                    )
-                    np_r, np_ra = np_2.chunk(2, dim=0)
-                    noise_pred = np_r + a_s * (np_ra - np_r)
+                    if sequential_cfg:
+                        np_r = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_latents,
+                            audio_feats=zero_aud,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                            audio_kv_key=0,
+                        )
+                        np_ra = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_latents,
+                            audio_feats=audio_feats,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                            audio_kv_key=1,
+                        )
+                        noise_pred = np_r + a_s * (np_ra - np_r)
+                        del np_r, np_ra
+                    else:
+                        np_2 = fast_model_fn(
+                            pipeline.dit,
+                            latents=latents,
+                            timestep=ts_gpu,
+                            ref_latents=ref_2,
+                            audio_feats=aud_2,
+                            use_motion_latents=True,
+                            motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
+                            audio_kv_cache=audio_kv_cache,
+                        )
+                        np_r, np_ra = np_2.chunk(2, dim=0)
+                        noise_pred = np_r + a_s * (np_ra - np_r)
                 else:
                     noise_pred = fast_model_fn(
                         pipeline.dit,
@@ -337,6 +449,7 @@ def _run_fast_tbdub_span(
                         use_motion_latents=True,
                         motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
                         audio_kv_cache=audio_kv_cache,
+                        audio_kv_key=1 if sequential_cfg else None,
                     )
                 latents = pipeline.scheduler.step(noise_pred, timesteps[step_i], latents)
                 latents[:, :, :MOTION_LATENT_NUM_FRAMES] = motion_latents
@@ -354,28 +467,31 @@ def _run_fast_tbdub_span(
             clip_times.append(round(dt_c, 3))
             if clip_idx == 0 or (clip_idx + 1) % 10 == 0 or (clip_idx + 1) == num_clips:
                 print(
-                    f"  [tbdub/teacher-{TBDUB_NUM_STEPS}s-sched321] "
+                    f"  [tbdub/teacher-{TBDUB_NUM_STEPS}s-sched321{'-seq' if sequential_cfg else ''}] "
                     f"clip {clip_idx + 1}/{num_clips} in {dt_c:.2f}s",
                     flush=True,
                 )
 
             motion_latents = latents[:, :, -MOTION_LATENT_NUM_FRAMES:].clone()
             latent_segments.append(latents if clip_idx == 0 else latents[:, :, MOTION_LATENT_NUM_FRAMES:])
-            del ref_latents, ref_3, ref_2, aud_3, aud_2, audio_feats, audio_kv_cache, noise, latents
+            del ref_latents, ref_3, ref_2, aud_3, aud_2, zero_ref, zero_aud, audio_feats, audio_kv_cache, noise, latents
             clip_start += stride
 
-        del motion_latents
+        del motion_latents, preencoded_refs
 
     full_latents = torch.cat(latent_segments, dim=2)
     del latent_segments
 
-    # Bit-exact causal streaming decode: chunk_t=2 (<=26 GiB), chunk_t=4 (<=36 GiB), chunk_t=6 (>36 GiB).
+    # Bit-exact causal streaming decode: chunk_t=1 (<=18 GiB), chunk_t=2 (<=26 GiB), chunk_t=4 (<=36 GiB), chunk_t=6 (>36 GiB).
     # Never exceed 12 (2 GiB cuDNN INT32 limit).
     vae_chunk_t = int(profile.vae_chunk_t)
     if should_offload_dit and callable(offload_dit):
         offload_dit()
     elif profile.empty_cache_before_vae:
         torch.cuda.empty_cache()
+
+    if should_offload_vae:
+        _ensure_vae_on("cuda:0")
 
     out_frames, out_masks, vae_s, post_s = _fast_vae_decode_streaming_gpu(
         pipeline.vae,
@@ -393,8 +509,8 @@ def _run_fast_tbdub_span(
     if profile.empty_cache_before_vae:
         torch.cuda.empty_cache()
     print(
-        f"  [tbdub] Streaming Wan2.2_VAE decode ({vae_chunk_t=}, offload_dit={should_offload_dit}): "
-        f"vae={vae_s:.2f}s, gpu_post={post_s:.2f}s",
+        f"  [tbdub] Streaming Wan2.2_VAE decode ({vae_chunk_t=}, offload_dit={should_offload_dit}, "
+        f"offload_vae={should_offload_vae}, seq_cfg={sequential_cfg}): vae={vae_s:.2f}s, gpu_post={post_s:.2f}s",
         flush=True,
     )
     return out_frames, out_masks, clip_times, vae_s, post_s

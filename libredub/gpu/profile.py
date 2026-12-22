@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+ULTRA_LOW_VRAM_THRESHOLD_GIB = 18.0
 LOW_VRAM_THRESHOLD_GIB = 26.0
 HIGH_VRAM_THRESHOLD_GIB = 36.0
 
@@ -37,6 +38,8 @@ class GPUProfile:
     vae_chunk_t: int
     composite_batch_size: int
     offload_dit_for_vae: bool
+    offload_vae_for_dit: bool
+    dit_sequential_cfg: bool
     empty_cache_before_vae: bool
     stagger_tbdub_load: bool
 
@@ -53,6 +56,10 @@ class GPUProfile:
     @property
     def is_low_vram(self) -> bool:
         return self.total_vram_gib <= LOW_VRAM_THRESHOLD_GIB
+
+    @property
+    def is_ultra_low_vram(self) -> bool:
+        return self.total_vram_gib <= ULTRA_LOW_VRAM_THRESHOLD_GIB
 
     @property
     def supports_fp8(self) -> bool:
@@ -120,13 +127,15 @@ def select_dit_attention_backend(cc_major: int, cc_minor: int) -> str:
 def select_drama3_moe_cpu_expert_layers(total_vram_gib: float) -> int:
     """Select `moe_cpu_expert_layers` for Drama 3 Q4_K GGUF (~25.0 GiB full GPU footprint).
 
-    Empirically verified on RTX 4090 (23.54 GiB): `moe_cpu_expert_layers=6` peaked at 22.74 GiB;
-    each offloaded MoE layer frees ~0.50 GiB VRAM on `Jmica/Drama-3-GGUF` Q4_K_S:
+    Empirically verified on RTX 4090 (23.54 GiB, moe_cpu=6 -> 22.74 GiB) and RTX 3090
+    (23.58 GiB, moe_cpu=10 -> 20.75 GiB); each offloaded MoE layer frees ~0.50 GiB VRAM
+    on `Jmica/Drama-3-GGUF` Q4_K_S with zero quality loss:
       - > 26.0 GiB (RTX 5090 32 GB, A6000 48 GB, H100 80 GB): 0 CPU layers (100% GPU, ~25.0 GiB)
-      - 23.0–26.0 GiB (RTX 4090 24 GB, RTX 3090 24 GB):       10 CPU layers (~20.7 GiB peak, ~3 GiB headroom)
-      - 21.0–23.0 GiB (NVIDIA L4 ~22.3 GiB usable):           12 CPU layers (~19.7 GiB peak, ~2.6 GiB headroom)
-      - 18.0–21.0 GiB (20 GB class):                          16 CPU layers (~17.5 GiB peak)
-      - < 18.0 GiB (16 GB class):                             24 CPU layers (~13.5 GiB peak)
+      - 23.0–26.0 GiB (RTX 4090 24 GB, RTX 3090 24 GB):       10 CPU layers (~20.75 GiB peak)
+      - 21.0–23.0 GiB (NVIDIA L4 ~22.3 GiB usable):           12 CPU layers (~19.7 GiB peak)
+      - 18.0–21.0 GiB (20 GB class):                          18 CPU layers (~16.7 GiB peak)
+      - 14.5–18.0 GiB (16 GB class: RTX 5080/4080/4060Ti):    26 CPU layers (~12.8–13.3 GiB peak)
+      - < 14.5 GiB (12 GB class: RTX 4070/3060 12 GB):        32 CPU layers (~9.8–10.3 GiB peak)
     """
     vram = float(total_vram_gib)
     if vram > LOW_VRAM_THRESHOLD_GIB:
@@ -136,8 +145,10 @@ def select_drama3_moe_cpu_expert_layers(total_vram_gib: float) -> int:
     if vram >= 21.0:
         return 12
     if vram >= 18.0:
-        return 16
-    return 24
+        return 18
+    if vram >= 14.5:
+        return 26
+    return 32
 
 
 def build_gpu_profile(
@@ -150,6 +161,7 @@ def build_gpu_profile(
     """Build a complete `GPUProfile` from raw GPU hardware properties (pure, deterministic, testable)."""
     vram = float(total_vram_gib)
     low_vram = vram <= LOW_VRAM_THRESHOLD_GIB
+    ultra_low_vram = vram <= ULTRA_LOW_VRAM_THRESHOLD_GIB
 
     moe_layers = select_drama3_moe_cpu_expert_layers(vram)
     env_moe = (os.environ.get("LIBREDUB_DRAMA3_MOE_CPU_LAYERS") or "").strip()
@@ -165,15 +177,37 @@ def build_gpu_profile(
     dit_linear = select_dit_linear_precision(cc_major, cc_minor)
     dit_attn = select_dit_attention_backend(cc_major, cc_minor)
 
-    if low_vram:
+    if ultra_low_vram:
+        vae_chunk_t = 1
+        composite_batch = 16
+    elif low_vram:
         vae_chunk_t = 2
+        composite_batch = 32
     elif vram <= HIGH_VRAM_THRESHOLD_GIB:
         vae_chunk_t = 4
+        composite_batch = 64
     else:
         vae_chunk_t = 6
+        composite_batch = 64
 
-    # BF16 DiT weights are ~12.6 GiB (vs ~6.3 GiB for FP8/INT8), so offload DiT during VAE decode on <=26 GiB cards.
-    offload_dit = low_vram and (dit_linear == "bf16")
+    # On <=18 GiB (16 GB / 12 GB cards), swap Wan2.2_VAE <-> DiT on CPU and run mathematically identical
+    # B=1 sequential CFG to keep Stage 4 peak VRAM around ~9–11 GiB with zero quality loss.
+    # On 24 GB cards, also offload DiT during VAE decode if DiT falls back to unquantized BF16 (~12.6 GiB).
+    offload_dit = ultra_low_vram or (low_vram and dit_linear == "bf16")
+    offload_vae = ultra_low_vram
+    sequential_cfg = ultra_low_vram
+
+    env_seq = (os.environ.get("LIBREDUB_DIT_SEQUENTIAL_CFG") or "").strip().lower()
+    if env_seq in ("1", "true", "yes"):
+        sequential_cfg = True
+    elif env_seq in ("0", "false", "no"):
+        sequential_cfg = False
+
+    env_offload = (os.environ.get("LIBREDUB_OFFLOAD_DIT_FOR_VAE") or "").strip().lower()
+    if env_offload in ("1", "true", "yes"):
+        offload_dit = True
+    elif env_offload in ("0", "false", "no"):
+        offload_dit = False
 
     return GPUProfile(
         name=str(name or "Unknown GPU"),
@@ -188,8 +222,10 @@ def build_gpu_profile(
         dit_linear_precision=dit_linear,
         dit_attention_backend=dit_attn,
         vae_chunk_t=vae_chunk_t,
-        composite_batch_size=32 if low_vram else 64,
+        composite_batch_size=composite_batch,
         offload_dit_for_vae=offload_dit,
+        offload_vae_for_dit=offload_vae,
+        dit_sequential_cfg=sequential_cfg,
         empty_cache_before_vae=low_vram,
         stagger_tbdub_load=low_vram,
     )

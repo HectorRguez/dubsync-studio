@@ -33,6 +33,8 @@ def test_rtx5090_32gb_sm120_profile_preserves_full_blackwell_speed() -> None:
     assert p.vae_chunk_t == 4
     assert p.composite_batch_size == 64
     assert p.offload_dit_for_vae is False
+    assert p.offload_vae_for_dit is False
+    assert p.dit_sequential_cfg is False
     assert p.stagger_tbdub_load is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm120_pt211"
 
@@ -53,6 +55,8 @@ def test_rtx4090_24gb_sm89_profile_auto_config() -> None:
     assert p.empty_cache_before_vae is True
     assert p.stagger_tbdub_load is True
     assert p.offload_dit_for_vae is False
+    assert p.offload_vae_for_dit is False
+    assert p.dit_sequential_cfg is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm89_pt211"
 
 
@@ -237,11 +241,48 @@ def test_worker_startup_propagates_24gb_profile_to_drama3_and_inductor(
         w.shutdown()
 
 
+def test_16gb_and_12gb_lossless_profiles() -> None:
+    # 16 GB class (RTX 4080 / 4070 Ti Super / 4060 Ti 16 GB / RTX 5080): ~15.6–16.0 GiB usable
+    rtx4080 = build_gpu_profile(name="NVIDIA GeForce RTX 4080", total_vram_gib=15.68, cc_major=8, cc_minor=9)
+    assert rtx4080.is_low_vram is True
+    assert rtx4080.is_ultra_low_vram is True
+    assert rtx4080.drama3_moe_cpu_expert_layers == 26
+    assert rtx4080.drama3_context_length == 2048
+    assert rtx4080.drama3_codec_window_frames == 32
+    assert rtx4080.openvoice_cpu_when_drama3_hot is True
+    assert rtx4080.dit_linear_precision == "fp8_rowwise"
+    assert rtx4080.dit_attention_backend == "sage2pp_fp8_sm89"
+    assert rtx4080.vae_chunk_t == 1
+    assert rtx4080.composite_batch_size == 16
+    assert rtx4080.offload_dit_for_vae is True
+    assert rtx4080.offload_vae_for_dit is True
+    assert rtx4080.dit_sequential_cfg is True
+    assert rtx4080.stagger_tbdub_load is True
+
+    # 16 GB Blackwell (RTX 5080)
+    rtx5080 = build_gpu_profile(name="NVIDIA GeForce RTX 5080", total_vram_gib=15.92, cc_major=12, cc_minor=0)
+    assert rtx5080.is_ultra_low_vram is True
+    assert rtx5080.drama3_moe_cpu_expert_layers == 26
+    assert rtx5080.dit_linear_precision == "fp8_rowwise"
+    assert rtx5080.dit_attention_backend == "sage2pp_fp8_sm120"
+    assert rtx5080.dit_sequential_cfg is True
+    assert rtx5080.offload_vae_for_dit is True
+    assert rtx5080.offload_dit_for_vae is True
+
+    # 12 GB class (RTX 4070 / 3060 12 GB): ~11.7 GiB usable
+    rtx4070 = build_gpu_profile(name="NVIDIA GeForce RTX 4070", total_vram_gib=11.72, cc_major=8, cc_minor=9)
+    assert rtx4070.is_ultra_low_vram is True
+    assert rtx4070.drama3_moe_cpu_expert_layers == 32
+    assert rtx4070.vae_chunk_t == 1
+    assert rtx4070.dit_sequential_cfg is True
+
+
 def test_helper_tables_sanity() -> None:
     assert select_drama3_moe_cpu_expert_layers(32.0) == 0
     assert select_drama3_moe_cpu_expert_layers(24.0) == 10
     assert select_drama3_moe_cpu_expert_layers(22.2) == 12
-    assert select_drama3_moe_cpu_expert_layers(16.0) == 24
+    assert select_drama3_moe_cpu_expert_layers(16.0) == 26
+    assert select_drama3_moe_cpu_expert_layers(12.0) == 32
     assert select_dit_linear_precision(12, 0) == "fp8_rowwise"
     assert select_dit_linear_precision(8, 9) == "fp8_rowwise"
     assert select_dit_linear_precision(8, 6) == "int8_rowwise"
