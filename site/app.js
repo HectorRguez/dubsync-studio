@@ -40,7 +40,6 @@
     const cents = v * 100;
     return '$' + (Math.abs(cents - Math.round(cents)) > 1e-6 ? v.toFixed(3) : v.toFixed(2));
   };
-  const secs = (v) => v.toFixed(2) + ' s';
 
   const svg = (cls, body) => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${body}</svg>`;
   const ICON = {
@@ -281,10 +280,8 @@
       <thead>
         <tr>
           <th scope="col">Provider</th>
-          <th scope="col" class="num">Clip</th>
-          <th scope="col" class="num">$/min</th>
+          <th scope="col" class="num">Cost</th>
           <th scope="col" class="num">Time</th>
-          <th scope="col" class="num">Duration / Drift</th>
         </tr>
       </thead>`;
     const tbody = el('tbody');
@@ -322,15 +319,8 @@
         th.scope = 'row';
         th.append(el('span', 'p-name', t.provider), el('span', 'p-tier', t.tier));
 
-        const drift = t.durationS - clip.sourceDurationS;
-        const dur = el('td', 'num c-duration');
-        dur.append(el('span', 'd-len', secs(t.durationS)));
-        const d = el('span', 'd-drift', (drift > 0.004 ? '+' : drift < -0.004 ? '−' : '') + secs(Math.abs(drift)));
-        if (Math.abs(drift) < 0.005) d.classList.add('is-zero');
-        dur.append(' ', d);
-
         const cell = (text) => { const td = el('td', 'num', text); if (text === '—') td.classList.add('is-empty'); return td; };
-        tr.append(th, cell(usd(t.costUsd)), cell(usd(t.costPerMinUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'), dur);
+        tr.append(th, cell(usd(t.costUsd)), cell(t.runtimeS ? clock(Math.round(t.runtimeS)) : '—'));
         tr.addEventListener('click', () => p.select(t.id));
         tbody.append(tr);
       });
@@ -531,7 +521,7 @@
     $$('section[id]').forEach((s) => spy.observe(s));
   }
 
-  fetch('benchmarks.json')
+  fetch('benchmarks.json?v=31')
     .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(boot)
     .catch((err) => console.error('Failed to load benchmarks.json:', err));
