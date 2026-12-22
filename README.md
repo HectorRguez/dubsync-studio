@@ -1,20 +1,21 @@
 # LibreDub
 
-Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.89 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
+Open-source **Agent Skill** and single-GPU pipeline for multi-speaker video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export—with **zero external LLM API keys**.
 
-Running the whole open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—naively on a consumer GPU runs out of memory before the second stage loads.
+Commercial dubbing APIs charge **$0.81–$4.89/min**, while open-weight stacks split models across 80 GB datacenter GPUs. LibreDub fits the entire open stack—stem separation, active-speaker tracking, a 30B voice-cloning MoE, and a 5B diffusion lip-sync transformer—onto one **16 GB+ NVIDIA GPU** (**RTX 5060 Ti / 4080 / 3090 / 4090 / 5090 / L4**) and lets **your coding agent** (Claude Code, Codex, Antigravity, Cursor) direct the dubbing, refine timing, and resolve ambiguous faces directly.
 
-LibreDub fits the entire multi-speaker dubbing and lip-sync pipeline onto a single local **16 GB+ NVIDIA GPU**—auto-configuring VRAM and kernels across **16 GB** (RTX 5060 Ti, 4060 Ti, 4080, 5080), **24 GB** (RTX 3090, 4090, L4), and **32 GB+** (RTX 5090) cards with zero quality loss—bringing cost down to **~$0.09/min** on a rented RTX 5090 (or **~$0.025/min** API-only on your own hardware).
+- **On a rented Vast.ai GPU:** **~$0.03–$0.06/min** GPU-only (**$0** external LLM API cost; verified **$0.030/min** on a $0.14/hr RTX 5060 Ti 16 GB).
+- **On your own 16 GB+ NVIDIA GPU:** **$0/min**.
 
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub self-hosted $0.03–$0.09/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
-<sub>Published API / plan rates vs. LibreDub on a ~$0.75/hr RTX 5090 plus ~$0.025/min Vertex AI (~$0.025/min API-only on your own local RTX 5090).</sub>
+<sub>Published API / plan rates vs. LibreDub (standalone RTX 5090 + API benchmarked at $0.09/min; Agent Skill mode drops to ~$0.03–$0.06/min GPU-only on Vast.ai with $0 API keys, or $0/min on your own GPU).</sub>
 
 ## Samples
 
@@ -24,30 +25,49 @@ https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
 
 Watch all 5 multi-speaker demos and provider comparisons (LibreDub vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/libredub/).
 
-## Quickstart
+## Quickstart (Agent Skill)
 
-Install the `libredub` launcher (~11 GB Docker image; ~45 GB of model weights download once into `~/.cache/libredub/models` on first run):
+Install the skill into **Claude Code**, **Codex**, **Antigravity**, or **Cursor** and ask your agent to dub any video:
+
+```bash
+npx skills add HectorRguez/libredub
+```
+
+Then prompt your agent:
+
+> *Dub `film.mp4` into Spanish and export a DaVinci Resolve timeline.*
+
+What the skill ([`skills/libredub/SKILL.md`](skills/libredub/SKILL.md)) does automatically:
+1. **Hardware routing:** uses your local 16 GB+ NVIDIA GPU via Docker if present—or asks before renting a cheap **Vast.ai** GPU (`$0.14–$0.75/hr`), tunnels the worker over SSH, and destroys the instance as soon as the render finishes.
+2. **Self-selecting audio ears:** agents with native audio/video (e.g. Gemini / Antigravity) watch `proxy.mp4` directly (0 extra weights); text+image agents (e.g. Claude Code, Codex) pass `--with-whisper` to run local `whisper-large-v3-turbo` on music-stripped vocals plus deterministic **vocal-tail detection** (flagging untranscribed laughs and chuckles with zero extra models).
+3. **Zero external API keys:** your agent authors `dub_script.vtt`, refines only the lines flagged in `voice/timing_report.json`, resolves any `ambiguous_shots.jpg` directly, and Stage 3 synthesizes native voice anchors locally via Apache-2.0 **Kokoro-82M**.
+
+### Composable CLI Stages (used by the Skill)
+
+```bash
+# 1. Separate stems, track faces, write proxy.mp4 (add --with-whisper for text+image agents)
+libredub prepare film.mp4 --out outputs/demo --src en [--with-whisper]
+
+# 2. Synthesize voices from your agent/user-authored dub_script.vtt (zero API keys via Kokoro-82M)
+libredub voice film.mp4 --script outputs/demo/dub_script.vtt --out outputs/demo
+
+# 3. Render lip-sync, remux audio + subtitles, and optionally export a Resolve / Premiere bundle
+libredub render film.mp4 --out outputs/demo [--nle-bundle]
+```
+
+### Standalone CLI (Headless / Batch)
+
+Prefer a single non-interactive command without an agent? Install the Docker launcher (~11 GB image; ~45 GB weights cached once in `~/.cache/libredub/models`):
 
 ```bash
 curl -fsSL https://hectorrguez.github.io/libredub/install.sh | sh
-export OPENROUTER_API_KEY=sk-or-...
+export OPENROUTER_API_KEY=sk-or-...   # or any OpenAI-compatible endpoint / GOOGLE_CLOUD_PROJECT
 libredub film.mp4 --src en --tgt es
 ```
 
-Or run Docker directly on any local 16 GB+ NVIDIA GPU (weights download once into `./models`):
-
-```bash
-docker run --rm --gpus all \
-  -v "$PWD/models:/models" -v "$PWD:/work" \
-  -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
-  ghcr.io/hectorrguez/dubsync-studio:latest \
-  libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
-```
-
-- **Any OpenAI-compatible endpoint:** set `LIBREDUB_LLM_BASE_URL`, `LIBREDUB_LLM_API_KEY` (or `OPENAI_API_KEY`), and `LIBREDUB_LLM_MODEL` (defaults to `google/gemini-4-hydrogen` on OpenRouter). Native voice anchors use `LIBREDUB_ANCHOR_MODEL` (`openai/gpt-audio-mini` on OpenRouter) or any `/audio/speech` server via `LIBREDUB_TTS_BASE_URL`.
-- **Optional Vertex AI:** if you prefer GCP instead of OpenRouter, set `GOOGLE_CLOUD_PROJECT` and mount `~/.config/gcloud`—no extra flags needed.
-- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `libredub input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
-- **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
+- **Any OpenAI-compatible endpoint:** set `LIBREDUB_LLM_BASE_URL`, `LIBREDUB_LLM_API_KEY` (or `OPENAI_API_KEY`), and `LIBREDUB_LLM_MODEL` (defaults to `google/gemini-4-hydrogen` on OpenRouter). Native voice anchors default to local **Kokoro-82M** when no API key is set, or `LIBREDUB_ANCHOR_MODEL` / `LIBREDUB_TTS_BASE_URL` / Vertex AI when configured.
+- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" ghcr.io/hectorrguez/libredub:latest`, then run `pip install -e .` and pass `--worker-url http://127.0.0.1:8080`.
+- **Build locally from source:** `docker build -t ghcr.io/hectorrguez/libredub:latest .`
 
 ### Editor / NLE Workflow (DaVinci Resolve & Adobe Premiere Pro)
 
@@ -106,8 +126,8 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 
 - **Music, crowd & noise separation:** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer) and [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance)
 - **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
-- **Transcription, translation, casting & vocal cues:** Gemini 4 Hydrogen via OpenRouter, any OpenAI-compatible multimodal endpoint, or Vertex AI
-- **Voice cloning & dubbing:** [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed) and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
+- **Transcription, translation, casting & vocal cues:** Your coding agent via [`skills/libredub/SKILL.md`](skills/libredub/SKILL.md) (with optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) + Stage 1 vocal-tail diff for text+image agents), or standalone OpenRouter / OpenAI-compatible / Vertex AI
+- **Voice cloning & dubbing:** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (zero-key local native anchors), [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed), and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 
 ## 2. Zero-bleed voice cloning (16–32 GB)

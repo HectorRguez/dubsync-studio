@@ -66,15 +66,71 @@ class GPUClient:
                 raise
         return self._rpc(action, {**payload, video_field: _b64e(video_bytes)})
 
-    def prepare(self, video_bytes: bytes, *, stage_job_id: str) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+    def prepare(
+        self,
+        video_bytes: bytes,
+        *,
+        stage_job_id: str,
+        transcribe: bool = False,
+        source_lang: str = "",
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         if self._worker is not None:
-            return self._worker.prepare_media_and_stems(video_bytes, stage_job_id=stage_job_id)
-        out = self._rpc("prepare", {"stage_job_id": stage_job_id, "video_b64": _b64e(video_bytes)})
+            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id}
+            if transcribe:
+                kwargs["transcribe"] = True
+                kwargs["source_lang"] = source_lang
+            return self._worker.prepare_media_and_stems(video_bytes, **kwargs)
+        payload: dict[str, Any] = {"stage_job_id": stage_job_id, "video_b64": _b64e(video_bytes)}
+        if transcribe:
+            payload["transcribe"] = True
+            payload["source_lang"] = source_lang
+        out = self._rpc("prepare", payload)
         return (
             _b64d(out.get("bg_flac_b64")),
             dict(out.get("stems_stats") or {}),
             _from_json_safe(out.get("raw_tracks") or {}),
         )
+
+    def synthesize_anchor(
+        self,
+        text: str,
+        *,
+        target_lang: str,
+        accent: str,
+        casting: str = "",
+        speaker_id: str = "SPEAKER_00",
+    ) -> bytes:
+        """Synthesize a native target-language anchor WAV via Kokoro-82M (local or on remote GPU worker)."""
+        if self._worker is not None:
+            fn = getattr(self._worker, "synthesize_anchor_local", None)
+            if callable(fn):
+                return fn(
+                    text,
+                    target_lang=target_lang,
+                    accent=accent,
+                    casting=casting,
+                    speaker_id=speaker_id,
+                )
+            from libredub.stage3_voice.anchors import synthesize_kokoro_anchor_bytes
+
+            return synthesize_kokoro_anchor_bytes(
+                text,
+                target_lang=target_lang,
+                accent=accent,
+                casting=casting,
+                speaker_id=speaker_id,
+            )
+        out = self._rpc(
+            "synthesize_anchor",
+            {
+                "text": text,
+                "target_lang": target_lang,
+                "accent": accent,
+                "casting": casting,
+                "speaker_id": speaker_id,
+            },
+        )
+        return _b64d(out.get("wav_b64"))
 
     def convert_voices(
         self,

@@ -83,6 +83,7 @@ def run_voice_synthesis(
     total_duration_s: float,
     source_vocal_rms_10hz_db: Sequence[float] | None = None,
     settings: Settings,
+    skip_rewrite: bool = False,
     log_cb: Callable[[str], None] | None = None,
 ) -> VoiceResult:
     """Run the five steps above and return the tracks plus every line's final placement."""
@@ -121,7 +122,7 @@ def run_voice_synthesis(
 
     # 3. Pass 2
     texts, feedback_stats, fb_vertex_usd, fb_gpu_usd = _duration_feedback(
-        takes, anchors, engine, voice_dir, options, settings, log
+        takes, anchors, engine, voice_dir, options, settings, log, skip_rewrite=skip_rewrite
     )
     _lap("pass2_s")
 
@@ -212,6 +213,7 @@ def _prepare_anchors(
         accent_style_prompt=options.accent_style_prompt,
         settings=settings,
         log=log,
+        gpu=getattr(engine, "_gpu", None),
     )
     cloned, stats = engine.convert_anchors(native.by_speaker)
     return {**anchors, **cloned}, native.cost_usd, float(stats.get("usd") or 0.0)
@@ -282,15 +284,29 @@ def _duration_feedback(
     options: DubOptions,
     settings: Settings,
     log: Callable[[str], None],
+    *,
+    skip_rewrite: bool = False,
 ) -> tuple[dict[int, str], dict[str, object], float, float]:
     """Reword and re-record flagged takes; keep whichever take fits better (updates `takes` in place).
 
     Returns `(updated_segment_texts, stats, vertex_usd, gpu_usd)`. Rewrites are remembered in
     `voice/rewrites.json`, so a resume keeps the wording of unedited lines instead of asking again.
+    When `skip_rewrite` is True or no external LLM API is configured (Agent Skill mode), writes
+    `voice/timing_report.json` so the calling agent can tighten/expand flagged lines in `dub_script.vtt`.
     """
     flagged = _flag_mismatched_takes(takes, options.target_lang)
     stats: dict[str, object] = {"flagged_count": len(flagged), "rewritten_count": 0, "accepted_count": 0}
+    report_path = voice_dir / "timing_report.json"
     if not flagged:
+        report_path.unlink(missing_ok=True)
+        return {}, stats, 0.0, 0.0
+
+    if skip_rewrite or not settings.has_llm_backend:
+        voice_dir.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps({"flagged": flagged}, ensure_ascii=False, indent=2), encoding="utf-8")
+        stats["timing_report_json"] = str(report_path)
+        stats["flagged"] = flagged
+        log(f"Stage 3 (pass 2): {len(flagged)} line(s) out of timing band -> {report_path}")
         return {}, stats, 0.0, 0.0
 
     memo_path = voice_dir / "rewrites.json"

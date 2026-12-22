@@ -1,14 +1,14 @@
-# LibreDub — Local Single-GPU Image (24 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5090 sm_120)
+# LibreDub — Local Single-GPU Image (16 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5060 Ti / 5090 sm_120)
 #
-# Run a video directly in-process:
+# Start the GPU worker (used by the LibreDub Agent Skill or --worker-url):
+#   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" \
+#     ghcr.io/hectorrguez/libredub:latest
+#
+# Or run standalone in-process (zero external API keys with --script, or with OPENROUTER_API_KEY):
 #   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
 #     -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
-#     ghcr.io/hectorrguez/dubsync-studio:latest \
+#     ghcr.io/hectorrguez/libredub:latest \
 #     libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
-#
-# Or keep a warm local HTTP worker running:
-#   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" \
-#     ghcr.io/hectorrguez/dubsync-studio:latest
 #
 # Override target architectures for a single-GPU build (e.g. Blackwell only):
 #   docker build --build-arg CUDA_ARCH=120 --build-arg TORCH_CUDA_ARCH_LIST=12.0 .
@@ -34,7 +34,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.12 python3.12-venv python3.12-dev python3-pip \
-    git git-lfs ffmpeg libsndfile1 libsox-dev libgl1 libglib2.0-0 \
+    git git-lfs ffmpeg espeak-ng libsndfile1 libsox-dev libgl1 libglib2.0-0 \
     build-essential cmake ninja-build curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
@@ -74,6 +74,7 @@ RUN pip install \
     "packaging" \
     "scipy>=1.14.0" \
     "soundfile>=0.12.1" \
+    "kokoro>=0.9.4" \
     "librosa>=0.10.2" \
     "pydub>=0.25.1" \
     "Pillow>=10.4.0" \
@@ -90,7 +91,7 @@ RUN git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub \
 # SageAttention 2++ compiled for target CUDA architectures (TORCH_CUDA_ARCH_LIST)
 RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
     && cd /tmp/SageAttention \
-    && EXT_PARALLEL=2 NVCC_APPEND_FLAGS="--threads 2" MAX_JOBS=4 \
+    && EXT_PARALLEL=1 NVCC_APPEND_FLAGS="--threads 1" MAX_JOBS=2 \
        pip install --no-build-isolation --no-deps . \
     && rm -rf /tmp/SageAttention
 

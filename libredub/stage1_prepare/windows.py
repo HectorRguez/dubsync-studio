@@ -297,3 +297,102 @@ def vocal_envelope_db(source_pcm16: "np.ndarray", bg_pcm16: "np.ndarray", sample
     diff = (source - background).reshape(n_wins, win)
     rms = np.sqrt(np.mean(diff * diff, axis=1, dtype=np.float64)) + 1e-12
     return (20.0 * np.log10(rms)).tolist()
+
+
+def find_untranscribed_vocal_tails(
+    vocal_windows: Sequence[tuple[float, float]],
+    words: Sequence[Mapping[str, object]],
+    *,
+    min_tail_s: float = 0.45,
+) -> list[dict[str, object]]:
+    """Find active Stage 1 vocal spans with no transcribed ASR words (catches laughs, chuckles, sighs).
+
+    Compares Stage 1 hysteresis vocal windows against ASR word timestamps. Any continuous gap
+    `>= min_tail_s` inside an active vocal window that contains no transcribed words is reported
+    along with the immediately preceding word so the calling agent can restore `<chuckle>`/`<laugh>`
+    cues without running an extra audio LLM.
+    """
+    parsed_words: list[tuple[float, float, str]] = []
+    for entry in words:
+        w_txt = str(entry.get("w") or entry.get("word") or entry.get("text") or "").strip()
+        if not w_txt:
+            continue
+        ts = entry.get("ts")
+        if isinstance(ts, (list, tuple)) and len(ts) >= 2 and ts[0] is not None and ts[1] is not None:
+            s, e = float(ts[0]), float(ts[1])
+        else:
+            raw_s = entry.get("start") if entry.get("start") is not None else entry.get("s")
+            raw_e = entry.get("end") if entry.get("end") is not None else entry.get("e")
+            if raw_s is None or raw_e is None:
+                continue
+            s, e = float(raw_s), float(raw_e)
+        if e < s:
+            e = s
+        parsed_words.append((s, e, w_txt))
+    parsed_words.sort(key=lambda t: (t[0], t[1]))
+
+    tails: list[dict[str, object]] = []
+    for win_s, win_e in vocal_windows:
+        ws, we = float(win_s), float(win_e)
+        if we - ws < min_tail_s:
+            continue
+        inside = [(max(ws, s), min(we, e), txt) for s, e, txt in parsed_words if e >= ws - 0.15 and s <= we + 0.15]
+        if not inside:
+            prev_word = next((txt for s, e, txt in reversed(parsed_words) if e <= ws + 0.2), "")
+            tails.append(
+                {
+                    "start_s": round(ws, 2),
+                    "end_s": round(we, 2),
+                    "duration_s": round(we - ws, 2),
+                    "after_word": prev_word,
+                    "window": [round(ws, 2), round(we, 2)],
+                    "hint": "untranscribed vocalization (possible laugh, chuckle, sigh, gasp, or quiet interjection)",
+                }
+            )
+            continue
+
+        # Leading untranscribed vocalization before first word in window
+        first_s = inside[0][0]
+        if first_s - ws >= min_tail_s:
+            prev_word = next((txt for s, e, txt in reversed(parsed_words) if e <= ws + 0.2), "")
+            tails.append(
+                {
+                    "start_s": round(ws, 2),
+                    "end_s": round(first_s, 2),
+                    "duration_s": round(first_s - ws, 2),
+                    "after_word": prev_word,
+                    "window": [round(ws, 2), round(we, 2)],
+                    "hint": "untranscribed leading vocalization (possible breath, sigh, laugh, or quiet interjection)",
+                }
+            )
+
+        # Interior gaps and trailing vocal tails (e.g. chuckle right after "rock star.")
+        cursor = inside[0][1]
+        last_word = inside[0][2]
+        for s, e, txt in inside[1:]:
+            if s - cursor >= min_tail_s:
+                tails.append(
+                    {
+                        "start_s": round(cursor, 2),
+                        "end_s": round(s, 2),
+                        "duration_s": round(s - cursor, 2),
+                        "after_word": last_word,
+                        "window": [round(ws, 2), round(we, 2)],
+                        "hint": "untranscribed vocalization (possible laugh, chuckle, sigh, or gasp)",
+                    }
+                )
+            if e >= cursor:
+                cursor = e
+                last_word = txt
+        if we - cursor >= min_tail_s:
+            tails.append(
+                {
+                    "start_s": round(cursor, 2),
+                    "end_s": round(we, 2),
+                    "duration_s": round(we - cursor, 2),
+                    "after_word": last_word,
+                    "window": [round(ws, 2), round(we, 2)],
+                    "hint": "untranscribed trailing vocalization (likely laugh, chuckle, sigh, or gasp)",
+                }
+            )
+    return tails

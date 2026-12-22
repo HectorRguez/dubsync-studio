@@ -19,6 +19,7 @@ OPENROUTER_LLM_MODEL = "google/gemini-4-hydrogen"
 OPENROUTER_ANCHOR_MODEL = "openai/gpt-audio-mini"
 OPENAI_ANCHOR_MODEL = "gpt-audio-mini"
 OPENAI_TTS_MODEL = "gpt-4o-mini-tts"
+KOKORO_ANCHOR_MODEL = "kokoro-82m"
 
 # Fallback list prices (USD per million tokens; OpenRouter also returns exact usage.cost)
 HYDROGEN_USD_PER_M_INPUT = 1.50
@@ -69,6 +70,7 @@ class Settings:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    anchor_provider_override: str = ""
     anchor_model: str = ""
     tts_base_url: str = ""
     tts_api_key: str = ""
@@ -118,17 +120,25 @@ class Settings:
 
     @property
     def anchor_provider(self) -> str:
-        """Active Stage 3a native-anchor backend: `'openai_speech'`, `'openai_audio'`, `'vertex'`, or `''`."""
+        """Active Stage 3a native-anchor backend: `'kokoro'`, `'openai_speech'`, `'openai_audio'`, or `'vertex'`."""
+        override = self.anchor_provider_override.strip().lower()
+        if override in ("kokoro", "local"):
+            return "kokoro"
+        if override in ("openai_speech", "openai_audio", "vertex"):
+            return override
         if self.tts_base_url.strip():
             return "openai_speech"
         if self.llm_provider == "openai":
             return "openai_audio"
         if self.google_cloud_project.strip():
             return "vertex"
-        return ""
+        # Zero-API-key default for Agent Skill mode: local Apache-2.0 Kokoro-82M!
+        return "kokoro"
 
     @property
     def active_anchor_model(self) -> str:
+        if self.anchor_provider == "kokoro":
+            return self.anchor_model.strip() or KOKORO_ANCHOR_MODEL
         if self.anchor_provider == "openai_speech":
             return self.tts_model.strip() or OPENAI_TTS_MODEL
         if self.anchor_provider == "openai_audio":
@@ -173,6 +183,7 @@ class Settings:
             llm_base_url=llm_base_url,
             llm_api_key=llm_api_key,
             llm_model=os.environ.get("LIBREDUB_LLM_MODEL", "").strip(),
+            anchor_provider_override=os.environ.get("LIBREDUB_ANCHOR_PROVIDER", "").strip(),
             anchor_model=os.environ.get("LIBREDUB_ANCHOR_MODEL", "").strip(),
             tts_base_url=os.environ.get("LIBREDUB_TTS_BASE_URL", "").strip().rstrip("/"),
             tts_api_key=os.environ.get("LIBREDUB_TTS_API_KEY", "").strip(),

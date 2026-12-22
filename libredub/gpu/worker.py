@@ -199,12 +199,15 @@ class LibreDubWorker:
         video_bytes: bytes,
         *,
         stage_job_id: str,
+        transcribe: bool = False,
+        source_lang: str = "",
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         t0 = time.monotonic()
         if stage_job_id not in self._recent_job_ids:
             self._recent_job_ids.append(stage_job_id)
         self._prune_local_jobs(keep=3)
         source_mp4, video_25fps, clean_vox_44k, clean_vox_16k = self._stage_job(stage_job_id, video_bytes)
+        asr_vox_16k = clean_vox_16k.with_name("asr_vocals_16k.wav") if transcribe else None
 
         with self._gpu_lock:
             self._prepare_for_engine("stems")
@@ -229,12 +232,17 @@ class LibreDubWorker:
                     engine="prepare",
                     phase="compute",
                 ):
+                    stems_kwargs: dict[str, Any] = {
+                        "clean_vocals_44k_path": clean_vox_44k,
+                        "clean_vocals_16k_path": clean_vox_16k,
+                    }
+                    if asr_vox_16k is not None:
+                        stems_kwargs["asr_vocals_16k_path"] = asr_vox_16k
                     f_stems = pool.submit(
                         _run_stems_impl,
                         source_mp4,
                         self._stems_seps,
-                        clean_vocals_44k_path=clean_vox_44k,
-                        clean_vocals_16k_path=clean_vox_16k,
+                        **stems_kwargs,
                     )
                     norm_s = f_norm.result()
 
@@ -256,6 +264,26 @@ class LibreDubWorker:
                 self._free_local_torch()
                 self._active_engine = "idle"
 
+            if transcribe:
+                from libredub.stage1_prepare.gpu_whisper import transcribe_whisper_turbo
+                from libredub.stage1_prepare.windows import extract_vocal_windows_from_envelope
+
+                asr_input = asr_vox_16k if (asr_vox_16k is not None and asr_vox_16k.exists()) else clean_vox_16k
+                speech_wins = extract_vocal_windows_from_envelope(stems_stats.get("vocal_env_25hz_db") or [], fps=25.0)
+                with self._recorder.span(
+                    stage="Stage 1 Prepare",
+                    sub_stage="Whisper large-v3-turbo ASR",
+                    engine="whisper",
+                    phase="compute",
+                ):
+                    stems_stats["transcript"] = transcribe_whisper_turbo(
+                        asr_input,
+                        vocal_windows=speech_wins,
+                        source_lang=source_lang,
+                        device="cuda:0",
+                    )
+                self._free_local_torch()
+
             raw_tracks["stats"]["norm_s"] = round(norm_s, 2)
 
         wall_s = round(time.monotonic() - t0, 2)
@@ -268,6 +296,28 @@ class LibreDubWorker:
             flush=True,
         )
         return bg_flac, stems_stats, raw_tracks
+
+    # ------------------------------------------------------------------
+    # Stage 3a (CPU): Zero-API-key Kokoro-82M Native Anchor TTS
+    # ------------------------------------------------------------------
+    def synthesize_anchor_local(
+        self,
+        text: str,
+        *,
+        target_lang: str,
+        accent: str,
+        casting: str = "",
+        speaker_id: str = "SPEAKER_00",
+    ) -> bytes:
+        from libredub.stage3_voice.anchors import synthesize_kokoro_anchor_bytes
+
+        return synthesize_kokoro_anchor_bytes(
+            text,
+            target_lang=target_lang,
+            accent=accent,
+            casting=casting,
+            speaker_id=speaker_id,
+        )
 
     # ------------------------------------------------------------------
     # Stage 3a: OpenVoice v2 Native Anchor Timbre Adaptation

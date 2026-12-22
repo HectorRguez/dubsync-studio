@@ -49,15 +49,27 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
         video_bytes = _b64d(payload.get("video_b64"))
         if not video_bytes:
             raise ValueError("prepare requires `video_b64`")
-        bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(
-            video_bytes, stage_job_id=str(payload["stage_job_id"])
-        )
+        kwargs: dict[str, Any] = {"stage_job_id": str(payload["stage_job_id"])}
+        if payload.get("transcribe"):
+            kwargs["transcribe"] = True
+            kwargs["source_lang"] = str(payload.get("source_lang") or "")
+        bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(video_bytes, **kwargs)
         return {
             "ok": True,
             "bg_flac_b64": _b64e(bg_flac),
             "stems_stats": _to_json_safe(stems_stats),
             "raw_tracks": _to_json_safe(raw_tracks),
         }
+
+    if act == "synthesize_anchor":
+        wav_bytes = w.synthesize_anchor_local(
+            str(payload.get("text") or ""),
+            target_lang=str(payload.get("target_lang") or "en"),
+            accent=str(payload.get("accent") or ""),
+            casting=str(payload.get("casting") or ""),
+            speaker_id=str(payload.get("speaker_id") or "SPEAKER_00"),
+        )
+        return {"ok": True, "wav_b64": _b64e(wav_bytes)}
 
     if act == "convert_voices":
         raw_clips = payload.get("clips_by_speaker") or {}

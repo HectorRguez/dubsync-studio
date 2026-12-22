@@ -242,6 +242,7 @@ def _run_stems_impl(
     *,
     clean_vocals_44k_path: Path,
     clean_vocals_16k_path: Path | None = None,
+    asr_vocals_16k_path: Path | None = None,
 ) -> tuple[bytes, dict]:
     """3-Pass Surgical Audio Separation (BS-RoFormer Music -> RoFormer Crowd -> RoFormer Denoise) on GPU.
 
@@ -317,6 +318,17 @@ def _run_stems_impl(
                 else:
                     bs_bg = p
         assert bs_vox is not None and bs_bg is not None
+        if asr_vocals_16k_path is not None:
+            asr_vocals_16k_path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(bs_vox),
+                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                    str(asr_vocals_16k_path),
+                ],
+                check=True,
+            )
 
         t2 = time.monotonic()
         # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.

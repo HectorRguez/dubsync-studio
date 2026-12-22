@@ -8,7 +8,7 @@
 # with the right mounts. Nothing is installed system-wide and no sudo is used.
 #
 # Environment overrides:
-#   LIBREDUB_IMAGE      image to run        (default ghcr.io/hectorrguez/dubsync-studio:latest)
+#   LIBREDUB_IMAGE      image to run        (default ghcr.io/hectorrguez/libredub:latest)
 #   LIBREDUB_BIN_DIR    where the launcher goes (default ~/.local/bin)
 #   LIBREDUB_SKIP_PULL  set to 1 to skip `docker pull` (the first run pulls instead)
 set -eu
@@ -16,9 +16,7 @@ set -eu
 # Everything runs from main(), called on the last line, so a download cut off halfway
 # cannot execute a partial script.
 main() {
-  # The image still publishes under the repository's old name; switch this default to
-  # ghcr.io/hectorrguez/libredub:latest once the first build under the new name exists.
-  image="${LIBREDUB_IMAGE:-ghcr.io/hectorrguez/dubsync-studio:latest}"
+  image="${LIBREDUB_IMAGE:-ghcr.io/hectorrguez/libredub:latest}"
   bin_dir="${LIBREDUB_BIN_DIR:-$HOME/.local/bin}"
   launcher="$bin_dir/libredub"
 
@@ -101,6 +99,7 @@ for v in \
   LIBREDUB_LLM_BASE_URL \
   LIBREDUB_LLM_API_KEY \
   LIBREDUB_LLM_MODEL \
+  LIBREDUB_ANCHOR_PROVIDER \
   LIBREDUB_ANCHOR_MODEL \
   LIBREDUB_TTS_BASE_URL \
   LIBREDUB_TTS_API_KEY \

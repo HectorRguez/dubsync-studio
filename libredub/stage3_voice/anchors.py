@@ -63,6 +63,140 @@ _NEUTRAL_VOICES = ("alloy", "sage", "ash", "coral")
 _FEMALE_RE = re.compile(r"\b(female|woman|girl|lady|soprano|alto|mezzo|she|her|mother|sister|actress)\b", re.I)
 _MALE_RE = re.compile(r"\b(male|man|boy|gentleman|baritone|bass|tenor|he|him|father|brother|actor)\b", re.I)
 
+# Apache-2.0 Kokoro-82M voice table (runs on CPU in ~0.4s, 0 GPU VRAM, zero external API keys).
+_KOKORO_VOICES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "en": ("a", ("af_heart", "af_bella", "af_nicole"), ("am_michael", "am_fenrir", "am_adam")),
+    "en-gb": ("b", ("bf_emma", "bf_isabella"), ("bm_george", "bm_lewis")),
+    "es": ("e", ("ef_dora",), ("em_alex", "em_santa")),
+    "fr": ("f", ("ff_siwis",), ("ff_siwis",)),
+    "it": ("i", ("if_sara",), ("im_nicola",)),
+    "pt": ("p", ("pf_dora",), ("pm_alex", "pm_santa")),
+    "ja": ("j", ("jf_alpha", "jf_gongitsune"), ("jm_kumo",)),
+    "zh": ("z", ("zf_xiaobei", "zf_xiaoni"), ("zm_yunjian", "zm_yunxi")),
+    "hi": ("h", ("hf_alpha", "hf_beta"), ("hm_omega", "hm_psi")),
+}
+
+
+def pick_kokoro_voice(target_lang: str, accent: str, casting: str, speaker_id: str) -> tuple[str, str]:
+    """Return `(kokoro_lang_code, voice_id)` matched to language, accent, and Stage 2 gender cues."""
+    lang = (target_lang or "en").strip().lower().split("-")[0].split("_")[0]
+    acc_low = (accent or "").strip().lower()
+    key = "en-gb" if lang == "en" and any(k in acc_low for k in ("british", "uk", "england", "london", "gb")) else lang
+    if key not in _KOKORO_VOICES:
+        supported = ", ".join(sorted(k for k in _KOKORO_VOICES if "-" not in k))
+        raise RuntimeError(
+            f"Local Kokoro-82M anchor TTS does not support target language '{target_lang}' "
+            f"(supported: {supported}). Set OPENROUTER_API_KEY, LIBREDUB_TTS_BASE_URL, or GOOGLE_CLOUD_PROJECT."
+        )
+    lang_code, f_voices, m_voices = _KOKORO_VOICES[key]
+    digits = re.findall(r"\d+", speaker_id or "")
+    idx = int(digits[-1]) if digits else sum(ord(c) for c in (speaker_id or ""))
+    text = casting or ""
+    has_f = bool(_FEMALE_RE.search(text))
+    has_m = bool(_MALE_RE.search(text))
+    if has_f and not has_m:
+        pool = f_voices
+    elif has_m and not has_f:
+        pool = m_voices
+    else:
+        pool = m_voices if (idx % 2 == 0) else f_voices
+    return lang_code, pool[idx % len(pool)]
+
+
+def synthesize_kokoro_anchor_bytes(
+    text: str,
+    *,
+    target_lang: str,
+    accent: str,
+    casting: str,
+    speaker_id: str,
+) -> bytes:
+    """Synthesize one native target-language anchor WAV (24 kHz PCM16) locally via Kokoro-82M on CPU."""
+    import io
+
+    try:
+        import numpy as np
+        from kokoro import KPipeline
+    except Exception as exc:
+        raise RuntimeError(
+            "Local Kokoro-82M anchor TTS requires `kokoro` and `espeak-ng` "
+            "(pre-installed in the LibreDub Docker image, or `pip install kokoro` + `apt install espeak-ng`). "
+            "Alternatively set OPENROUTER_API_KEY / LIBREDUB_TTS_BASE_URL / GOOGLE_CLOUD_PROJECT."
+        ) from exc
+
+    lang_code, voice = pick_kokoro_voice(target_lang, accent, casting, speaker_id)
+    pipe = KPipeline(lang_code=lang_code, repo_id="hexgrad/Kokoro-82M", device="cpu")
+    chunks: list[np.ndarray] = []
+    for _gs, _ps, audio in pipe(text, voice=voice, speed=1.05):
+        if audio is None:
+            continue
+        arr = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
+        if arr.size:
+            chunks.append(arr.astype(np.float32).reshape(-1))
+    if not chunks:
+        raise RuntimeError(f"Kokoro-82M produced empty audio for {speaker_id} ({lang_code}/{voice}).")
+    mono = np.clip(np.concatenate(chunks, axis=0), -0.99, 0.99)
+    pcm16 = (mono * 32767.0).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm16)
+    return buf.getvalue()
+
+
+class _KokoroLocalVoices:
+    """Zero-API-key native anchor synthesizer backed by Apache-2.0 Kokoro-82M (local or via GPU worker RPC)."""
+
+    def __init__(
+        self,
+        *,
+        target_lang: str,
+        accent: str,
+        gpu: object | None = None,
+        log: Callable[[str], None] = lambda _m: None,
+    ) -> None:
+        self._target_lang = target_lang
+        self._accent = accent
+        self._gpu = gpu
+        self._log = log
+
+    @property
+    def cost_usd(self) -> float:
+        return 0.0
+
+    def synthesize(
+        self,
+        speaker_id: str,
+        text: str,
+        _style: str,
+        *,
+        casting: str,
+        accent_style_prompt: str,
+        target_s: float,
+        out_wav: Path,
+    ) -> Path:
+        del accent_style_prompt, target_s
+        rpc_fn = getattr(self._gpu, "synthesize_anchor", None) if self._gpu is not None else None
+        if callable(rpc_fn):
+            wav_bytes = rpc_fn(
+                text,
+                target_lang=self._target_lang,
+                accent=self._accent,
+                casting=casting,
+                speaker_id=speaker_id,
+            )
+        else:
+            wav_bytes = synthesize_kokoro_anchor_bytes(
+                text,
+                target_lang=self._target_lang,
+                accent=self._accent,
+                casting=casting,
+                speaker_id=speaker_id,
+            )
+        return write_vertex_audio_payload(wav_bytes, "audio/wav", out_wav)
+
 
 def pick_openai_voice(casting: str, speaker_id: str) -> str:
     """Pick a pitch-register-appropriate OpenAI/OpenRouter audio voice from Stage 2 casting."""
@@ -550,13 +684,21 @@ def build_native_anchors(
     accent_style_prompt: str,
     settings: Settings,
     log: Callable[[str], None],
+    gpu: object | None = None,
 ) -> NativeAnchors:
     """Build every speaker's native anchor in parallel (each speaker waits only for its own voice)."""
     if not batches_by_speaker:
         return NativeAnchors()
     provider = settings.anchor_provider
-    if provider == "openai_speech":
-        voices: _VertexVoices | _OpenAIChatAudioVoices | _OpenAISpeechVoices = _OpenAISpeechVoices(
+    if provider == "kokoro":
+        voices: _VertexVoices | _OpenAIChatAudioVoices | _OpenAISpeechVoices | _KokoroLocalVoices = _KokoroLocalVoices(
+            target_lang=target_lang,
+            accent=accent,
+            gpu=gpu,
+            log=log,
+        )
+    elif provider == "openai_speech":
+        voices = _OpenAISpeechVoices(
             settings,
             base_url=settings.tts_base_url,
             api_key=settings.tts_api_key or settings.llm_api_key,
