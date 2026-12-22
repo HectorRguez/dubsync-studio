@@ -73,6 +73,8 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
   --c-a1:#86c5bb;
   --c-a2:#aaa4d6;
   --c-a3:#93bdd6;
+  /* one very soft indigo halo shared by every slab and player */
+  --glow:0 0 84px -14px rgba(122,120,246,.17);
   /* one column width for everything: the hero video sized to fit the first screen */
   --w:min(1120px, calc(100vw - 48px), max(880px, calc((100vh - 330px) * 2.397)));
   --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
@@ -135,7 +137,7 @@ kbd{
 .glass-panel{
   border-radius:32px;
   background:rgba(255,255,255,.04);
-  box-shadow:0 1px 0 rgba(0,0,0,.5),0 60px 110px -56px rgba(0,0,0,.95);
+  box-shadow:0 1px 0 rgba(0,0,0,.5),0 60px 110px -56px rgba(0,0,0,.95),var(--glow);
 }
 
 /* ---------- Liquid Glass top banner ---------- */
@@ -222,18 +224,32 @@ kbd{
 .hero-langs .opt{flex:none;padding:8px 19px;border-radius:999px;font-size:14px;font-weight:500;color:var(--ink-2);white-space:nowrap;transition:color .2s}
 .hero-langs .opt:hover{color:var(--ink)}
 .hero-langs .opt[aria-pressed="true"]{color:var(--ink)}
-.opt-orig{margin-left:7px;font-size:12px;font-weight:400;color:var(--ink-3)}
 
-.lede{
-  width:var(--w);margin:clamp(22px, 3.2vw, 44px) auto clamp(26px, 3.2vw, 42px);text-align:center;text-wrap:balance;
-  font:600 clamp(22px, 3.5vw, 44px)/1.1 var(--display);letter-spacing:-.034em;color:var(--ink);
+/* quick start: install, then run. Two lines, like any open-source CLI. */
+.install{width:var(--w);margin:clamp(14px, 2.2vw, 28px) auto clamp(18px, 2.2vw, 26px)}
+.install-card{
+  position:relative;display:flex;align-items:flex-start;gap:14px;padding:15px 14px 15px 20px;border-radius:20px;
+  background:rgba(9,10,18,.72);box-shadow:inset 0 0 0 1px rgba(255,255,255,.09),inset 0 1px 0 rgba(255,255,255,.07),var(--glow);
 }
-.lede span{display:block;color:var(--ink-3)}
+.install-cmd{
+  flex:1;min-width:0;margin:0;font:500 13.5px/1.75 var(--mono);letter-spacing:0;
+  white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink);
+}
+.install-cmd .i-line{display:block;padding-left:2ch;text-indent:-2ch}
+.install-cmd .i-p{color:var(--ink-3);-webkit-user-select:none;user-select:none}
+.install-copy{
+  flex:none;height:30px;padding:0 12px;border-radius:9px;font:500 12.5px/1 var(--sans);color:var(--ink-2);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.13);transition:color .2s,background-color .2s;
+}
+.install-copy:hover{color:var(--ink);background:rgba(255,255,255,.08)}
+.install-copy.is-done{color:var(--ink)}
+.install-note{margin:10px 4px 0;font-size:12.5px;color:var(--ink-3);text-align:center}
 
 main,footer{position:relative;z-index:1;width:var(--w);margin-left:auto;margin-right:auto}
 
 /* ---------- section rhythm ---------- */
-.sec{padding-top:clamp(96px, 12.5vw, 184px)}
+/* section headings are kept for screen readers only (.vh); the banner names each section */
+.sec{padding-top:clamp(72px, 8.5vw, 120px)}
 .sec-head{margin:0 4px clamp(28px, 3.4vw, 46px)}
 .sec-head h2{
   font:600 clamp(30px, 4.5vw, 54px)/1.04 var(--display);letter-spacing:-.036em;color:var(--ink);text-wrap:balance;
@@ -458,7 +474,7 @@ a.tag--key:hover{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1px rgb
 .cmp-dur{font:400 12.5px/1 var(--mono);color:var(--ink-3)}
 
 /* players */
-.stage{border-radius:24px;background:#05060c;box-shadow:0 0 0 1px rgba(255,255,255,.09),0 50px 100px -50px rgba(0,0,0,.95)}
+.stage{border-radius:24px;background:#05060c;box-shadow:0 0 0 1px rgba(255,255,255,.09),0 50px 100px -50px rgba(0,0,0,.95),var(--glow)}
 .stage-hit{z-index:1;border-radius:inherit}
 .stage-hit .glyph{
   position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
@@ -512,7 +528,7 @@ a.tag--key:hover{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1px rgb
 
 /* ---------- 5. language samples ---------- */
 .langs{display:grid;grid-template-columns:1fr;gap:clamp(40px, 5vw, 64px)}
-.tile-media{border-radius:24px;background:#05060c;box-shadow:0 0 0 1px rgba(255,255,255,.09),0 40px 70px -44px rgba(0,0,0,.9)}
+.tile-media{border-radius:24px;background:#05060c;box-shadow:0 0 0 1px rgba(255,255,255,.09),0 40px 70px -44px rgba(0,0,0,.9),var(--glow)}
 .tile-play{border-radius:inherit}
 .tile-play .glyph{position:absolute;left:14px;bottom:14px;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-size:22px;
   -webkit-backdrop-filter:blur(28px) saturate(130%);backdrop-filter:blur(28px) saturate(130%);
@@ -568,6 +584,8 @@ footer a:hover{color:var(--ink)}
   .hero-glow{filter:blur(48px) saturate(115%);opacity:.26}
   .stage--cinema{aspect-ratio:16/9}
   .stage-hit .glyph{top:calc(50% - 3px);width:40px;height:40px;font-size:19px}
+  .install-card{padding:12px 10px 12px 14px;border-radius:16px;gap:10px}
+  .install-cmd{font-size:11.5px;line-height:1.65}
   .hero-langs{top:8px;max-width:calc(100% - 16px);padding:3px}
   .hero-langs .opt,.tracks .opt{padding:6px 12px;font-size:12.5px}
 
@@ -604,6 +622,5 @@ footer a:hover{color:var(--ink)}
   .sheet{border-radius:24px}
   .langs{gap:24px}
   .tile-play .glyph{left:10px;bottom:10px;width:38px;height:38px;font-size:19px}
-  .opt-orig{margin-left:5px;font-size:11px}
   .tile-title{font-size:16px}
 }

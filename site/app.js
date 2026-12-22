@@ -109,12 +109,14 @@
     }
   }
 
-  // One label style for every language switcher: the code, plus a quiet "original" on the source track.
-  function langLabel(btn, code, isOriginal, fullName) {
-    btn.append(el('span', 'opt-t', String(code).toUpperCase()));
-    if (isOriginal) btn.append(el('small', 'opt-orig', 'original'));
-    btn.title = fullName;
-    btn.setAttribute('aria-label', fullName);
+  // One label style for every language switcher: the language's own name, and "Original" for the source track.
+  const LANG_NAMES = { en: 'English', es: 'Español', fr: 'Français' };
+  function langLabel(btn, code, isOriginal) {
+    const name = LANG_NAMES[String(code).toLowerCase()] || String(code).toUpperCase();
+    btn.append(el('span', 'opt-t', isOriginal ? 'Original' : name));
+    const full = isOriginal ? `Original (${name})` : name;
+    btn.title = full;
+    btn.setAttribute('aria-label', full);
   }
 
   function wireHudPlayer(stageEl, videoEl, playBtns, seekEl, curEl, durEl, muteBtn, fsBtn, fallbackDurS) {
@@ -373,7 +375,7 @@
         b.type = 'button';
         b.dataset.id = t.id;
         b.setAttribute('aria-pressed', String(t.id === dTrack.id));
-        langLabel(b, t.id, /^original/i.test(t.label), t.label);
+        langLabel(b, t.id, /^original/i.test(t.label));
         b.addEventListener('click', () => {
           if (t === dTrack) return;
           dTrack = t;
@@ -426,7 +428,7 @@
       l.tracks.forEach((t) => {
         const b = el('button', 'opt');
         b.type = 'button';
-        langLabel(b, t.code, /^original/i.test(t.lang), t.lang);
+        langLabel(b, t.code, /^original/i.test(t.lang));
         b.setAttribute('aria-pressed', String(t === start));
         b.addEventListener('click', () => { press(pills, b); swap(tile, v, url(t.file)); });
         pills.append(b);
@@ -447,6 +449,22 @@
     window.addEventListener('resize', syncAllThumbs);
     window.addEventListener('load', syncAllThumbs);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncAllThumbs);
+  }
+
+  /* ---------- quick start: copy the command ---------- */
+  const copyBtn = $('[data-copy]');
+  const copySrc = $('[data-copy-src]');
+  if (copyBtn && copySrc) {
+    copyBtn.addEventListener('click', () => {
+      // the install line only, without the "$ " prompt, so it pastes straight into a shell
+      const text = copySrc.textContent.replace(/^\$\s*/, '').replace(/\s+/g, ' ').trim();
+      const done = () => {
+        copyBtn.textContent = 'Copied';
+        copyBtn.classList.add('is-done');
+        setTimeout(() => { copyBtn.textContent = 'Copy'; copyBtn.classList.remove('is-done'); }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+    });
   }
 
   /* ---------- pipeline: keep every stage blurb on the same number of lines ---------- */
