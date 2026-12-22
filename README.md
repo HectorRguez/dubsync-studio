@@ -2,7 +2,7 @@
 
 Open-source single-GPU pipeline for multi-speaker video dubbing, zero-accent-bleed voice cloning, neural lip-sync, and DaVinci Resolve / Premiere Pro timeline export—driven by your coding agent with **zero external LLM API keys**.
 
-Runs the full stack on one **16 GB+ NVIDIA GPU** (`RTX 5060 Ti / 4080 / 3090 / 4090 / 5090 / L4`) for **~$0.06/min** on a rented Vast.ai GPU, or **$0/min** on your own hardware.
+Runs the full stack on one **16 GB+ NVIDIA GPU** (RTX 30-series / Ampere or newer) for **~$0.06/min** on a rented Vast.ai GPU, or **$0/min** on your own hardware.
 
 <p>
   <picture>

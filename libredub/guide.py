@@ -9,7 +9,7 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
 ## 0. Pick Hardware & Start the GPU Worker
 
 1. **Check local GPU first:** run `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`.
-   - **Local 16 GB+ NVIDIA GPU (RTX 3090 / 4080 / 4090 / 5060 Ti / 5080 / 5090 / L4):**
+   - **Local 16 GB+ NVIDIA GPU (RTX 30-series / Ampere or newer):**
      Start the local worker container (caches weights once in `~/.cache/libredub/models`):
      ```bash
      docker run -d --rm --name libredub-worker --gpus all \\
@@ -19,7 +19,7 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
      ```
      Wait until `curl -sf http://127.0.0.1:8080/health` returns `{"ok": true}` and set `export LIBREDUB_WORKER_URL=http://127.0.0.1:8080`.
    - **No local GPU (e.g. MacBook / CPU laptop):**
-     **Ask the user for confirmation before spending money**, quoting the current rate (~$0.14–$0.75/hr on **Vast.ai** → ~$0.03–$0.06/min of dubbed video; RTX 4090 / 3090 24 GB or RTX 5060 Ti 16 GB or RTX 5090 32 GB).
+     **Ask the user for confirmation before spending money**, quoting the current rate (~$0.14–$0.75/hr on **Vast.ai** → ~$0.06/min of dubbed video; any 16 GB+ RTX 30-series / Ampere or newer GPU).
      Once approved:
      1. Rent a verified 16–32 GB CUDA GPU (`cuda_max_good >= 12.8`, `disk >= 65 GB`) running `ghcr.io/hectorrguez/libredub:latest` via Vast.ai (`vastai` CLI or REST API) with port `8080` exposed or SSH-forwarded:
         ```bash
