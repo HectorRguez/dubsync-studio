@@ -1,16 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 338" width="896" height="338" role="img" aria-label="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so Pro $6.89/min (off scale); ElevenLabs Native Lipsync $3.80/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on a rented Vast.ai GPU with no API key ~$0.03-$0.06/min ($0/min on own GPU).">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 338" width="896" height="338" role="img" aria-label="All-in cost per minute of dubbed and lip-synced video on a true linear $0 to $7 scale: ElevenLabs v2.5 + Sync.so Pro $6.89/min; ElevenLabs Native Lipsync $3.80/min; HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on a rented Vast.ai GPU with no API key ~$0.06/min ($0/min on own GPU).">
   <title>Cost per Minute of Dubbed &amp; Lip-Synced Video · Products vs LibreDub</title>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
   <line x1="260.0" y1="6.0" x2="260.0" y2="312.0" stroke="#21262d" stroke-width="1" />
-  <text x="260.0" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$0.00</text>
-  <line x1="441.3" y1="6.0" x2="441.3" y2="312.0" stroke="#21262d" stroke-width="1" />
-  <text x="441.3" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$0.50</text>
-  <line x1="622.7" y1="6.0" x2="622.7" y2="312.0" stroke="#21262d" stroke-width="1" />
-  <text x="622.7" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$1.00</text>
-  <line x1="804.0" y1="6.0" x2="804.0" y2="312.0" stroke="#21262d" stroke-width="1" />
-  <text x="804.0" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$1.50</text>
+  <text x="260.0" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$0</text>
+  <line x1="349.1" y1="6.0" x2="349.1" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="349.1" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$1</text>
+  <line x1="438.3" y1="6.0" x2="438.3" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="438.3" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$2</text>
+  <line x1="527.4" y1="6.0" x2="527.4" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="527.4" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$3</text>
+  <line x1="616.6" y1="6.0" x2="616.6" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="616.6" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$4</text>
+  <line x1="705.7" y1="6.0" x2="705.7" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="705.7" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$5</text>
+  <line x1="794.9" y1="6.0" x2="794.9" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="794.9" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$6</text>
+  <line x1="884.0" y1="6.0" x2="884.0" y2="312.0" stroke="#21262d" stroke-width="1" />
+  <text x="884.0" y="330" font-size="10.5" fill="#8b949e" text-anchor="middle">$7</text>
 
-  <!-- Row 1: ElevenLabs v2.5 + Sync.so Pro ($6.89 / min, split brand bar + off-scale break) -->
+  <!-- Row 1: ElevenLabs v2.5 + Sync.so Pro ($6.89 / min, true linear scale: $1.89 dub + $5.00 lipsync-2-pro) -->
   <g transform="translate(0,19.0)">
     <rect x="0" y="0" width="18" height="18" rx="4.5" fill="#f0f6fc" />
     <rect x="5.4" y="4.8" width="2.5" height="8.4" rx="0.5" fill="#111111" />
@@ -20,13 +28,11 @@
   </g>
   <text x="34" y="27.0" font-size="12.5" font-weight="700" fill="#c9d1d9">ElevenLabs v2.5 + Sync.so Pro</text>
   <text x="34" y="42.0" font-size="10.5" fill="#8b949e">$1.89 dub + $5.00 lipsync-2-pro</text>
-  <path d="M265.0,16.0 H430.0 V44.0 H265.0 A5,5 0 0 1 260.0,39.0 V21.0 A5,5 0 0 1 265.0,16.0 Z" fill="#f0f6fc" />
-  <path d="M430.0,16.0 H852.0 L846.0,44.0 H430.0 Z" fill="#3b5bff" />
-  <path d="M859.0,16.0 H879.0 A5,5 0 0 1 884.0,21.0 V39.0 A5,5 0 0 1 879.0,44.0 H853.0 Z" fill="#3b5bff" />
-  <path d="M852.6,13.0 L845.4,47.0 M859.6,13.0 L852.4,47.0" fill="none" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round" />
-  <text x="838.0" y="34.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$6.89 / min</text>
+  <path d="M265.0,16.0 H428.5 V44.0 H265.0 A5,5 0 0 1 260.0,39.0 V21.0 A5,5 0 0 1 265.0,16.0 Z" fill="#f0f6fc" />
+  <path d="M428.5,16.0 H869.2 A5,5 0 0 1 874.2,21.0 V39.0 A5,5 0 0 1 869.2,44.0 H428.5 Z" fill="#3b5bff" />
+  <text x="865.2" y="34.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$6.89 / min</text>
 
-  <!-- Row 2: ElevenLabs Native Lipsync ($3.80 / min, off-scale break) -->
+  <!-- Row 2: ElevenLabs Native Lipsync ($3.80 / min, true linear scale) -->
   <g transform="translate(2,72.0)">
     <rect x="0" y="0" width="20" height="20" rx="5" fill="#f0f6fc" />
     <rect x="6.0" y="5.3" width="2.8" height="9.4" rx="0.6" fill="#111111" />
@@ -34,10 +40,8 @@
   </g>
   <text x="34" y="79.0" font-size="12.5" font-weight="700" fill="#c9d1d9">ElevenLabs · Native Lipsync</text>
   <text x="34" y="94.0" font-size="10.5" fill="#8b949e">Dubbing v2.5 + Eleven Lipsync v1</text>
-  <path d="M265.0,68.0 H852.0 L846.0,96.0 H265.0 A5,5 0 0 1 260.0,91.0 V73.0 A5,5 0 0 1 265.0,68.0 Z" fill="#f0f6fc" />
-  <path d="M859.0,68.0 H879.0 A5,5 0 0 1 884.0,73.0 V91.0 A5,5 0 0 1 879.0,96.0 H853.0 Z" fill="#f0f6fc" />
-  <path d="M852.6,65.0 L845.4,99.0 M859.6,65.0 L852.4,99.0" fill="none" stroke="#8b949e" stroke-width="1.5" stroke-linecap="round" />
-  <text x="838.0" y="86.0" font-size="11.5" font-weight="700" fill="#111111" text-anchor="end">$3.80 / min</text>
+  <rect x="260.0" y="68.0" width="338.7" height="28.0" rx="5" fill="#f0f6fc" />
+  <text x="589.7" y="86.0" font-size="11.5" font-weight="700" fill="#111111" text-anchor="end">$3.80 / min</text>
 
   <!-- Row 3: HeyGen API Precision ($1.50 / min) -->
   <g transform="translate(1,122.0)">
@@ -54,8 +58,8 @@
   </g>
   <text x="34" y="131.0" font-size="12.5" font-weight="700" fill="#c9d1d9">HeyGen API · Precision</text>
   <text x="34" y="146.0" font-size="10.5" fill="#8b949e">high-fidelity dub + lip-sync</text>
-  <rect x="260.0" y="120.0" width="544.0" height="28.0" rx="5" fill="#7c5cff" />
-  <text x="795.0" y="138.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$1.50 / min</text>
+  <rect x="260.0" y="120.0" width="133.7" height="28.0" rx="5" fill="#7c5cff" />
+  <text x="402.7" y="138.0" font-size="11.5" font-weight="700" fill="#c9d1d9">$1.50 / min</text>
 
   <!-- Row 4: Rask AI Creator Pro ($0.99 / min) -->
   <g transform="translate(2.5,175.5) scale(0.86)">
@@ -63,8 +67,8 @@
   </g>
   <text x="34" y="183.0" font-size="12.5" font-weight="700" fill="#c9d1d9">Rask AI · Creator Pro</text>
   <text x="34" y="198.0" font-size="10.5" fill="#8b949e">100 min/mo plan · lip-sync</text>
-  <rect x="260.0" y="172.0" width="359.0" height="28.0" rx="5" fill="#2563eb" />
-  <text x="610.0" y="190.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$0.99 / min</text>
+  <rect x="260.0" y="172.0" width="88.3" height="28.0" rx="5" fill="#2563eb" />
+  <text x="357.3" y="190.0" font-size="11.5" font-weight="700" fill="#c9d1d9">$0.99 / min</text>
 
   <!-- Row 5: HeyGen API Speed ($0.81 / min) -->
   <g transform="translate(1,226.0)">
@@ -81,16 +85,22 @@
   </g>
   <text x="34" y="235.0" font-size="12.5" font-weight="700" fill="#c9d1d9">HeyGen API · Speed</text>
   <text x="34" y="250.0" font-size="10.5" fill="#8b949e">standard dub + lip-sync</text>
-  <rect x="260.0" y="224.0" width="293.8" height="28.0" rx="5" fill="#c06eff" />
-  <text x="544.8" y="242.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$0.81 / min</text>
+  <rect x="260.0" y="224.0" width="72.2" height="28.0" rx="5" fill="#c06eff" />
+  <text x="341.2" y="242.0" font-size="11.5" font-weight="700" fill="#c9d1d9">$0.81 / min</text>
 
-  <!-- Row 6: LibreDub (~$0.03-$0.06 / min) -->
+  <!-- Row 6: LibreDub (~$0.06 / min conservative Vast.ai estimate, true linear scale: 5.4 px) -->
+  <defs>
+    <linearGradient id="ld_bar_dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#ea580c" />
+    </linearGradient>
+  </defs>
   <g transform="translate(1,278.0) scale(0.375)">
     <rect x="4" y="4" width="56" height="56" rx="14" fill="#0d1117" />
     <path fill="#f5f5f7" fill-rule="evenodd" d="M18 3h28a15 15 0 0 1 15 15v28a15 15 0 0 1-15 15H18A15 15 0 0 1 3 46V18A15 15 0 0 1 18 3zM16.75 17.5a4.25 4.25 0 0 1 8.5 0V40.25H46.5a4.25 4.25 0 0 1 0 8.5H21a4.25 4.25 0 0 1-4.25-4.25zM31.5 13.5h3a11.25 11.25 0 0 1 0 22.5h-3a2 2 0 0 1-2-2V15.5a2 2 0 0 1 2-2z" />
   </g>
   <text x="34" y="287.0" font-size="12.5" font-weight="700" fill="#ffffff">LibreDub (ours)</text>
   <text x="34" y="302.0" font-size="10.5" fill="#8b949e">Vast.ai 16–32 GB GPU · no API key</text>
-  <rect x="260.0" y="276.0" width="21.8" height="28.0" rx="5" fill="#818cf8" />
-  <text x="290.8" y="294.0" font-size="11.5" font-weight="700" fill="#a5b4fc">~$0.03–$0.06 / min</text>
+  <rect x="260.0" y="276.0" width="5.4" height="28.0" rx="2.7" fill="url(#ld_bar_dark)" />
+  <text x="274.4" y="294.0" font-size="11.5" font-weight="700" fill="#fbbf24">~$0.06 / min</text>
 </svg>
