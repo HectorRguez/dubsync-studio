@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import wave
+import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -206,14 +207,38 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     assert otio["OTIO_SCHEMA"] == "Timeline.1"
     track_names = [t["name"] for t in otio["tracks"]["children"]]
     assert track_names == ["V1_Original", "V2_LipSync_Alpha", "A1_Music_SFX", "A2_SPEAKER_00"]
-    # Zero stray effects anywhere (prevents Resolve OTIO crash bug)
+    # Zero stray effects anywhere (prevents Resolve OTIO crash bug) and raw absolute paths (no file://)
     for t in otio["tracks"]["children"]:
         assert t["effects"] == []
+        for ch in t["children"]:
+            if ch["OTIO_SCHEMA"] == "Clip.1":
+                url = ch["media_reference"]["target_url"]
+                assert not url.startswith("file://")
+                assert Path(url).is_absolute() and Path(url).is_file()
+
+    # Self-contained ASWF `.otioz` bundle: version.txt + content.otio + uncompressed flat media/
+    otioz_path = bundle / "timeline.otioz"
+    assert otioz_path.is_file()
+    with zipfile.ZipFile(otioz_path, "r") as zf:
+        assert zf.read("version.txt").decode("utf-8") == "1.0.0"
+        z_otio = json.loads(zf.read("content.otio").decode("utf-8"))
+        names = set(zf.namelist())
+        for t in z_otio["tracks"]["children"]:
+            for ch in t["children"]:
+                if ch["OTIO_SCHEMA"] == "Clip.1":
+                    rel = ch["media_reference"]["target_url"]
+                    assert rel.startswith("media/") and rel.count("/") == 1
+                    assert rel in names
+                    assert zf.getinfo(rel).compress_type == zipfile.ZIP_STORED
 
     xml_root = ET.fromstring((bundle / "timeline_fcp7.xml").read_text(encoding="utf-8"))
     assert xml_root.tag == "xmeml"
     assert xml_root.findtext(".//sequence/rate/timebase") == "24"
     assert xml_root.findtext(".//sequence/rate/ntsc") == "TRUE"
+    assert all(
+        (el.text or "").startswith("file://localhost/")
+        for el in xml_root.findall(".//file/pathurl")
+    )
 
     bg_info = json.loads(
         subprocess.check_output(

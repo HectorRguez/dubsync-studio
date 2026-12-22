@@ -7,15 +7,19 @@ Outputs an editor-ready folder alongside the standard dubbed MP4:
   - `media/stems/dub_<SPEAKER>.wav`                (per-speaker continuous 48 kHz 24-bit dry stems)
   - `media/stems/clips/line_NNN_<SPEAKER>.wav`     (A2+ individual timed 48 kHz 24-bit line clips)
   - `subtitles_<tgt>.vtt` & `.srt`                 (clean target captions)
+  - `timeline.otioz`                               (Self-contained OTIOZ bundle — 1-click Resolve import, zero relink prompts)
   - `timeline.otio`                                (OpenTimelineIO — native Resolve Free/Studio & Premiere 26+)
   - `timeline_fcp7.xml`                            (FCP7 xmeml v5 — native Resolve & Premiere 24/25+)
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import subprocess
+import urllib.parse
+import zipfile
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -413,6 +417,95 @@ def build_fcp7_xml(
     ) + "\n"
 
 
+def _to_otio_abs_path(path: Path) -> str:
+    """Return a raw absolute POSIX path for DaVinci Resolve / Premiere `.otio` target_url (no file:// prefix)."""
+    return path.resolve().as_posix()
+
+
+def _to_fcp7_pathurl(path: Path) -> str:
+    """Return a standard FCP7 xmeml v5 `file://localhost/...` URL for Premiere Pro & Resolve."""
+    resolved = path.resolve().as_posix()
+    if not resolved.startswith("/"):
+        resolved = "/" + resolved
+    return "file://localhost" + urllib.parse.quote(resolved, safe="/:")
+
+
+def _resolve_media_path(target_url: str, media_base_dir: Path | None) -> Path:
+    if target_url.startswith("file://"):
+        parsed = urllib.parse.urlparse(target_url)
+        raw = urllib.parse.unquote(parsed.path)
+        return Path(raw)
+    p = Path(target_url)
+    if not p.is_absolute() and media_base_dir is not None:
+        return (media_base_dir / p).resolve()
+    return p.resolve()
+
+
+def _dedupe_bundle_name(src: Path, used_lower: dict[str, Path]) -> str:
+    stem, suffix = src.stem, src.suffix
+    candidate = f"{stem}{suffix}"
+    idx = 2
+    while candidate.lower() in used_lower and used_lower[candidate.lower()] != src:
+        candidate = f"{stem}_{idx}{suffix}"
+        idx += 1
+    used_lower[candidate.lower()] = src
+    return candidate
+
+
+def write_otioz_bundle(
+    otioz_path: Path,
+    otio_obj: Mapping[str, Any],
+    *,
+    media_base_dir: Path | None = None,
+) -> Path:
+    """Write a spec-compliant ASWF `.otioz` bundle (`version.txt`, `content.otio`, uncompressed `media/`).
+
+    DaVinci Resolve imports `.otioz` natively in one step without prompting for media search paths.
+    """
+    bundled = copy.deepcopy(dict(otio_obj))
+    used_lower: dict[str, Path] = {}
+    media_files: dict[str, Path] = {}
+
+    def _rewrite_refs(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("OTIO_SCHEMA") == "ExternalReference.1" and node.get("target_url"):
+                src = _resolve_media_path(str(node["target_url"]), media_base_dir)
+                if src.is_file():
+                    arc_base = _dedupe_bundle_name(src, used_lower)
+                    arc_name = f"media/{arc_base}"
+                    media_files[arc_name] = src
+                    node["target_url"] = arc_name
+            for v in node.values():
+                _rewrite_refs(v)
+        elif isinstance(node, list):
+            for item in node:
+                _rewrite_refs(item)
+
+    _rewrite_refs(bundled)
+
+    otioz_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _zip_info(arcname: str, compress_type: int) -> zipfile.ZipInfo:
+        zi = zipfile.ZipInfo(arcname)
+        zi.compress_type = compress_type
+        # Ensure owner rw / group+other r permissions so OTIO / Resolve extract readable files.
+        zi.external_attr = (0o100644 & 0xFFFF) << 16
+        return zi
+
+    with zipfile.ZipFile(otioz_path, "w") as zf:
+        zf.writestr(_zip_info("version.txt", zipfile.ZIP_DEFLATED), "1.0.0")
+        zf.writestr(
+            _zip_info("content.otio", zipfile.ZIP_DEFLATED),
+            json.dumps(bundled, indent=2) + "\n",
+        )
+        for arc_name, src_path in sorted(media_files.items()):
+            zi = _zip_info(arc_name, zipfile.ZIP_STORED)
+            with src_path.open("rb") as f_in, zf.open(zi, "w") as f_out:
+                shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+
+    return otioz_path
+
+
 def export_nle_bundle(
     bundle_dir: Path,
     *,
@@ -443,14 +536,12 @@ def export_nle_bundle(
     src_dest = src_dir / source_video.name
     if not src_dest.exists():
         shutil.copy2(source_video, src_dest)
-    src_rel = f"media/source/{source_video.name}"
 
     # 2. 48 kHz 24-bit PCM background & continuous per-speaker stems
-    bg_rel: str | None = None
+    bg_out: Path | None = None
     if bg_stem_wav is not None and bg_stem_wav.exists():
         bg_out = stems_dir / "bg_music_sfx.wav"
         convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
-        bg_rel = "media/stems/bg_music_sfx.wav"
 
     for spk_id, spk_wav in sorted(speaker_dry_tracks.items()):
         if spk_wav.exists():
@@ -458,36 +549,37 @@ def export_nle_bundle(
             convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)
 
     # 3. Per-speaker individual timed dialogue clips (48 kHz 24-bit WAV)
-    speaker_clips_rel: dict[str, list[tuple[AlignedClip, str]]] = {}
+    speaker_clips_otio: dict[str, list[tuple[AlignedClip, str]]] = {}
+    speaker_clips_fcp7: dict[str, list[tuple[AlignedClip, str]]] = {}
     for clip in sorted(aligned_clips, key=lambda c: (c.start_s, c.index)):
         if not clip.audio_path.exists():
             continue
         spk = clip.speaker_id or "SPEAKER_00"
         safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk)
         out_name = f"line_{clip.index + 1:03d}_{safe_spk}.wav"
-        convert_wav_48k_24bit(clip.audio_path, clips_dir / out_name, ffmpeg_bin=ffmpeg_bin)
-        speaker_clips_rel.setdefault(spk, []).append((clip, f"media/stems/clips/{out_name}"))
+        clip_out = clips_dir / out_name
+        convert_wav_48k_24bit(clip.audio_path, clip_out, ffmpeg_bin=ffmpeg_bin)
+        speaker_clips_otio.setdefault(spk, []).append((clip, _to_otio_abs_path(clip_out)))
+        speaker_clips_fcp7.setdefault(spk, []).append((clip, _to_fcp7_pathurl(clip_out)))
 
     # 4. Trimmed ProRes 4444 alpha mouth-patch overlays (moved/copied into media/lipsync/)
-    alpha_rel_list: list[tuple[AlphaOverlaySpan, str]] = []
+    alpha_otio_list: list[tuple[AlphaOverlaySpan, str]] = []
+    alpha_fcp7_list: list[tuple[AlphaOverlaySpan, str]] = []
     for sp in sorted(alpha_overlays, key=lambda x: x.start_s):
         if not sp.mov_path.exists():
             continue
         dest_mov = lipsync_dir / sp.mov_path.name
         if sp.mov_path.resolve() != dest_mov.resolve():
             shutil.copy2(sp.mov_path, dest_mov)
-        alpha_rel_list.append(
-            (
-                AlphaOverlaySpan(
-                    span_index=sp.span_index,
-                    speaker_id=sp.speaker_id,
-                    start_s=sp.start_s,
-                    end_s=sp.end_s,
-                    mov_path=dest_mov,
-                ),
-                f"media/lipsync/{dest_mov.name}",
-            )
+        norm_span = AlphaOverlaySpan(
+            span_index=sp.span_index,
+            speaker_id=sp.speaker_id,
+            start_s=sp.start_s,
+            end_s=sp.end_s,
+            mov_path=dest_mov,
         )
+        alpha_otio_list.append((norm_span, _to_otio_abs_path(dest_mov)))
+        alpha_fcp7_list.append((norm_span, _to_fcp7_pathurl(dest_mov)))
 
     # 5. Subtitles
     if subtitles_vtt is not None and subtitles_vtt.exists():
@@ -495,35 +587,39 @@ def export_nle_bundle(
     if subtitles_srt is not None and subtitles_srt.exists():
         shutil.copy2(subtitles_srt, bundle_dir / f"subtitles_{target_lang}.srt")
 
-    # 6. Dual native timeline exports (.otio + FCP7 .xml)
+    # 6. Native timeline exports (.otioz self-contained + local .otio + FCP7 .xml)
     tl_name = f"{source_video.stem}_{target_lang}_libredub"
     otio_obj = build_otio_timeline(
         timeline_name=tl_name,
         vinfo=vinfo,
-        source_rel_url=src_rel,
-        bg_stem_rel_url=bg_rel,
-        alpha_spans=alpha_rel_list,
-        speaker_clips=speaker_clips_rel,
+        source_rel_url=_to_otio_abs_path(src_dest),
+        bg_stem_rel_url=_to_otio_abs_path(bg_out) if bg_out is not None else None,
+        alpha_spans=alpha_otio_list,
+        speaker_clips=speaker_clips_otio,
         segments=segments,
     )
     (bundle_dir / "timeline.otio").write_text(json.dumps(otio_obj, indent=2) + "\n", encoding="utf-8")
+    write_otioz_bundle(bundle_dir / "timeline.otioz", otio_obj, media_base_dir=bundle_dir)
 
     fcp7_str = build_fcp7_xml(
         timeline_name=tl_name,
         vinfo=vinfo,
-        source_rel_url=src_rel,
-        bg_stem_rel_url=bg_rel,
-        alpha_spans=alpha_rel_list,
-        speaker_clips=speaker_clips_rel,
+        source_rel_url=_to_fcp7_pathurl(src_dest),
+        bg_stem_rel_url=_to_fcp7_pathurl(bg_out) if bg_out is not None else None,
+        alpha_spans=alpha_fcp7_list,
+        speaker_clips=speaker_clips_fcp7,
     )
     (bundle_dir / "timeline_fcp7.xml").write_text(fcp7_str, encoding="utf-8")
 
     (bundle_dir / "README_IMPORT.txt").write_text(
         "LibreDub — NLE Delivery Bundle\n"
         "=====================================\n"
-        "DaVinci Resolve (Free & Studio): File -> Import -> Timeline -> timeline.otio (or timeline_fcp7.xml)\n"
+        "DaVinci Resolve (Free & Studio): File -> Import -> Timeline -> timeline.otioz (self-contained, zero relink prompts)\n"
+        "                                 or timeline.otio / timeline_fcp7.xml\n"
         "Adobe Premiere Pro 26+:          File -> Import -> timeline.otio\n"
         "Adobe Premiere Pro 24/25:        File -> Import -> timeline_fcp7.xml\n\n"
+        "Note: If you move this folder to another machine and Resolve or Premiere asks to locate\n"
+        "media for timeline.otio / timeline_fcp7.xml, select the `media/` folder inside this bundle.\n\n"
         "Track Layout:\n"
         "  V1   Original untouched master video\n"
         "  V2   Trimmed ProRes 4444 straight-alpha lip-sync mouth overlays (press D in Resolve / Shift+E in Premiere to bypass any shot)\n"

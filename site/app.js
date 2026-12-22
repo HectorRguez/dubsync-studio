@@ -262,9 +262,9 @@
     return { player, select, current: () => track };
   }
 
-  const clipHead = (name, duration) => {
+  const clipHead = (name) => {
     const head = el('div', 'cmp-head');
-    head.append(el('h3', 'cmp-title', name), el('span', 'cmp-dur num', duration));
+    head.append(el('h3', 'cmp-title', name));
     return head;
   };
 
@@ -305,7 +305,7 @@
       switcherLabel: name + ' provider',
       onSelect: (t) => $$('tr', tbody).forEach((tr) => tr.classList.toggle('is-active', tr.dataset.track === t.id)),
     });
-    block.append(clipHead(name, clock(clip.sourceDurationS)), p.player, sheet);
+    block.append(clipHead(name), p.player, sheet);
 
     clip.tracks
       .filter((t) => t.id !== 'original')
@@ -349,7 +349,7 @@
       switcherClass: 'hero-langs glass-dark seg scroll-x',
       switcherLabel: name + ' language',
     });
-    block.append(clipHead(name, sample.durationLabel || clock(durationS)), p.player);
+    block.append(clipHead(name), p.player);
     return block;
   }
 
@@ -427,16 +427,13 @@
       paintDemo();
     }
 
-    /* ---------- stacked comparisons ---------- */
-    const compareList = $('[data-compare-list]');
+    /* ---------- samples & comparisons ---------- */
+    const samplesEl = $('[data-samples]');
     DATA.comparisons.forEach((c) => {
-      compareList.append(buildComparisonCard(c, url));
+      samplesEl.append(buildComparisonCard(c, url));
     });
-
-    /* ---------- languages ---------- */
-    const langsEl = $('[data-langs]');
     const compared = new Set(DATA.comparisons.map((c) => clipKey(c.id)));
-    DATA.languages.filter((l) => !compared.has(l.id)).forEach((l) => langsEl.append(buildSampleCard(l, url)));
+    DATA.languages.filter((l) => !compared.has(l.id)).forEach((l) => samplesEl.append(buildSampleCard(l, url)));
 
     const ready = () => {
       syncAllThumbs();
