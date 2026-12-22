@@ -57,7 +57,7 @@ class VoiceEngine:
             options.target_lang,
             options.accent,
             options.accent_style_prompt,
-            settings.vertex_tts_model,
+            settings.active_anchor_model,
             OPENVOICE_TAU,
         ]
         self._anchor_cache = voice_dir / "anchor_cache"

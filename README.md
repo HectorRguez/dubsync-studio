@@ -26,17 +26,26 @@ Watch all 5 multi-speaker demos and provider comparisons (LibreDub vs. HeyGen & 
 
 ## Quickstart
 
-Run directly on a local RTX 5090 with Docker (weights download once into `./models` on first run):
+Install the `libredub` launcher (~11 GB Docker image; ~45 GB of model weights download once into `~/.cache/libredub/models` on first run):
+
+```bash
+curl -fsSL https://hectorrguez.github.io/libredub/install.sh | sh
+export OPENROUTER_API_KEY=sk-or-...
+libredub film.mp4 --src en --tgt es
+```
+
+Or run Docker directly on a local RTX 5090 (weights download once into `./models`):
 
 ```bash
 docker run --rm --gpus all \
   -v "$PWD/models:/models" -v "$PWD:/work" \
-  -e GOOGLE_CLOUD_PROJECT=your-gcp-project \
-  -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
+  -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
   ghcr.io/hectorrguez/dubsync-studio:latest \
   libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 ```
 
+- **Any OpenAI-compatible endpoint:** set `LIBREDUB_LLM_BASE_URL`, `LIBREDUB_LLM_API_KEY` (or `OPENAI_API_KEY`), and `LIBREDUB_LLM_MODEL` (defaults to `google/gemini-4-hydrogen` on OpenRouter). Native voice anchors use `LIBREDUB_ANCHOR_MODEL` (`openai/gpt-audio-mini` on OpenRouter) or any `/audio/speech` server via `LIBREDUB_TTS_BASE_URL`.
+- **Optional Vertex AI:** if you prefer GCP instead of OpenRouter, set `GOOGLE_CLOUD_PROJECT` and mount `~/.config/gcloud`—no extra flags needed.
 - **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `libredub input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
 - **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
 
@@ -90,7 +99,7 @@ Each output folder caches cloned voices, spoken lines, and timing rewrites under
 
 - **Music, crowd & noise separation:** [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer) and [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance)
 - **Face detection, tracking & active-speaker scoring:** [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), and [Light-ASD](https://github.com/Junhua-Liao/Light-ASD)
-- **Transcription, translation, casting & vocal cues:** Gemini 4 Hydrogen (Vertex AI)
+- **Transcription, translation, casting & vocal cues:** Gemini 4 Hydrogen via OpenRouter, any OpenAI-compatible multimodal endpoint, or Vertex AI
 - **Voice cloning & dubbing:** [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice) — timbre transfer to eliminate accent bleed) and [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Q4_K GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp))
 - **Lip-sync:** [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), and [SageAttention 2++](https://github.com/thu-ml/SageAttention)
 

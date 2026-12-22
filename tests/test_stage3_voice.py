@@ -167,3 +167,79 @@ def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     assert opts["moe_cpu_expert_layers"] == 0
     assert opts["fish_drama3.context_length"] == 4096
     assert opts["fish_drama3.perf_mode"] == "cuda_perf"
+
+
+def test_openrouter_and_openai_speech_native_anchors(tmp_path: Path, monkeypatch) -> None:
+    import libredub.stage3_voice.anchors as anchors_mod
+    from libredub.config import Settings
+
+    assert anchors_mod.pick_openai_voice("Warm female mezzo voice", "SPEAKER_00") == "coral"
+    assert anchors_mod.pick_openai_voice("Gravelly older male baritone", "SPEAKER_01") == "echo"
+
+    # Build a 2.0s 24kHz PCM16 tone to return from the mocked OpenRouter audio stream
+    tone_wav = _write_tone_wav(tmp_path / "sample.wav", sr=24000, tone_s=2.0, amp=0.3)
+    with wave.open(str(tone_wav), "rb") as wf:
+        raw_pcm = wf.readframes(wf.getnframes())
+
+    seen_chat: list[dict] = []
+
+    def _fake_stream(url: str, *, payload: dict, **_kw):
+        seen_chat.append({"url": url, **payload})
+        return raw_pcm, "audio/L16;rate=24000", {"prompt_tokens": 80, "completion_tokens": 120, "cost": 0.0004}
+
+    monkeypatch.setattr(anchors_mod, "openai_stream_chat_audio", _fake_stream)
+    batch = TTSBatch(
+        index=0,
+        start=0.0,
+        end=2.5,
+        speaker_id="SPEAKER_00",
+        speaker_slot="center",
+        text="Hola a todos, hoy vamos a probar esta nueva versión.",
+        delivery_style="warm",
+        energy_offset_db=0.0,
+        segments=(SpeechSegment(index=0, start=0.0, end=2.5, text="Hello everyone", translated_text="Hola a todos"),),
+    )
+    settings_or = Settings(llm_base_url="https://openrouter.ai/api/v1", llm_api_key="sk-or-test")
+    res = anchors_mod.build_native_anchors(
+        {"SPEAKER_00": [batch]},
+        tmp_path / "or_anchors",
+        speaker_casting={"SPEAKER_00": "Young woman with bright clear voice"},
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        accent_style_prompt="",
+        settings=settings_or,
+        log=lambda _m: None,
+    )
+    assert "SPEAKER_00" in res.by_speaker
+    assert res.by_speaker["SPEAKER_00"][0].exists()
+    assert res.cost_usd == 0.0004
+    assert seen_chat[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert seen_chat[0]["model"] == "openai/gpt-audio-mini"
+    assert seen_chat[0]["audio"] == {"voice": "coral", "format": "pcm16"}
+    assert seen_chat[0]["stream"] is True
+
+    # Dedicated OpenAI-compatible /audio/speech endpoint
+    seen_speech: list[dict] = []
+
+    def _fake_speech(url: str, *, payload: dict, **_kw):
+        seen_speech.append({"url": url, **payload})
+        return tone_wav.read_bytes()
+
+    monkeypatch.setattr(anchors_mod, "openai_http_speech", _fake_speech)
+    settings_tts = Settings(tts_base_url="http://127.0.0.1:8880/v1", tts_model="kokoro")
+    res_tts = anchors_mod.build_native_anchors(
+        {"SPEAKER_00": [batch]},
+        tmp_path / "tts_anchors",
+        speaker_casting={"SPEAKER_00": "Deep baritone man"},
+        source_lang="en",
+        target_lang="es",
+        accent="Spain (Castilian Madrid)",
+        accent_style_prompt="",
+        settings=settings_tts,
+        log=lambda _m: None,
+    )
+    assert "SPEAKER_00" in res_tts.by_speaker
+    assert seen_speech[0]["url"] == "http://127.0.0.1:8880/v1/audio/speech"
+    assert seen_speech[0]["model"] == "kokoro"
+    assert seen_speech[0]["voice"] == "ash"

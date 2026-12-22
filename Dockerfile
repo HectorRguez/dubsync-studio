@@ -2,8 +2,7 @@
 #
 # Run a video directly in-process:
 #   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
-#     -e GOOGLE_CLOUD_PROJECT=your-project \
-#     -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
+#     -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" \
 #     ghcr.io/hectorrguez/dubsync-studio:latest \
 #     libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 #

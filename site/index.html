@@ -15,7 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=16">
+  <link rel="stylesheet" href="styles.css?v=17">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -51,10 +51,15 @@
     <h1 class="vh">LibreDub</h1>
     <div class="install">
       <div class="install-card">
-        <pre class="install-cmd"><span class="i-line" data-copy-src><span class="i-p" aria-hidden="true">$ </span>curl -fsSL https://hectorrguez.github.io/libredub/install.sh | sh</span><span class="i-line"><span class="i-p" aria-hidden="true">$ </span>libredub film.mp4 --src en --tgt es</span></pre>
-        <button class="install-copy" type="button" data-copy aria-label="Copy the install command">Copy</button>
+        <div class="install-main">
+          <pre class="install-cmd"><span class="i-line" data-copy-src><span class="i-p" aria-hidden="true">$ </span>curl -fsSL https://hectorrguez.github.io/<wbr>libredub/<wbr>install.sh | sh</span><span class="i-line"><span class="i-p" aria-hidden="true">$ </span>libredub film.mp4 --src en --tgt es</span></pre>
+          <button class="install-copy" type="button" data-copy aria-label="Copy the install command">Copy</button>
+        </div>
+        <dl class="install-meta">
+          <div><dt>Needs</dt><dd><span>Docker</span> <i>·</i> <span>RTX 5090</span> <i>·</i> <span>OpenRouter-compatible API key</span></dd></div>
+          <div><dt>Download</dt><dd><span>11 GB image</span> <i>+</i> <span>45 GB weights, once</span></dd></div>
+        </dl>
       </div>
-      <p class="install-note">Needs Docker, an RTX 5090 and a Google Cloud project.</p>
     </div>
 
     <div class="hero-frame">
@@ -242,7 +247,7 @@
               NVIDIA RTX 5090
             </span>
             <dl class="pipe-facts num">
-              <div><dt>Rented GPU + Vertex AI</dt><dd>~$0.09 / min</dd></div>
+              <div><dt>Rented GPU + API</dt><dd>~$0.09 / min</dd></div>
             </dl>
           </div>
 
@@ -336,6 +341,6 @@
     </p>
   </footer>
 
-  <script src="app.js?v=16" defer></script>
+  <script src="app.js?v=17" defer></script>
 </body>
 </html>

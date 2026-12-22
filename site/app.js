@@ -488,10 +488,21 @@
     });
   }
   if (blurbs.length > 1) {
+    // Re-run whenever the pipeline's width changes for any reason (window resize, fonts, scrollbars).
+    let raf = 0;
+    const schedule = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(evenBlurbs); };
     evenBlurbs();
-    window.addEventListener('resize', evenBlurbs);
-    window.addEventListener('load', evenBlurbs);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(evenBlurbs);
+    const flow = blurbs[0].closest('.pipe-flow');
+    if (flow && 'ResizeObserver' in window) {
+      let lastW = 0;
+      new ResizeObserver((entries) => {
+        const w = Math.round(entries[0].contentRect.width);
+        if (w !== lastW) { lastW = w; schedule(); }
+      }).observe(flow);
+    }
+    window.addEventListener('resize', schedule);
+    window.addEventListener('load', schedule);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
   }
 
   /* ---------- top banner: mark the section in view ---------- */

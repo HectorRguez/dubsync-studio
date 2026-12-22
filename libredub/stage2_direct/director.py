@@ -49,8 +49,11 @@ def run_hydrogen_director(
 ) -> DirectorResult:
     """Transcribe, cast, and translate the clip in one call; also writes `director_plan.json` for debugging."""
     log = log_cb or (lambda _msg: None)
-    if not settings.google_cloud_project.strip():
-        raise RuntimeError("GOOGLE_CLOUD_PROJECT must be set (environment or .env) for the Stage 2 Director.")
+    if not settings.has_llm_backend:
+        raise RuntimeError(
+            "No LLM API configured for Stage 2 Director. Set OPENROUTER_API_KEY (recommended), "
+            "LIBREDUB_LLM_BASE_URL / OPENAI_API_KEY, or GOOGLE_CLOUD_PROJECT."
+        )
     director_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
 
@@ -70,7 +73,7 @@ def run_hydrogen_director(
         acoustic_speech_windows=acoustic_speech_windows,
     )
     log(
-        f"Calling {settings.vertex_hydrogen_model} (thinking={settings.vertex_thinking_level}, "
+        f"Calling {settings.active_llm_model} ({settings.llm_provider}, thinking={settings.vertex_thinking_level}, "
         f"video proxy {len(video_b64) // 1024} KB b64)..."
     )
     reply = generate_json(
@@ -94,7 +97,8 @@ def run_hydrogen_director(
     )
     wall_s = round(time.monotonic() - t0, 2)
     plan = {
-        "model_id": settings.vertex_hydrogen_model,
+        "provider": settings.llm_provider,
+        "model_id": settings.active_llm_model,
         "thinking_level": settings.vertex_thinking_level,
         "wall_s": wall_s,
         "usage": result.usage,

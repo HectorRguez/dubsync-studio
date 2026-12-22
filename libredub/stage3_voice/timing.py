@@ -465,7 +465,7 @@ def rewrite_mismatched_batches_with_hydrogen(
     rewrites ONLY the flagged short/long batches in ONE fast (~2.5-4s, ~$0.005) text-only JSON call.
     Returns `(rewrites_by_batch_index, estimated_cost_usd)`.
     """
-    if not flagged_batches or not settings.google_cloud_project.strip():
+    if not flagged_batches or not settings.has_llm_backend:
         return {}, 0.0
 
     tgt_name = _LANG_NAMES.get(target_lang.lower(), target_lang)

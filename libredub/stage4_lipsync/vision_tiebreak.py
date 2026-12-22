@@ -188,7 +188,7 @@ def assign_shots_with_hydrogen(
     `T0`, `T1`, ... and active speaking `SPEAKER_ID`s) and directly assigns every `(shot_id, speaker_id)`
     to its exact visible face track `int` or `None` (skip for cutaways, bystanders, B-roll, backs of heads).
     """
-    if not contact_sheet_jpg or not anchor_candidates or not settings.google_cloud_project.strip():
+    if not contact_sheet_jpg or not anchor_candidates or not settings.has_llm_backend:
         return {}, 0.0
 
     t0 = time.monotonic()

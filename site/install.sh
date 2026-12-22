@@ -57,8 +57,7 @@ main() {
 
   say ""
   say "Next:"
-  say "  gcloud auth application-default login      # once, for the Vertex AI stage"
-  say "  export GOOGLE_CLOUD_PROJECT=your-gcp-project"
+  say "  export OPENROUTER_API_KEY=sk-or-...    # or any OpenAI-compatible endpoint (Vertex AI also works)"
   say "  libredub film.mp4 --src en --tgt es"
 }
 
@@ -94,18 +93,32 @@ for a in "$@"; do
   [[ "$dir/" == "$PWD/"* ]] || args+=(-v "$dir:$dir")
 done
 
-# Vertex AI (the Direct stage) uses your gcloud login and project.
+# Pass OpenRouter / OpenAI-compatible API settings (and optional Vertex AI credentials if present).
+for v in \
+  OPENROUTER_API_KEY \
+  OPENAI_API_KEY \
+  OPENAI_BASE_URL \
+  LIBREDUB_LLM_BASE_URL \
+  LIBREDUB_LLM_API_KEY \
+  LIBREDUB_LLM_MODEL \
+  LIBREDUB_ANCHOR_MODEL \
+  LIBREDUB_TTS_BASE_URL \
+  LIBREDUB_TTS_API_KEY \
+  LIBREDUB_TTS_MODEL \
+  VERTEX_ACCESS_TOKEN \
+  LIBREDUB_WORKER_URL \
+  LIBREDUB_WORKER_TOKEN; do
+  [[ -n "${!v:-}" ]] && args+=(-e "$v")
+done
+
 if [[ -d "$HOME/.config/gcloud" ]]; then
   args+=(-v "$HOME/.config/gcloud:/root/.config/gcloud:ro")
 fi
 project="${GOOGLE_CLOUD_PROJECT:-}"
-if [[ -z "$project" ]] && command -v gcloud >/dev/null 2>&1; then
+if [[ -z "$project" && -z "${OPENROUTER_API_KEY:-}" && -z "${LIBREDUB_LLM_BASE_URL:-}" && -z "${OPENAI_API_KEY:-}" ]] && command -v gcloud >/dev/null 2>&1; then
   project="$(gcloud config get-value project 2>/dev/null || true)"
 fi
 [[ -n "$project" ]] && args+=(-e "GOOGLE_CLOUD_PROJECT=$project")
-for v in VERTEX_ACCESS_TOKEN LIBREDUB_WORKER_URL LIBREDUB_WORKER_TOKEN; do
-  [[ -n "${!v:-}" ]] && args+=(-e "$v")
-done
 
 exec docker "${args[@]}" "$IMAGE" libredub "$@"
 LAUNCHER

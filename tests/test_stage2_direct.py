@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -113,3 +114,116 @@ def test_hedged_call_returns_the_duplicate_when_the_first_call_fails_late() -> N
 
 def test_every_gpu_stage_shares_one_hourly_rate() -> None:
     assert gpu_cost_usd(3600.0) == pytest.approx(0.75)
+
+
+def test_settings_from_env_provider_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for var in (
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "LIBREDUB_LLM_BASE_URL",
+        "LIBREDUB_LLM_API_KEY",
+        "LIBREDUB_LLM_MODEL",
+        "LIBREDUB_ANCHOR_MODEL",
+        "LIBREDUB_TTS_BASE_URL",
+        "LIBREDUB_TTS_API_KEY",
+        "LIBREDUB_TTS_MODEL",
+        "GOOGLE_CLOUD_PROJECT",
+        "VERTEX_ACCESS_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    empty_env = tmp_path / ".env"
+
+    # OpenRouter auto-configures multimodal LLM + chat-audio anchor without GCP
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    s_or = Settings.from_env(empty_env)
+    assert s_or.llm_provider == "openai"
+    assert s_or.is_openrouter is True
+    assert s_or.active_llm_model == "google/gemini-4-hydrogen"
+    assert s_or.anchor_provider == "openai_audio"
+    assert s_or.active_anchor_model == "openai/gpt-audio-mini"
+
+    # Custom OpenAI-compatible endpoint + dedicated /audio/speech server
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    monkeypatch.setenv("LIBREDUB_LLM_BASE_URL", "http://127.0.0.1:4000/v1/")
+    monkeypatch.setenv("LIBREDUB_LLM_API_KEY", "sk-custom")
+    monkeypatch.setenv("LIBREDUB_LLM_MODEL", "custom/video-model")
+    monkeypatch.setenv("LIBREDUB_TTS_BASE_URL", "http://127.0.0.1:8880/v1")
+    s_custom = Settings.from_env(empty_env)
+    assert s_custom.llm_provider == "openai"
+    assert s_custom.is_openrouter is False
+    assert s_custom.effective_llm_base_url == "http://127.0.0.1:4000/v1"
+    assert s_custom.active_llm_model == "custom/video-model"
+    assert s_custom.anchor_provider == "openai_speech"
+    assert s_custom.active_anchor_model == "gpt-4o-mini-tts"
+
+    # Vertex AI fallback remains intact when no OpenRouter / OpenAI-compatible vars are set
+    for var in ("LIBREDUB_LLM_BASE_URL", "LIBREDUB_LLM_API_KEY", "LIBREDUB_LLM_MODEL", "LIBREDUB_TTS_BASE_URL"):
+        monkeypatch.delenv(var)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-gcp-proj")
+    s_v = Settings.from_env(empty_env)
+    assert s_v.llm_provider == "vertex"
+    assert s_v.anchor_provider == "vertex"
+
+
+def test_openrouter_and_openai_compat_generate_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, dict, dict | None]] = []
+
+    def _fake_openai(url: str, *, payload: dict, api_key: str = "", timeout_s: float = 0.0, extra_headers=None):
+        captured.append((url, payload, extra_headers))
+        return {
+            "choices": [{"message": {"content": '{"segments":[]}'}}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 300,
+                "completion_tokens_details": {"reasoning_tokens": 100},
+                "cost": 0.0042,
+            },
+        }
+
+    monkeypatch.setattr(hydrogen, "openai_http_json", _fake_openai)
+    settings = Settings(llm_base_url="https://openrouter.ai/api/v1", llm_api_key="sk-or-test")
+    reply = hydrogen.generate_json(
+        [
+            {"inlineData": {"mimeType": "video/mp4", "data": "QUFB"}},
+            {"inlineData": {"mimeType": "image/jpeg", "data": "QkJC"}},
+            {"text": "direct this clip"},
+        ],
+        settings=settings,
+        thinking_level="MEDIUM",
+        timeout_s=30.0,
+    )
+    assert reply.text == '{"segments":[]}'
+    assert reply.prompt_tokens == 1200
+    assert reply.output_tokens == 200
+    assert reply.thinking_tokens == 100
+    assert reply.cost_usd == pytest.approx(0.0042)
+
+    url, body, headers = captured[0]
+    assert url == "https://openrouter.ai/api/v1/chat/completions"
+    assert body["model"] == "google/gemini-4-hydrogen"
+    assert body["reasoning"] == {"effort": "medium"}
+    assert body["response_format"] == {"type": "json_object"}
+    assert headers and headers["X-Title"] == "LibreDub"
+    blocks = body["messages"][0]["content"]
+    assert blocks[0] == {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,QUFB"}}
+    assert blocks[1] == {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QkJC"}}
+    assert blocks[2] == {"type": "text", "text": "direct this clip"}
+
+    # Strict custom OpenAI-compatible gateway that rejects response_format with 400 retries cleanly
+    attempts: list[dict] = []
+
+    def _reject_rf(url: str, *, payload: dict, **_kw):
+        attempts.append(dict(payload))
+        if "response_format" in payload:
+            raise RuntimeError("OpenAI-compatible API error (400): unsupported parameter response_format")
+        return {"choices": [{"message": {"content": '{"ok":true}'}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+    monkeypatch.setattr(hydrogen, "openai_http_json", _reject_rf)
+    custom = Settings(llm_base_url="http://localhost:8000/v1", llm_api_key="k", llm_model="my-model")
+    reply2 = hydrogen.generate_json([{"text": "hi"}], settings=custom, thinking_level="LOW", timeout_s=10.0)
+    assert reply2.text == '{"ok":true}'
+    assert len(attempts) == 2
+    assert "reasoning" not in attempts[0]
+    assert "response_format" not in attempts[1]
+    assert attempts[0]["messages"][0]["content"] == "hi"
