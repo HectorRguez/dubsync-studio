@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 286" width="896" height="286" role="img" aria-label="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on a self-hosted RTX 5090 + Vertex AI $0.09/min ($0.025/min API-only on own hardware).">
-  <title>Cost per Minute of Dubbed &amp; Lip-Synced Video · Products vs DubSync Studio</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 286" width="896" height="286" role="img" aria-label="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on a self-hosted RTX 5090 + Vertex AI $0.09/min ($0.025/min API-only on own hardware).">
+  <title>Cost per Minute of Dubbed &amp; Lip-Synced Video · Products vs LibreDub</title>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
   <line x1="260.0" y1="6.0" x2="260.0" y2="260.0" stroke="#21262d" stroke-width="1" />
   <text x="260.0" y="278" font-size="10.5" fill="#8b949e" text-anchor="middle">$0.00</text>
@@ -71,7 +71,7 @@
   <rect x="260.0" y="172.0" width="293.8" height="28.0" rx="5" fill="#c06eff" />
   <text x="544.8" y="190.0" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="end">$0.81 / min</text>
 
-  <!-- Row 5: DubSync Studio ($0.09 / min) -->
+  <!-- Row 5: LibreDub ($0.09 / min) -->
   <g transform="translate(1,226.0) scale(0.375)">
     <defs>
       <linearGradient id="ds_lip_dark" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
@@ -89,7 +89,7 @@
     </defs>
     <path mask="url(#ds_mask_dark)" fill="url(#ds_lip_dark)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z" />
   </g>
-  <text x="34" y="235.0" font-size="12.5" font-weight="700" fill="#ffffff">DubSync Studio (ours)</text>
+  <text x="34" y="235.0" font-size="12.5" font-weight="700" fill="#ffffff">LibreDub (ours)</text>
   <text x="34" y="250.0" font-size="10.5" fill="#8b949e">self-hosted RTX 5090 + Vertex AI</text>
   <rect x="260.0" y="224.0" width="32.6" height="28.0" rx="5" fill="url(#ds_bar_dark)" />
   <text x="301.6" y="242.0" font-size="11.5" font-weight="700" fill="#fbbf24">$0.09 / min</text>

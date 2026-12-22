@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DubSync Studio</title>
-  <meta name="description" content="Open-source multi-speaker video dubbing, neural lip-sync, and NLE timeline export on a single NVIDIA RTX 5090.">
+  <title>LibreDub: open-source video dubbing and lip-sync</title>
+  <meta name="description" content="LibreDub: open-source video dubbing, lip-sync, and Resolve/Premiere timeline export on one RTX 5090.">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#05060c">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="DubSync Studio">
-  <meta property="og:description" content="Open-source multi-speaker video dubbing, neural lip-sync, and NLE timeline export on a single NVIDIA RTX 5090.">
-  <link rel="icon" type="image/svg+xml" href="logo.svg?v=3">
+  <meta property="og:title" content="LibreDub: open-source video dubbing and lip-sync">
+  <meta property="og:description" content="LibreDub: open-source video dubbing, lip-sync, and Resolve/Premiere timeline export on one RTX 5090.">
+  <link rel="icon" type="image/svg+xml" href="logo.svg?v=4">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -25,23 +25,13 @@
     <nav class="topbar" aria-label="Primary">
       <a class="brand" href="#demo">
         <svg class="brand-mark" width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="ds-nav-g" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
-              <stop stop-color="#fbbf24"/>
-              <stop offset="1" stop-color="#ea580c"/>
-            </linearGradient>
-            <mask id="ds-nav-m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
-              <rect width="64" height="64" fill="#fff"/>
-              <path d="M1 32H13C16 32 16 34.5 19 34.5C22.25 34.5 22.25 27.5 25.5 27.5C28.75 27.5 28.75 38 32 38C35.25 38 35.25 27.5 38.5 27.5C41.75 27.5 41.75 34.5 45 34.5C48 34.5 48 32 51 32H63" stroke="#000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-            </mask>
-          </defs>
-          <path mask="url(#ds-nav-m)" fill="url(#ds-nav-g)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z"/>
+          <g fill="none" stroke-linecap="round" stroke-width="6"><circle cx="18.5" cy="40" r="10.5" stroke="#8f8df2"/><path d="M32 9V51" stroke="#f5f5f7"/><circle cx="45.5" cy="40" r="10.5" fill="#f5f5f7" stroke="#f5f5f7"/></g>
         </svg>
-        <span class="brand-name">DubSync Studio</span>
+        <span class="brand-name"><i>Libre</i>Dub</span>
       </a>
 
       <div class="nav-links" data-nav>
-        <a href="#nle">NLE export</a>
+        <a href="#nle">Timeline</a>
         <a href="#pipeline">Pipeline</a>
         <a href="#compare">Compare</a>
         <a href="#languages">Samples</a>
@@ -58,7 +48,7 @@
 
   <!-- 1. Hero: contained cinema player with ambient glow -->
   <section id="demo" class="hero" aria-label="Demo">
-    <h1 class="vh">DubSync Studio</h1>
+    <h1 class="vh">LibreDub</h1>
     <p class="lede">
       Open-source video dubbing.
       <span>Same voices. Same timing. Lips in sync.</span>
@@ -220,7 +210,7 @@
           <p class="nle-foot">
             <a class="dl" href="https://storage.googleapis.com/dubsync-studio-showcase/downloads/tears_of_steel_resolve_bundle.zip">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 20h16"/></svg>
-              Download the sample bundle
+              Download sample bundle
             </a>
             <span class="dl-file">tears_of_steel_resolve_bundle.zip</span>
           </p>
@@ -249,7 +239,7 @@
               NVIDIA RTX 5090
             </span>
             <dl class="pipe-facts num">
-              <div><dt>All-in cost</dt><dd>~$0.09 / min</dd></div>
+              <div><dt>Rented GPU + Vertex AI</dt><dd>~$0.09 / min</dd></div>
             </dl>
           </div>
 
@@ -283,7 +273,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><rect class="pg-lane" x="18" y="20" width="58" height="30" rx="9"/><rect class="pg-lane" x="18" y="70" width="58" height="30" rx="9"/><path class="k-a2" d="M27 32V38M32 28V42M37 25V45M42 30V40M47 27V43M52 31V39M57 26V44M62 29V41M67 32V38"/><path class="k-a1" d="M27 81V89M32 76V94M37 79V91M42 75V95M47 82V88M52 78V92M57 76V94M62 80V90M67 82V88"/><path class="k-dim" d="M76 35C92 35 90 60 104 60M76 85C92 85 90 60 104 60"/><path class="k-a2 k-bold" d="M114 52V68M120 42V78M126 30V90M132 38V82M138 26V94M144 46V74M150 34V86M156 28V92M162 42V78M168 50V70M174 55V65"/></svg></div>
               <div class="pstep-txt">
                 <h3>Voice</h3>
-                <p><strong>OpenVoice v2</strong> moves only the actor’s timbre onto a native target-language anchor, so no source accent bleeds through. Drama&nbsp;3 then performs the line.</p>
+                <p><strong>OpenVoice v2</strong> puts only the actor’s timbre on a native voice, so no accent carries over. Drama&nbsp;3 acts it.</p>
                 <ul class="tags">
                   <li><a class="tag tag--key" href="https://huggingface.co/myshell-ai/OpenVoiceV2" target="_blank" rel="noopener" title="Hugging Face: myshell-ai/OpenVoiceV2"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>OpenVoiceV2</a></li>
                   <li><a class="tag" href="https://github.com/myshell-ai/OpenVoice" target="_blank" rel="noopener" title="GitHub: myshell-ai/OpenVoice"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>OpenVoice code</a></li>
@@ -297,7 +287,7 @@
               <div class="pcell"><svg class="pg" viewBox="0 0 200 120" aria-hidden="true"><rect class="k-ink" x="40" y="18" width="120" height="84" rx="12"/><circle class="k-ink" cx="100" cy="50" r="19"/><path class="k-ink" d="M62 102c4-22 72-22 76 0"/><rect class="k-am f-am" x="82" y="52" width="36" height="20" rx="6"/><path class="k-am" d="M91 60q9 6 18 0"/></svg></div>
               <div class="pstep-txt">
                 <h3>Lip-Sync &amp; Export</h3>
-                <p>Matches each line to its on-screen speaker, syncs the lips with diffusion, and exports MP4 or an NLE bundle.</p>
+                <p>Matches each line to the speaking face, syncs the lips with diffusion, and exports MP4 or a timeline.</p>
                 <ul class="tags">
                   <li><a class="tag" href="https://github.com/TaoLiveAIGC/TBDub" target="_blank" rel="noopener" title="GitHub: TaoLiveAIGC/TBDub"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gh"/></svg>TBDub</a></li>
                   <li><a class="tag" href="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B" target="_blank" rel="noopener" title="Hugging Face: Wan-AI/Wan2.2-TI2V-5B"><svg class="tag-i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-hf"/></svg>Wan2.2 VAE</a></li>
@@ -314,7 +304,7 @@
     <!-- 4. Comparison against other products -->
     <section id="compare" class="sec" aria-labelledby="compare-heading">
       <header class="sec-head">
-        <h2 id="compare-heading">Same clip. <span>Against the paid services.</span></h2>
+        <h2 id="compare-heading">Same clip. <span>Against commercial APIs.</span></h2>
       </header>
       <div class="compare-stack" data-compare-list></div>
     </section>
@@ -332,19 +322,9 @@
     <div class="foot-row">
       <span class="foot-brand">
         <svg width="20" height="20" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="ds-logo-g" x1="32" y1="17" x2="32" y2="49" gradientUnits="userSpaceOnUse">
-              <stop stop-color="#fbbf24"/>
-              <stop offset="1" stop-color="#ea580c"/>
-            </linearGradient>
-            <mask id="ds-logo-m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
-              <rect width="64" height="64" fill="#fff"/>
-              <path d="M1 32H13C16 32 16 34.5 19 34.5C22.25 34.5 22.25 27.5 25.5 27.5C28.75 27.5 28.75 38 32 38C35.25 38 35.25 27.5 38.5 27.5C41.75 27.5 41.75 34.5 45 34.5C48 34.5 48 32 51 32H63" stroke="#000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
-            </mask>
-          </defs>
-          <path mask="url(#ds-logo-m)" fill="url(#ds-logo-g)" d="M4 32C12 27.5 17.5 17 24.5 17C28 17 29.5 20.5 32 20.5C34.5 20.5 36 17 39.5 17C46.5 17 52 27.5 60 32C52 41 43 49 32 49C21 49 12 41 4 32Z"/>
+          <g fill="none" stroke-linecap="round" stroke-width="6"><circle cx="18.5" cy="40" r="10.5" stroke="#8f8df2"/><path d="M32 9V51" stroke="#f5f5f7"/><circle cx="45.5" cy="40" r="10.5" fill="#f5f5f7" stroke="#f5f5f7"/></g>
         </svg>
-        DubSync Studio
+        LibreDub
       </span>
       <span class="foot-links">
         <span>Apache-2.0</span>
@@ -357,6 +337,6 @@
     </p>
   </footer>
 
-  <script src="app.js?v=12" defer></script>
+  <script src="app.js?v=13" defer></script>
 </body>
 </html>

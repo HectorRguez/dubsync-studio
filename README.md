@@ -1,4 +1,4 @@
-# DubSync Studio
+# LibreDub
 
 Video dubbing with expressive voice cloning and neural lip-sync usually forces an expensive trade-off: commercial APIs charge $0.81–$4.89 per minute, while open-weight stacks split models across 80 GB datacenter GPUs.
 
@@ -10,11 +10,11 @@ The goal of this project is fitting the entire multi-speaker dubbing and lip-syn
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; DubSync Studio on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
+    <img alt="All-in cost per minute of dubbed and lip-synced video across products: ElevenLabs v2.5 + Sync.so $4.89/min (off scale); HeyGen API Precision $1.50/min; Rask AI Creator Pro $0.99/min; HeyGen API Speed $0.81/min; LibreDub on a self-hosted RTX 5090 + Vertex AI $0.09/min." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
 
-<sub>Published API / plan rates vs. DubSync Studio on a ~$0.75/hr RTX 5090 plus ~$0.025/min Vertex AI (~$0.025/min API-only on your own local RTX 5090).</sub>
+<sub>Published API / plan rates vs. LibreDub on a ~$0.75/hr RTX 5090 plus ~$0.025/min Vertex AI (~$0.025/min API-only on your own local RTX 5090).</sub>
 
 ## Samples
 
@@ -22,7 +22,7 @@ English original stitched into Spanish and French dubs with neural lip-sync (*Te
 
 https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
 
-Watch all 5 multi-speaker demos and provider comparisons (DubSync vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/dubsync-studio/).
+Watch all 5 multi-speaker demos and provider comparisons (LibreDub vs. HeyGen & ElevenLabs + Sync.so) on the [live showcase site](https://hectorrguez.github.io/dubsync-studio/).
 
 ## Quickstart
 
@@ -34,10 +34,10 @@ docker run --rm --gpus all \
   -e GOOGLE_CLOUD_PROJECT=your-gcp-project \
   -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
   ghcr.io/hectorrguez/dubsync-studio:latest \
-  dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
+  libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 ```
 
-- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `dubsync input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
+- **Keep a warm worker between runs:** start `docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" ghcr.io/hectorrguez/dubsync-studio:latest`, then run `pip install -e .` and `libredub input.mp4 --worker-url http://127.0.0.1:8080 --src en --tgt es`.
 - **Build locally from source:** `docker build -t ghcr.io/hectorrguez/dubsync-studio:latest .`
 
 ### Editor / NLE Workflow (DaVinci Resolve & Adobe Premiere Pro)
@@ -46,11 +46,11 @@ Edit the translated script before rendering and export an uncompressed multi-tra
 
 ```bash
 # 1. Generate a standard editable WebVTT script (`dub_script.vtt`) with speaker clone refs & emotion notes
-dubsync input.mov --src en --tgt es --plan-only --out outputs/demo
+libredub input.mov --src en --tgt es --plan-only --out outputs/demo
 
 # 2. Edit lines, speaker voice cues, or clone ref ranges in `outputs/demo/dub_script.vtt`,
 #    then render + export the NLE bundle (re-running only re-synthesizes edited lines)
-dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out outputs/demo
+libredub input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out outputs/demo
 ```
 
 `--nle-bundle` creates `nle_bundle/` containing:
@@ -73,11 +73,11 @@ dubsync input.mov --script outputs/demo/dub_script.vtt --nle-bundle --out output
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="5-stage DubSync Studio pipeline on a single RTX 5090 32 GB GPU plus Vertex AI: Stage 1 Prepare (4.4 GiB VRAM), Stage 2 Direct on Vertex AI (0 GiB), Stage 3 Voice with OpenVoice v2 and audio.cpp Drama 3 (24.98 GiB), Stage 4 Route (0 GiB), Stage 5 Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
+    <img alt="LibreDub pipeline on a single RTX 5090 32 GB GPU plus Vertex AI: Prepare (4.4 GiB VRAM), Direct on Vertex AI (0 GiB), Voice with OpenVoice v2 and audio.cpp Drama 3 (24.98 GiB), Lip-Sync with TBDub 17-NFE DiT and Wan2.2 VAE (18.9 GiB)." src="assets/architecture-light.svg" width="100%" />
   </picture>
 </p>
 
-An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`dubsync/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB:
+An MP4 enters and a lip-synced MP4 with soft subtitles (or an optional DaVinci Resolve / Premiere Pro NLE bundle) leaves. One worker process (`libredub/gpu/worker.py`) runs every GPU stage sequentially and unloads weights between stages, keeping peak VRAM under 25 GiB:
 
 1. **Prepare** — 3-pass vocal/music/crowd/noise separation, dual-threshold hysteresis vocal windows (preserving soft laughs and vocal reactions next to loud shouting), and 25 fps face tracking with active-speaker scoring.
 2. **Direct** — Multimodal translation with speaker casting, calm baseline clone references, vocal reaction tags (`<laugh>`, `<chuckle>`, `<sigh>`), and syllable-budgeted phrasing.

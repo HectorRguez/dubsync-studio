@@ -8,12 +8,12 @@ from typing import Any, Iterator
 
 import pytest
 
-import dubsync.gpu.worker as worker_mod
-from dubsync.gpu.worker import DubSyncWorker
+import libredub.gpu.worker as worker_mod
+from libredub.gpu.worker import LibreDubWorker
 
 
 @pytest.fixture
-def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[DubSyncWorker]:
+def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
     def _normalize(source: Path, out_mp4: Path) -> float:
         out_mp4.write_bytes(b"25fps:" + source.read_bytes())
         return 0.1
@@ -26,12 +26,12 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[DubSyncWorker]:
     monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda: ("pipeline", "prompt"))
     monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda pipeline, prompt: "fast_fn")
     monkeypatch.setattr(worker_mod, "_run_tbdub_slice_impl", _render)
-    w = DubSyncWorker()
+    w = LibreDubWorker()
     yield w
     w.shutdown()
 
 
-def test_render_needs_staged_video_and_recovers_from_an_upload(worker: DubSyncWorker) -> None:
+def test_render_needs_staged_video_and_recovers_from_an_upload(worker: LibreDubWorker) -> None:
     with pytest.raises(FileNotFoundError, match="missing for job 'j1'"):
         worker.run_lipsync_slice(b"", [], {}, stage_job_id="j1")
     out, stats = worker.run_lipsync_slice(b"VIDEO", [{}], {}, stage_job_id="j1")
@@ -41,7 +41,7 @@ def test_render_needs_staged_video_and_recovers_from_an_upload(worker: DubSyncWo
 
 
 def test_render_decodes_while_a_background_load_still_holds_the_gpu(
-    worker: DubSyncWorker, monkeypatch: pytest.MonkeyPatch
+    worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoded = threading.Event()
     monkeypatch.setattr(worker_mod, "_decode_video_frames_rgb", lambda path: (decoded.set(), [b"f"])[1])
@@ -58,7 +58,7 @@ def test_render_decodes_while_a_background_load_still_holds_the_gpu(
 
 
 def test_prepare_stages_files_that_voice_conversion_reuses(
-    worker: DubSyncWorker, monkeypatch: pytest.MonkeyPatch
+    worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     separations: list[bytes] = []
     used_vocals: list[bytes] = []

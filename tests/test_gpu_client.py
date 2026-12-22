@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from dubsync.config import Settings
-from dubsync.gpu.client import GPUClient, _from_json_safe, create_gpu_client
-from dubsync.gpu.server import _to_json_safe, handle_rpc, serve_http
+from libredub.config import Settings
+from libredub.gpu.client import GPUClient, _from_json_safe, create_gpu_client
+from libredub.gpu.server import _to_json_safe, handle_rpc, serve_http
 
 
 class _StubWorker:
@@ -130,14 +130,15 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry() -> None:
 
 
 def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LIBREDUB_WORKER_TOKEN", raising=False)
     monkeypatch.delenv("DUBSYNC_WORKER_TOKEN", raising=False)
-    with pytest.raises(RuntimeError, match="DUBSYNC_WORKER_TOKEN"):
+    with pytest.raises(RuntimeError, match="LIBREDUB_WORKER_TOKEN"):
         serve_http(host="0.0.0.0", port=8080)
 
 
 def test_create_gpu_client_error_when_no_cuda_or_worker_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    import dubsync.gpu.client as client_mod
+    import libredub.gpu.client as client_mod
 
     monkeypatch.setattr(client_mod, "_has_local_cuda", lambda: False)
-    with pytest.raises(RuntimeError, match="DUBSYNC_WORKER_URL"):
+    with pytest.raises(RuntimeError, match="LIBREDUB_WORKER_URL"):
         create_gpu_client(Settings())

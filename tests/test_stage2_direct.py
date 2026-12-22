@@ -6,16 +6,16 @@ import json
 
 import pytest
 
-import dubsync.common.hydrogen as hydrogen
-from dubsync.config import Settings, gpu_cost_usd
-from dubsync.stage2_direct.parsing import (
+import libredub.common.hydrogen as hydrogen
+from libredub.config import Settings, gpu_cost_usd
+from libredub.stage2_direct.parsing import (
     estimate_speech_units,
     parse_hydrogen_director_payload,
     parse_hydrogen_speaker_visuals,
     sanitize_vocal_tags,
     strip_vocal_tags,
 )
-from dubsync.stage2_direct.prompts import build_hydrogen_director_prompt
+from libredub.stage2_direct.prompts import build_hydrogen_director_prompt
 
 
 def test_vocal_tag_sanitization_and_stripping() -> None:

@@ -11,14 +11,14 @@ from typing import Any
 
 import pytest
 
-from dubsync.common.ffmpeg import run_ffmpeg
-from dubsync.common.subtitles import generate_subtitle_files, wrap_subtitle_text
-from dubsync.config import Settings
-from dubsync.gpu.client import GPUClient
-from dubsync.pipeline import run_dubbing_pipeline
-from dubsync.stage2_direct.director import DirectorResult
-from dubsync.stage3_voice.synthesize import VoiceResult
-from dubsync.types import AlignedClip, DubOptions, SpeechSegment
+from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.subtitles import generate_subtitle_files, wrap_subtitle_text
+from libredub.config import Settings
+from libredub.gpu.client import GPUClient
+from libredub.pipeline import run_dubbing_pipeline
+from libredub.stage2_direct.director import DirectorResult
+from libredub.stage3_voice.synthesize import VoiceResult
+from libredub.types import AlignedClip, DubOptions, SpeechSegment
 
 
 def _make_tiny_mp4(path: Path, duration_s: float = 2.0) -> Path:
@@ -123,7 +123,7 @@ def test_full_4stage_pipeline_dag_and_cleanup(tmp_path: Path, monkeypatch: pytes
             gpu_cost_usd=0.01,
         )
 
-    import dubsync.pipeline as pipe_mod
+    import libredub.pipeline as pipe_mod
 
     real_assign_faces = pipe_mod.assign_faces
     faces_assigned = threading.Event()

@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from dubsync.config import Settings
-from dubsync.stage4_lipsync import vision_tiebreak
-from dubsync.stage4_lipsync.routing import (
+from libredub.config import Settings
+from libredub.stage4_lipsync import vision_tiebreak
+from libredub.stage4_lipsync.routing import (
     FaceAssignments,
     assign_faces,
     build_render_jobs,
@@ -17,7 +17,7 @@ from dubsync.stage4_lipsync.routing import (
     classify_shots_by_asd,
     resolve_render_jobs,
 )
-from dubsync.types import SpeechSegment
+from libredub.types import SpeechSegment
 
 
 def test_build_speaker_render_turns_uses_union_of_raw_and_placed() -> None:

@@ -11,19 +11,19 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import pytest
 
-from dubsync.common.ffmpeg import run_ffmpeg
-from dubsync.common.nle_bundle import (
+from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.nle_bundle import (
     AlphaOverlaySpan,
     export_nle_bundle,
     probe_video_stream_info,
 )
-from dubsync.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
-from dubsync.config import Settings
-from dubsync.pipeline import run_dubbing_pipeline
-from dubsync.stage2_direct.proxies import _longest_edge_scale_filter, transcode_director_proxy
-from dubsync.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
-from dubsync.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
-from dubsync.types import AlignedClip, DubOptions, SpeechSegment
+from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
+from libredub.config import Settings
+from libredub.pipeline import run_dubbing_pipeline
+from libredub.stage2_direct.proxies import _longest_edge_scale_filter, transcode_director_proxy
+from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
+from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
+from libredub.types import AlignedClip, DubOptions, SpeechSegment
 
 
 def _make_sine_wav(path: Path, dur_s: float = 1.0, sr: int = 44100) -> Path:
@@ -245,9 +245,9 @@ def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
 def test_pipeline_plan_only_then_script_resume_uses_vtt_refs_and_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import dubsync.pipeline as pipe_mod
-    from dubsync.stage2_direct.director import DirectorResult
-    from dubsync.stage3_voice.synthesize import VoiceResult
+    import libredub.pipeline as pipe_mod
+    from libredub.stage2_direct.director import DirectorResult
+    from libredub.stage3_voice.synthesize import VoiceResult
 
     src_mp4 = _make_test_mp4(tmp_path / "clip.mp4", w=320, h=180, fps="25/1", dur_s=1.2)
     bg_wav_src = _make_sine_wav(tmp_path / "raw_bg.wav", dur_s=1.2)
@@ -303,7 +303,7 @@ def test_pipeline_plan_only_then_script_resume_uses_vtt_refs_and_cache(
     def _fake_voice_synth(segments, bg_wav, work_dir, *, engine, **kwargs):
         anc_wav = _make_sine_wav(work_dir / "anc.wav", dur_s=0.5)
         anchors, _ = engine.convert_anchors({"SPEAKER_00": (anc_wav, "Hola")})
-        from dubsync.stage3_voice.batching import TTSBatch
+        from libredub.stage3_voice.batching import TTSBatch
 
         batches = [
             TTSBatch(

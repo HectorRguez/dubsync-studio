@@ -1,6 +1,6 @@
 # License Inventory
 
-DubSync Studio application source code is licensed under the **MIT License** ([LICENSE](LICENSE)).
+LibreDub application source code is licensed under the **MIT License** ([LICENSE](LICENSE)).
 
 ## Third-Party Models & Runtimes
 

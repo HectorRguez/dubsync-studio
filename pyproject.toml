@@ -3,7 +3,7 @@ requires = ["setuptools>=69.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dubsync"
+name = "libredub"
 version = "2.0.0"
 description = "Single-GPU RTX 5090 video dubbing and visual lip-sync pipeline"
 readme = "README.md"
@@ -23,10 +23,10 @@ dev = [
 ]
 
 [project.scripts]
-dubsync = "dubsync.cli:main"
+libredub = "libredub.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["dubsync*"]
+include = ["libredub*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

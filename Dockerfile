@@ -1,11 +1,11 @@
-# DubSync Studio — Local Single-GPU RTX 5090 (32 GB Blackwell sm_120) Image
+# LibreDub — Local Single-GPU RTX 5090 (32 GB Blackwell sm_120) Image
 #
 # Run a video directly in-process:
 #   docker run --rm --gpus all -v "$PWD/models:/models" -v "$PWD:/work" \
 #     -e GOOGLE_CLOUD_PROJECT=your-project \
 #     -v "$HOME/.config/gcloud:/root/.config/gcloud:ro" \
 #     ghcr.io/hectorrguez/dubsync-studio:latest \
-#     dubsync /work/input.mp4 --src en --tgt es --out /work/outputs/demo
+#     libredub /work/input.mp4 --src en --tgt es --out /work/outputs/demo
 #
 # Or keep a warm local HTTP worker running:
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD/models:/models" \
@@ -22,8 +22,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
     TORCH_CUDA_ARCH_LIST="12.0" \
     CUDA_HOME=/usr/local/cuda \
-    DUBSYNC_MODELS_DIR=/models \
-    DUBSYNC_WORKER_PORT=8080 \
+    LIBREDUB_MODELS_DIR=/models \
+    LIBREDUB_WORKER_PORT=8080 \
     AUDIOCPP_SERVER_BIN=/usr/local/bin/audiocpp_server \
     TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
     TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
     && ln -sf /opt/venv/bin/python /usr/local/bin/python \
-    && ln -sf /opt/venv/bin/dubsync /usr/local/bin/dubsync \
+    && ln -sf /opt/venv/bin/libredub /usr/local/bin/libredub \
     && pip install --upgrade pip setuptools wheel
 
 # PyTorch 2.11 + CUDA 12.8 (sm_120 Blackwell)
@@ -106,8 +106,8 @@ RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /tmp/audio.cpp 
 
 WORKDIR /app
 COPY pyproject.toml LICENSE README.md /app/
-COPY dubsync/ /app/dubsync/
+COPY libredub/ /app/libredub/
 RUN pip install --no-deps -e /app
 
 EXPOSE 8080
-CMD ["/opt/venv/bin/python", "-m", "dubsync.gpu.server", "--host", "0.0.0.0", "--allow-insecure-no-auth"]
+CMD ["/opt/venv/bin/python", "-m", "libredub.gpu.server", "--host", "0.0.0.0", "--allow-insecure-no-auth"]

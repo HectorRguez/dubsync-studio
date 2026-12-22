@@ -7,23 +7,23 @@ import struct
 import wave
 from pathlib import Path
 
-from dubsync.common.vertex import resolve_bcp47_language_code
-from dubsync.stage3_voice.anchors import write_vertex_audio_payload
-from dubsync.stage3_voice.batching import (
+from libredub.common.vertex import resolve_bcp47_language_code
+from libredub.stage3_voice.anchors import write_vertex_audio_payload
+from libredub.stage3_voice.batching import (
     TTSBatch,
     _clean_text_for_drama3,
     coalesce_tts_batches,
     select_speaker_anchor_text,
 )
-from dubsync.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
-from dubsync.stage3_voice.mix import assemble_timeline_and_mix
-from dubsync.stage3_voice.timing import (
+from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
+from libredub.stage3_voice.mix import assemble_timeline_and_mix
+from libredub.stage3_voice.timing import (
     calibrate_anchor_pace,
     compute_bounded_atempo,
     fast_wav_duration,
     trim_tts_silence,
 )
-from dubsync.types import AlignedClip, SpeechSegment
+from libredub.types import AlignedClip, SpeechSegment
 
 
 def _write_tone_wav(path: Path, *, sr: int = 24000, lead_sil_s: float = 0.0, tone_s: float = 1.0, tail_sil_s: float = 0.0, amp: float = 0.35) -> Path:
@@ -128,7 +128,7 @@ def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
 
 def test_assemble_timeline_and_mix_preserves_intelligibility_over_loud_bg(tmp_path: Path) -> None:
     """A softer secondary speaker over loud music must stay clearly above the local BG level."""
-    from dubsync.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _percentile_active_rms_db, _read_pcm16_stereo
+    from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _percentile_active_rms_db, _read_pcm16_stereo
 
     # Dubbed clip at ~-16 dB RMS; loud background music at ~-18 dB RMS (amp=0.18 -> ~-18 dB RMS)
     c0 = _write_tone_wav(tmp_path / "barley.wav", sr=44100, tone_s=1.2, amp=0.22)

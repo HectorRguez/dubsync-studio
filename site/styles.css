@@ -58,7 +58,7 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
 }
 
 /* ==========================================================================
-   Apple Liquid Glass Dark · Midnight Indigo canvas · amber reserved for the logo and "ours" in the comparisons
+   Apple Liquid Glass Dark · Midnight Indigo canvas · indigo brand accent, used only for the logo and "ours" in the comparisons
    ========================================================================== */
 :root{
   --bg:#05060c;
@@ -66,16 +66,15 @@ input[data-seek]::-moz-range-thumb{width:var(--seek-thumb-w,12px);height:var(--s
   --ink-2:rgba(235,236,245,.72);
   --ink-3:rgba(235,236,245,.5);
   --hair:rgba(255,255,255,.085);
-  --accent:#fbbf24;
-  --accent-deep:#ea580c;
-  --accent-soft:rgba(251,191,36,.14);
+  --accent:#a9a7f7;
   /* timeline track colours */
   --c-v2:#e9c46a;
   --c-v1:#a9b0bf;
   --c-a1:#86c5bb;
   --c-a2:#aaa4d6;
   --c-a3:#93bdd6;
-  --w:min(1120px, calc(100vw - 48px));
+  /* one column width for everything: the hero video sized to fit the first screen */
+  --w:min(1120px, calc(100vw - 48px), max(880px, calc((100vh - 330px) * 2.397)));
   --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
   --display:-apple-system,BlinkMacSystemFont,"SF Pro Display","Inter",system-ui,sans-serif;
   --mono:"Geist Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
@@ -142,11 +141,11 @@ kbd{
 /* ---------- Liquid Glass top banner ---------- */
 .topbar-wrap{
   position:fixed;left:0;right:0;top:14px;z-index:40;
-  display:flex;justify-content:center;padding:0 24px;pointer-events:none;
+  display:flex;justify-content:center;pointer-events:none;
 }
 .topbar{
   pointer-events:auto;
-  width:min(1120px, 100%);height:56px;padding:0 9px 0 18px;border-radius:999px;
+  width:var(--w);height:56px;padding:0 9px 0 18px;border-radius:999px;
   display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px;
   -webkit-backdrop-filter:blur(30px) saturate(130%);backdrop-filter:blur(30px) saturate(130%);
   background:rgba(20,21,32,.58);
@@ -166,6 +165,7 @@ kbd{
 .brand{display:inline-flex;align-items:center;gap:10px;min-width:0;justify-self:start}
 .brand-mark{flex:none;width:26px;height:26px;display:block}
 .brand-name{font:600 15.5px/1 var(--display);letter-spacing:-.02em;color:var(--ink);white-space:nowrap}
+.brand-name i{font-style:normal;font-weight:400;color:var(--ink-2)}
 .nav-links{display:flex;align-items:center;gap:2px}
 .nav-links a{
   padding:8px 14px;border-radius:999px;font-size:13.5px;font-weight:500;color:var(--ink-2);
@@ -195,7 +195,7 @@ kbd{
 /* ---------- 1. hero: contained cinema player ---------- */
 .hero{position:relative;z-index:1;padding-top:98px;overflow-x:clip}
 /* never taller than the first viewport allows: banner above, switcher and headline below */
-.hero-frame{position:relative;width:min(var(--w), max(600px, calc((100vh - 330px) * 2.397)));margin:0 auto}
+.hero-frame{position:relative;width:var(--w);margin:0 auto}
 /* live ambilight: the low-res canvas mirrors the film and bleeds past the frame */
 .hero-glow{
   position:absolute;left:-7%;top:-9%;width:114%;height:138%;z-index:0;
@@ -222,6 +222,7 @@ kbd{
 .hero-langs .opt{flex:none;padding:8px 19px;border-radius:999px;font-size:14px;font-weight:500;color:var(--ink-2);white-space:nowrap;transition:color .2s}
 .hero-langs .opt:hover{color:var(--ink)}
 .hero-langs .opt[aria-pressed="true"]{color:var(--ink)}
+.opt-orig{margin-left:7px;font-size:12px;font-weight:400;color:var(--ink-3)}
 
 .lede{
   width:var(--w);margin:clamp(22px, 3.2vw, 44px) auto clamp(26px, 3.2vw, 42px);text-align:center;text-wrap:balance;
@@ -510,8 +511,7 @@ a.tag--key:hover{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1px rgb
 .d-drift.is-zero{font-weight:400;color:var(--ink-3)}
 
 /* ---------- 5. language samples ---------- */
-.langs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:34px 20px}
-.tile:first-child{grid-column:1 / -1}
+.langs{display:grid;grid-template-columns:1fr;gap:clamp(40px, 5vw, 64px)}
 .tile-media{border-radius:24px;background:#05060c;box-shadow:0 0 0 1px rgba(255,255,255,.09),0 40px 70px -44px rgba(0,0,0,.9)}
 .tile-play{border-radius:inherit}
 .tile-play .glyph{position:absolute;left:14px;bottom:14px;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-size:22px;
@@ -519,12 +519,6 @@ a.tag--key:hover{background:rgba(255,255,255,.16);box-shadow:inset 0 0 0 1px rgb
   background:linear-gradient(180deg,rgba(40,42,58,.50),rgba(16,17,26,.50));border:1px solid rgba(255,255,255,.09);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.24);transition:opacity .3s}
 .tile-bar{color:#fff;z-index:1}
-.pills{position:absolute;right:14px;bottom:14px;z-index:2;display:flex;padding:4px;border-radius:999px;
-  -webkit-backdrop-filter:blur(28px) saturate(130%);backdrop-filter:blur(28px) saturate(130%);
-  background:linear-gradient(180deg,rgba(40,42,58,.50),rgba(16,17,26,.50));border:1px solid rgba(255,255,255,.09);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.24)}
-.pill{padding:8px 14px;border-radius:999px;font-size:13px;font-weight:600;color:var(--ink-2);transition:color .2s}
-.pill[aria-pressed="true"]{color:var(--ink)}
 .tile-meta{padding:13px 6px 0}
 .tile-title{font:600 18px/1.2 var(--display);letter-spacing:-.02em}
 
@@ -556,9 +550,6 @@ footer a:hover{color:var(--ink)}
   .pstep:not(:last-child)::after{display:none}
   .pcell{width:150px;height:auto;min-height:104px}
   .pstep-txt{flex:1;align-self:center;padding:8px 6px 10px 0}
-
-  .langs{grid-template-columns:1fr}
-  .tile:first-child{grid-column:auto}
 }
 
 /* ---------- mobile ---------- */
@@ -613,7 +604,6 @@ footer a:hover{color:var(--ink)}
   .sheet{border-radius:24px}
   .langs{gap:24px}
   .tile-play .glyph{left:10px;bottom:10px;width:38px;height:38px;font-size:19px}
-  .pills{right:10px;bottom:10px;padding:3px}
-  .pill{padding:6px 11px;font-size:12px}
+  .opt-orig{margin-left:5px;font-size:11px}
   .tile-title{font-size:16px}
 }

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from dubsync.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
-from dubsync.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
-from dubsync.stage1_prepare.windows import (
+from libredub.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
+from libredub.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
+from libredub.stage1_prepare.windows import (
     build_speaker_reference_windows,
     extract_vocal_windows_from_envelope,
     vocal_envelope_db,
 )
-from dubsync.types import SpeechSegment
+from libredub.types import SpeechSegment
 
 
 def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:

@@ -13,7 +13,7 @@
   };
   const TRACK_NAMES = {
     original: 'Original',
-    dubsync: 'DubSync Studio',
+    dubsync: 'LibreDub',
     heygen_precision: 'HeyGen',
     elevenlabs_sync2: 'ElevenLabs + Sync v2',
     elevenlabs_sync2_pro: 'ElevenLabs + Sync v2 Pro',
@@ -107,6 +107,14 @@
     if (group.classList.contains('scroll-x') && btn.scrollIntoView && group.scrollWidth > group.clientWidth) {
       group.scrollTo({ left: btn.offsetLeft - (group.clientWidth - btn.offsetWidth) / 2, behavior: 'smooth' });
     }
+  }
+
+  // One label style for every language switcher: the code, plus a quiet "original" on the source track.
+  function langLabel(btn, code, isOriginal, fullName) {
+    btn.append(el('span', 'opt-t', String(code).toUpperCase()));
+    if (isOriginal) btn.append(el('small', 'opt-orig', 'original'));
+    btn.title = fullName;
+    btn.setAttribute('aria-label', fullName);
   }
 
   function wireHudPlayer(stageEl, videoEl, playBtns, seekEl, curEl, durEl, muteBtn, fsBtn, fallbackDurS) {
@@ -365,7 +373,7 @@
         b.type = 'button';
         b.dataset.id = t.id;
         b.setAttribute('aria-pressed', String(t.id === dTrack.id));
-        b.append(el('span', 'opt-t', t.label));
+        langLabel(b, t.id, /^original/i.test(t.label), t.label);
         b.addEventListener('click', () => {
           if (t === dTrack) return;
           dTrack = t;
@@ -411,15 +419,14 @@
         if (isFinite(v.duration) && v.duration > 0) bar.style.setProperty('--p', (v.currentTime / v.duration) * 100 + '%');
       });
 
-      const pills = el('div', 'pills seg');
+      const pills = el('div', 'hero-langs glass-dark seg scroll-x');
       pills.setAttribute('role', 'group');
       pills.setAttribute('aria-label', name + ' language');
       pills.append(el('span', 'thumb'));
       l.tracks.forEach((t) => {
-        const b = el('button', 'opt pill', t.code);
+        const b = el('button', 'opt');
         b.type = 'button';
-        b.title = t.lang;
-        b.setAttribute('aria-label', t.lang);
+        langLabel(b, t.code, /^original/i.test(t.lang), t.lang);
         b.setAttribute('aria-pressed', String(t === start));
         b.addEventListener('click', () => { press(pills, b); swap(tile, v, url(t.file)); });
         pills.append(b);
@@ -440,6 +447,33 @@
     window.addEventListener('resize', syncAllThumbs);
     window.addEventListener('load', syncAllThumbs);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncAllThumbs);
+  }
+
+  /* ---------- pipeline: keep every stage blurb on the same number of lines ---------- */
+  // Line breaks depend on each sentence's words, so equal lengths alone do not guarantee equal
+  // line counts. Blurbs that come up short are narrowed a few pixels until they match the longest.
+  const blurbs = $$('.pstep p');
+  const lineCount = (p) => Math.round(p.getBoundingClientRect().height / parseFloat(getComputedStyle(p).lineHeight));
+  function evenBlurbs() {
+    blurbs.forEach((p) => { p.style.maxWidth = ''; });
+    const target = Math.max(...blurbs.map(lineCount));
+    blurbs.forEach((p) => {
+      if (lineCount(p) === target) return;
+      let lo = p.clientWidth / 2;
+      let hi = p.clientWidth;
+      for (let i = 0; i < 9; i++) {
+        const mid = (lo + hi) / 2;
+        p.style.maxWidth = mid + 'px';
+        if (lineCount(p) >= target) lo = mid; else hi = mid;
+      }
+      p.style.maxWidth = Math.floor(lo) + 'px';
+    });
+  }
+  if (blurbs.length > 1) {
+    evenBlurbs();
+    window.addEventListener('resize', evenBlurbs);
+    window.addEventListener('load', evenBlurbs);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(evenBlurbs);
   }
 
   /* ---------- top banner: mark the section in view ---------- */

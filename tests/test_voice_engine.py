@@ -16,12 +16,12 @@ from typing import Any
 
 import pytest
 
-import dubsync.common.hydrogen as hydrogen_mod
-import dubsync.stage3_voice.anchors as anchors_mod
-from dubsync.config import Settings
-from dubsync.stage3_voice.engine import VoiceEngine
-from dubsync.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
-from dubsync.types import DubOptions, SpeechSegment
+import libredub.common.hydrogen as hydrogen_mod
+import libredub.stage3_voice.anchors as anchors_mod
+from libredub.config import Settings
+from libredub.stage3_voice.engine import VoiceEngine
+from libredub.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
+from libredub.types import DubOptions, SpeechSegment
 
 LONG_LINE = "Esta frase es muchísimo más larga de lo que cabe en una ventana tan corta."
 SHORT_LINE = "Esta frase ya cabe."

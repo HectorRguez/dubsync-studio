@@ -42,8 +42,8 @@
         },
         {
           "id": "dubsync",
-          "provider": "DubSync Studio",
-          "tier": "Ours · 1× RTX 5090",
+          "provider": "LibreDub",
+          "tier": "RTX 5090 + Vertex AI",
           "released": "Sep–Nov 2026 (TBDub V1.1 / Drama 3 / Hydrogen)",
           "highlight": true,
           "file": "01_tears_of_steel_es.mp4?v=3",
@@ -118,8 +118,8 @@
         },
         {
           "id": "dubsync",
-          "provider": "DubSync Studio",
-          "tier": "Ours · 1× RTX 5090",
+          "provider": "LibreDub",
+          "tier": "RTX 5090 + Vertex AI",
           "released": "Sep–Nov 2026 (TBDub V1.1 / Drama 3 / Hydrogen)",
           "highlight": true,
           "file": "05_wh_press_briefing_es.mp4",
