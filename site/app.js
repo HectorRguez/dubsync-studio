@@ -281,7 +281,7 @@
         <tr>
           <th scope="col">Provider</th>
           <th scope="col" class="num">Cost</th>
-          <th scope="col" class="num">Time</th>
+          <th scope="col" class="num">Runtime</th>
         </tr>
       </thead>`;
     const tbody = el('tbody');
