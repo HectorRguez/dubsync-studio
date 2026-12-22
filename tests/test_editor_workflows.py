@@ -153,12 +153,15 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
 
     rgba = _build_straight_alpha_frame(src, patch, [40, 30, 104, 94], alpha=0.5, mask_u8=mask)
     assert rgba.shape == (128, 160, 4)
-    # Outside bbox: alpha is 0, RGB stays un-multiplied source (180), NOT black (0)
+    # Outside mask: alpha is 0 and RGB is zeroed (pure transparent cutout, compact ProRes)
     assert int(rgba[5, 5, 3]) == 0
-    assert tuple(int(v) for v in rgba[5, 5, :3]) == (180, 180, 180)
-    # Inside masked region: RGB is patched (220), alpha is 200 * 0.5 = 100
+    assert tuple(int(v) for v in rgba[5, 5, :3]) == (0, 0, 0)
+    # Inside masked region: RGB is un-multiplied patched (220), alpha is 200 * 0.5 = 100
     assert int(rgba[60, 70, 3]) == 100
     assert tuple(int(v) for v in rgba[60, 70, :3]) == (220, 220, 220)
+    # Immediately outside feathered border (within 4 px DCT margin): un-multiplied RGB preserved, alpha=0
+    assert int(rgba[44, 70, 3]) == 0
+    assert tuple(int(v) for v in rgba[44, 70, :3]) == (220, 220, 220)
 
     mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
     _encode_rgba_frames_prores4444([rgba] * 5, mov, src_fps=25, target_fps_str="24000/1001")
