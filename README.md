@@ -26,7 +26,7 @@ Paste this into **Claude Code**, **Codex**, **Antigravity**, or **Cursor**. Your
 Clone https://github.com/HectorRguez/libredub, read AGENTS.md, and dub film.mp4 into Spanish.
 ```
 
-Ask your agent to include a **DaVinci Resolve / Premiere Pro timeline** if you want an editable project (`timeline.otioz`, `timeline.otio`, or FCP7 XML) with the untouched original video on V1, toggleable per-shot lip-sync overlays on V2 (`D` / `Shift+E`), and separate music/SFX and per-speaker dialogue tracks. On Mac App Store Resolve, move `timeline.otioz` into `~/Movies` before importing.
+Ask your agent to include a **DaVinci Resolve / Premiere Pro timeline** if you want an editable project (`timeline.otioz`, `timeline.otio`, or FCP7 XML) with the untouched original video on V1, per-shot lip-sync overlays on V2, and separate music/SFX and per-speaker dialogue tracks.
 
 ## Architecture
 
