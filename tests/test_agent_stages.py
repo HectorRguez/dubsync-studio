@@ -250,6 +250,6 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
     assert agents_md == AGENT_GUIDE
     assert cli_main(["guide"]) == 0
     assert capsys.readouterr().out == AGENT_GUIDE
-    for cmd in ("libredub prepare", "libredub voice", "libredub render", "--with-whisper", "Vast.ai"):
-        assert cmd in agents_md
+    for token in ("/v1/jobs/prepare", "/v1/jobs/$JOB_ID/voice", "/v1/jobs/$JOB_ID/render", "with_whisper", "Vast.ai"):
+        assert token in agents_md
     assert "skill" not in agents_md.lower()

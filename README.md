@@ -22,24 +22,24 @@ See all 5 multi-speaker demos and commercial comparisons (HeyGen, ElevenLabs + S
 
 ## Quickstart
 
-Paste this into **Claude Code**, **Codex**, **Antigravity**, or **Cursor** (your agent reads [`AGENTS.md`](AGENTS.md) and handles setup, GPU routing, and every stage):
+Paste this into **Claude Code**, **Codex**, **Antigravity**, or **Cursor** (your agent reads [`AGENTS.md`](AGENTS.md), starts the GPU container locally or on Vast.ai, and drives every stage over HTTP—no local `pip install` or `ffmpeg` needed):
 
 ```text
-Install LibreDub from https://github.com/HectorRguez/libredub, read AGENTS.md, and dub film.mp4 into Spanish.
+Clone https://github.com/HectorRguez/libredub, read AGENTS.md, and dub film.mp4 into Spanish.
 ```
 
-Under the hood, your agent checks for a local 16 GB+ NVIDIA GPU (or asks before renting a Vast.ai GPU with auto-destroy), listens directly or passes `--with-whisper`, and runs three composable stages:
+Under the hood, the container exposes three stateful HTTP stages (video uploaded once):
 
-```bash
-libredub prepare film.mp4 --out out/ --src en [--with-whisper]
-libredub voice   film.mp4 --script out/dub_script.vtt --out out/
-libredub render  film.mp4 --out out/ [--nle-bundle]
+```text
+POST /v1/jobs/prepare            -> proxy.mp4, shot sheet, optional Whisper transcript
+POST /v1/jobs/<id>/voice         -> dubbed audio, timing report, ambiguous-shot tiebreak
+POST /v1/jobs/<id>/render        -> final_dubbed.mp4 (+ optional timeline.otioz)
 ```
 
 <details>
-<summary><strong>DaVinci Resolve &amp; Premiere Pro export (<code>--nle-bundle</code>)</strong> — editable timeline, ProRes 4444 alpha mouth patches, 48 kHz stems</summary>
+<summary><strong>DaVinci Resolve &amp; Premiere Pro export (<code>?nle_bundle=true</code>)</strong> — editable timeline, ProRes 4444 alpha mouth patches, 48 kHz stems</summary>
 
-Exports `timeline.otioz` (self-contained 1-click Resolve bundle; on Mac App Store Resolve, move it into `~/Movies` first due to the macOS sandbox), `timeline.otio` (Resolve, Premiere 26+), and `timeline_fcp7.xml` (Resolve, Premiere 24/25+) conformed to source FPS: **V1** untouched master, **V2** trimmed ProRes 4444 (`yuva444p10le`) straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle), **A1** 48 kHz 24-bit music/SFX stem, and **A2+** per-speaker dry dialogue stems across landscape, square, and vertical videos. Re-running `libredub voice` reuses cached voices and unchanged lines.
+Exports `timeline.otioz` (self-contained 1-click Resolve bundle; on Mac App Store Resolve, move it into `~/Movies` first due to the macOS sandbox), `timeline.otio` (Resolve, Premiere 26+), and `timeline_fcp7.xml` (Resolve, Premiere 24/25+) conformed to source FPS: **V1** untouched master, **V2** trimmed ProRes 4444 (`yuva444p10le`) straight-alpha mouth patches per shot (`D` / `Shift+E` to toggle), **A1** 48 kHz 24-bit music/SFX stem, and **A2+** per-speaker dry dialogue stems across landscape, square, and vertical videos. Re-posting `dub_script.vtt` to `/voice` reuses cached voices and unchanged lines.
 
 </details>
 
@@ -71,9 +71,9 @@ One sequential worker (`libredub/gpu/worker.py`) unloads weights between stages 
 
 | Stage | Components |
 |---|---|
-| **Audio separation & ASR** | [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer), [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance), optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (`--with-whisper`) |
+| **Audio separation & ASR** | [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer + Mel-Band RoFormer), [Resemble-Enhance](https://huggingface.co/ResembleAI/resemble-enhance), optional [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (`with_whisper=true`) |
 | **Face tracking & ASD** | [RetinaFace-PyTorch](https://github.com/yakhyo/retinaface-pytorch), [OC-SORT](https://github.com/noahcao/OC_SORT), [Light-ASD](https://github.com/Junhua-Liao/Light-ASD) |
-| **Direction & routing** | Your coding agent via [`AGENTS.md`](AGENTS.md) / `libredub guide` |
+| **Direction & routing** | Your coding agent via [`AGENTS.md`](AGENTS.md) |
 | **Voice cloning & TTS** | [OpenVoiceV2](https://huggingface.co/myshell-ai/OpenVoiceV2) ([code](https://github.com/myshell-ai/OpenVoice)), [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) ([Drama-3-GGUF](https://huggingface.co/Jmica/Drama-3-GGUF) via [audio.cpp](https://github.com/0xShug0/audio.cpp)) |
 | **Neural lip-sync** | [TBDub](https://github.com/TaoLiveAIGC/TBDub) ([weights](https://huggingface.co/TaoLiveAIGC/TBDub)), [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), [HuBERT](https://huggingface.co/facebook/hubert-large-ll60k), [SageAttention 2++](https://github.com/thu-ml/SageAttention) |
 

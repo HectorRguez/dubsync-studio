@@ -1,0 +1,278 @@
+"""End-to-end tests for the stateful Docker HTTP job endpoints (`/v1/jobs/*`)."""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+import subprocess
+import threading
+import wave
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from libredub.common.ffmpeg import encode_wav_to_flac_bytes
+from libredub.gpu.jobs import JobStore
+from libredub.gpu.server import create_http_server
+
+
+def _make_wav_bytes(duration_s: float = 1.5, sr: int = 24000, freq: float = 320.0) -> bytes:
+    import io
+
+    n = int(sr * duration_s)
+    samples = [int(0.25 * 32767.0 * math.sin(2.0 * math.pi * freq * i / sr)) for i in range(n)]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{n}h", *samples))
+    return buf.getvalue()
+
+
+def _make_mp4(path: Path, duration_s: float = 3.0) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c=0x223344:s=320x180:r=25:d={duration_s}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={duration_s}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def _make_jpg_bytes(tmp_path: Path) -> bytes:
+    p = tmp_path / "kf.jpg"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x334455:s=320x180:d=0.1",
+            "-frames:v", "1", str(p),
+        ],
+        check=True,
+    )
+    return p.read_bytes()
+
+
+class _StubWorker:
+    def __init__(self, tmp_path: Path) -> None:
+        self.kf_jpg = _make_jpg_bytes(tmp_path)
+        bg_wav = tmp_path / "bg_src.wav"
+        bg_wav.write_bytes(_make_wav_bytes(3.0, sr=44100, freq=180.0))
+        self.bg_flac = encode_wav_to_flac_bytes(bg_wav)
+        self.anchor_wav = _make_wav_bytes(1.6, sr=24000, freq=260.0)
+        self.short_take_wav = _make_wav_bytes(0.6, sr=24000, freq=340.0)
+        self.prepare_calls: list[dict[str, Any]] = []
+        self.rendered_jobs: list[dict[str, Any]] = []
+        self.rendered_nle = False
+        self.cleaned: list[str] = []
+
+    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, transcribe: bool = False, source_lang: str = ""):
+        self.prepare_calls.append({"transcribe": transcribe, "source_lang": source_lang})
+        stats: dict[str, Any] = {
+            "usd": 0.002,
+            "vocals_rms_10hz_db": [-20.0] * 30,
+            "vocal_env_25hz_db": [-60.0] * 5 + [-18.0] * 60 + [-60.0] * 10,
+        }
+        if transcribe:
+            stats["transcript"] = {
+                "model": "openai/whisper-large-v3-turbo",
+                "language": source_lang or "en",
+                "wall_s": 1.1,
+                "full_text": "You're a rock star.",
+                "segments": [{"start": 0.2, "end": 1.6, "text": "You're a rock star."}],
+                "words": [{"w": "star.", "start": 1.2, "end": 1.6}],
+                "untranscribed_vocal_tails": [
+                    {"start_s": 1.6, "end_s": 2.6, "duration_s": 1.0, "after_word": "star.", "window": [0.2, 2.6]}
+                ],
+            }
+        raw_tracks = {
+            "total_frames": 75,
+            "cut_indices": [],
+            "shots": [
+                {
+                    "shot_id": 0,
+                    "s0": 0,
+                    "s1": 75,
+                    "keyframe_idx": 20,
+                    "keyframe_jpg": self.kf_jpg,
+                    "tracks": [
+                        {"track_id": 0, "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},
+                        {"track_id": 1, "bboxes": [[180, 20, 280, 120]] * 75, "asd_scores": [0.02] * 75},
+                    ],
+                }
+            ],
+            "stats": {},
+        }
+        return self.bg_flac, stats, raw_tracks
+
+    def synthesize_anchor_local(self, text: str, *, target_lang: str, accent: str, casting: str = "", speaker_id: str = "SPEAKER_00") -> bytes:
+        return self.anchor_wav
+
+    def convert_voices_batch(self, _ref_windows, clips_by_speaker, **_kw):
+        return {key: wav for pairs in clips_by_speaker.values() for key, wav in pairs}, {"usd": 0.0005}
+
+    def synthesize_drama3_batch(self, _refs, jobs):
+        return {j["key"]: self.short_take_wav for j in jobs}, {"usd": 0.001, "clips_synthesized": len(jobs)}
+
+    def run_lipsync_slice(self, video_bytes, render_jobs, _audio_map, **kw):
+        self.rendered_jobs = list(render_jobs)
+        self.rendered_nle = bool(kw.get("export_alpha_overlays", False))
+        return video_bytes, {"spans_rendered": len(render_jobs), "actual_run_usd": 0.005}
+
+    def cleanup_job(self, stage_job_id: str) -> bool:
+        self.cleaned.append(stage_job_id)
+        return True
+
+
+SAMPLE_VTT = """WEBVTT
+
+NOTE libredub: v1 | src=en | tgt=es | accent=Spain (Castilian Madrid)
+
+NOTE speaker SPEAKER_00 | ref: 00:00.200-00:01.500 | voice: Warm male baritone | visual: Man on the left
+
+NOTE source: You're a rock star.
+style: Warm banter | energy: +0.0dB
+
+1
+00:00:00.200 --> 00:00:02.600
+<v SPEAKER_00>¡Eres una estrella! <chuckle></v>
+"""
+
+
+@pytest.fixture()
+def http_job_env(tmp_path: Path):
+    worker = _StubWorker(tmp_path)
+    store = JobStore(tmp_path / "jobs")
+    token = "test-secret-token"
+    httpd = create_http_server("127.0.0.1", 0, worker=worker, token=token, job_store=store)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{port}", token, worker, store, tmp_path
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
+    base_url, token, worker, store, tmp_path = http_job_env
+    src_mp4 = _make_mp4(tmp_path / "clip.mp4", duration_s=3.0)
+    mp4_bytes = src_mp4.read_bytes()
+    auth = {"Authorization": f"Bearer {token}"}
+
+    with httpx.Client(base_url=base_url, timeout=60.0) as client:
+        # 1. /health is unauthenticated; /v1/jobs/* enforces Bearer token
+        r_health = client.get("/health")
+        assert r_health.status_code == 200 and r_health.json()["ok"] is True
+
+        assert client.post("/v1/jobs/prepare", content=mp4_bytes).status_code == 401
+        assert client.post("/v1/jobs/prepare", content=mp4_bytes, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+        # 2. Multipart prepare with Whisper enabled
+        r_prep = client.post(
+            "/v1/jobs/prepare",
+            headers=auth,
+            data={"src": "en", "with_whisper": "true"},
+            files={"file": ("clip.mp4", mp4_bytes, "video/mp4")},
+        )
+        assert r_prep.status_code == 200, r_prep.text
+        prep = r_prep.json()
+        job_id = prep["job_id"]
+        assert prep["ok"] is True
+        assert worker.prepare_calls[-1] == {"transcribe": True, "source_lang": "en"}
+        assert len(prep["untranscribed_vocal_tails"]) == 1
+        assert "proxy_mp4" in prep["files"]
+        assert "transcript_json" in prep["files"]
+        assert "contact_sheet_jpg" in prep["files"]
+
+        # Download prepare artifacts
+        r_tr = client.get(prep["files"]["transcript_json"], headers=auth)
+        assert r_tr.status_code == 200
+        assert r_tr.json()["full_text"] == "You're a rock star."
+        r_proxy = client.get(prep["files"]["proxy_mp4"], headers=auth)
+        assert r_proxy.status_code == 200 and len(r_proxy.content) > 100
+
+        # 3. Upload dub_script.vtt as raw body (curl --data-binary style)
+        r_voice = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=SAMPLE_VTT.encode("utf-8"))
+        assert r_voice.status_code == 200, r_voice.text
+        voice = r_voice.json()
+        assert voice["flagged_timing_count"] == 1
+        assert voice["ambiguous_shots_count"] == 1
+        assert "timing_report_json" in voice["files"]
+        assert "ambiguous_shots_jpg" in voice["files"]
+        assert "ambiguous_shots_json" in voice["files"]
+
+        # Download timing_report.json & ambiguous_shots.jpg
+        r_timing = client.get(voice["files"]["timing_report_json"], headers=auth)
+        assert r_timing.status_code == 200 and "flagged" in r_timing.json()
+        r_ambig = client.get(voice["files"]["ambiguous_shots_jpg"], headers=auth)
+        assert r_ambig.status_code == 200 and r_ambig.content[:2] == b"\xff\xd8"
+
+        # 4. Render with face_overrides.json + nle_bundle=true
+        overrides = {"assignments": [{"shot_id": 0, "speaker_id": "SPEAKER_00", "track_id": 1}]}
+        r_render = client.post(
+            f"/v1/jobs/{job_id}/render?nle_bundle=true",
+            headers={**auth, "Content-Type": "application/json"},
+            content=json.dumps(overrides).encode("utf-8"),
+        )
+        assert r_render.status_code == 200, r_render.text
+        ren = r_render.json()
+        assert ren["ok"] is True
+        assert worker.rendered_nle is True
+        assert len(worker.rendered_jobs) == 1 and worker.rendered_jobs[0]["track_id"] == 1
+        assert "final_dubbed_mp4" in ren["files"]
+        assert "timeline_otioz" in ren["files"]
+
+        r_mp4 = client.get(ren["files"]["final_dubbed_mp4"], headers=auth)
+        assert r_mp4.status_code == 200 and len(r_mp4.content) > 1000
+        r_otioz = client.get(ren["files"]["timeline_otioz"], headers=auth)
+        assert r_otioz.status_code == 200 and r_otioz.content[:2] == b"PK"
+
+        # 5. Raw binary upload for prepare (curl --data-binary style)
+        r_prep2 = client.post(
+            "/v1/jobs/prepare?src=en&filename=raw_clip.mp4",
+            headers=auth,
+            content=mp4_bytes,
+        )
+        assert r_prep2.status_code == 200
+        assert worker.prepare_calls[-1]["transcribe"] is False
+        job_id_2 = r_prep2.json()["job_id"]
+
+        # 6. Delete jobs & verify 404 afterwards
+        assert client.delete(f"/v1/jobs/{job_id}", headers=auth).status_code == 200
+        assert client.get(ren["files"]["final_dubbed_mp4"], headers=auth).status_code == 404
+        assert client.delete(f"/v1/jobs/{job_id_2}", headers=auth).status_code == 200
+
+
+def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
+    base_url, token, _worker, store, tmp_path = http_job_env
+    src_mp4 = _make_mp4(tmp_path / "clip.mp4", duration_s=2.0)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    with httpx.Client(base_url=base_url, timeout=60.0) as client:
+        r_prep = client.post("/v1/jobs/prepare?src=en", headers=auth, content=src_mp4.read_bytes())
+        assert r_prep.status_code == 200
+        job_id = r_prep.json()["job_id"]
+
+        # URL-encoded traversal & raw traversal & symlink escape
+        assert client.get(f"/v1/jobs/{job_id}/files/%2e%2e%2fjob.json", headers=auth).status_code == 400
+        assert client.get(f"/v1/jobs/{job_id}/files/prepare/%2e%2e%2f%2e%2e%2fjob.json", headers=auth).status_code == 400
+        assert client.get("/v1/jobs/bad..id/files/prepare/proxy.mp4", headers=auth).status_code == 400
+
+        # Symlink inside work/ pointing outside work/ must return 403
+        outside = tmp_path / "secret.txt"
+        outside.write_text("secret", encoding="utf-8")
+        sym = store.root_dir / job_id / "work" / "escape.txt"
+        sym.symlink_to(outside)
+        assert client.get(f"/v1/jobs/{job_id}/files/escape.txt", headers=auth).status_code == 403
+
+        # Empty upload and malformed JSON return 400
+        assert client.post("/v1/jobs/prepare?src=en", headers=auth, content=b"").status_code == 400
+        assert client.post(f"/v1/jobs/{job_id}/render", headers=auth, content=b"{bad json").status_code == 400
