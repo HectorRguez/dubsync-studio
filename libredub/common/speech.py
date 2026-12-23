@@ -26,8 +26,8 @@ _SPEECH_PACE: dict[str, SpeechPace] = {
     "zh": SpeechPace("characters", 5.7),
 }
 _SPEECH_PACE_DEFAULT = SpeechPace("syllables", 6.3)
-_COMMA_PAUSE_S = 0.35
-_SENTENCE_PAUSE_S = 0.7
+_COMMA_PAUSE_S = 0.15
+_SENTENCE_PAUSE_S = 0.30
 
 _ANGLE_TAG_RE = re.compile(r"<([^<>]{1,32})>")
 _MULTI_SPACE_RE = re.compile(r"\s+")

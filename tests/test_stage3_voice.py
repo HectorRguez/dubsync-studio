@@ -18,7 +18,7 @@ from libredub.stage3_voice.batching import (
 from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
 from libredub.stage3_voice.mix import assemble_timeline_and_mix
 from libredub.stage3_voice.timing import (
-    calibrate_anchor_pace,
+    _compress_internal_pauses_wav,
     compute_bounded_atempo,
     fast_wav_duration,
     trim_tts_silence,
@@ -84,26 +84,31 @@ def test_select_speaker_anchor_text_prefers_complete_sentence() -> None:
     assert len(anchor.split()) >= 8
 
 
-def test_trim_silence_atempo_bounds_and_anchor_pace_calibration(tmp_path: Path) -> None:
+def test_trim_silence_atempo_bounds_and_anchor_pause_compression(tmp_path: Path) -> None:
+    from libredub.config import AUDIO_ATEMPO_MIN
+
     raw = _write_tone_wav(tmp_path / "raw.wav", lead_sil_s=0.4, tone_s=1.0, tail_sil_s=0.6)
     trimmed = trim_tts_silence(raw, tmp_path / "trimmed.wav")
     dur = fast_wav_duration(trimmed) or 0.0
     assert 0.90 <= dur <= 1.25
 
-    assert compute_bounded_atempo(2.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 1.0
-    assert compute_bounded_atempo(1.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 0.95
-    assert compute_bounded_atempo(3.0, 2.0, min_ratio=0.95, max_ratio=1.18) == 1.18
+    assert AUDIO_ATEMPO_MIN == 1.0
+    assert compute_bounded_atempo(2.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.0
+    assert compute_bounded_atempo(1.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.0
+    assert compute_bounded_atempo(3.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.18
 
-    # Slow anchor (20 syllables in 6.5s -> 3.08 syl/s vs 5.2 target) gets calibrated faster!
-    slow_wav = _write_tone_wav(tmp_path / "slow_anc.wav", tone_s=6.5)
-    orig_dur, new_dur, factor = calibrate_anchor_pace(
-        slow_wav,
-        speech_units=20.0,
-        target_units_per_s=5.2,
-    )
-    assert orig_dur >= 6.4
-    assert factor > 1.05
-    assert new_dur < 6.0
+    # Long dead-air void inside an anchor (1.0s silence between two phrases) gets capped cleanly
+    sr = 44100
+    tone = [int(0.35 * 32767.0 * math.sin(2.0 * math.pi * 330.0 * i / sr)) for i in range(int(sr * 0.6))]
+    samples = tone + [0] * sr + tone
+    gapped = tmp_path / "gapped_anc.wav"
+    with wave.open(str(gapped), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    assert _compress_internal_pauses_wav(gapped, max_pause_s=0.18, silence_db=-44.0) is True
+    assert (fast_wav_duration(gapped) or 0.0) < 1.55
 
 
 def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:

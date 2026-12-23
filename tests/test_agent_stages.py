@@ -99,7 +99,8 @@ def test_zero_api_key_defaults_to_drama3_anchors() -> None:
         accent="Spain (Castilian Madrid)",
         casting="Warm male baritone",
     )
-    assert prompt.startswith("[Warm male baritone, native Spain (Castilian Madrid) accent, calm steady conversational voice]")
+    assert prompt.startswith("[Warm male baritone, native Spain (Castilian Madrid) accent]")
+    assert "calm steady" not in prompt.lower()
     assert prompt.endswith("Claro que estás listo.")
 
 
