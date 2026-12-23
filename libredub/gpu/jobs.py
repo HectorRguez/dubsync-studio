@@ -201,6 +201,7 @@ class JobStore:
             "duration_s": res["duration_s"],
             "prepare_s": res["prepare_s"],
             "shots": res["shots"],
+            "shot_boundaries": res.get("shot_boundaries") or [],
             "speech_windows": res["speech_windows"],
             "untranscribed_vocal_tails": res.get("untranscribed_vocal_tails") or [],
             "files": files,

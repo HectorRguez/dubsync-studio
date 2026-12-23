@@ -66,13 +66,24 @@ def build_contact_sheet_ffmpeg(
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> bytes:
-    """Assemble an unbiased 4-column shot contact sheet JPEG via FFmpeg (~0.15s, 0 PIL/cv2 deps)."""
+    """Assemble a high-legibility shot contact sheet JPEG via FFmpeg (~0.2s, 0 PIL/cv2 deps).
+
+    Uses larger 512x288 tiles in a 3-column grid (or 480x270 in 4 columns for >12 shots) so
+    multi-face track labels (`T0..T7`) remain readable without manual zoom-cropping.
+    """
     panels = [c for c in anchor_candidates if c.get("keyframe_jpg")]
     if not panels:
         return b""
 
-    cols = 4 if len(panels) >= 4 else max(1, len(panels))
-    cell_w, img_h, bar_h = 320, 180, 40
+    dense = any(int(c.get("num_faces") or 0) >= 4 for c in panels)
+    if len(panels) <= 12 or dense:
+        cols = min(3, len(panels))
+        cell_w, img_h, bar_h = 512, 288, 44
+        font_sz, y1, y2 = 15, 5, 24
+    else:
+        cols = 4
+        cell_w, img_h, bar_h = 480, 270, 42
+        font_sz, y1, y2 = 14, 5, 23
     cell_h = img_h + bar_h
 
     with tempfile.TemporaryDirectory(prefix="libredub_sheet_") as tmp:
@@ -92,14 +103,14 @@ def build_contact_sheet_ffmpeg(
             spk_short = ", ".join(
                 sp["speaker_id"].replace("SPEAKER_", "S") for sp in c["active_speakers"][:3]
             )
-            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:46])
+            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:54])
 
             lbl = f"[p{idx}]"
             filter_parts.append(
                 f"[{idx}:v]scale={cell_w}:{img_h},"
                 f"pad={cell_w}:{cell_h}:0:{bar_h}:color=0x181c24,"
-                f"drawtext=text='{hdr1}':x=6:y=4:fontsize=12:fontcolor=white,"
-                f"drawtext=text='{hdr2}':x=6:y=21:fontsize=12:fontcolor=0xa0f0ff,"
+                f"drawtext=text='{hdr1}':x=8:y={y1}:fontsize={font_sz}:fontcolor=white,"
+                f"drawtext=text='{hdr2}':x=8:y={y2}:fontsize={font_sz}:fontcolor=0xa0f0ff,"
                 f"drawbox=x=0:y=0:w={cell_w}:h={cell_h}:color=0x464c5a:t=1{lbl}"
             )
             stack_inputs.append(lbl)
@@ -131,7 +142,7 @@ def build_contact_sheet_ffmpeg(
             "-frames:v",
             "1",
             "-q:v",
-            "4",
+            "3",
             str(out_jpg),
         ]
         subprocess.run(cmd, check=True, capture_output=True)

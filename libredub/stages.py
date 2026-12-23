@@ -164,6 +164,10 @@ def run_prepare_stage(
         transcript_json = prep_dir / "transcript.json"
         _write_json(transcript_json, transcript)
 
+    shot_boundaries = [
+        [round(int(s.get("s0", 0)) / float(FPS), 2), round(int(s.get("s1", 0)) / float(FPS), 2)]
+        for s in (raw_tracks.get("shots") or [])
+    ]
     _write_json(prep_dir / "raw_tracks.json", _to_json_safe(raw_tracks))
     state = {
         "job_id": job_id,
@@ -173,9 +177,10 @@ def run_prepare_stage(
         "vocal_rms_10hz_db": stats.get("vocals_rms_10hz_db"),
         "vocal_env_25hz_db": vocal_env,
         "speech_windows": [[round(a, 2), round(b, 2)] for a, b in speech_windows],
+        "shot_boundaries": shot_boundaries,
         "prepare_gpu_usd": round(float(stats.get("usd") or 0.0), 5),
         "prepare_s": round(time.monotonic() - t0, 2),
-        "shots": len(raw_tracks.get("shots") or []),
+        "shots": len(shot_boundaries),
         "total_frames": int(raw_tracks.get("total_frames") or 0),
     }
     _write_json(prep_dir / "state.json", state)
@@ -186,6 +191,7 @@ def run_prepare_stage(
         "prepare_s": state["prepare_s"],
         "prepare_gpu_usd": state["prepare_gpu_usd"],
         "shots": state["shots"],
+        "shot_boundaries": state["shot_boundaries"],
         "speech_windows": state["speech_windows"],
         "proxy_mp4": str(proxy_mp4),
         "contact_sheet_jpg": str(overview_jpg) if overview_jpg else None,

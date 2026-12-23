@@ -257,6 +257,9 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
         "with_whisper",
         "Vast.ai",
         "--args",
+        "very last token",
+        "shot_boundaries",
+        "every `(shot_id, speaker_id)` pair",
         "vastai destroy instance <CONTRACT_ID> --yes",
     ):
         assert token in agents_md

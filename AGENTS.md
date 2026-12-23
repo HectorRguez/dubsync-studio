@@ -25,7 +25,7 @@ Check for a local GPU first: `nvidia-smi --query-gpu=name,memory.total --format=
      ```bash
      vastai search offers 'verified=true rentable=true compute_cap>=860 cuda_vers>=12.8 gpu_ram>=16 disk_space>=65 inet_down>=500 direct_port_count>=1 geolocation!=CN num_gpus=1' -o 'dph_total+' --limit 5
      ```
-  3. Launch once approved (pass trailing `--args` and omit `--ssh`/`--jupyter`/`--direct` so Vast runs the image's `CMD` instead of `sshd`):
+  3. Launch once approved (omit `--ssh`/`--jupyter`/`--direct` and put `--args` as the **very last token**—any extra CLI flags like `--raw` must come *before* `--args`, otherwise Vast forwards them to the container entrypoint):
      ```bash
      export LIBREDUB_WORKER_TOKEN="$(openssl rand -hex 24)"
      vastai create instance <OFFER_ID> --image ghcr.io/hectorrguez/libredub:latest \
@@ -48,7 +48,7 @@ Pass `AUTH=(-H "Authorization: Bearer ${LIBREDUB_WORKER_TOKEN:-}")` on every `cu
   ```
 - **If you are text+image only:** add `-F "with_whisper=true"`, then download and inspect `files.transcript_json` and `files.contact_sheet_jpg` via `curl -sf "${AUTH[@]}" "$LIBREDUB_WORKER_URL<url>" -o <path>`. Fix phonetic proper-noun slips from context and restore laughs/reactions from `untranscribed_vocal_tails`.
 
-Save the returned `job_id` as `JOB_ID`.
+Save the returned `job_id` as `JOB_ID` (the JSON also includes `speech_windows` and `shot_boundaries` to help align cue timestamps cleanly to cuts).
 
 ## 2. Direct (`dub_script.vtt`)
 
@@ -81,7 +81,7 @@ curl -sf "${AUTH[@]}" --data-binary @dub_script.vtt "$LIBREDUB_WORKER_URL/v1/job
 ```
 
 - **Timing:** if `flagged_timing_count > 0`, download `files.timing_report_json` (which reports each speaker's actual `voice_units_per_s` and `target_units`), tighten `"tighten"` lines and flesh out `"expand"` lines in `dub_script.vtt` (keeping vocal tags), then re-POST `/v1/jobs/$JOB_ID/voice` (unchanged lines and cloned voices are cached).
-- **Ambiguous faces:** if `ambiguous_shots_count > 0`, download `files.ambiguous_shots_jpg` + `files.ambiguous_shots_json` and write `face_overrides.json` (`null` when off-camera, over B-roll, or turned away):
+- **Ambiguous faces:** if `ambiguous_shots_count > 0`, download `files.ambiguous_shots_jpg` + `files.ambiguous_shots_json` and write `face_overrides.json` with an entry for **every `(shot_id, speaker_id)` pair** listed in `ambiguous_shots.json` (`null` when off-camera, over B-roll, or turned away):
   ```json
   {"assignments": [{"shot_id": 1, "speaker_id": "SPEAKER_00", "track_id": 0}, {"shot_id": 2, "speaker_id": "SPEAKER_00", "track_id": null}]}
   ```

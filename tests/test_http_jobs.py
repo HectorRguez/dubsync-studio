@@ -183,6 +183,7 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         prep = r_prep.json()
         job_id = prep["job_id"]
         assert prep["ok"] is True
+        assert prep["shot_boundaries"] == [[0.0, 3.0]]
         assert worker.prepare_calls[-1] == {"transcribe": True, "source_lang": "en"}
         assert len(prep["untranscribed_vocal_tails"]) == 1
         assert "proxy_mp4" in prep["files"]
