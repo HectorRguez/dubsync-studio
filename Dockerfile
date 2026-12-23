@@ -86,17 +86,32 @@ RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAtt
        pip install --no-build-isolation --no-deps . \
     && rm -rf /tmp/SageAttention
 
-# 0xShug0/audio.cpp compiled for target CUDA architectures (Fish Audio Drama 3 GGUF engine, portable CPU flags)
-RUN git clone --depth 1 https://github.com/0xShug0/audio.cpp.git /tmp/audio.cpp \
+# 0xShug0/audio.cpp compiled for target CUDA architectures (Fish Audio Drama 3 GGUF engine, portable AVX2 CPU)
+# Pin commit and explicitly disable ENGINE_ENABLE_NATIVE_CPU + AVX-512/AVX-VNNI so Zen 2/3 EPYC hosts never SIGILL.
+ARG AUDIOCPP_COMMIT="d7d8dd26f5e9edd43098678ed2e7f88524ee58e5"
+RUN mkdir -p /tmp/audio.cpp \
+    && git -C /tmp/audio.cpp init \
+    && git -C /tmp/audio.cpp remote add origin https://github.com/0xShug0/audio.cpp.git \
+    && git -C /tmp/audio.cpp fetch --depth 1 origin "${AUDIOCPP_COMMIT}" \
+    && git -C /tmp/audio.cpp checkout FETCH_HEAD \
     && cmake -S /tmp/audio.cpp -B /tmp/audio.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DENGINE_ENABLE_CUDA=ON \
+        -DENGINE_ENABLE_NATIVE_CPU=OFF \
+        -DENGINE_ENABLE_CPU_ALL_VARIANTS=OFF \
         -DGGML_CUDA=ON \
         -DGGML_NATIVE=OFF \
         -DGGML_AVX2=ON \
+        -DGGML_AVX512=OFF \
+        -DGGML_AVX512_VBMI=OFF \
+        -DGGML_AVX512_VNNI=OFF \
+        -DGGML_AVX512_BF16=OFF \
+        -DGGML_AVX_VNNI=OFF \
         -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
         -DAUDIOCPP_BUILD_SERVER=ON \
     && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
     && install -m 0755 /tmp/audio.cpp/build/bin/audiocpp_server /usr/local/bin/audiocpp_server \
+    && ! objdump -d /usr/local/bin/audiocpp_server | grep -qE '\bzmm[0-9]|vpdpbusd' \
     && rm -rf /tmp/audio.cpp
 
 WORKDIR /app

@@ -7,6 +7,9 @@ or invokes `LibreDubWorker` directly in-process when running on a local CUDA GPU
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -44,12 +47,28 @@ class GPUClient:
             headers["Authorization"] = f"Bearer {self.worker_token}"
         body = json.dumps({"action": action, "payload": payload}).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        done_evt = threading.Event()
+        t_rpc = time.monotonic()
+
+        def _heartbeat() -> None:
+            while not done_evt.wait(30.0):
+                elapsed = int(round(time.monotonic() - t_rpc))
+                print(
+                    f"[libredub] GPU worker '{action}' still running ({elapsed}s elapsed; first run downloads model weights)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        hb = threading.Thread(target=_heartbeat, daemon=True)
+        hb.start()
         try:
             with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            detail = exc.read().decode("utf-8", errors="replace")[:4000]
             raise RuntimeError(f"GPU worker HTTP {exc.code} on '{action}': {detail}") from exc
+        finally:
+            done_evt.set()
         out = json.loads(raw) if raw.strip() else {}
         if not out.get("ok", True):
             raise RuntimeError(f"GPU worker '{action}' failed: {out.get('error')}")

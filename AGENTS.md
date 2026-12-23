@@ -17,12 +17,12 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
    - **No local GPU (e.g. MacBook / CPU laptop):**
      **Ask the user for confirmation before spending money**, quoting the current rate (~$0.14–$0.75/hr on **Vast.ai** → ~$0.06/min of dubbed video; any 16 GB+ RTX 30-series / Ampere or newer GPU).
      Once approved:
-     1. Rent a verified 16–32 GB CUDA GPU (`cuda_max_good >= 12.8`, `disk >= 65 GB`) running `ghcr.io/hectorrguez/libredub:latest` via Vast.ai (`vastai` CLI or REST API) with port `8080` exposed or SSH-forwarded:
-        ```bash
-        ssh -fNT -L 127.0.0.1:8080:127.0.0.1:8080 -p <SSH_PORT> root@<SSH_HOST>
-        ```
-     2. Set `export LIBREDUB_WORKER_URL=http://127.0.0.1:8080` and verify `/health`.
-     3. **Billing safety (mandatory):** record the Vast.ai `contract_id` immediately and **ALWAYS destroy the instance** (`DELETE /api/v0/instances/<id>/` or `vastai destroy instance <id>`) as soon as `libredub render` completes or if the job is aborted.
+     1. Rent a verified 16–32 GB CUDA GPU running `ghcr.io/hectorrguez/libredub:latest` via Vast.ai (`vastai` CLI or REST API):
+        - Filter offers with `compute_cap >= 860` (Ampere / Ada / Blackwell), `cuda_max_good >= 12.8`, `disk >= 65` GB, and `verified = true`.
+        - Launch with **`runtype: "args"`**, expose **`-p 8080:8080`**, and set a random **`LIBREDUB_WORKER_TOKEN`** in container `env` (the image intentionally omits `openssh-server`, and `LIBREDUB_WORKER_TOKEN` enforces Bearer authentication on the exposed HTTP port).
+        - Vast.ai REST endpoints: search `POST /api/v0/bundles/`, rent `PUT /api/v0/asks/<id>/`, **poll/list `GET /api/v1/instances/`** (filter by `id`; `GET /api/v0/instances/` returns `410 Gone`), destroy `DELETE /api/v0/instances/<id>/`.
+     2. Export `LIBREDUB_WORKER_URL="http://<PUBLIC_IP>:<MAPPED_8080_PORT>"` and `LIBREDUB_WORKER_TOKEN="<TOKEN>"`, then verify `curl -sf "$LIBREDUB_WORKER_URL/health"` returns `{"ok": true}`.
+     3. **Billing safety (mandatory):** record the Vast.ai `contract_id` immediately and **ALWAYS destroy the instance** (`DELETE /api/v0/instances/<id>/` or `vastai destroy instance <id>`) as soon as `libredub render` completes or if the job is aborted, then confirm it is gone in `GET /api/v1/instances/`.
 
 2. **Install the tiny local CLI** if `libredub` is not on `PATH` (pure Python client—only pulls `httpx`; no PyTorch or NumPy needed locally):
    ```bash
@@ -50,24 +50,26 @@ Check your own tool capabilities:
 
 ## 2. Direct (`<work_dir>/dub_script.vtt`)
 
-Write `<work_dir>/dub_script.vtt` using LibreDub's standard WebVTT format:
+Write `<work_dir>/dub_script.vtt` using LibreDub's standard W3C WebVTT format (**keep every `NOTE` block ABOVE its cue timestamp, separated by a blank line**):
 
 ```vtt
 WEBVTT
 
-NOTE libredub: source_lang=en | target_lang=es | accent=Spain (Castilian Madrid)
-NOTE libredub: speaker_casting SPEAKER_00=Warm male baritone, 40s, energetic conversational cadence
-NOTE libredub: speaker_visuals SPEAKER_00=Man in red jacket with metal eye implant
-NOTE libredub: speaker_ref_windows SPEAKER_00=0.85-2.50, 8.90-10.75
+NOTE libredub: v1 | src=en | tgt=es | accent=Spain (Castilian Madrid)
 
+NOTE speaker SPEAKER_00 | ref: 00:00.850-00:02.500, 00:08.900-00:10.750 | voice: Warm male baritone, 40s, energetic conversational cadence | visual: Man in red jacket with metal eye implant
+
+NOTE source: 'Course you're ready, you're a rockstar!
+style: Warm, encouraging banter | energy: +0.0dB
+
+1
 00:00:00.850 --> 00:00:03.650
-NOTE style=Warm, encouraging banter | energy=0.0 | src='Course you're ready, you're a rockstar!
-<v SPEAKER_00>Claro que estás listo, ¡eres una estrella del rock! <chuckle>
+<v SPEAKER_00>Claro que estás listo, ¡eres una estrella del rock! <chuckle></v>
 ```
 
 Rules for high-quality dubbing:
 - **Target syllable budget:** match the spoken window duration so actors don't rush or leave dead air (roughly ~4.5–5.5 syllables/s in EN/ES/FR).
-- **Calm clone references (`speaker_ref_windows`):** pick 1–3 calm, non-overlapping baseline spans per speaker (never shouting, radio static, or laughs).
+- **Calm clone references (`ref:`):** pick 1–3 calm, non-overlapping baseline spans per speaker (never shouting, radio static, or laughs).
 - **Vocal tags:** preserve real laughs and reactions using ONLY `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`.
 - If the user asked to review or tweak the translation/tone, show them the script before Step 3.
 
@@ -88,7 +90,7 @@ Check the JSON printed to stdout:
 
 ## 4. Render, Export & Cleanup
 
-Run Stage 4 lip-sync and export (add `--nle-bundle` if the user wants an editable DaVinci Resolve / Premiere Pro timeline with ProRes 4444 alpha mouth patches and separate stems):
+Run Stage 4 lip-sync and export (add `--nle-bundle` if the user wants an editable DaVinci Resolve / Premiere Pro timeline with `timeline.otioz`, ProRes 4444 alpha mouth patches, and 48 kHz 24-bit stems):
 ```bash
 libredub render "<video>" --out "<work_dir>" [--nle-bundle]
 ```

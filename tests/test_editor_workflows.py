@@ -144,6 +144,32 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
     assert parsed_stripped.segments[0].speaker_id == "SPEAKER_00"
     assert parsed_stripped.segments[0].translated_text == "Hola mundo."
 
+    # Alternate/legacy header keys and cue-embedded `NOTE style=...` lines parse cleanly without
+    # collapsing speakers or feeding NOTE text into dialogue
+    alt_vtt = tmp_path / "alt.vtt"
+    alt_vtt.write_text(
+        "WEBVTT\n\n"
+        "NOTE libredub: source_lang=en | target_lang=es | accent=Spain (Castilian Madrid)\n"
+        "NOTE libredub: speaker_casting SPEAKER_01=Bright female, 30s\n"
+        "NOTE libredub: speaker_visuals SPEAKER_01=Woman in sunglasses\n"
+        "NOTE libredub: speaker_ref_windows SPEAKER_01=2.00-5.50\n\n"
+        "00:00:02.000 --> 00:00:05.500\n"
+        "NOTE style=Teasing banter | energy=+0.5dB | src=You give up easily.\n"
+        "<v SPEAKER_01>Te rindes muy fácil. <chuckle>\n",
+        encoding="utf-8",
+    )
+    parsed_alt = parse_dub_script_vtt(alt_vtt)
+    assert parsed_alt.source_lang == "en"
+    assert parsed_alt.target_lang == "es"
+    assert parsed_alt.speaker_casting["SPEAKER_01"] == "Bright female, 30s"
+    assert parsed_alt.speaker_visuals["SPEAKER_01"] == "Woman in sunglasses"
+    assert parsed_alt.speaker_ref_windows["SPEAKER_01"] == [[2.0, 5.5]]
+    assert len(parsed_alt.segments) == 1
+    assert parsed_alt.segments[0].speaker_id == "SPEAKER_01"
+    assert parsed_alt.segments[0].translated_text == "Te rindes muy fácil. <chuckle>"
+    assert parsed_alt.segments[0].delivery_style == "Teasing banter"
+    assert parsed_alt.segments[0].text == "You give up easily."
+
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
     src = np.full((128, 160, 3), 180, dtype=np.uint8)

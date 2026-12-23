@@ -160,7 +160,7 @@ def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     assert 8 <= cfg["threads"] <= 16
     model = cfg["models"][0]
     assert model["family"] == "fish_drama3"
-    assert model["task"] == "clon"
+    assert model["task"] == "tts"
     opts = model["session_options"]
     assert opts["moe_cpu_expert_layers"] == 0
     assert opts["fish_drama3.context_length"] == 4096
@@ -203,3 +203,43 @@ def test_drama3_default_voice_native_anchors(tmp_path: Path) -> None:
     assert res.by_speaker["SPEAKER_00"][0].exists()
     assert seen[0]["accent"] == "Spain (Castilian Madrid)"
     assert seen[0]["casting"] == "Young woman with bright clear voice"
+
+
+def test_drama3_server_config_uses_tts_task_and_anchor_strips_leading_punctuation() -> None:
+    from libredub.stage3_voice.batching import select_speaker_anchor_text
+    from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine
+    from libredub.stage3_voice.synthesize import _Take, _flag_mismatched_takes
+
+    engine = AudioCppDrama3Engine(model_path="/models/drama3.gguf")
+    cfg = engine.build_server_config()
+    assert cfg["models"][0]["task"] == "tts"
+
+    breath_batch = TTSBatch(
+        index=0,
+        start=0.0,
+        end=4.0,
+        speaker_id="SPEAKER_02",
+        speaker_slot="auto",
+        text="<breath> Vamos a dar un paseo largo por la terraza ahora mismo, nunca había visto nada igual.",
+        delivery_style="warm",
+        energy_offset_db=0.0,
+        segments=(SpeechSegment(index=0, start=0.0, end=4.0, text="Let us walk", translated_text="Vamos"),),
+    )
+    anchor_txt = select_speaker_anchor_text([breath_batch], "es")
+    assert not anchor_txt.startswith(",")
+    assert anchor_txt.startswith("Vamos")
+
+    # A short line with a <chuckle> tag (2.83s vs 2.20s window) should NOT be over-flagged to tighten
+    chuckle_batch = TTSBatch(
+        index=5,
+        start=10.0,
+        end=12.2,
+        speaker_id="SPEAKER_01",
+        speaker_slot="auto",
+        text="<chuckle> Te rindes muy fácil.",
+        delivery_style="teasing",
+        energy_offset_db=0.0,
+        segments=(SpeechSegment(index=5, start=10.0, end=12.2, text="You give up easily", translated_text="Te rindes muy fácil."),),
+    )
+    flagged = _flag_mismatched_takes([_Take(chuckle_batch, Path("/tmp/x.wav"), 2.83)], "es")
+    assert flagged == []

@@ -228,11 +228,33 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                     continue
                 low = nl.lower()
                 if low.startswith(("libredub:", "dubsync:")):
-                    kv = _parse_pipe_kv(nl)
-                    plan.source_lang = kv.get("src", plan.source_lang)
-                    plan.target_lang = kv.get("tgt", plan.target_lang)
-                    plan.accent = kv.get("accent", plan.accent)
-                    plan.accent_style_prompt = kv.get("accent_style", plan.accent_style_prompt)
+                    rest = nl.split(":", 1)[1].strip()
+                    rest_low = rest.lower()
+                    # Also accept legacy/alternate single-speaker lines like:
+                    #   NOTE libredub: speaker_casting SPEAKER_00=...
+                    #   NOTE libredub: speaker_visuals SPEAKER_00=...
+                    #   NOTE libredub: speaker_ref_windows SPEAKER_00=0.85-2.50, 8.90-10.75
+                    alt_m = re.match(
+                        r"^(speaker_casting|speaker_visuals|speaker_ref_windows)\s+([A-Za-z0-9_-]+)\s*[=:]\s*(.+)$",
+                        rest,
+                        flags=re.IGNORECASE,
+                    )
+                    if alt_m:
+                        kind, spk_id, val = alt_m.group(1).lower(), alt_m.group(2).strip(), alt_m.group(3).strip()
+                        if kind == "speaker_casting" and val:
+                            plan.speaker_casting[spk_id] = val
+                        elif kind == "speaker_visuals" and val:
+                            plan.speaker_visuals[spk_id] = val
+                        elif kind == "speaker_ref_windows" and val:
+                            parsed_refs = _parse_ref_ranges(val)
+                            if parsed_refs:
+                                plan.speaker_ref_windows[spk_id] = parsed_refs
+                    elif rest_low:
+                        kv = _parse_pipe_kv(rest)
+                        plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
+                        plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
+                        plan.accent = kv.get("accent", plan.accent)
+                        plan.accent_style_prompt = kv.get("accent_style", plan.accent_style_prompt)
                 elif low.startswith("speaker "):
                     parts = [p.strip() for p in nl.split("|")]
                     spk_id = parts[0][len("speaker "):].strip()
@@ -248,6 +270,8 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                                 plan.speaker_ref_windows[spk_id] = parsed_refs
                 else:
                     kv = _parse_pipe_kv(nl)
+                    if "src" in kv and "source" not in kv:
+                        kv["source"] = kv["src"]
                     for key in ("source", "style", "cues", "energy", "slot", "vocal"):
                         if key in kv:
                             pending_cue_meta[key] = kv[key]
@@ -272,7 +296,21 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         if end_s <= start_s:
             end_s = round(start_s + 0.05, 3)
 
-        payload_raw = " ".join(b_lines[ts_idx + 1 :]).strip()
+        # Tolerate agent-authored `NOTE ...` lines accidentally placed inside a cue body
+        # (below the timestamp) so metadata is parsed instead of spoken aloud by TTS.
+        body_lines: list[str] = []
+        for ln in b_lines[ts_idx + 1 :]:
+            if ln.startswith("NOTE ") or ln == "NOTE":
+                kv = _parse_pipe_kv(ln[4:].strip())
+                if "src" in kv and "source" not in kv:
+                    kv["source"] = kv["src"]
+                for key in ("source", "style", "cues", "energy", "slot", "vocal"):
+                    if key in kv:
+                        pending_cue_meta[key] = kv[key]
+                continue
+            body_lines.append(ln)
+
+        payload_raw = " ".join(body_lines).strip()
         speaker_id = "SPEAKER_00"
         cue_text = payload_raw
         vm = _VOICE_TAG_RE.match(payload_raw)

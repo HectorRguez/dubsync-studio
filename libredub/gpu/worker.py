@@ -353,7 +353,9 @@ class LibreDubWorker:
                     for attempt in range(2):
                         try:
                             resp = http_client.post("/v1/audio/speech", json=payload)
-                            resp.raise_for_status()
+                            if resp.status_code >= 400:
+                                detail = resp.text.strip()[:800]
+                                raise RuntimeError(f"HTTP {resp.status_code} from audiocpp_server: {detail}")
                             wav_out = resp.content
                             if len(wav_out) < 200:
                                 raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
@@ -517,7 +519,9 @@ class LibreDubWorker:
                             for attempt in range(2):
                                 try:
                                     resp = http_client.post("/v1/audio/speech", json=payload)
-                                    resp.raise_for_status()
+                                    if resp.status_code >= 400:
+                                        detail = resp.text.strip()[:800]
+                                        raise RuntimeError(f"HTTP {resp.status_code} from audiocpp_server: {detail}")
                                     wav_out = resp.content
                                     if len(wav_out) < 200:
                                         raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
@@ -528,7 +532,7 @@ class LibreDubWorker:
                                     last_err = str(exc)
                                     time.sleep(0.5 * (attempt + 1))
                             if last_err:
-                                failed[key] = last_err[:200]
+                                failed[key] = last_err[:800]
 
         wall_s = round(time.monotonic() - t0, 2)
         stats = {

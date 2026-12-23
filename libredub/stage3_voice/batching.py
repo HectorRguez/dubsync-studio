@@ -208,6 +208,7 @@ def _clean_text_for_drama3(text: str) -> str:
     t = re.sub(r",\s*,+", ",", t)
     t = re.sub(r"\s+([,.;:!?])", r"\1", t)
     t = re.sub(r"([¡¿])\s+", r"\1", t)
+    t = re.sub(r"^[,.;:\s]+", "", t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
 

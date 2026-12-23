@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -210,6 +211,17 @@ def _trim_takes(
     return _parallel(_one, batches)
 
 
+_VOCAL_TAG_RE = re.compile(r"<(laugh|chuckle|sigh|gasp|breath|short pause)>", re.IGNORECASE)
+_VOCAL_TAG_OVERHEAD_S: dict[str, float] = {
+    "laugh": 0.85,
+    "chuckle": 0.60,
+    "sigh": 0.35,
+    "gasp": 0.35,
+    "breath": 0.30,
+    "short pause": 0.40,
+}
+
+
 def _flag_mismatched_takes(takes: Sequence[_Take], target_lang: str) -> list[dict]:
     """Describe the takes that leave long dead air or would need an unnatural speed-up."""
     base_rate = get_speech_pace(target_lang).units_per_s
@@ -228,29 +240,36 @@ def _flag_mismatched_takes(takes: Sequence[_Take], target_lang: str) -> list[dic
     for t in takes:
         b = t.batch
         target_s = max(0.25, b.duration)
+        tags = [m.group(1).lower() for m in _VOCAL_TAG_RE.finditer(b.text or "")]
+        tag_overhead_s = sum(_VOCAL_TAG_OVERHEAD_S.get(tag, 0.35) for tag in tags)
         ratio = t.duration_s / target_s
+        # Account for non-speech vocal tags (<chuckle>, <laugh>, etc.) before flagging "tighten"
+        # so short lines carrying a real reaction aren't repeatedly told to delete words.
+        effective_tighten_target_s = target_s + tag_overhead_s
+        tighten_ratio = t.duration_s / effective_tighten_target_s
         if target_s >= 1.50 and ratio < 0.86 and (target_s - t.duration_s) >= 0.50:
             direction = "expand"
-        elif target_s >= 1.00 and ratio > 1.18 and (t.duration_s - target_s) >= 0.35:
+        elif target_s >= 1.00 and tighten_ratio > 1.18 and (t.duration_s - effective_tighten_target_s) >= 0.35:
             direction = "tighten"
         else:
             continue
         rate = voice_rate.get(b.speaker_id, base_rate)
-        flagged.append(
-            {
-                "batch_index": b.index,
-                "speaker_id": b.speaker_id,
-                "direction": direction,
-                "target_s": target_s,
-                "actual_s": t.duration_s,
-                "voice_units_per_s": rate,
-                "target_units": max(2, int(round(target_s * rate))),
-                "current_units": units[b.index],
-                "source_text": " ".join(s.text.strip() for s in b.segments if (s.text or "").strip()),
-                "current_text": b.text,
-                "delivery_style": b.delivery_style,
-            }
-        )
+        entry: dict[str, object] = {
+            "batch_index": b.index,
+            "speaker_id": b.speaker_id,
+            "direction": direction,
+            "target_s": target_s,
+            "actual_s": t.duration_s,
+            "voice_units_per_s": rate,
+            "target_units": max(2, int(round(max(0.25, target_s - tag_overhead_s) * rate))),
+            "current_units": units[b.index],
+            "source_text": " ".join(s.text.strip() for s in b.segments if (s.text or "").strip()),
+            "current_text": b.text,
+            "delivery_style": b.delivery_style,
+        }
+        if tags:
+            entry["vocal_tags"] = tags
+        flagged.append(entry)
     return flagged
 
 

@@ -299,11 +299,26 @@ def run_voice_stage(
             speaker_ref_windows=ref_windows,
         )
 
-    # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering
+    # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
+    # Subtract any shots already resolved in an existing face_overrides.json so re-runs report 0 once handled.
     turns = build_speaker_render_turns(
         placed_segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS
     )
     _clear, unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    existing_overrides_path = work_dir / "face_overrides.json"
+    if unclear and existing_overrides_path.exists():
+        try:
+            existing_ov = parse_face_overrides(existing_overrides_path)
+            unclear = [
+                c
+                for c in unclear
+                if any(
+                    (int(c["shot_id"]), str(sp["speaker_id"])) not in existing_ov
+                    for sp in (c.get("active_speakers") or [])
+                )
+            ]
+        except Exception:
+            pass
     ambig_jpg = work_dir / "ambiguous_shots.jpg"
     ambig_json = work_dir / "ambiguous_shots.json"
     ambig_jpg_out: str | None = None

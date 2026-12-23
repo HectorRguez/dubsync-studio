@@ -184,7 +184,9 @@ class AudioCppDrama3Engine:
                     "id": self.served_model_name,
                     "family": "fish_drama3",
                     "path": str(self.model_path),
-                    "task": "clon",
+                    # `tts` allows both unconditioned default-voice anchors (Stage 3a) and
+                    # `voice_ref` + `reference_text` voice cloning (Stage 3c) on one loaded model.
+                    "task": "tts",
                     "mode": "offline",
                     "session_options": session_options,
                     "default_request_options": {

@@ -226,13 +226,15 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
     assert v_res["ambiguous_shots_count"] == 1
     assert v_res["ambiguous_shots_jpg"] and Path(v_res["ambiguous_shots_jpg"]).exists()
 
-    # 4. Agent inspects ambiguous_shots.jpg and writes face_overrides.json -> Render
+    # 4. Agent inspects ambiguous_shots.jpg and writes face_overrides.json -> re-running voice drops count to 0
     ov_path = work_dir / "face_overrides.json"
     ov_path.write_text(
         json.dumps({"assignments": [{"shot_id": 0, "speaker_id": "SPEAKER_00", "track_id": 1}]}),
         encoding="utf-8",
     )
     assert parse_face_overrides(ov_path) == {(0, "SPEAKER_00"): 1}
+    v_res2 = run_voice_stage(src_mp4, script_vtt, work_dir, settings, gpu_client=gpu)
+    assert v_res2["ambiguous_shots_count"] == 0
 
     r_res = run_render_stage(src_mp4, work_dir, settings, gpu_client=gpu)
     assert Path(r_res["final_dubbed_mp4"]).exists()
