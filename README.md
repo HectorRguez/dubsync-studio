@@ -14,11 +14,9 @@ Runs on a single 16 GB+ NVIDIA GPU (RTX 30-series or newer), locally or rented o
 
 ## Samples
 
-English original to Spanish and French dubs with lip-sync (*Tears of Steel*, 2 speakers):
+See all 5 multi-speaker demos and commercial comparisons on the [live showcase](https://hectorrguez.github.io/libredub/).
 
 https://github.com/user-attachments/assets/0caa81ae-5ec8-45f6-83c2-2b355209876a
-
-See all 5 multi-speaker demos and commercial comparisons on the [live showcase](https://hectorrguez.github.io/libredub/).
 
 ## Quickstart
 
