@@ -76,16 +76,6 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
             "raw_tracks": _to_json_safe(raw_tracks),
         }
 
-    if act == "synthesize_anchor":
-        wav_bytes = w.synthesize_anchor_local(
-            str(payload.get("text") or ""),
-            target_lang=str(payload.get("target_lang") or "en"),
-            accent=str(payload.get("accent") or ""),
-            casting=str(payload.get("casting") or ""),
-            speaker_id=str(payload.get("speaker_id") or "SPEAKER_00"),
-        )
-        return {"ok": True, "wav_b64": _b64e(wav_bytes)}
-
     if act == "convert_voices":
         raw_clips = payload.get("clips_by_speaker") or {}
         clips_by_spk: dict[str, list[tuple[str, bytes]]] = {

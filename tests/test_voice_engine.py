@@ -39,12 +39,13 @@ class _FakeGPU:
         self.lines_spoken: list[str] = []
         self.fail_texts: set[str] = set()
 
-    def synthesize_anchor(self, text: str, **_kw: Any) -> bytes:
-        self.anchors_created += 1
-        return _tone(3.0, freq=200.0 + 7 * self.anchors_created)
-
     def convert_voices(self, refs: dict, clips: dict, **_kw: Any) -> tuple[dict[str, bytes], dict]:
-        return {k: wav for pairs in clips.values() for k, wav in pairs}, {"usd": 0.001}
+        out = {}
+        for pairs in clips.values():
+            for k, _wav in pairs:
+                self.anchors_created += 1
+                out[k] = _tone(3.0, freq=200.0 + 7 * self.anchors_created)
+        return out, {"usd": 0.001}
 
     def synthesize_drama3(self, refs: dict, jobs: list[dict]) -> tuple[dict[str, bytes], dict]:
         out = {}

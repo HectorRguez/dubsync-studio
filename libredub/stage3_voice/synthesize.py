@@ -1,6 +1,6 @@
 """Stage 3 — turn the agent-authored script into mastered dubbed audio.
 
-  1. Anchors:  one cloned native-accent reference per speaker (cached, else Drama 3 default voice -> OpenVoice v2)
+  1. Anchors:  one cloned native-accent reference per speaker (cached, else bundled native anchor -> OpenVoice v2)
   2. Pass 1:   Drama 3 speaks every line with its speaker's cloned anchor
   3. Report:   lines that badly miss their time window are written to `voice/timing_report.json` for the agent
   4. Fit:      gentle tempo change and hard non-overlap caps place every line on the timeline
@@ -68,6 +68,7 @@ def run_voice_synthesis(
     engine: VoiceEngine,
     options: DubOptions,
     speaker_casting: dict[str, str],
+    speaker_visuals: dict[str, str] | None = None,
     total_duration_s: float,
     source_vocal_rms_10hz_db: Sequence[float] | None = None,
     settings: Settings,
@@ -90,7 +91,7 @@ def run_voice_synthesis(
 
     # 1. Anchors
     anchors, gpu_usd = _prepare_anchors(
-        batches, voice_dir / "anchors", engine, options, speaker_casting, settings, log
+        batches, voice_dir / "anchors", engine, options, speaker_casting, speaker_visuals, settings, log
     )
     _lap("anchors_s")
 
@@ -174,6 +175,7 @@ def _prepare_anchors(
     engine: VoiceEngine,
     options: DubOptions,
     speaker_casting: dict[str, str],
+    speaker_visuals: dict[str, str] | None,
     settings: Settings,
     log: Callable[[str], None],
 ) -> tuple[dict[str, Anchor], float]:
@@ -189,13 +191,13 @@ def _prepare_anchors(
         todo,
         anchor_dir,
         speaker_casting=speaker_casting,
+        speaker_visuals=speaker_visuals,
         source_lang=options.source_lang,
         target_lang=options.target_lang,
         accent=options.accent,
         accent_style_prompt=options.accent_style_prompt,
         settings=settings,
         log=log,
-        gpu=getattr(engine, "_gpu", None),
     )
     cloned, stats = engine.convert_anchors(native.by_speaker)
     return {**anchors, **cloned}, float(stats.get("usd") or 0.0)

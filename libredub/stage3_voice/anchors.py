@@ -1,101 +1,189 @@
-"""Stage 3a — one short native target-language anchor per speaker via local Drama 3 default voice.
+"""Stage 3a — Bundled, brisk native target-language speaker anchors (zero fallback, zero GPU calls).
 
-Per speaker: synthesize one native anchor line on the GPU worker -> trim silence -> cap long dead-air pauses.
-OpenVoice v2 then transfers the original actor's timbre onto that native anchor (zero accent bleed).
+Each supported locale ships curated studio-clean male (`m`) and female (`f`) 24 kHz mono FLAC
+recordings spoken at natural conversational cadence (see `libredub/assets/anchors/manifest.json`).
+OpenVoice v2 then transfers the original actor's vocal timbre onto that native anchor (zero accent
+bleed, zero sluggish TTS cadence).
 """
 
 from __future__ import annotations
 
-import concurrent.futures
+import functools
+import json
 import re
-import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from libredub.config import Settings
-from libredub.stage3_voice.batching import TTSBatch, select_speaker_anchor_text
-from libredub.stage3_voice.timing import _compress_internal_pauses_wav, trim_tts_silence, wav_duration
+from libredub.stage3_voice.batching import TTSBatch
+
+ANCHORS_DIR = Path(__file__).resolve().parents[1] / "assets" / "anchors"
+
+_BASE_LANG_DEFAULTS: dict[str, str] = {
+    "ar": "ar-EG",
+    "ca": "ca-ES",
+    "cmn": "zh-CN",
+    "de": "de-DE",
+    "en": "en-US",
+    "es": "es-ES",
+    "fr": "fr-FR",
+    "hi": "hi-IN",
+    "it": "it-IT",
+    "ja": "ja-JP",
+    "jp": "ja-JP",
+    "ko": "ko-KR",
+    "kr": "ko-KR",
+    "nl": "nl-NL",
+    "pl": "pl-PL",
+    "pt": "pt-BR",
+    "ru": "ru-RU",
+    "sv": "sv-SE",
+    "tr": "tr-TR",
+    "zh": "zh-CN",
+}
+
+_ES_SPAIN_HINTS = ("spain", "españa", "espana", "castilian", "castellano", "madrid", "iberian", "peninsular", "es-es", "es_es")
+_ES_LATAM_HINTS = (
+    "latam", "latin", "mexic", "méxic", "colomb", "argentin", "chile", "peru", "perú",
+    "venezuel", "ecuador", "uruguay", "paraguay", "boliv", "guatemal", "cuba", "carib", "419", "mx",
+)
+_EN_GB_HINTS = ("uk", "gb", "british", "britain", "england", "english", "london", "rp", "scottish", "irish", "welsh", "austral", "en-gb", "en_gb")
+
+_FEMALE_RE = re.compile(
+    r"\b(female|woman|women|girl|lady|alto|mezzo|soprano|mother|mom|daughter|sister|actress|feminine|mujer|chica|femenin[ao])\b",
+    re.IGNORECASE,
+)
+_MALE_RE = re.compile(
+    r"\b(male|man|men|boy|gentleman|baritone|tenor|bass|father|dad|son|brother|guy|actor|masculine|hombre|chico|var[oó]n|masculin[ao])\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
 class NativeAnchors:
-    """One native-accent anchor WAV and its spoken text per speaker (prior to OpenVoice v2 timbre transfer)."""
+    """One native-accent anchor audio file and its verbatim spoken text per speaker."""
 
     by_speaker: dict[str, tuple[Path, str]] = field(default_factory=dict)
 
 
-def format_drama3_anchor_input(
-    text: str,
-    *,
-    target_lang: str = "",
-    accent: str = "",
-    casting: str = "",
-) -> str:
-    """Format a bracketed casting/accent directive for Drama 3's default voice anchor."""
-    from libredub.stage3_voice.gpu_drama3 import clean_text_for_drama3
+@functools.lru_cache(maxsize=1)
+def load_anchor_manifest() -> dict[str, dict[str, dict[str, str]]]:
+    manifest_path = ANCHORS_DIR / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Bundled anchor manifest missing: {manifest_path}")
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    parts: list[str] = []
-    if casting.strip():
-        parts.append(casting.strip().rstrip("."))
-    acc = accent.strip() or target_lang.strip()
-    if acc and acc.lower() not in (casting or "").lower():
-        parts.append(f"native {acc} accent")
-    return clean_text_for_drama3(text, delivery_style=", ".join(parts))
+
+def supported_anchor_locales() -> list[str]:
+    return sorted(load_anchor_manifest().keys())
+
+
+def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
+    """Resolve `(target_lang, accent)` to an exact bundled locale key, or raise `ValueError`."""
+    manifest = load_anchor_manifest()
+    by_lower = {k.lower(): k for k in manifest}
+
+    raw_lang = (target_lang or "").strip()
+    norm = raw_lang.replace("_", "-").lower()
+    acc = (accent or "").strip().lower()
+
+    # 1. Exact locale match on target_lang (e.g. "es-ES", "es_419", "en-GB", "pt-BR")
+    if norm in by_lower:
+        return by_lower[norm]
+
+    base = norm.split("-", 1)[0]
+
+    # 2. Regional accent routing for languages with multiple bundled locales
+    if base == "es":
+        if any(h in acc for h in _ES_SPAIN_HINTS):
+            return "es-ES"
+        if any(h in acc for h in _ES_LATAM_HINTS):
+            return "es-419"
+        return _BASE_LANG_DEFAULTS["es"]
+
+    if base == "en":
+        if any(h in acc for h in _EN_GB_HINTS):
+            return "en-GB"
+        return _BASE_LANG_DEFAULTS["en"]
+
+    # 3. Direct base-language mapping
+    mapped = _BASE_LANG_DEFAULTS.get(base)
+    if mapped and mapped in manifest:
+        return mapped
+
+    supported = ", ".join(sorted(manifest.keys()))
+    raise ValueError(
+        f"No bundled native anchor for target_lang={target_lang!r} (accent={accent!r}). "
+        f"Supported locales: {supported}"
+    )
+
+
+def infer_speaker_gender(casting: str = "", visual: str = "") -> str:
+    """Return `'f'` or `'m'` from speaker casting/visual descriptions (defaults to `'m'`)."""
+    blob = f"{casting or ''} {visual or ''}".strip()
+    if not blob:
+        return "m"
+    f_hits = len(_FEMALE_RE.findall(blob))
+    m_hits = len(_MALE_RE.findall(blob))
+    if f_hits > m_hits:
+        return "f"
+    if m_hits > f_hits:
+        return "m"
+    # Tie-breaker: check casting alone before visual
+    if _FEMALE_RE.search(casting or ""):
+        return "f"
+    return "m"
+
+
+def load_native_anchor(
+    target_lang: str,
+    accent: str = "",
+    *,
+    casting: str = "",
+    visual: str = "",
+) -> tuple[Path, str, str, str]:
+    """Return `(flac_path, verbatim_text, locale, gender)` for a speaker from the bundled library."""
+    manifest = load_anchor_manifest()
+    locale = resolve_anchor_locale(target_lang, accent)
+    gender = infer_speaker_gender(casting, visual)
+    entry = manifest[locale].get(gender) or next(iter(manifest[locale].values()))
+    audio_path = ANCHORS_DIR / entry["file"]
+    if not audio_path.exists():
+        raise FileNotFoundError(f"Bundled anchor audio missing: {audio_path}")
+    return audio_path, entry["text"], locale, gender
 
 
 def build_native_anchors(
     batches_by_speaker: dict[str, list[TTSBatch]],
     out_dir: Path,
     *,
-    speaker_casting: dict[str, str],
-    source_lang: str,
+    speaker_casting: Mapping[str, str],
+    speaker_visuals: Mapping[str, str] | None = None,
+    source_lang: str = "",
     target_lang: str,
-    accent: str,
+    accent: str = "",
     accent_style_prompt: str = "",
-    settings: Settings,
+    settings: Settings | None = None,
     log: Callable[[str], None] = lambda _m: None,
-    gpu: object | None = None,
 ) -> NativeAnchors:
-    """Synthesize one native-accent anchor WAV per speaker via Drama 3 on the GPU worker."""
-    del source_lang, accent_style_prompt
+    """Select one bundled, natural-pace native anchor per speaker (no GPU, no fallback)."""
+    del out_dir, source_lang, accent_style_prompt, settings
     if not batches_by_speaker:
         return NativeAnchors()
-    rpc_fn = getattr(gpu, "synthesize_anchor", None) if gpu is not None else None
-    if not callable(rpc_fn):
-        raise RuntimeError("Native anchor synthesis requires an active LibreDub GPU worker/client.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    def _one(item: tuple[str, list[TTSBatch]]) -> tuple[str, tuple[Path, str]]:
-        spk, batches = item
-        t0 = time.monotonic()
-        text = select_speaker_anchor_text(batches, target_lang)
-        key = safe_speaker_key(spk)
-        raw_path = out_dir / f"raw_anchor_{key}.wav"
-
-        wav_bytes = rpc_fn(
-            text,
-            target_lang=target_lang,
-            accent=accent,
+    visuals = speaker_visuals or {}
+    by_speaker: dict[str, tuple[Path, str]] = {}
+    for spk in sorted(batches_by_speaker):
+        audio_path, text, locale, gender = load_native_anchor(
+            target_lang,
+            accent,
             casting=speaker_casting.get(spk, ""),
-            speaker_id=spk,
+            visual=visuals.get(spk, ""),
         )
-        raw = write_wav_bytes(wav_bytes, raw_path)
-        wav = trim_tts_silence(raw, out_dir / f"native_anchor_{key}.wav", ffmpeg_bin=settings.ffmpeg_bin)
-        raw.unlink(missing_ok=True)
-        d0 = wav_duration(wav, ffprobe_bin=settings.ffprobe_bin)
-        _compress_internal_pauses_wav(wav, max_pause_s=0.18, silence_db=-44.0)
-        d1 = wav_duration(wav, ffprobe_bin=settings.ffprobe_bin)
-        log(
-            f"[{spk}] Native anchor ready ({settings.active_anchor_model}) in {time.monotonic() - t0:.1f}s "
-            f"({d0:.2f}s -> {d1:.2f}s)."
-        )
-        return spk, (wav, text)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(batches_by_speaker)) as pool:
-        by_speaker = dict(pool.map(_one, sorted(batches_by_speaker.items())))
+        log(f"[{spk}] Selected bundled native anchor {locale}_{gender} ({audio_path.name}).")
+        by_speaker[spk] = (audio_path, text)
     return NativeAnchors(by_speaker=by_speaker)
 
 

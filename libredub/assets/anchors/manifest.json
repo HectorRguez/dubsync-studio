@@ -1,0 +1,268 @@
+{
+  "ar-EG": {
+    "m": {
+      "file": "ar-EG_m.flac",
+      "text": "أكبر قطاعات العمل هي الخدمات المهنيّة، والقطاع الحكومي، والماليّة، والتجارة، والسياحة.",
+      "source": "google/fleurs-r (ar_eg)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "ar-EG_f.flac",
+      "text": "النطق في اللغة الإيطالية سهل نسبيًا حيث تُنطق معظم الكلمات كما تُكتب بالضبط.",
+      "source": "google/fleurs-r (ar_eg)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "ca-ES": {
+    "m": {
+      "file": "ca-ES_m.flac",
+      "text": "Una malaltia contagiosa és una malaltia que es transmet fàcilment quan s'està a prop d'una persona infectada.",
+      "source": "google/fleurs-r (ca_es)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "ca-ES_f.flac",
+      "text": "Combinat amb la seva relativa inaccessibilitat, \"Timbuctu\" s'ha acabat utilitzant com a metàfora per a terres exòtiques, llunyanes.",
+      "source": "google/fleurs-r (ca_es)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "de-DE": {
+    "m": {
+      "file": "de-DE_m.flac",
+      "text": "Die ursprüngliche Population hat sich überhaupt nicht verändert. Sie braucht noch immer dieselben Anpassungen wie zuvor.",
+      "source": "google/fleurs-r (de_de)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "de-DE_f.flac",
+      "text": "Falls Sie mit einem Laptop oder einem Tablet reisen, legen Sie eine Kopie im Speicher oder auf der Festplatte an (die ohne Internet verfügbar ist).",
+      "source": "google/fleurs-r (de_de)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "en-GB": {
+    "m": {
+      "file": "en-GB_m.flac",
+      "text": "The First Minister is scheduled to be elected by the Parliament tomorrow.",
+      "source": "CSTR VCTK Corpus (English)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "en-GB_f.flac",
+      "text": "When a man looks for something beyond his reach, his friends say he is looking for the pot of gold at the end of the rainbow.",
+      "source": "CSTR VCTK Corpus (English)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "en-US": {
+    "m": {
+      "file": "en-US_m.flac",
+      "text": "Widespread looting reportedly continued overnight, as law enforcement officers were not present on Bishkek's streets.",
+      "source": "google/fleurs-r (en_us)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "en-US_f.flac",
+      "text": "As soon as you get out of the current, swimming back is no more difficult than normally.",
+      "source": "google/fleurs-r (en_us)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "es-419": {
+    "m": {
+      "file": "es-419_m.flac",
+      "text": "El propio pueblo filipino pagó los gastos de guerra del imperialismo de E.E. U.U. en la conquista de Filipinas.",
+      "source": "google/fleurs-r (es_419)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "es-419_f.flac",
+      "text": "Combinar viaje y aprendizaje se ha vuelto una opción muy popular entre aquellos que planean tomarse un año sabático.",
+      "source": "google/fleurs-r (es_419)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "es-ES": {
+    "m": {
+      "file": "es-ES_m.flac",
+      "text": "Tras el fracaso de una tasa para el conjunto de los Estados, se inició una cooperación reforzada para once Estados miembros, España entre otros.",
+      "source": "facebook/voxpopuli (es)",
+      "license": "CC0-1.0"
+    },
+    "f": {
+      "file": "es-ES_f.flac",
+      "text": "Porque resulta muy sorprendente que se den ciertas limosnas, como el Fondo Europeo de Ajuste a la Globalización.",
+      "source": "facebook/voxpopuli (es)",
+      "license": "CC0-1.0"
+    }
+  },
+  "fr-FR": {
+    "m": {
+      "file": "fr-FR_m.flac",
+      "text": "Les Arabes ont également apporté la pratique de l'Islam dans les terres et cette religion s'est largement répandue aux Comores et à Mayotte.",
+      "source": "google/fleurs-r (fr_fr)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "fr-FR_f.flac",
+      "text": "Les autorités locales avertissent les habitants des environs de rester à l’intérieur, d’éteindre les climatiseurs et de ne pas boire l’eau du robinet.",
+      "source": "google/fleurs-r (fr_fr)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "hi-IN": {
+    "m": {
+      "file": "hi-IN_m.flac",
+      "text": "प्लॉटिंग एनालिसिस का परिणाम पब्लिक वेबसाइट पर पोस्ट करना होगा.",
+      "source": "google/fleurs-r (hi_in)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "hi-IN_f.flac",
+      "text": "हज़ारों मील दूर किसी को कॉल करने के लिए, आप सैटेलाइट इस्तेमाल करते हैं.",
+      "source": "google/fleurs-r (hi_in)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "it-IT": {
+    "m": {
+      "file": "it-IT_m.flac",
+      "text": "Gosling e la Stone hanno avuto la nomination: miglior attore e miglior attrice rispettivamente.",
+      "source": "google/fleurs-r (it_it)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "it-IT_f.flac",
+      "text": "Secondo la polizia, è poco probabile che il conducente dell'auto che ha investito il fotografo subisca accuse penali.",
+      "source": "google/fleurs-r (it_it)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "ja-JP": {
+    "m": {
+      "file": "ja-JP_m.flac",
+      "text": "しかし、変更願いや要望は、ホテルに直接ではなく、まず旅行代理店に連絡してください。",
+      "source": "google/fleurs-r (ja_jp)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "ja-JP_f.flac",
+      "text": "特に夏場に熱帯雨林の中をハイキングしようと思ったら、蚊に注意する必要があります。",
+      "source": "google/fleurs-r (ja_jp)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "ko-KR": {
+    "m": {
+      "file": "ko-KR_m.flac",
+      "text": "원래 인구는 전혀 변동이 없었지만 여전히 전과 같은 적응이 필요합니다.",
+      "source": "google/fleurs-r (ko_kr)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "ko-KR_f.flac",
+      "text": "해류를 벗어나기만 하면, 평소처럼 수영해서 돌아오는 것은 그다지 어렵지 않다.",
+      "source": "google/fleurs-r (ko_kr)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "nl-NL": {
+    "m": {
+      "file": "nl-NL_m.flac",
+      "text": "De oude Egyptenaren van het nieuwe koninkrijk bewonderden het monument van hun voorgangers, dat toen al meer dan duizend jaar oud was.",
+      "source": "google/fleurs-r (nl_nl)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "nl-NL_f.flac",
+      "text": "Er stond een formeel verjaardagsevenement gepland voor een latere datum, volgens de ambtenaren.",
+      "source": "google/fleurs-r (nl_nl)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "pl-PL": {
+    "m": {
+      "file": "pl-PL_m.flac",
+      "text": "Policja twierdzi, że kierowca pojazdu, który potrącił fotografa, raczej nie usłyszy zarzutów.",
+      "source": "google/fleurs-r (pl_pl)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "pl-PL_f.flac",
+      "text": "Połączenie trafia do satelity w przestrzeni kosmicznej, po czym niemal natychmiast odbija go z powrotem,",
+      "source": "google/fleurs-r (pl_pl)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "pt-BR": {
+    "m": {
+      "file": "pt-BR_m.flac",
+      "text": "Quando você liga para alguém que está a milhares de quilômetros de distância, você está usando um satélite.",
+      "source": "google/fleurs-r (pt_br)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "pt-BR_f.flac",
+      "text": "Todo mundo pode alcançar o esclarecimento. A única coisa que atrapalha essa meta é a nossa própria tensão e negatividade.",
+      "source": "google/fleurs-r (pt_br)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "ru-RU": {
+    "m": {
+      "file": "ru-RU_m.flac",
+      "text": "Восточно-африканские острова находятся в Индийском океане у восточного побережья Африки.",
+      "source": "google/fleurs-r (ru_ru)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "ru-RU_f.flac",
+      "text": "Амазонка также является самой широкой рекой на Земле, ширина которой иногда составляет шесть миль.",
+      "source": "google/fleurs-r (ru_ru)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "sv-SE": {
+    "m": {
+      "file": "sv-SE_m.flac",
+      "text": "Så fort du kommer ut ur strömmen är det inte svårare än normalt att simma tillbaka.",
+      "source": "google/fleurs-r (sv_se)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "sv-SE_f.flac",
+      "text": "Om de allierade hade misslyckats skulle Tyskland troligtvis kunnat erövra Storbritannien på samma sätt som övriga Europa.",
+      "source": "google/fleurs-r (sv_se)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "tr-TR": {
+    "m": {
+      "file": "tr-TR_m.flac",
+      "text": "Orijinal popülasyon hiç değişmedi. Hala öncekiyle aynı adaptasyonlara ihtiyaçları var.",
+      "source": "google/fleurs-r (tr_tr)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "tr-TR_f.flac",
+      "text": "Grönland'da genel olarak yabancılara karşı kötü niyetli davranışlar neredeyse hiç duyulmaz. Kasabalarda bile \"tehlikeli bölgeler\" yoktur.",
+      "source": "google/fleurs-r (tr_tr)",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "zh-CN": {
+    "m": {
+      "file": "zh-CN_m.flac",
+      "text": "咖喱饭菜既可以是“干”的，也可以是“湿”的，干湿情况取决于水量多少。",
+      "source": "google/fleurs-r (cmn_hans_cn)",
+      "license": "CC-BY-4.0"
+    },
+    "f": {
+      "file": "zh-CN_f.flac",
+      "text": "因为远离大陆，哺乳动物无法长途跋涉而来，使得巨龟成为科隆群岛主要的食草动物。",
+      "source": "google/fleurs-r (cmn_hans_cn)",
+      "license": "CC-BY-4.0"
+    }
+  }
+}

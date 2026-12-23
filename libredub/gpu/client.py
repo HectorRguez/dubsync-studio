@@ -110,39 +110,6 @@ class GPUClient:
             _from_json_safe(out.get("raw_tracks") or {}),
         )
 
-    def synthesize_anchor(
-        self,
-        text: str,
-        *,
-        target_lang: str,
-        accent: str,
-        casting: str = "",
-        speaker_id: str = "SPEAKER_00",
-    ) -> bytes:
-        """Synthesize a native target-language anchor WAV via Drama 3's default voice on the GPU worker."""
-        if self._worker is not None:
-            fn = getattr(self._worker, "synthesize_anchor_local", None)
-            if not callable(fn):
-                raise RuntimeError("Local GPU worker does not implement `synthesize_anchor_local`.")
-            return fn(
-                text,
-                target_lang=target_lang,
-                accent=accent,
-                casting=casting,
-                speaker_id=speaker_id,
-            )
-        out = self._rpc(
-            "synthesize_anchor",
-            {
-                "text": text,
-                "target_lang": target_lang,
-                "accent": accent,
-                "casting": casting,
-                "speaker_id": speaker_id,
-            },
-        )
-        return _b64d(out.get("wav_b64"))
-
     def convert_voices(
         self,
         speaker_ref_windows: dict[str, list[list[float]]],

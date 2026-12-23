@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DRAMA3_ANCHOR_MODEL = "drama-3"
+BUNDLED_ANCHOR_MODEL = "bundled-native"
 AUDIO_TARGET_LUFS = -16.0
 AUDIO_ATEMPO_MIN = 1.0
 AUDIO_ATEMPO_MAX = 1.18
@@ -47,7 +47,7 @@ class Settings:
     audio_target_lufs: float = AUDIO_TARGET_LUFS
     audio_atempo_min: float = AUDIO_ATEMPO_MIN
     audio_atempo_max: float = AUDIO_ATEMPO_MAX
-    active_anchor_model: str = DRAMA3_ANCHOR_MODEL
+    active_anchor_model: str = BUNDLED_ANCHOR_MODEL
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> "Settings":

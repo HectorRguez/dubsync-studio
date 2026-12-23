@@ -26,5 +26,8 @@ libredub = "libredub.cli:main"
 [tool.setuptools.packages.find]
 include = ["libredub*"]
 
+[tool.setuptools.package-data]
+libredub = ["assets/anchors/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

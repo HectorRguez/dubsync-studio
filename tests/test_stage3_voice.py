@@ -172,42 +172,64 @@ def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     assert opts["fish_drama3.perf_mode"] == "cuda_perf"
 
 
-def test_drama3_default_voice_native_anchors(tmp_path: Path) -> None:
+def test_bundled_native_anchors_catalog_and_zero_fallback(tmp_path: Path) -> None:
+    import pytest
     from libredub.config import Settings
+    from libredub.stage3_voice.anchors import ANCHORS_DIR, load_anchor_manifest
 
-    tone_wav = _write_tone_wav(tmp_path / "sample.wav", sr=24000, tone_s=2.0, amp=0.3)
-    seen: list[dict] = []
+    manifest = load_anchor_manifest()
+    assert len(manifest) >= 19
+    for locale, genders in manifest.items():
+        assert set(genders.keys()) == {"m", "f"}, f"{locale} must ship both m and f anchors"
+        for g, entry in genders.items():
+            p = ANCHORS_DIR / entry["file"]
+            assert p.exists(), f"Missing bundled anchor {p}"
+            assert p.read_bytes()[:4] == b"fLaC", f"{p} must be FLAC"
+            assert len(entry["text"].strip()) >= 15
 
-    class _StubGPU:
-        def synthesize_anchor(self, text: str, **kwargs) -> bytes:
-            seen.append({"text": text, **kwargs})
-            return tone_wav.read_bytes()
-
-    batch = TTSBatch(
+    batch_m = TTSBatch(
         index=0,
         start=0.0,
         end=2.5,
         speaker_id="SPEAKER_00",
         speaker_slot="auto",
-        text="Hola a todos, hoy vamos a probar esta nueva versión.",
+        text="Hola a todos.",
         delivery_style="warm",
         energy_offset_db=0.0,
-        segments=(SpeechSegment(index=0, start=0.0, end=2.5, text="Hello everyone", translated_text="Hola a todos"),),
+        segments=(SpeechSegment(index=0, start=0.0, end=2.5, text="Hello", translated_text="Hola"),),
+    )
+    batch_f = TTSBatch(
+        index=1,
+        start=3.0,
+        end=5.5,
+        speaker_id="SPEAKER_01",
+        speaker_slot="auto",
+        text="Encantada de conocerte.",
+        delivery_style="bright",
+        energy_offset_db=0.0,
+        segments=(SpeechSegment(index=1, start=3.0, end=5.5, text="Nice to meet you", translated_text="Encantada"),),
     )
     res = build_native_anchors(
-        {"SPEAKER_00": [batch]},
-        tmp_path / "d3_anchors",
-        speaker_casting={"SPEAKER_00": "Young woman with bright clear voice"},
+        {"SPEAKER_00": [batch_m], "SPEAKER_01": [batch_f]},
+        tmp_path / "anchors",
+        speaker_casting={"SPEAKER_00": "Warm male baritone", "SPEAKER_01": "Bright female alto"},
         source_lang="en",
         target_lang="es",
         accent="Spain (Castilian Madrid)",
         settings=Settings(),
-        gpu=_StubGPU(),
     )
-    assert "SPEAKER_00" in res.by_speaker
-    assert res.by_speaker["SPEAKER_00"][0].exists()
-    assert seen[0]["accent"] == "Spain (Castilian Madrid)"
-    assert seen[0]["casting"] == "Young woman with bright clear voice"
+    assert res.by_speaker["SPEAKER_00"][0].name == "es-ES_m.flac"
+    assert res.by_speaker["SPEAKER_01"][0].name == "es-ES_f.flac"
+    assert res.by_speaker["SPEAKER_00"][0].exists() and res.by_speaker["SPEAKER_01"][0].exists()
+
+    with pytest.raises(ValueError, match="No bundled native anchor"):
+        build_native_anchors(
+            {"SPEAKER_00": [batch_m]},
+            tmp_path / "anchors",
+            speaker_casting={"SPEAKER_00": "Male"},
+            target_lang="zz",
+            settings=Settings(),
+        )
 
 
 def test_drama3_server_config_uses_tts_task_and_anchor_strips_leading_punctuation() -> None:

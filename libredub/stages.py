@@ -269,6 +269,7 @@ def run_voice_stage(
         engine=engine,
         options=options,
         speaker_casting=dict(parsed.speaker_casting),
+        speaker_visuals=dict(parsed.speaker_visuals),
         total_duration_s=duration_s,
         source_vocal_rms_10hz_db=vocal_rms_10hz,
         settings=settings,

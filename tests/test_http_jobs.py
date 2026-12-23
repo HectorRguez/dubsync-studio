@@ -111,9 +111,6 @@ class _StubWorker:
         }
         return self.bg_flac, stats, raw_tracks
 
-    def synthesize_anchor_local(self, text: str, *, target_lang: str, accent: str, casting: str = "", speaker_id: str = "SPEAKER_00") -> bytes:
-        return self.anchor_wav
-
     def convert_voices_batch(self, _ref_windows, clips_by_speaker, **_kw):
         return {key: wav for pairs in clips_by_speaker.values() for key, wav in pairs}, {"usd": 0.0005}
 

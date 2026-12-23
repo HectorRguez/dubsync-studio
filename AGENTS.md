@@ -1,6 +1,6 @@
 # LibreDub — Agent Workflow Guide
 
-You are the Director, Script Doctor, and Visual Router. Start the GPU worker container (locally or on Vast.ai) and talk to it over HTTP with `curl`—no local `pip install`, Python, or `ffmpeg` is needed.
+You are the Director, Script Doctor, and Visual Router. Start the GPU worker container (locally or on Vast.ai) and talk to it over HTTP with `curl`—no local LibreDub install or `ffmpeg` is needed (only the `vastai` CLI if renting a Vast.ai GPU).
 
 ## 0. Start the GPU Worker
 
@@ -21,24 +21,24 @@ Check for a local GPU first: `nvidia-smi --query-gpu=name,memory.total --format=
      ```bash
      pip install vastai && vastai set api-key "<YOUR_VAST_API_KEY>"
      ```
-  2. **Ask confirmation before spending**, quoting live verified offers (~$0.08–$0.65/hr → ~$0.03–$0.06/min of video):
+  2. **Ask confirmation before spending**, quoting live verified offers (~$0.08–$0.65/hr → ~$0.03–$0.12/min of video including cold model download; 24 GB+ GPUs like RTX 3090/4090/5090 are 3–4× faster than 16 GB cards for similar total cost):
      ```bash
      vastai search offers 'verified=true rentable=true compute_cap>=860 cuda_vers>=12.8 gpu_ram>=16 disk_space>=65 inet_down>=500 direct_port_count>=1 geolocation!=CN num_gpus=1' -o 'dph_total+' --limit 5
      ```
-  3. Launch once approved (omit `--ssh`/`--jupyter` so Vast runs the image's `CMD`):
+  3. Launch once approved (pass trailing `--args` and omit `--ssh`/`--jupyter`/`--direct` so Vast runs the image's `CMD` instead of `sshd`):
      ```bash
      export LIBREDUB_WORKER_TOKEN="$(openssl rand -hex 24)"
      vastai create instance <OFFER_ID> --image ghcr.io/hectorrguez/libredub:latest \
-       --disk 65 --direct --cancel-unavail \
-       --env "-p 8080:8080 -e LIBREDUB_WORKER_TOKEN=$LIBREDUB_WORKER_TOKEN"
+       --disk 65 --cancel-unavail \
+       --env "-p 8080:8080 -e LIBREDUB_WORKER_TOKEN=$LIBREDUB_WORKER_TOKEN" --args
      ```
   4. Poll `vastai show instances --raw` until `actual_status == "running"`, set `LIBREDUB_WORKER_URL="http://<public_ipaddr>:<ports['8080/tcp'][0]['HostPort']>"`, and verify `curl -sf "$LIBREDUB_WORKER_URL/health"` returns `{"ok": true}`.
-  5. **Billing safety (mandatory):** record `contract_id` and **ALWAYS destroy the instance** as soon as outputs are downloaded or on abort:
+  5. **Billing safety (mandatory):** record `contract_id` and **ALWAYS destroy the instance** (`--yes` avoids interactive prompts) as soon as outputs are downloaded or on abort:
      ```bash
-     vastai destroy instance <CONTRACT_ID> && vastai show instances --raw
+     vastai destroy instance <CONTRACT_ID> --yes && vastai show instances --raw
      ```
 
-Pass `AUTH=(-H "Authorization: Bearer ${LIBREDUB_WORKER_TOKEN:-}")` on every `curl` request below.
+Pass `AUTH=(-H "Authorization: Bearer ${LIBREDUB_WORKER_TOKEN:-}")` on every `curl` request below. Note: `/prepare`, `/voice`, and `/render` are synchronous and can take **2–15 min** (especially on first cold-start model download or 16 GB GPUs)—check `vastai logs <CONTRACT_ID>` for progress instead of retrying prematurely.
 
 ## 1. Prepare (`POST /v1/jobs/prepare`)
 
@@ -80,7 +80,7 @@ Rules:
 curl -sf "${AUTH[@]}" --data-binary @dub_script.vtt "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID/voice"
 ```
 
-- **Timing:** if `flagged_timing_count > 0`, download `files.timing_report_json`, tighten `"tighten"` lines and flesh out `"expand"` lines in `dub_script.vtt` (keeping vocal tags), then re-POST `/v1/jobs/$JOB_ID/voice` (unchanged lines and cloned voices are cached).
+- **Timing:** if `flagged_timing_count > 0`, download `files.timing_report_json` (which reports each speaker's actual `voice_units_per_s` and `target_units`), tighten `"tighten"` lines and flesh out `"expand"` lines in `dub_script.vtt` (keeping vocal tags), then re-POST `/v1/jobs/$JOB_ID/voice` (unchanged lines and cloned voices are cached).
 - **Ambiguous faces:** if `ambiguous_shots_count > 0`, download `files.ambiguous_shots_jpg` + `files.ambiguous_shots_json` and write `face_overrides.json` (`null` when off-camera, over B-roll, or turned away):
   ```json
   {"assignments": [{"shot_id": 1, "speaker_id": "SPEAKER_00", "track_id": 0}, {"shot_id": 2, "speaker_id": "SPEAKER_00", "track_id": null}]}

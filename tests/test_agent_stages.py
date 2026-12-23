@@ -19,7 +19,7 @@ from libredub.config import Settings
 from libredub.gpu.client import GPUClient
 from libredub.guide import AGENT_GUIDE
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
-from libredub.stage3_voice.anchors import format_drama3_anchor_input
+from libredub.stage3_voice.anchors import infer_speaker_gender, load_native_anchor, resolve_anchor_locale, supported_anchor_locales
 from libredub.stages import parse_face_overrides, run_prepare_stage, run_render_stage, run_voice_stage
 from libredub.types import SpeechSegment
 
@@ -89,19 +89,22 @@ def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None
     assert tails[0]["after_word"] == "star."
 
 
-def test_zero_api_key_defaults_to_drama3_anchors() -> None:
+def test_zero_api_key_defaults_to_bundled_native_anchors() -> None:
     s = Settings()
-    assert s.active_anchor_model == "drama-3"
-
-    prompt = format_drama3_anchor_input(
-        "Claro que estás listo.",
-        target_lang="es",
-        accent="Spain (Castilian Madrid)",
-        casting="Warm male baritone",
-    )
-    assert prompt.startswith("[Warm male baritone, native Spain (Castilian Madrid) accent]")
-    assert "calm steady" not in prompt.lower()
-    assert prompt.endswith("Claro que estás listo.")
+    assert s.active_anchor_model == "bundled-native"
+    assert len(supported_anchor_locales()) >= 19
+    assert resolve_anchor_locale("es", "Spain (Castilian Madrid)") == "es-ES"
+    assert resolve_anchor_locale("es", "Mexico (Latin America)") == "es-419"
+    assert resolve_anchor_locale("en", "British London") == "en-GB"
+    assert resolve_anchor_locale("en", "") == "en-US"
+    assert infer_speaker_gender("Warm male baritone") == "m"
+    assert infer_speaker_gender("Crisp poised female alto") == "f"
+    path, text, locale, gender = load_native_anchor("es", "Spain (Castilian Madrid)", casting="Warm male baritone")
+    assert (locale, gender) == ("es-ES", "m")
+    assert path.exists() and path.read_bytes()[:4] == b"fLaC"
+    assert len(text) > 30
+    with pytest.raises(ValueError, match="No bundled native anchor"):
+        resolve_anchor_locale("xx")
 
 
 def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> None:
@@ -118,7 +121,7 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
     class _AgentStubWorker:
         def __init__(self) -> None:
             self.prepared_transcribe = False
-            self.anchor_calls = 0
+            self.convert_calls = 0
             self.rendered_jobs: list[dict[str, Any]] = []
             self.cleaned: list[str] = []
 
@@ -162,11 +165,8 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
             }
             return bg_flac, stats, raw_tracks
 
-        def synthesize_anchor_local(self, text: str, *, target_lang: str, accent: str, casting: str = "", speaker_id: str = "SPEAKER_00") -> bytes:
-            self.anchor_calls += 1
-            return anchor_wav
-
         def convert_voices_batch(self, _ref_windows, clips_by_speaker, **_kw):
+            self.convert_calls += 1
             out = {key: wav for pairs in clips_by_speaker.values() for key, wav in pairs}
             return out, {"usd": 0.0005}
 
@@ -218,10 +218,10 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
         speaker_ref_windows={"SPEAKER_00": [[0.2, 1.5]]},
     )
 
-    # 3. Voice (Drama 3 default voice anchor via worker RPC + timing_report + ambiguous_shots)
+    # 3. Voice (bundled native anchor -> OpenVoice v2 + timing_report + ambiguous_shots)
     v_res = run_voice_stage(src_mp4, script_vtt, work_dir, settings, gpu_client=gpu)
-    assert worker.anchor_calls == 1
-    assert v_res["anchor_model"] == "drama-3"
+    assert worker.convert_calls == 1
+    assert v_res["anchor_model"] == "bundled-native"
     assert v_res["flagged_timing_count"] == 1
     assert v_res["timing_report_json"] and Path(v_res["timing_report_json"]).exists()
     assert v_res["ambiguous_shots_count"] == 1
@@ -250,6 +250,15 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
     assert agents_md == AGENT_GUIDE
     assert cli_main(["guide"]) == 0
     assert capsys.readouterr().out == AGENT_GUIDE
-    for token in ("/v1/jobs/prepare", "/v1/jobs/$JOB_ID/voice", "/v1/jobs/$JOB_ID/render", "with_whisper", "Vast.ai"):
+    for token in (
+        "/v1/jobs/prepare",
+        "/v1/jobs/$JOB_ID/voice",
+        "/v1/jobs/$JOB_ID/render",
+        "with_whisper",
+        "Vast.ai",
+        "--args",
+        "vastai destroy instance <CONTRACT_ID> --yes",
+    ):
         assert token in agents_md
+    assert "--direct " not in agents_md
     assert "skill" not in agents_md.lower()
