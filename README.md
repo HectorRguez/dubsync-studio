@@ -79,43 +79,30 @@ One sequential worker (`libredub/gpu/worker.py`) unloads weights between stages 
 
 ## Technical Notes
 
-<details>
-<summary><strong>Zero-bleed voice cloning (16–32 GB)</strong> — OpenVoice v2 timbre transfer + Drama 3 Q4_K</summary>
+### Zero-bleed voice cloning (16–32 GB): OpenVoice v2 timbre transfer + Drama 3 Q4_K
 
 Direct cross-lingual cloning bleeds source accents into target speech, while FP8 Drama 3 (~46 GiB) OOMs consumer GPUs. LibreDub synthesizes a short native target-language anchor per speaker with Drama 3's default voice, transfers *only* the actor's timbre via **OpenVoice v2** (~131 MB) from calm denoised spans, and runs expressive synthesis on `audio.cpp` (`Q4_K` GGUF). All experts fit in VRAM on 32 GB cards (**24.98 GiB**, **5.4×** RT); 16–24 GB cards offload 10–26 MoE layers via `mmap` with OpenVoice v2 on CPU (**13.7–20.7 GiB**).
 
-</details>
+### Lip-sync optimization (2.08× faster): 17-NFE DiT, FP8/INT8, SageAttention 2++, streaming VAE
 
-<details>
-<summary><strong>Lip-sync optimization (2.08× faster)</strong> — 17-NFE DiT, FP8/INT8, SageAttention 2++, streaming VAE</summary>
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/lipsync-waterfall-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/lipsync-waterfall-light.svg" />
-    <img alt="TBDub DiT latency per 5s clip on RTX 5090: 36-NFE BF16 13.37s; 25-NFE 7.96s; 17-NFE FP8 + SageAttention 2++ 6.91s; 17-NFE INT8 W8A8 + SageAttention 2++ 6.41s (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
-  </picture>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/lipsync-waterfall-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/lipsync-waterfall-light.svg" />
+  <img alt="TBDub DiT latency per 5s clip on RTX 5090: 36-NFE BF16 13.37s; 25-NFE 7.96s; 17-NFE FP8 + SageAttention 2++ 6.91s; 17-NFE INT8 W8A8 + SageAttention 2++ 6.41s (2.08x faster)." src="assets/lipsync-waterfall-light.svg" width="100%" />
+</picture>  
 
 Dropping CFG branches as noise decays (`3→2→1` across 8 steps) cuts TBDub V1.1 from 36 to **17 NFEs** with 8% higher sharpness. `FastDiT` selects native FP8 (`sm_120`/`sm_89`) + SageAttention 2++ or INT8 W8A8 (`sm_86`) + Sage2 Triton (**6.41 s/clip** on RTX 5090, **10.2 s/clip** on RTX 4090), while chunked `Wan2.2_VAE` decoding + `B=1` sequential CFG keeps Stage 4 peak VRAM at **18.9 / 15.3 / 8.9 GiB** (32 / 24 / 16 GB).
 
-</details>
+### End-to-end timing breakdown: 14m 35s warm on 1× RTX 5090 (2m 20s 3-speaker 1080p)
 
-<details>
-<summary><strong>End-to-end timing breakdown</strong> — 14m 35s warm on 1× RTX 5090 (2m 20s 3-speaker 1080p)</summary>
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/gantt-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/gantt-light.svg" />
-    <img alt="End-to-end timing for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm): Prepare 1m 20s, Direct 1m 13s, Voice 1m 22s, Face Route 8s, Lip-Sync 10m 29s, Remux 12s." src="assets/gantt-light.svg" width="100%" />
-  </picture>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/gantt-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/gantt-light.svg" />
+  <img alt="End-to-end timing for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm): Prepare 1m 20s, Direct 1m 13s, Voice 1m 22s, Face Route 8s, Lip-Sync 10m 29s, Remux 12s." src="assets/gantt-light.svg" width="100%" />
+</picture>
 
 On a 2 m 20 s 3-speaker 1080p video (56 lip-sync clips), a warm run finishes in **14 m 35 s** (**~6.25 min/video min**, **5.16 active GPU min**). Stage 4 accounts for 72% of wall time (TBDub DiT `6 m 05 s`, `Wan2.2_VAE` `1 m 56 s`, NVENC `4.9 s`).
 
-</details>
-
 ## License
 
-Code in this repository is licensed under the MIT License ([LICENSE](LICENSE)). Downloaded model weights keep their own upstream licenses—notably [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) uses a community/research license with a commercial revenue threshold.
+Code in this repository is licensed under the MIT License ([LICENSE](LICENSE)). Downloaded model weights keep their own upstream licenses. [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) uses a community/research license with a revenue threshold.
