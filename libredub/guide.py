@@ -19,14 +19,29 @@ You are the Director, Script Doctor, and Visual Router for LibreDub. No OpenRout
      ```
      Wait until `curl -sf http://127.0.0.1:8080/health` returns `{"ok": true}` and set `export LIBREDUB_WORKER_URL=http://127.0.0.1:8080`.
    - **No local GPU (e.g. MacBook / CPU laptop):**
-     **Ask the user for confirmation before spending money**, quoting the current rate (~$0.14–$0.75/hr on **Vast.ai** → ~$0.06/min of dubbed video; any 16 GB+ RTX 30-series / Ampere or newer GPU).
-     Once approved:
-     1. Rent a verified 16–32 GB CUDA GPU running `ghcr.io/hectorrguez/libredub:latest` via Vast.ai (`vastai` CLI or REST API):
-        - Filter offers with `compute_cap >= 860` (Ampere / Ada / Blackwell), `cuda_max_good >= 12.8`, `disk >= 65` GB, and `verified = true`.
-        - Launch with **`runtype: "args"`**, expose **`-p 8080:8080`**, and set a random **`LIBREDUB_WORKER_TOKEN`** in container `env` (the image intentionally omits `openssh-server`, and `LIBREDUB_WORKER_TOKEN` enforces Bearer authentication on the exposed HTTP port).
-        - Vast.ai REST endpoints: search `POST /api/v0/bundles/`, rent `PUT /api/v0/asks/<id>/`, **poll/list `GET /api/v1/instances/`** (filter by `id`; `GET /api/v0/instances/` returns `410 Gone`), destroy `DELETE /api/v0/instances/<id>/`.
-     2. Export `LIBREDUB_WORKER_URL="http://<PUBLIC_IP>:<MAPPED_8080_PORT>"` and `LIBREDUB_WORKER_TOKEN="<TOKEN>"`, then verify `curl -sf "$LIBREDUB_WORKER_URL/health"` returns `{"ok": true}`.
-     3. **Billing safety (mandatory):** record the Vast.ai `contract_id` immediately and **ALWAYS destroy the instance** (`DELETE /api/v0/instances/<id>/` or `vastai destroy instance <id>`) as soon as `libredub render` completes or if the job is aborted, then confirm it is gone in `GET /api/v1/instances/`.
+     1. **Check `vastai` CLI & login:** if `vastai` is not installed or `~/.config/vastai/vast_api_key` is missing, ask the user to create an account on [vast.ai](https://cloud.vast.ai), add a few dollars of credit, and log in locally via the CLI (never ask them to paste their API key into chat):
+        ```bash
+        pip install vastai
+        vastai set api-key "<YOUR_VAST_API_KEY>"
+        ```
+     2. **Ask the user for confirmation before spending money**, quoting live verified offers (~$0.08–$0.65/hr on **Vast.ai** → ~$0.03–$0.06/min of dubbed video; any 16 GB+ RTX 30-series / Ampere or newer GPU):
+        ```bash
+        vastai search offers 'verified=true rentable=true compute_cap>=860 cuda_vers>=12.8 gpu_ram>=16 disk_space>=65 inet_down>=500 direct_port_count>=1 geolocation!=CN num_gpus=1' -o 'dph_total+' --limit 5
+        ```
+     3. **Launch the worker** once approved (omit `--ssh`/`--jupyter` so Vast runs the image's own `CMD`, and set a random `LIBREDUB_WORKER_TOKEN` to enforce Bearer auth on the exposed port):
+        ```bash
+        export LIBREDUB_WORKER_TOKEN="$(openssl rand -hex 24)"
+        vastai create instance <OFFER_ID> \\
+          --image ghcr.io/hectorrguez/libredub:latest \\
+          --disk 65 --direct --cancel-unavail \\
+          --env "-p 8080:8080 -e LIBREDUB_WORKER_TOKEN=$LIBREDUB_WORKER_TOKEN"
+        ```
+     4. **Wait for ready & connect:** poll `vastai show instances --raw` until `actual_status == "running"`, read `public_ipaddr` and `ports["8080/tcp"][0]["HostPort"]`, export `LIBREDUB_WORKER_URL="http://<PUBLIC_IP>:<HOST_PORT>"`, and verify `curl -sf "$LIBREDUB_WORKER_URL/health"` returns `{"ok": true}`.
+     5. **Billing safety (mandatory):** record the `contract_id` immediately and **ALWAYS destroy the instance** as soon as `libredub render` completes or if the job is aborted, then confirm zero instances remain:
+        ```bash
+        vastai destroy instance <CONTRACT_ID>
+        vastai show instances --raw
+        ```
 
 2. **Install the tiny local CLI** if `libredub` is not on `PATH` (pure Python client—only pulls `httpx`; no PyTorch or NumPy needed locally):
    ```bash
@@ -72,7 +87,7 @@ style: Warm, encouraging banter | energy: +0.0dB
 ```
 
 Rules for high-quality dubbing:
-- **Target syllable budget:** match the spoken window duration so actors don't rush or leave dead air (roughly ~4.5–5.5 syllables/s in EN/ES/FR).
+- **Target syllable budget:** match the actual spoken duration (keep cue timestamps tight to speech, not padded with silence) using natural target-language cadence — roughly **~5.0–5.5 syl/s in EN**, **~6.5–7.5 syl/s in ES/IT** (~1.25–1.35× English syllables), **~6.0–6.8 syl/s in FR**, **~5.8–6.2 syl/s in DE/PT**.
 - **Calm clone references (`ref:`):** pick 1–3 calm, non-overlapping baseline spans per speaker (never shouting, radio static, or laughs).
 - **Vocal tags:** preserve real laughs and reactions using ONLY `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`.
 - If the user asked to review or tweak the translation/tone, show them the script before Step 3.
