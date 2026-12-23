@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 128" width="896" height="128" role="img" aria-label="4-stage LibreDub pipeline on a single 16 GB+ NVIDIA GPU driven by your coding agent: Stage 1 Prepare (4.4 GiB VRAM), Stage 2 Direct by coding agent (0 GiB), Stage 3 Voice with OpenVoice v2 and audio.cpp Drama 3 (13.7-25.0 GiB), Stage 4 Lip-Sync and Export with TBDub 17-NFE DiT and Wan2.2 VAE (8.9-18.9 GiB).">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 128" width="896" height="128" role="img" aria-label="4-stage LibreDub pipeline on a single 16 GB+ NVIDIA GPU driven by your coding agent: Stage 1 Prepare (4.4 GiB VRAM), Stage 2 Direct by coding agent (0 GiB), Stage 3 Voice with OpenVoice v2 and Drama 3 (13.7-25.0 GiB), Stage 4 Lip-Sync and Export with TBDub and Wan2.2 (8.9-18.9 GiB).">
   <title>LibreDub 4-Stage Single-GPU Architecture</title>
   <defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1,1.5 L9,5 L1,8.5 Z" fill="#57606a" /></marker></defs>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
   <text x="101.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#1f6f52" letter-spacing="0.4">GPU · 4.4 GiB</text>
   <rect x="0.0" y="34.0" width="203.0" height="84.0" rx="7" fill="#1f6f52" />
   <text x="101.5" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">1 · Prepare</text>
-  <text x="101.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">Stems + RetinaFace / Light-ASD</text>
+  <text x="101.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">Vocals/music + face tracking</text>
   <text x="101.5" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">optional Whisper v3 Turbo</text>
   <path d="M206.0,76.0 L226.0,76.0" fill="none" stroke="#57606a" stroke-width="1.6" marker-end="url(#a)" />
   <text x="332.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#57606a" letter-spacing="0.4">Coding Agent · 0 GiB</text>
@@ -17,12 +17,12 @@
   <text x="563.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#1f6f52" letter-spacing="0.4">GPU · 13.7–25.0 GiB</text>
   <rect x="462.0" y="34.0" width="203.0" height="84.0" rx="7" fill="#1f6f52" />
   <text x="563.5" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">3 · Voice</text>
-  <text x="563.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">OpenVoice v2 timbre anchor</text>
+  <text x="563.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">OpenVoice v2 voice cloning</text>
   <text x="563.5" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">audio.cpp Drama 3</text>
   <path d="M668.0,76.0 L688.0,76.0" fill="none" stroke="#57606a" stroke-width="1.6" marker-end="url(#a)" />
   <text x="794.5" y="20.0" text-anchor="middle" font-size="11.0" font-weight="800" fill="#1f6f52" letter-spacing="0.4">GPU · 8.9–18.9 GiB</text>
   <rect x="693.0" y="34.0" width="203.0" height="84.0" rx="7" fill="#b37e19" />
   <text x="794.5" y="61.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">4 · Lip-Sync &amp; Export</text>
-  <text x="794.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">TBDub 17-NFE DiT + Wan2.2</text>
+  <text x="794.5" y="81.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">TBDub + Wan2.2</text>
   <text x="794.5" y="98.0" text-anchor="middle" font-size="11.5" font-weight="500" fill="#ffffff" opacity="0.92">MP4 or Resolve / Premiere</text>
 </svg>
