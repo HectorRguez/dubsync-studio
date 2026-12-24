@@ -25,6 +25,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The videos live in the "site-videos" release to keep them out of git history.
+      - name: Fetch sample videos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download site-videos --repo "$GITHUB_REPOSITORY" --pattern '*.mp4' --dir site/videos
+          for f in $(grep -oE '[A-Za-z0-9_]+\.mp4' site/benchmarks.json | sort -u); do
+            test -s "site/videos/$f" || { echo "::error::Missing video $f in the site-videos release"; exit 1; }
+          done
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

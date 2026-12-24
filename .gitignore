@@ -45,3 +45,6 @@ hf_space/
 .idea/
 *.swp
 *.swo
+
+# Fetched from the "site-videos" release by .github/workflows/pages.yml
+site/videos/

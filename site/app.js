@@ -518,7 +518,7 @@
     $$('section[id]').forEach((s) => spy.observe(s));
   }
 
-  fetch('benchmarks.json?v=31')
+  fetch('benchmarks.json?v=32')
     .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then(boot)
     .catch((err) => console.error('Failed to load benchmarks.json:', err));
