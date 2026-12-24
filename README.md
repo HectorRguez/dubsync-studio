@@ -1,8 +1,8 @@
 # LibreDub
 
-Open-source multi-speaker video dubbing, voice cloning, lip-sync, and DaVinci Resolve / Premiere Pro timeline export, orchestrated by your coding agent.
+Open-source multi-speaker video dubbing, voice cloning, lip-sync, and DaVinci Resolve / Premiere Pro timeline export, orchestrated by your coding agent. Runs on a single 16 GB+ NVIDIA GPU (RTX 30-series or newer).
 
-Runs on a single 16 GB+ NVIDIA GPU (RTX 30-series or newer), locally or rented on Vast.ai (~$0.06/min).
+See all demos and comparisons [here](https://hectorrguez.github.io/libredub/).
 
 <p>
   <picture>
@@ -11,10 +11,6 @@ Runs on a single 16 GB+ NVIDIA GPU (RTX 30-series or newer), locally or rented o
     <img alt="Cost per minute of dubbed and lip-synced video on a linear $0 to $4 scale: ElevenLabs Native Lipsync $3.80/min, HeyGen Precision $1.50/min, Rask AI Creator Pro $0.99/min, HeyGen Speed $0.81/min, LibreDub ~$0.06/min on Vast.ai." src="assets/benchmarks-light.svg" width="100%" />
   </picture>
 </p>
-
-## Samples
-
-See all 5 multi-speaker demos and commercial comparisons on the [live showcase](https://hectorrguez.github.io/libredub/).
 
 https://github.com/user-attachments/assets/553bb0de-3fac-430a-960d-9d0788e79b78
 
