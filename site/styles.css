@@ -180,7 +180,14 @@ kbd{
   background:center/cover no-repeat;filter:blur(120px) saturate(105%);opacity:.14}
 
 /* ---------- 1. hero: contained cinema player ---------- */
-.hero{position:relative;z-index:1;padding-top:84px;overflow-x:clip}
+.hero{position:relative;z-index:1;padding-top:78px;overflow-x:clip}
+.hero-head{width:var(--w);margin:0 auto clamp(14px,1.8vw,22px);text-align:center}
+.hero-head h1{
+  font:600 clamp(24px,2.9vw,36px)/1.12 var(--display);letter-spacing:-.03em;color:var(--ink);text-wrap:balance;
+}
+.hero-head p{
+  max-width:660px;margin:8px auto 0;font-size:clamp(13.5px,1.3vw,15px);line-height:1.45;color:var(--ink-2);text-wrap:balance;
+}
 /* never taller than the first viewport allows: masthead above, install card below */
 .hero-frame{position:relative;width:var(--w);margin:0 auto}
 /* live ambilight: the low-res canvas mirrors the film and bleeds past the frame */
@@ -536,7 +543,10 @@ footer a:hover{color:var(--ink)}
   .brand-mark{width:26px;height:26px}
   .brand-name{font-size:17px}
 
-  .hero{padding-top:66px}
+  .hero{padding-top:62px}
+  .hero-head{margin-bottom:14px}
+  .hero-head h1{font-size:22px}
+  .hero-head p{font-size:13px;margin-top:6px}
   .hero-frame{width:var(--w)}
   .hero-glow{filter:blur(48px) saturate(115%);opacity:.26}
   .stage--cinema{aspect-ratio:16/9}

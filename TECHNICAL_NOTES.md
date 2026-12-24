@@ -40,3 +40,7 @@ Dropping CFG branches as noise decays (`3 -> 2 -> 1` across 8 steps) reduces TBD
 </p>
 
 On a 2m 20s 3-speaker 1080p video (56 lip-sync clips), a warm run finishes in **14m 35s** (~6.25 min per video minute, 5.16 active GPU minutes). Stage 4 accounts for 72% of wall time (TBDub DiT `6m 05s`, `Wan2.2_VAE` `1m 56s`, NVENC `4.9s`).
+
+## Attribution & Responsible Use
+
+**Built with Fish Audio.** Downloaded model weights keep their own upstream licenses. [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3) is free for commercial use under $500k annual revenue (separate license required above $500k or for hosted services) and requires consent or another legal right before cloning an identifiable person's voice.

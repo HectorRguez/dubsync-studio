@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://storage.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=34">
+  <link rel="stylesheet" href="styles.css?v=35">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -57,7 +57,10 @@
 
   <!-- 1. Hero: contained cinema player with ambient glow -->
   <section id="demo" class="hero" aria-label="Demo">
-    <h1 class="vh">LibreDub</h1>
+    <header class="hero-head">
+      <h1>Dub a video into another language, lips included.</h1>
+      <p>Open-source multi-speaker dubbing, voice cloning, and editable DaVinci Resolve / Premiere timelines on one 16 GB+ GPU.</p>
+    </header>
     <div class="hero-frame">
       <canvas class="hero-glow" data-hero-glow width="64" height="27" aria-hidden="true"></canvas>
       <div class="player player--demo" data-demo-stage>
@@ -314,16 +317,18 @@
         LibreDub
       </span>
       <span class="foot-links">
+        <a href="https://huggingface.co/fishaudio/drama-3" target="_blank" rel="noopener">Built with Fish Audio</a>
         <span>MIT</span>
         <a href="https://github.com/HectorRguez/libredub">GitHub</a>
       </span>
     </div>
     <p class="foot-credits">
       Tears of Steel © Blender Foundation, mango.blender.org, CC-BY 3.0. Briefing and mission footage from
-      The White House and NASA, public domain.
+      The White House and NASA, public domain. Fish Audio Drama 3 weights are free for commercial use under
+      $500k annual revenue; only clone identifiable voices with consent.
     </p>
   </footer>
 
-  <script src="app.js?v=34" defer></script>
+  <script src="app.js?v=35" defer></script>
 </body>
 </html>
