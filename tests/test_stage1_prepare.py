@@ -5,7 +5,12 @@ from __future__ import annotations
 import numpy as np
 
 from libredub.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
-from libredub.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
+from libredub.stage1_prepare.gpu_faces import _decode_retinaface_detections
+from libredub.stage1_prepare.gpu_tracking import (
+    _interpolate_track_landmarks,
+    _merge_scene_cuts,
+    _track_shot_ocsort,
+)
 from libredub.stage1_prepare.windows import (
     build_speaker_reference_windows,
     extract_vocal_windows_from_envelope,
@@ -146,3 +151,92 @@ def test_vocal_envelope_is_the_source_minus_background_and_yields_speech_windows
     windows = extract_vocal_windows_from_envelope(env, fps=25.0)
     assert len(windows) == 1
     assert abs(windows[0][0] - 1.0) <= 0.1 and abs(windows[0][1] - 2.5) <= 0.1
+
+
+def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
+    # Single anchor centered at (0.5, 0.5) with normalized size (0.25, 0.50) on det=640x352 -> full=1280x720
+    priors = np.array([[0.50, 0.50, 0.25, 0.50]], dtype=np.float32)
+    locs = np.array([[1.0, -0.5, 0.0, 0.0]], dtype=np.float32)
+    # 5 landmarks encoded with variance 0.1 relative to prior center & size
+    landms = np.array(
+        [[-2.0, -1.0, 2.0, -1.0, 0.0, 0.5, -1.5, 2.0, 1.5, 2.0]],
+        dtype=np.float32,
+    )
+    boxes, lm = _decode_retinaface_detections(
+        locs, landms, priors, det_w=640, det_h=352, full_w=1280, full_h=720
+    )
+    assert boxes.shape == (1, 4)
+    assert lm.shape == (1, 5, 2)
+
+    # Expected box center: cx_n = 0.5 + 1.0*0.1*0.25 = 0.525, cy_n = 0.5 - 0.5*0.1*0.5 = 0.475
+    exp_cx, exp_cy = 0.525 * 1280.0, 0.475 * 720.0
+    exp_w, exp_h = 0.25 * 1280.0, 0.50 * 720.0
+    assert np.allclose(
+        boxes[0],
+        [exp_cx - 0.5 * exp_w, exp_cy - 0.5 * exp_h, exp_cx + 0.5 * exp_w, exp_cy + 0.5 * exp_h],
+        atol=1e-3,
+    )
+
+    # Expected landmarks: pri_c + pre * 0.1 * pri_wh scaled to full_w x full_h
+    exp_lm = np.array(
+        [
+            [(0.50 - 2.0 * 0.1 * 0.25) * 1280.0, (0.50 - 1.0 * 0.1 * 0.50) * 720.0],
+            [(0.50 + 2.0 * 0.1 * 0.25) * 1280.0, (0.50 - 1.0 * 0.1 * 0.50) * 720.0],
+            [(0.50 + 0.0 * 0.1 * 0.25) * 1280.0, (0.50 + 0.5 * 0.1 * 0.50) * 720.0],
+            [(0.50 - 1.5 * 0.1 * 0.25) * 1280.0, (0.50 + 2.0 * 0.1 * 0.50) * 720.0],
+            [(0.50 + 1.5 * 0.1 * 0.25) * 1280.0, (0.50 + 2.0 * 0.1 * 0.50) * 720.0],
+        ],
+        dtype=np.float32,
+    )
+    assert np.allclose(lm[0], exp_lm, atol=1e-3)
+
+
+def test_ocsort_carries_landmarks_and_interpolates_with_legacy_fallback() -> None:
+    import json
+
+    from libredub.gpu.wire import _from_json_safe, _to_json_safe
+
+    # Build a 20-frame track with 8-tuple detections (including 5-pt landmarks) and a 2-frame gap (8..9)
+    all_faces = []
+    for f in range(20):
+        if 8 <= f <= 9:
+            all_faces.append([])
+            continue
+        dx = float(f * 3)
+        # Add +/- 1.5 px jitter on alternating frames to verify smoothing
+        jitter = 1.5 if (f % 2 == 0) else -1.5
+        lm = (
+            (150.0 + dx + jitter, 175.0),
+            (210.0 + dx + jitter, 175.0),
+            (180.0 + dx + jitter, 215.0),
+            (158.0 + dx + jitter, 248.0),
+            (202.0 + dx + jitter, 248.0),
+        )
+        all_faces.append([(180.0 + dx, 210.0, 100.0 + dx, 120.0, 260.0 + dx, 300.0, 0.99, lm)])
+
+    tracks = _track_shot_ocsort(all_faces, 0, 20, full_w=1280)
+    assert len(tracks) == 1
+    obs = tracks[0]["obs"]
+    assert all(len(v) == 8 for v in obs.values())
+
+    interp = _interpolate_track_landmarks(obs, 20)
+    assert interp is not None
+    assert len(interp) == 20
+    assert all(len(fr) == 5 and all(len(pt) == 2 for pt in fr) for fr in interp)
+
+    # Gap frame 9 should interpolate cleanly near the true linear nose position (180 + 9*3 = 207)
+    nose_x_9 = interp[9][2][0]
+    assert abs(nose_x_9 - 207.0) < 2.0
+
+    # Smoothing should reduce frame-to-frame alternating jitter vs raw (+/- 3 px diff -> < 1.5 px residual)
+    nose_xs = np.array([fr[2][0] for fr in interp], dtype=np.float32)
+    linear_trend = 180.0 + 3.0 * np.arange(20, dtype=np.float32)
+    assert float(np.std(nose_xs[2:18] - linear_trend[2:18])) < 1.0
+
+    # JSON roundtrip preserves exact landmarks
+    payload = _from_json_safe(json.loads(json.dumps(_to_json_safe({"landmarks": interp}))))
+    assert payload["landmarks"] == interp
+
+    # Legacy 7-tuple observations (no landmarks) return None cleanly
+    legacy_obs = {k: v[:7] for k, v in obs.items()}
+    assert _interpolate_track_landmarks(legacy_obs, 20) is None

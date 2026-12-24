@@ -428,6 +428,7 @@ def resolve_render_jobs(
 
             track = tracks[int(tid)]
             boxes = track["bboxes"]
+            landmarks = track.get("landmarks")
             obs_lo, obs_hi = 0, len(boxes)
             obs_rng = track.get("obs_range")
             if isinstance(obs_rng, (list, tuple)) and len(obs_rng) >= 2:
@@ -438,19 +439,20 @@ def resolve_render_jobs(
                 if rv - ru < 4:
                     continue
                 f0, f1 = s0 + ru, s0 + rv
-                render_jobs.append(
-                    {
-                        "shot_id": sid,
-                        "track_id": int(tid),
-                        "speaker_id": sp["speaker_id"],
-                        "audio_key": sp["audio_key"],
-                        "f0": int(f0),
-                        "f1": int(f1),
-                        "bboxes": boxes[ru:rv],
-                        "fade_start": f0 > 0 and f0 not in cut_set,
-                        "fade_end": f1 < n_frames and f1 not in cut_set,
-                    }
-                )
+                job = {
+                    "shot_id": sid,
+                    "track_id": int(tid),
+                    "speaker_id": sp["speaker_id"],
+                    "audio_key": sp["audio_key"],
+                    "f0": int(f0),
+                    "f1": int(f1),
+                    "bboxes": boxes[ru:rv],
+                    "fade_start": f0 > 0 and f0 not in cut_set,
+                    "fade_end": f1 < n_frames and f1 not in cut_set,
+                }
+                if isinstance(landmarks, list) and len(landmarks) >= rv:
+                    job["landmarks"] = landmarks[ru:rv]
+                render_jobs.append(job)
 
     render_jobs.sort(key=lambda r: (r["f0"], r["f1"], str(r["speaker_id"])))
     return render_jobs, {

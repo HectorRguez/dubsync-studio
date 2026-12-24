@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 
 import numpy as np
+import pytest
 
 from libredub.common.ffmpeg import normalize_video_to_25fps_bt709
-from libredub.stage4_lipsync.gpu_composite import _crop_virtual_padded, _smooth_track_bboxes
+from libredub.stage4_lipsync.gpu_composite import (
+    _build_lower_face_prior_np,
+    _build_straight_alpha_frame,
+    _crop_virtual_padded,
+    _paste_virtual_padded,
+    _smooth_track_bboxes,
+)
 from libredub.stage4_lipsync.gpu_fast_dit import build_tbdub_rope_tables
 from libredub.stage4_lipsync.gpu_tbdub import (
     TBDUB_NUM_STEPS,
@@ -134,3 +142,185 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     assert len(decoded_slice) == 8
     assert np.array_equal(decoded_slice[0], decoded_all[5])
     assert np.array_equal(decoded_slice[-1], decoded_all[12])
+
+
+def _frontal_crop_landmarks(bbox: list[int]) -> list[list[float]]:
+    x1, y1, x2, _ = bbox
+    side = float(x2 - x1)
+    return [
+        [x1 + 0.37 * side, y1 + 0.37 * side],  # left eye
+        [x1 + 0.63 * side, y1 + 0.37 * side],  # right eye
+        [x1 + 0.50 * side, y1 + 0.55 * side],  # nose tip
+        [x1 + 0.39 * side, y1 + 0.69 * side],  # left mouth corner
+        [x1 + 0.61 * side, y1 + 0.69 * side],  # right mouth corner
+    ]
+
+
+def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() -> None:
+    s = 256
+    bbox = [200, 100, 200 + s, 100 + s]
+
+    # 1. Frontal pose: tight lower-face footprint, full mouth/nasolabial/chin/jaw-drop coverage, zero eyes/ears/neck
+    lm_front = _frontal_crop_landmarks(bbox)
+    p_front = _build_lower_face_prior_np([bbox], [lm_front], size=s)[0, 0]
+    front_area = float((p_front > 0.02).mean())
+    assert 0.12 <= front_area <= 0.25  # < 25% of crop vs 58% old horizontal y > 0.42 gate
+    assert p_front[int(0.69 * s), int(0.50 * s)] >= 0.99  # mouth center
+    assert p_front[int(0.69 * s), int(0.39 * s)] >= 0.99  # mouth corner
+    assert p_front[int(0.63 * s), int(0.37 * s)] >= 0.95  # nasolabial fold
+    assert p_front[int(0.85 * s), int(0.50 * s)] >= 0.99  # resting chin
+    assert p_front[int(0.93 * s), int(0.50 * s)] >= 0.95  # wide jaw drop / beard
+    assert p_front[int(0.37 * s), int(0.37 * s)] == 0.0   # left eye
+    assert p_front[int(0.37 * s), int(0.63 * s)] == 0.0   # right eye
+    assert p_front[int(0.42 * s), int(0.50 * s)] == 0.0   # bridge / glasses rim
+    assert p_front[int(0.56 * s), int(0.14 * s)] == 0.0   # left ear / outer cheek
+    assert p_front[int(0.56 * s), int(0.86 * s)] == 0.0   # right ear / outer cheek
+
+    # 2. 30-degree clockwise head tilt: right eye drops below y=0.45 and MUST still stay protected
+    ang = math.radians(30.0)
+    cx, cy = 0.50, 0.55
+
+    def _rot(px: float, py: float) -> list[float]:
+        dx, dy = px - cx, py - cy
+        return [
+            200.0 + (cx + dx * math.cos(ang) - dy * math.sin(ang)) * s,
+            100.0 + (cy + dx * math.sin(ang) + dy * math.cos(ang)) * s,
+        ]
+
+    lm_tilt = [_rot(0.37, 0.37), _rot(0.63, 0.37), _rot(0.50, 0.55), _rot(0.39, 0.69), _rot(0.61, 0.69)]
+    p_tilt = _build_lower_face_prior_np([bbox], [lm_tilt], size=s)[0, 0]
+    r_eye_x, r_eye_y = int(round(lm_tilt[1][0] - 200.0)), int(round(lm_tilt[1][1] - 100.0))
+    assert r_eye_y > int(0.44 * s)  # confirms right eye dropped past the old static y=0.42 cutoff
+    assert p_tilt[r_eye_y, r_eye_x] == 0.0
+    m_tilt = _rot(0.50, 0.69)
+    chin_tilt = _rot(0.50, 0.87)
+    jaw_tilt = _rot(0.50, 0.92)
+    assert p_tilt[int(round(m_tilt[1] - 100.0)), int(round(m_tilt[0] - 200.0))] >= 0.99
+    assert p_tilt[int(round(chin_tilt[1] - 100.0)), int(round(chin_tilt[0] - 200.0))] >= 0.99
+    assert p_tilt[int(round(jaw_tilt[1] - 100.0)), int(round(jaw_tilt[0] - 200.0))] >= 0.95
+
+    # 3. 90-degree right side profile: covers protruding lips + back jaw, excludes back ear & eyes
+    lm_profile = [
+        [200.0 + 0.54 * s, 100.0 + 0.37 * s],
+        [200.0 + 0.58 * s, 100.0 + 0.37 * s],
+        [200.0 + 0.72 * s, 100.0 + 0.55 * s],
+        [200.0 + 0.54 * s, 100.0 + 0.69 * s],
+        [200.0 + 0.60 * s, 100.0 + 0.69 * s],
+    ]
+    p_prof = _build_lower_face_prior_np([bbox], [lm_profile], size=s)[0, 0]
+    assert p_prof[int(0.69 * s), int(0.68 * s)] >= 0.95  # protruding lips
+    assert p_prof[int(0.72 * s), int(0.42 * s)] >= 0.95  # back cheek / jaw
+    assert p_prof[int(0.86 * s), int(0.60 * s)] >= 0.95  # chin
+    assert p_prof[int(0.56 * s), int(0.24 * s)] == 0.0   # back ear
+    assert p_prof[int(0.37 * s), int(0.56 * s)] == 0.0   # eyes
+
+    # 4. Backward-compatible fallback when landmarks are missing or corrupted/degenerate
+    p_none = _build_lower_face_prior_np([bbox], None, size=s)[0, 0]
+    collapsed = [[200.0 + 0.5 * s, 100.0 + 0.5 * s]] * 5
+    p_bad = _build_lower_face_prior_np([bbox], [collapsed], size=s)[0, 0]
+    assert np.allclose(p_none, p_bad, atol=1e-6)
+    assert float((p_none > 0.02).mean()) <= 0.28
+    assert p_none[int(0.69 * s), int(0.50 * s)] >= 0.99  # mouth
+    assert p_none[int(0.86 * s), int(0.50 * s)] >= 0.99  # chin
+    assert p_none[int(0.93 * s), int(0.50 * s)] >= 0.95  # jaw drop
+    assert p_none[int(0.40 * s), int(0.50 * s)] == 0.0   # eyes protected
+    assert p_none[int(0.56 * s), int(0.10 * s)] == 0.0   # ears excluded
+
+
+def test_gpu_seamless_composite_tighter_footprint_and_occlusion_safety() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from libredub.stage4_lipsync.gpu_composite import (
+        _build_edge_tapers_gpu,
+        _build_lower_face_prior_gpu,
+        _gauss_blur_gpu,
+        _gpu_seamless_composite_batch,
+        _srgb_to_oklab_gpu,
+    )
+
+    s = 256
+    bbox = [200, 100, 200 + s, 100 + s]
+    lm_front = _frontal_crop_landmarks(bbox)
+
+    # Verify NumPy and PyTorch prior evaluators match identically
+    p_np = _build_lower_face_prior_np([bbox], [lm_front], size=s)
+    p_gpu = _build_lower_face_prior_gpu([bbox], [lm_front], size=s, device="cpu")
+    assert np.allclose(p_np, p_gpu.numpy(), atol=1e-5)
+
+    # Synthetic speaking frame: warm skin + strong mouth/jaw change + subtle VAE drift on cheeks/ears/neck/eyes
+    yy, xx = np.mgrid[0:s, 0:s].astype(np.float32) / float(s)
+    ref = np.zeros((1, 3, s, s), dtype=np.float32)
+    ref[:, 0], ref[:, 1], ref[:, 2] = 0.72, 0.54, 0.45
+    gen = ref.copy()
+
+    mouth_blob = np.exp(-(((xx - 0.50) / 0.11) ** 2 + ((yy - 0.70) / 0.075) ** 2))
+    jaw_blob = np.exp(-(((xx - 0.50) / 0.12) ** 2 + ((yy - 0.86) / 0.05) ** 2))
+    gen[:, 0] -= 0.35 * mouth_blob + 0.14 * jaw_blob
+    gen[:, 1] -= 0.32 * mouth_blob + 0.12 * jaw_blob
+    gen[:, 2] -= 0.28 * mouth_blob + 0.10 * jaw_blob
+
+    # Subtle outer-face/ear/neck/eye VAE drift (~0.03 OKLab)
+    cheek_l = np.exp(-(((xx - 0.18) / 0.08) ** 2 + ((yy - 0.58) / 0.12) ** 2))
+    cheek_r = np.exp(-(((xx - 0.82) / 0.08) ** 2 + ((yy - 0.58) / 0.12) ** 2))
+    neck = np.exp(-(((xx - 0.50) / 0.25) ** 2 + ((yy - 0.98) / 0.05) ** 2))
+    eye = np.exp(-(((xx - 0.37) / 0.05) ** 2 + ((yy - 0.37) / 0.03) ** 2))
+    gen[:, 0] += 0.08 * (cheek_l + cheek_r + neck + eye)
+    gen[:, 2] -= 0.06 * (cheek_l + cheek_r + neck + eye)
+
+    ref_t = torch.from_numpy(ref).clamp(0.0, 1.0)
+    gen_t = torch.from_numpy(gen).clamp(0.0, 1.0)
+    edge_t = _build_edge_tapers_gpu([bbox], 1280, 720, size=s, device="cpu")
+
+    # Compute legacy (pre-landmark) mask for direct footprint comparison
+    gen_lab = _srgb_to_oklab_gpu(gen_t)
+    ref_lab = _srgb_to_oklab_gpu(ref_t)
+    sigma_lp = s / 96.0
+    d_old = _gauss_blur_gpu(gen_lab, sigma_lp) - _gauss_blur_gpu(ref_lab, sigma_lp)
+    ch_old = torch.sqrt(d_old[:, 0:1] ** 2 + (1.5 * d_old[:, 1:2]) ** 2 + (1.5 * d_old[:, 2:3]) ** 2 + 1e-8)
+    raw_old = ((ch_old - 0.020) / (0.044 - 0.020)).clamp(0.0, 1.0)
+    raw_old = raw_old * raw_old * (3.0 - 2.0 * raw_old)
+    yn = torch.linspace(0.0, 1.0, s, dtype=torch.float32).view(1, 1, s, 1)
+    yr = ((yn - 0.42) / 0.10).clamp(0.0, 1.0)
+    raw_old = raw_old * (yr * yr * (3.0 - 2.0 * yr))
+    ds = max(32, s // 4)
+    g_old = F.interpolate(raw_old, size=(ds, ds), mode="bilinear", align_corners=False)
+    g_old = ((_gauss_blur_gpu(g_old, sigma=max(0.7, ds / 140.0)) - 0.12) / 0.88).clamp(0.0, 1.0)
+    dil_old = max(3, int(round(ds * 0.068)))
+    g_old = F.max_pool2d(g_old, kernel_size=2 * dil_old + 1, stride=1, padding=dil_old)
+    yp = ((yn - 0.40) / 0.10).clamp(0.0, 1.0)
+    yp = yp * yp * (3.0 - 2.0 * yp)
+    m_old_lo = F.interpolate((_gauss_blur_gpu(g_old, sigma=max(2.8, ds * 0.052)) * 1.20).clamp(0.0, 1.0), size=(s, s), mode="bilinear", align_corners=False) * edge_t * yp
+    m_old_hi = F.interpolate((_gauss_blur_gpu(g_old, sigma=max(1.4, ds * 0.024)) * 1.35).clamp(0.0, 1.0), size=(s, s), mode="bilinear", align_corners=False) * edge_t * yp
+    mask_old = (torch.maximum(m_old_lo, m_old_hi)[:, 0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].numpy()
+
+    blended_new, mask_new_t = _gpu_seamless_composite_batch(gen_t, ref_t, edge_t, lower_face_prior=p_gpu)
+    mask_new = mask_new_t[0].numpy()
+
+    # Substantial mask footprint reduction (>50% fewer non-zero alpha pixels)
+    old_nz = float((mask_old > 0).mean())
+    new_nz = float((mask_new > 0).mean())
+    assert new_nz < old_nz * 0.50
+
+    # Mouth & chin stay solidly active while eyes, ears, and lower neck remain 0
+    assert int(mask_new[int(0.70 * s), int(0.50 * s)]) >= 240
+    assert int(mask_new[int(0.86 * s), int(0.50 * s)]) >= 200
+    assert int(mask_new[int(0.37 * s), int(0.37 * s)]) == 0
+    assert int(mask_new[int(0.58 * s), int(0.16 * s)]) == 0
+    assert int(mask_new[int(0.99 * s), int(0.50 * s)]) == 0
+
+    # Unchanged frame produces zero mask and bit-exact original pixels
+    blended_same, mask_same_t = _gpu_seamless_composite_batch(ref_t, ref_t, edge_t, lower_face_prior=p_gpu)
+    assert int(mask_same_t.max().item()) == 0
+    ref_u8 = (ref_t[0].permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+    assert np.array_equal(blended_same[0].numpy(), ref_u8)
+
+    # Simultaneous multi-speaker & straight-alpha safety
+    frame = np.full((512, 768, 3), 120, dtype=np.uint8)
+    box_l = [60, 100, 60 + s, 100 + s]
+    box_r = [220, 100, 220 + s, 100 + s]  # overlapping virtual squares!
+    _paste_virtual_padded(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
+    # Right speaker's mouth region (x = 220 + 0.5*s = 348, y = 100 + 0.7*s = 279) is untouched by left paste
+    assert tuple(int(v) for v in frame[100 + int(0.70 * s), 220 + int(0.50 * s)]) == (120, 120, 120)
+    rgba = _build_straight_alpha_frame(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
+    assert float((rgba[:, :, 3] > 0).mean()) < 0.05  # compact overlay within full 768x512 frame

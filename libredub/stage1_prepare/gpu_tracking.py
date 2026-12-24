@@ -270,3 +270,61 @@ def _track_shot_ocsort(
     valid.sort(key=lambda d: d["cx"])
     return valid
 
+
+def _interpolate_track_landmarks(
+    obs: dict[int, tuple],
+    n_frames: int,
+) -> list[list[list[float]]] | None:
+    """Interpolate and lightly smooth per-frame 5-point facial landmarks across `[0, n_frames)`.
+
+    Accepts OC-SORT `obs` dicts whose values may be legacy 7-tuples `(cx, cy, x1, y1, x2, y2, sc)`
+    or 8-tuples with 5-point landmarks `(..., landmarks)` where `landmarks` is shape `(5, 2)` or
+    flat length 10. Returns `None` when no observed frame has valid landmarks (backward compatible).
+    """
+    import numpy as np
+    from scipy.signal import savgol_filter
+
+    n = int(n_frames)
+    if n <= 0 or not obs:
+        return None
+
+    lm_indices: list[int] = []
+    lm_rows: list[np.ndarray] = []
+    for k in sorted(obs.keys()):
+        if not (0 <= int(k) < n):
+            continue
+        fc = obs[k]
+        if len(fc) < 8 or fc[7] is None:
+            continue
+        arr = np.asarray(fc[7], dtype=np.float32).reshape(-1)
+        if arr.size != 10 or not np.all(np.isfinite(arr)):
+            continue
+        lm_indices.append(int(k))
+        lm_rows.append(arr)
+
+    if not lm_indices:
+        return None
+
+    obs_idx = np.asarray(lm_indices, dtype=np.int32)
+    lm_obs = np.stack(lm_rows, axis=0)  # [M, 10]
+    xs = np.arange(n, dtype=np.float32)
+    interp = np.empty((n, 10), dtype=np.float32)
+    for c in range(10):
+        interp[:, c] = np.interp(xs, obs_idx, lm_obs[:, c])
+
+    # Light zero-lag quadratic Savitzky-Golay filter suppresses single-frame jitter without lagging head turns
+    if n >= 5:
+        wl = min(7, n if n % 2 == 1 else n - 1)
+        if wl >= 5:
+            interp = savgol_filter(interp, window_length=wl, polyorder=2, axis=0, mode="mirror").astype(np.float32)
+    elif n >= 3:
+        pad = 1
+        padded = np.pad(interp, ((pad, pad), (0, 0)), mode="edge")
+        interp = ((padded[:-2] + padded[1:-1] + padded[2:]) / 3.0).astype(np.float32)
+
+    pts = interp.reshape(n, 5, 2)
+    return [
+        [[round(float(pts[i, p, 0]), 1), round(float(pts[i, p, 1]), 1)] for p in range(5)]
+        for i in range(n)
+    ]
+

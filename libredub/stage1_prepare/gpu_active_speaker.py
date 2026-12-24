@@ -9,7 +9,11 @@ from pathlib import Path
 from libredub.stage4_lipsync.gpu_composite import _smooth_track_bboxes
 
 from libredub.stage1_prepare.gpu_faces import _RetinaFaceGPU
-from libredub.stage1_prepare.gpu_tracking import _merge_scene_cuts, _track_shot_ocsort
+from libredub.stage1_prepare.gpu_tracking import (
+    _interpolate_track_landmarks,
+    _merge_scene_cuts,
+    _track_shot_ocsort,
+)
 
 def _compute_mfcc_13(wav_16k_int16: "np.ndarray", sample_rate: int = 16000) -> "np.ndarray":
     """Pure NumPy/SciPy 13-dim MFCC matching `python_speech_features.mfcc(wav, 16000, numcep=13)`."""
@@ -467,6 +471,7 @@ def _extract_tracks_and_asd_gpu(
 
         built_xyxy: list[np.ndarray] = []
         built_bboxes: list[list[list[int]]] = []
+        built_landmarks: list[list[list[list[float]]] | None] = []
         obs_ranges: list[list[int]] = []
         for tr in trs:
             obs_idx = np.array(sorted(k for k in tr["obs"].keys() if 0 <= k < actual_slen), dtype=np.int32)
@@ -480,6 +485,7 @@ def _extract_tracks_and_asd_gpu(
                 xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
             built_xyxy.append(xyxy)
             built_bboxes.append(_smooth_track_bboxes(xyxy, full_w, full_h, 0))
+            built_landmarks.append(_interpolate_track_landmarks(tr["obs"], actual_slen))
             obs_ranges.append([int(obs_idx[0]), int(obs_idx[-1])])
 
         # Score every track in this shot with Light-ASD (ROI crop first -> pad only border pixels, ~50x less RAM traffic!)
@@ -571,19 +577,20 @@ def _extract_tracks_and_asd_gpu(
             obs_sc = sc_list[r0 : r1 + 1] if sc_list else []
             asd_mean = round(float(np.mean(obs_sc)), 3) if obs_sc else None
             asd_p75 = round(float(np.percentile(obs_sc, 75)), 3) if obs_sc else None
-            out_tracks.append(
-                {
-                    "track_id": tid,
-                    "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
-                    "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
-                    "bboxes": built_bboxes[tid],
-                    "keyframe_box": [round(float(v), 1) for v in xyxy[best_rel].tolist()],
-                    "obs_range": [r0, r1],
-                    "asd_scores": sc_list,
-                    "asd_mean": asd_mean,
-                    "asd_p75": asd_p75,
-                }
-            )
+            track_entry = {
+                "track_id": tid,
+                "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
+                "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
+                "bboxes": built_bboxes[tid],
+                "keyframe_box": [round(float(v), 1) for v in xyxy[best_rel].tolist()],
+                "obs_range": [r0, r1],
+                "asd_scores": sc_list,
+                "asd_mean": asd_mean,
+                "asd_p75": asd_p75,
+            }
+            if built_landmarks[tid] is not None:
+                track_entry["landmarks"] = built_landmarks[tid]
+            out_tracks.append(track_entry)
 
         # Render compact 320x180 JPEG fallback thumbnail with T0/T1/T2 colored boxes
         thumb_rgb = cv2.cvtColor(cv2.resize(shot_bgrs[best_rel], (cell_w, img_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)

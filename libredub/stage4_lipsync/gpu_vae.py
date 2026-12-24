@@ -160,6 +160,7 @@ def _fast_vae_decode_streaming_gpu(
     full_w: int,
     full_h: int,
     *,
+    span_landmarks: list | None = None,
     motion_drop_frames: int = 5,
     chunk_t: int = 4,
     composite_batch_size: int = 64,
@@ -262,6 +263,7 @@ def _fast_vae_decode_streaming_gpu(
             span_bboxes,
             full_w,
             full_h,
+            span_landmarks=span_landmarks,
             batch_size=int(composite_batch_size),
         )
         torch.cuda.synchronize()

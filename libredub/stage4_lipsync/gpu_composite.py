@@ -1,4 +1,4 @@
-"""Stage 4 (GPU) — 1.26x mouth-centered framing, bbox smoothing, and eye-protected OKLab V3_CRISP compositing."""
+"""Stage 4 (GPU) — 1.26x mouth-centered framing, pose-aware landmark lower-face prior, and OKLab V3_CRISP compositing."""
 
 from __future__ import annotations
 
@@ -125,7 +125,6 @@ def _paste_virtual_padded(
     eyes/hair/mics/backgrounds remain 100% bit-exact original pixels AND simultaneous adjacent
     speakers can never overwrite each other's faces.
     """
-    import cv2
     import numpy as np
 
     h, w = dst_frame.shape[:2]
@@ -135,15 +134,28 @@ def _paste_virtual_padded(
     vx2, vy2 = min(w, x2), min(h, y2)
     if vx2 <= vx1 or vy2 <= vy1:
         return
-    interp = cv2.INTER_AREA if blended_crop.shape[0] > side else cv2.INTER_CUBIC
-    resized = cv2.resize(blended_crop, (side, side), interpolation=interp)
+
+    def _resize_u8(arr: np.ndarray, size: int, *, is_mask: bool) -> np.ndarray:
+        if arr.shape[0] == size and arr.shape[1] == size:
+            return arr
+        try:
+            import cv2
+
+            interp = cv2.INTER_AREA if arr.shape[0] > size else (cv2.INTER_LINEAR if is_mask else cv2.INTER_CUBIC)
+            return cv2.resize(arr, (size, size), interpolation=interp)
+        except ImportError:
+            from PIL import Image
+
+            resamp = Image.Resampling.BILINEAR if is_mask else Image.Resampling.BICUBIC
+            return np.asarray(Image.fromarray(arr).resize((size, size), resample=resamp), dtype=np.uint8)
+
+    resized = _resize_u8(blended_crop, side, is_mask=False)
     ox1, oy1 = vx1 - x1, vy1 - y1
     vh, vw = vy2 - vy1, vx2 - vx1
     patch = resized[oy1 : oy1 + vh, ox1 : ox1 + vw]
 
     if mask_u8 is not None:
-        m_interp = cv2.INTER_AREA if mask_u8.shape[0] > side else cv2.INTER_LINEAR
-        m_resized = cv2.resize(mask_u8, (side, side), interpolation=m_interp)
+        m_resized = _resize_u8(mask_u8, side, is_mask=True)
         m_patch = (m_resized[oy1 : oy1 + vh, ox1 : ox1 + vw].astype(np.float32) / 255.0) * float(alpha)
         m_patch = m_patch[:, :, None]
         dst_slice = dst_frame[vy1:vy2, vx1:vx2].astype(np.float32)
@@ -338,17 +350,251 @@ def _build_edge_tapers_gpu(bboxes: list[list[int]], full_w: int, full_h: int, si
     return 0.5 * (1.0 - torch.cos(math.pi * d_min / margin))
 
 
-def _gpu_seamless_composite_batch(gen_tchw, ref_tchw, edge_taper):
-    """V3_CRISP non-hardcoded GPU compositing -> (blended_u8 [T, H, W, 3], mask_u8 [T, H, W]):
+def _normalize_landmarks_5x2(lm) -> "np.ndarray | None":
+    """Parse one frame's 5 facial landmarks (shape `(5, 2)` or flat 10) into float32 `(5, 2)`."""
+    import numpy as np
+
+    if lm is None:
+        return None
+    try:
+        arr = np.asarray(lm, dtype=np.float32).reshape(-1)
+    except Exception:
+        return None
+    if arr.size != 10 or not np.all(np.isfinite(arr)):
+        return None
+    return arr.reshape(5, 2)
+
+
+def _default_lower_face_prior_row() -> list[float]:
+    """Centered upright lower-face capsule parameters for 1.26x mouth-centered crops without landmarks."""
+    # [ox, oy, ux, uy, vx, vy, inv_d, c_lat, r_lat, c_down, r_down, eye_lo, eye_hi]
+    return [0.50, 0.69, 1.0, 0.0, 0.0, 1.0, 1.0 / 0.32, 0.0, 0.72, 0.22, 0.58, -0.78, -0.58]
+
+
+def _compute_lower_face_prior_params(
+    bboxes: list[list[int]] | None,
+    landmarks: list | None = None,
+    *,
+    num_frames: int | None = None,
+) -> "np.ndarray":
+    """Compute per-frame `[T, 13]` pose-aware lower-face prior geometry in normalized `[0, 1]` crop space.
+
+    Maps each frame's 5 RetinaFace landmarks `(eye0, eye1, nose, mouth0, mouth1)` from full-frame
+    coordinates into its virtual-padded square `bbox = [x1, y1, x2, y2]` and builds an orthonormal
+    head-aligned frame `(u_right, u_down)` anchored at `mouth_mid` with scale `d_em = ||mouth_mid - eye_mid||`:
+      - Follows head roll/tilt cleanly (protects both eyes even under strong roll).
+      - Adapts asymmetrically to 3/4 and 90-degree side profiles using nose lateral protrusion (`yaw`).
+      - Covers mouth, philtrum, nasolabial folds, chin, beards/mustaches, and wide jaw drops (`s_down <= +0.80`
+        core, soft feather to `+0.96`), while excluding eyes, glasses, cheekbones, ears, and lower neck.
+      - Falls back cleanly to `_default_lower_face_prior_row()` when landmarks are missing or degenerate.
+    """
+    import numpy as np
+
+    n = int(num_frames) if num_frames is not None else (len(bboxes) if bboxes is not None else 0)
+    if n <= 0:
+        return np.zeros((0, 13), dtype=np.float32)
+
+    default_row = _default_lower_face_prior_row()
+    rows: list[list[float]] = []
+
+    for k in range(n):
+        bbox = bboxes[k] if (bboxes is not None and k < len(bboxes)) else None
+        lm_raw = landmarks[k] if (landmarks is not None and k < len(landmarks)) else None
+        pts_full = _normalize_landmarks_5x2(lm_raw)
+        if bbox is None or len(bbox) < 4 or pts_full is None:
+            rows.append(default_row)
+            continue
+
+        x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        side = max(2.0, x2 - x1)
+        pts = np.empty((5, 2), dtype=np.float32)
+        pts[:, 0] = (pts_full[:, 0] - x1) / side
+        pts[:, 1] = (pts_full[:, 1] - y1) / side
+
+        eye_mid = 0.5 * (pts[0] + pts[1])
+        nose = pts[2]
+        mouth_mid = 0.5 * (pts[3] + pts[4])
+        vx_raw = float(mouth_mid[0] - eye_mid[0])
+        vy_raw = float(mouth_mid[1] - eye_mid[1])
+        d_em = math.hypot(vx_raw, vy_raw)
+
+        # Reject collapsed/corrupted or wildly off-crop landmark detections -> clean fallback
+        if (
+            not (0.08 <= d_em <= 0.75)
+            or not (-0.25 <= float(mouth_mid[0]) <= 1.25)
+            or not (-0.25 <= float(mouth_mid[1]) <= 1.25)
+            or not (-0.25 <= float(eye_mid[0]) <= 1.25)
+            or not (-0.25 <= float(eye_mid[1]) <= 1.25)
+        ):
+            rows.append(default_row)
+            continue
+
+        # Orthonormal head-aligned axes: u_down (eyes -> mouth), u_right (viewer-right when upright)
+        vx = vx_raw / d_em
+        vy = vy_raw / d_em
+        ux = vy
+        uy = -vx
+        inv_d = 1.0 / d_em
+
+        ox = float(mouth_mid[0])
+        oy = float(mouth_mid[1])
+
+        def _proj(pt) -> tuple[float, float]:
+            dx_p = float(pt[0]) - ox
+            dy_p = float(pt[1]) - oy
+            return (dx_p * ux + dy_p * uy) * inv_d, (dx_p * vx + dy_p * vy) * inv_d
+
+        n_lat, n_down = _proj(nose)
+        m0_lat, _ = _proj(pts[3])
+        m1_lat, _ = _proj(pts[4])
+        m_lo = min(m0_lat, m1_lat)
+        m_hi = max(m0_lat, m1_lat)
+
+        # Clamp vertical nose anchor to realistic anatomical range so eyes stay strictly protected
+        n_down_c = max(-0.62, min(-0.25, n_down))
+        yaw = max(-1.0, min(1.0, n_lat / 0.45))
+
+        # Yaw-aware lateral envelope:
+        #   - Covers mouth corners + nasolabial folds + jaw on both sides
+        #   - Boosts back cheek/jaw coverage when turned into 3/4 or 90-degree profile
+        #   - Tracks protruding lips/chin past nose tip on the facing side
+        back_boost_l = 0.28 * max(0.0, yaw)
+        back_boost_r = 0.28 * max(0.0, -yaw)
+        lat_lo = min(m_lo - 0.30 - back_boost_l, n_lat - 0.18)
+        lat_hi = max(m_hi + 0.30 + back_boost_r, n_lat + 0.18)
+        lat_lo = max(-1.05, min(-0.35, lat_lo))
+        lat_hi = min(1.05, max(0.35, lat_hi))
+
+        top_inner = min(-0.26, n_down_c + 0.10)
+        bot_inner = 0.80  # full core down through chin, beards, and wide jaw drops
+
+        c_lat = 0.5 * (lat_lo + lat_hi)
+        r_lat = max(0.35, 0.5 * (lat_hi - lat_lo))
+        c_down = 0.5 * (top_inner + bot_inner)
+        r_down = max(0.35, 0.5 * (bot_inner - top_inner))
+
+        rows.append([ox, oy, ux, uy, vx, vy, inv_d, c_lat, r_lat, c_down, r_down, -0.74, -0.56])
+
+    return np.asarray(rows, dtype=np.float32)
+
+
+def _build_lower_face_prior_np(
+    bboxes: list[list[int]] | None,
+    landmarks: list | None = None,
+    *,
+    size: int = 512,
+    num_frames: int | None = None,
+) -> "np.ndarray":
+    """Evaluate pose-aware soft lower-face prior `[T, 1, S, S]` float32 in pure NumPy."""
+    import numpy as np
+
+    params = _compute_lower_face_prior_params(bboxes, landmarks, num_frames=num_frames)
+    t = int(params.shape[0])
+    s = int(size)
+    if t == 0:
+        return np.zeros((0, 1, s, s), dtype=np.float32)
+
+    coords = (np.arange(s, dtype=np.float32) + 0.5) / float(s)
+    gx = coords.reshape(1, 1, 1, s)
+    gy = coords.reshape(1, 1, s, 1)
+
+    p = params.reshape(t, 13, 1, 1)
+    ox, oy = p[:, 0:1], p[:, 1:2]
+    ux, uy = p[:, 2:3], p[:, 3:4]
+    vx, vy = p[:, 4:5], p[:, 5:6]
+    inv_d = p[:, 6:7]
+    c_lat, r_lat = p[:, 7:8], p[:, 8:9]
+    c_down, r_down = p[:, 9:10], p[:, 10:11]
+    eye_lo, eye_hi = p[:, 11:12], p[:, 12:13]
+
+    dx = gx - ox
+    dy = gy - oy
+    s_lat = (dx * ux + dy * uy) * inv_d
+    s_down = (dx * vx + dy * vy) * inv_d
+
+    v_rel = (s_down - c_down) / r_down
+    t_chin = np.clip((v_rel + 0.20) / 1.20, 0.0, 1.0)
+    t_top = np.clip((-v_rel - 0.20) / 0.80, 0.0, 1.0)
+    width_scale = 1.0 - 0.22 * np.power(t_chin, 1.5) - 0.14 * np.power(t_top, 1.5)
+    u_rel = (s_lat - c_lat) / (r_lat * width_scale)
+
+    dist = np.power(np.power(np.abs(u_rel), 2.6) + np.power(np.abs(v_rel), 2.6) + 1e-8, 1.0 / 2.6)
+    t_env = np.clip((1.28 - dist) / 0.28, 0.0, 1.0)
+    env = t_env * t_env * (3.0 - 2.0 * t_env)
+
+    t_eye = np.clip((s_down - eye_lo) / (eye_hi - eye_lo), 0.0, 1.0)
+    eye_guard = t_eye * t_eye * (3.0 - 2.0 * t_eye)
+    return (env * eye_guard).astype(np.float32)
+
+
+def _build_lower_face_prior_gpu(
+    bboxes: list[list[int]] | None,
+    landmarks: list | None = None,
+    *,
+    size: int = 512,
+    device="cuda:0",
+    num_frames: int | None = None,
+):
+    """Build per-frame `[T, 1, S, S]` pose-aware soft lower-face prior directly on GPU (matches `_build_lower_face_prior_np`)."""
+    import torch
+
+    params = _compute_lower_face_prior_params(bboxes, landmarks, num_frames=num_frames)
+    t = int(params.shape[0])
+    s = int(size)
+    if t == 0:
+        return torch.zeros((0, 1, s, s), dtype=torch.float32, device=device)
+
+    coords = (torch.arange(s, dtype=torch.float32, device=device) + 0.5) / float(s)
+    gx = coords.view(1, 1, 1, s)
+    gy = coords.view(1, 1, s, 1)
+
+    p = torch.from_numpy(params).to(device=device, dtype=torch.float32).view(t, 13, 1, 1)
+    ox, oy = p[:, 0:1], p[:, 1:2]
+    ux, uy = p[:, 2:3], p[:, 3:4]
+    vx, vy = p[:, 4:5], p[:, 5:6]
+    inv_d = p[:, 6:7]
+    c_lat, r_lat = p[:, 7:8], p[:, 8:9]
+    c_down, r_down = p[:, 9:10], p[:, 10:11]
+    eye_lo, eye_hi = p[:, 11:12], p[:, 12:13]
+
+    dx = gx - ox
+    dy = gy - oy
+    s_lat = (dx * ux + dy * uy) * inv_d
+    s_down = (dx * vx + dy * vy) * inv_d
+
+    v_rel = (s_down - c_down) / r_down
+    t_chin = ((v_rel + 0.20) / 1.20).clamp(0.0, 1.0)
+    t_top = ((-v_rel - 0.20) / 0.80).clamp(0.0, 1.0)
+    width_scale = 1.0 - 0.22 * t_chin.pow(1.5) - 0.14 * t_top.pow(1.5)
+    u_rel = (s_lat - c_lat) / (r_lat * width_scale)
+
+    dist = (u_rel.abs().pow(2.6) + v_rel.abs().pow(2.6) + 1e-8).pow(1.0 / 2.6)
+    t_env = ((1.28 - dist) / 0.28).clamp(0.0, 1.0)
+    env = t_env * t_env * (3.0 - 2.0 * t_env)
+
+    t_eye = ((s_down - eye_lo) / (eye_hi - eye_lo)).clamp(0.0, 1.0)
+    eye_guard = t_eye * t_eye * (3.0 - 2.0 * t_eye)
+    return env * eye_guard
+
+
+def _gpu_seamless_composite_batch(gen_tchw, ref_tchw, edge_taper, lower_face_prior=None):
+    """V3_CRISP pose-aware landmark-gated GPU compositing -> (blended_u8 [T, H, W, 3], mask_u8 [T, H, W]):
       1. Gentle confidence-weighted OKLab illumination match (prevents dark-mic/beard glare leaks)
-      2. Saturated solid-core residual change gate + 3-frame max+avg stabilizer (zero 50/50 beard ghosting)
-      3. 2-band frequency split (smooth lighting + razor-crisp high-frequency edges)
+      2. Pose-aware lower-face prior intersected with tightened OKLab residual change gate
+         (keeps eyes/blinks/glasses/ears/cheeks/neck untouched, mic/hand-safe, zero 50/50 beard ghosting)
+      3. Compact 2-band frequency split (smooth illumination + crisp high-frequency edges) with
+         smooth `< 0.02` alpha tail zeroing for compact ProRes 4444 overlays
       4. Returns outer mask so untouched pixels stay 100% bit-exact original (simultaneous-speaker safe)
     """
     import torch
     import torch.nn.functional as F
 
     T, _, S, _ = gen_tchw.shape
+    if lower_face_prior is None:
+        lower_face_prior = _build_lower_face_prior_gpu(
+            None, None, size=S, device=gen_tchw.device, num_frames=T
+        )
+
     gen_lab = _srgb_to_oklab_gpu(gen_tchw)
     ref_lab = _srgb_to_oklab_gpu(ref_tchw)
 
@@ -373,25 +619,19 @@ def _gpu_seamless_composite_batch(gen_tchw, ref_tchw, edge_taper):
     matched_lab = gen_lab + color_shift
     matched_rgb = _oklab_to_srgb_gpu(matched_lab)
 
-    # 2. Saturated solid-core residual change gate + upper-face eye/blink protection
-    #    Our 1.26x mouth-centered framing places eyes strictly in y <= 0.40 and lips/mustache/chin in y >= 0.54;
-    #    protecting y <= 0.42 keeps original blinks, eyelashes, eyebrows, and glasses 100% bit-exact.
+    # 2. Tightened OKLab residual change gate intersected with pose-aware lower-face prior
     gm_lp = _gauss_blur_gpu(matched_lab, sigma_lp)
     d2 = gm_lp - r_lp
     change = torch.sqrt(d2[:, 0:1] ** 2 + (1.5 * d2[:, 1:2]) ** 2 + (1.5 * d2[:, 2:3]) ** 2 + 1e-8)
-    lo, hi = 0.020, 0.044
+    lo, hi = 0.022, 0.046
     raw_gate = ((change - lo) / (hi - lo)).clamp(0.0, 1.0)
     raw_gate = raw_gate * raw_gate * (3.0 - 2.0 * raw_gate)
-
-    y_norm = torch.linspace(0.0, 1.0, S, device=gen_tchw.device, dtype=torch.float32).view(1, 1, S, 1)
-    y_raw_ramp = ((y_norm - 0.42) / 0.10).clamp(0.0, 1.0)
-    y_raw_ramp = y_raw_ramp * y_raw_ramp * (3.0 - 2.0 * y_raw_ramp)
-    raw_gate = raw_gate * y_raw_ramp
+    raw_gate = raw_gate * lower_face_prior
 
     g_ds = F.interpolate(raw_gate, size=(ds, ds), mode="bilinear", align_corners=False)
     g_ds = _gauss_blur_gpu(g_ds, sigma=max(0.7, ds / 140.0))
     g_ds = ((g_ds - 0.12) / 0.88).clamp(0.0, 1.0)
-    dil_r = max(3, int(round(ds * 0.068)))
+    dil_r = max(2, int(round(ds * 0.036)))
     g_dil = F.max_pool2d(g_ds, kernel_size=2 * dil_r + 1, stride=1, padding=dil_r)
 
     # Light 3-frame max+avg stabilizer: eliminates flicker WITHOUT shrinking peak syllables or smearing beard
@@ -404,29 +644,32 @@ def _gpu_seamless_composite_batch(gen_tchw, ref_tchw, edge_taper):
     else:
         g_stab = g_dil
 
-    y_post_ramp = ((y_norm - 0.40) / 0.10).clamp(0.0, 1.0)
-    y_post_ramp = y_post_ramp * y_post_ramp * (3.0 - 2.0 * y_post_ramp)
-
     m_hi = (
         F.interpolate(
-            (_gauss_blur_gpu(g_stab, sigma=max(1.4, ds * 0.024)) * 1.35).clamp(0.0, 1.0),
+            (_gauss_blur_gpu(g_stab, sigma=max(1.0, ds * 0.015)) * 1.25).clamp(0.0, 1.0),
             size=(S, S),
             mode="bilinear",
             align_corners=False,
         )
         * edge_taper
-        * y_post_ramp
+        * lower_face_prior
     )
     m_lo = (
         F.interpolate(
-            (_gauss_blur_gpu(g_stab, sigma=max(2.8, ds * 0.052)) * 1.20).clamp(0.0, 1.0),
+            (_gauss_blur_gpu(g_stab, sigma=max(1.8, ds * 0.030)) * 1.15).clamp(0.0, 1.0),
             size=(S, S),
             mode="bilinear",
             align_corners=False,
         )
         * edge_taper
-        * y_post_ramp
+        * lower_face_prior
     )
+
+    # Smoothly zero negligible alpha tails (< 0.02) so ProRes 4444 overlays stay crisp and compact
+    alpha_floor = 0.02
+    inv_floor = 1.0 / (1.0 - alpha_floor)
+    m_hi = ((m_hi - alpha_floor) * inv_floor).clamp(0.0, 1.0)
+    m_lo = ((m_lo - alpha_floor) * inv_floor).clamp(0.0, 1.0)
 
     # 3. 2-Band Frequency Split (smooth illumination blend + crisp high-frequency beard/skin/mic detail)
     sig_split = S / 42.0  # ~12.2px at 512
@@ -449,6 +692,7 @@ def _gpu_seamless_composite_span_gpu(
     full_w: int,
     full_h: int,
     *,
+    span_landmarks: list | None = None,
     batch_size: int = 64,
     overlap: int = 2,
 ) -> tuple[list, list]:
@@ -472,8 +716,11 @@ def _gpu_seamless_composite_span_gpu(
             g_t = gen_u8_tchw_gpu[pad_s:pad_e].to(dtype=torch.float32) * (1.0 / 255.0)
             r_arr = np.stack(ref_u8_list[pad_s:pad_e], axis=0)
             r_t = torch.from_numpy(r_arr).to(device=dev, dtype=torch.float32, non_blocking=True).permute(0, 3, 1, 2) * (1.0 / 255.0)
-            edge_t = _build_edge_tapers_gpu(span_bboxes[pad_s:pad_e], full_w, full_h, size=size, device=dev)
-            blended_t, mask_t = _gpu_seamless_composite_batch(g_t, r_t, edge_t)
+            batch_bboxes = span_bboxes[pad_s:pad_e]
+            batch_lm = span_landmarks[pad_s:pad_e] if span_landmarks is not None else None
+            edge_t = _build_edge_tapers_gpu(batch_bboxes, full_w, full_h, size=size, device=dev)
+            prior_t = _build_lower_face_prior_gpu(batch_bboxes, batch_lm, size=size, device=dev)
+            blended_t, mask_t = _gpu_seamless_composite_batch(g_t, r_t, edge_t, lower_face_prior=prior_t)
             keep_l = pos - pad_s
             keep_r = keep_l + (end - pos)
             blended_u8 = blended_t[keep_l:keep_r].cpu().numpy()
@@ -481,6 +728,6 @@ def _gpu_seamless_composite_span_gpu(
             for j in range(blended_u8.shape[0]):
                 out.append(blended_u8[j])
                 out_masks.append(mask_u8[j])
-            del g_t, r_t, edge_t, blended_t, mask_t
+            del g_t, r_t, edge_t, prior_t, blended_t, mask_t
             pos = end
     return out, out_masks

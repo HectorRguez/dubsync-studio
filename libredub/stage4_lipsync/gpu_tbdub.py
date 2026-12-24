@@ -150,6 +150,7 @@ def _run_fast_tbdub_span(
     *,
     hubert_feats,
     audio_num_samples_16k: int,
+    span_landmarks: list | None = None,
     seed: int = 42,
     preroll_frames: int = 0,
     preroll_rgb: list | None = None,
@@ -500,6 +501,7 @@ def _run_fast_tbdub_span(
         span_bboxes,
         full_w,
         full_h,
+        span_landmarks=span_landmarks,
         motion_drop_frames=MOTION_NUM_FRAMES + preroll,
         chunk_t=vae_chunk_t,
         composite_batch_size=int(profile.composite_batch_size),
@@ -875,7 +877,7 @@ def _run_tbdub_slice_impl(
             audio_pcm_16k[key] = _decode_audio_to_16k_mono_f32(str(ap))
 
         # Pre-filter valid spans and track exact last-read / last-write span indices per frame
-        valid_spans: list[tuple[int, dict, int, int, list[list[int]], int, np.ndarray]] = []
+        valid_spans: list[tuple[int, dict, int, int, list[list[int]], list | None, int, np.ndarray]] = []
         frame_last_read: dict[int, int] = {}
         frame_last_write: dict[int, int] = {}
         for si, rj in enumerate(render_jobs):
@@ -884,6 +886,8 @@ def _run_tbdub_slice_impl(
             span_bboxes = rj["bboxes"][: max(0, f1 - f0)]
             if f1 - f0 < 2 or len(span_bboxes) < (f1 - f0):
                 continue
+            raw_lm = rj.get("landmarks")
+            span_landmarks = raw_lm[: f1 - f0] if isinstance(raw_lm, list) and len(raw_lm) >= (f1 - f0) else None
             preroll_f, wav_start_s, wav_dur_s = _compute_span_preroll(f0, f1, max_preroll=5, fps=float(FPS))
             pcm_full = audio_pcm_16k[rj["audio_key"]]
             s0 = max(0, int(round(wav_start_s * 16000.0)))
@@ -891,7 +895,7 @@ def _run_tbdub_slice_impl(
             pcm_slice = pcm_full[s0 : s0 + s_len]
             if len(pcm_slice) < s_len:
                 pcm_slice = np.pad(pcm_slice, (0, s_len - len(pcm_slice)), mode="constant")
-            valid_spans.append((si, rj, f0, f1, span_bboxes, preroll_f, pcm_slice))
+            valid_spans.append((si, rj, f0, f1, span_bboxes, span_landmarks, preroll_f, pcm_slice))
             r_start = max(0, f0 - preroll_f) if bool(rj.get("fade_start", False)) else f0
             for f_idx in range(r_start, f1):
                 frame_last_read[f_idx] = si
@@ -900,7 +904,7 @@ def _run_tbdub_slice_impl(
 
         hubert_by_si: dict[int, Any] = {}
         if valid_spans:
-            for idx_v, (si, _rj, _f0, _f1, _bb, _pre, pcm_slice) in enumerate(valid_spans):
+            for idx_v, (si, _rj, _f0, _f1, _bb, _lm, _pre, pcm_slice) in enumerate(valid_spans):
                 is_last = idx_v == len(valid_spans) - 1
                 hubert_by_si[si] = _extract_hubert_from_audio_16k(
                     pipeline, pcm_slice, offload_after=is_last
@@ -940,7 +944,7 @@ def _run_tbdub_slice_impl(
                 # Stream any leading untouched frames immediately while span 0 diffuses on GPU!
                 _flush_completed_frames(-1)
 
-                for si, rj, f0, f1, span_bboxes, preroll_f, pcm_slice in valid_spans:
+                for si, rj, f0, f1, span_bboxes, span_landmarks, preroll_f, pcm_slice in valid_spans:
                     fade_start, fade_end = bool(rj.get("fade_start", False)), bool(rj.get("fade_end", False))
                     pre_rgb = None
                     pre_bb = None
@@ -968,6 +972,7 @@ def _run_tbdub_slice_impl(
                         span_bboxes,
                         hubert_feats=hubert_by_si.pop(si),
                         audio_num_samples_16k=int(len(pcm_slice)),
+                        span_landmarks=span_landmarks,
                         seed=seed,
                         preroll_frames=preroll_f,
                         preroll_rgb=pre_rgb,

@@ -87,7 +87,11 @@ class _RetinaFaceGPU:
             def forward(self, x):
                 fpn = self.fpn(self.fx(x))
                 feats = [self.ssh1(fpn[0]), self.ssh2(fpn[1]), self.ssh3(fpn[2])]
-                return self.bbox_head(feats), F.softmax(self.class_head(feats), dim=-1)
+                return (
+                    self.bbox_head(feats),
+                    F.softmax(self.class_head(feats), dim=-1),
+                    self.landmark_head(feats),
+                )
 
         self.device = device if torch.cuda.is_available() else "cpu"
         self.provider = "PyTorchCUDA_FP16" if self.device.startswith("cuda") else "PyTorchCPU"
@@ -165,7 +169,12 @@ class _RetinaFaceGPU:
         nms_thresh: float = 0.40,
         max_faces: int = 8,
     ) -> list[list[tuple]]:
-        """Run GPU RetinaFace on BGR frames already sized to `detect_dims()` -> list of `[(cx, cy, x1, y1, x2, y2, score), ...]`."""
+        """Run GPU RetinaFace on BGR frames already sized to `detect_dims()`.
+
+        Returns per-frame detections `[(cx, cy, x1, y1, x2, y2, score, landmarks_5x2), ...]`
+        where `landmarks_5x2` is `((lx0, ly0), ..., (lx4, ly4))` in full-frame pixel coordinates
+        (left eye, right eye, nose tip, left mouth corner, right mouth corner).
+        """
         import numpy as np
         import torch
 
@@ -173,9 +182,6 @@ class _RetinaFaceGPU:
             return []
 
         det_w, det_h = self.detect_dims(full_w, full_h)
-        inv_sx = float(full_w) / float(det_w)
-        inv_sy = float(full_h) / float(det_h)
-
         priors = self._get_priors(det_h, det_w)
         min_face_px = max(32.0, float(min(full_w, full_h)) * 0.045)
 
@@ -186,9 +192,9 @@ class _RetinaFaceGPU:
             t_in -= self._mean_t
             if self.device.startswith("cuda"):
                 with torch.amp.autocast("cuda", dtype=torch.float16):
-                    locs_t, confs_t = self.net(t_in)
+                    locs_t, confs_t, landms_t = self.net(t_in)
             else:
-                locs_t, confs_t = self.net(t_in)
+                locs_t, confs_t, landms_t = self.net(t_in)
             scores_t = confs_t[:, :, 1].float()
             # Filter candidates on GPU before copying to CPU (transfers ~1% of anchors instead of 100%!)
             keep_mask = scores_t >= low_thresh
@@ -198,6 +204,7 @@ class _RetinaFaceGPU:
             b_idx_cpu = nonzero_idx[:, 0].cpu().numpy()
             a_idx_cpu = nonzero_idx[:, 1].cpu().numpy()
             locs_sel = locs_t[nonzero_idx[:, 0], nonzero_idx[:, 1]].float().cpu().numpy()
+            landms_sel = landms_t[nonzero_idx[:, 0], nonzero_idx[:, 1]].float().cpu().numpy()
             sc_sel = scores_t[nonzero_idx[:, 0], nonzero_idx[:, 1]].cpu().numpy()
 
         # Group selected candidates by batch index
@@ -209,24 +216,17 @@ class _RetinaFaceGPU:
         for s_i, e_i in zip(starts.tolist(), ends.tolist()):
             bi = int(b_idx_cpu[s_i])
             loc_m = locs_sel[s_i:e_i]
+            landm_m = landms_sel[s_i:e_i]
             pri_m = priors[a_idx_cpu[s_i:e_i]]
             sc_m = sc_sel[s_i:e_i]
 
-            # Vectorized RetinaFace box decode: variances = [0.1, 0.2]
-            cx_n = pri_m[:, 0] + loc_m[:, 0] * 0.1 * pri_m[:, 2]
-            cy_n = pri_m[:, 1] + loc_m[:, 1] * 0.1 * pri_m[:, 3]
-            w_n = pri_m[:, 2] * np.exp(np.clip(loc_m[:, 2] * 0.2, -10.0, 10.0))
-            h_n = pri_m[:, 3] * np.exp(np.clip(loc_m[:, 3] * 0.2, -10.0, 10.0))
-
-            x1 = (cx_n - 0.5 * w_n) * float(det_w) * inv_sx
-            y1 = (cy_n - 0.5 * h_n) * float(det_h) * inv_sy
-            x2 = (cx_n + 0.5 * w_n) * float(det_w) * inv_sx
-            y2 = (cy_n + 0.5 * h_n) * float(det_h) * inv_sy
-            boxes = np.stack([x1, y1, x2, y2], axis=1)
+            boxes, landmarks = _decode_retinaface_detections(
+                loc_m, landm_m, pri_m, det_w=det_w, det_h=det_h, full_w=full_w, full_h=full_h
+            )
 
             if len(sc_m) > 400:
                 top_idx = np.argpartition(sc_m, -400)[-400:]
-                boxes, sc_m = boxes[top_idx], sc_m[top_idx]
+                boxes, landmarks, sc_m = boxes[top_idx], landmarks[top_idx], sc_m[top_idx]
 
             keep = self._nms(boxes, sc_m, iou_thresh=nms_thresh)
             cands: list[tuple[float, tuple]] = []
@@ -245,10 +245,67 @@ class _RetinaFaceGPU:
                 by1 = max(0.0, min(float(full_h - 1), by1))
                 bx2 = max(bx1 + 4.0, min(float(full_w), bx2))
                 by2 = max(by1 + 4.0, min(float(full_h), by2))
+                bw_c, bh_c = bx2 - bx1, by2 - by1
                 cx = 0.5 * (bx1 + bx2)
                 cy = 0.5 * (by1 + by2)
-                cands.append((bw * bh * sc, (cx, cy, bx1, by1, bx2, by2, sc)))
+                lm_raw = landmarks[ki]
+                # Tether decoded landmarks safely around the face box (allows slight off-frame coords)
+                lx_lo, lx_hi = bx1 - 0.5 * bw_c, bx2 + 0.5 * bw_c
+                ly_lo, ly_hi = by1 - 0.5 * bh_c, by2 + 0.5 * bh_c
+                lm_pts = tuple(
+                    (
+                        max(lx_lo, min(lx_hi, float(lm_raw[p, 0]))),
+                        max(ly_lo, min(ly_hi, float(lm_raw[p, 1]))),
+                    )
+                    for p in range(5)
+                )
+                cands.append((bw * bh * sc, (cx, cy, bx1, by1, bx2, by2, sc, lm_pts)))
             cands.sort(key=lambda item: item[0], reverse=True)
             results[bi] = [item[1] for item in cands[:max_faces]]
         return results
+
+
+def _decode_retinaface_detections(
+    locs,
+    landms,
+    priors,
+    *,
+    det_w: int,
+    det_h: int,
+    full_w: int,
+    full_h: int,
+):
+    """Vectorized RetinaFace ResNet-34 box + 5-landmark decode into full-frame pixel coordinates.
+
+    Uses standard RetinaFace prior variances `[0.1, 0.2]`:
+      - box centers and all 5 `(x, y)` landmarks scale by `0.1 * prior_(w, h)`
+      - box widths and heights scale by `exp(loc * 0.2)`
+    Returns `(boxes [N, 4], landmarks [N, 5, 2])` as float32 arrays in full-frame coordinates.
+    """
+    import numpy as np
+
+    locs_a = np.asarray(locs, dtype=np.float32)
+    landms_a = np.asarray(landms, dtype=np.float32)
+    pri_a = np.asarray(priors, dtype=np.float32)
+    inv_sx = float(full_w) / float(max(1, det_w))
+    inv_sy = float(full_h) / float(max(1, det_h))
+    sx = float(det_w) * inv_sx
+    sy = float(det_h) * inv_sy
+
+    cx_n = pri_a[:, 0] + locs_a[:, 0] * 0.1 * pri_a[:, 2]
+    cy_n = pri_a[:, 1] + locs_a[:, 1] * 0.1 * pri_a[:, 3]
+    w_n = pri_a[:, 2] * np.exp(np.clip(locs_a[:, 2] * 0.2, -10.0, 10.0))
+    h_n = pri_a[:, 3] * np.exp(np.clip(locs_a[:, 3] * 0.2, -10.0, 10.0))
+
+    x1 = (cx_n - 0.5 * w_n) * sx
+    y1 = (cy_n - 0.5 * h_n) * sy
+    x2 = (cx_n + 0.5 * w_n) * sx
+    y2 = (cy_n + 0.5 * h_n) * sy
+    boxes = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
+
+    lm_reshaped = landms_a.reshape(-1, 5, 2)
+    lm_x = (pri_a[:, 0:1] + lm_reshaped[:, :, 0] * 0.1 * pri_a[:, 2:3]) * sx
+    lm_y = (pri_a[:, 1:2] + lm_reshaped[:, :, 1] * 0.1 * pri_a[:, 3:4]) * sy
+    landmarks = np.stack([lm_x, lm_y], axis=2).astype(np.float32)
+    return boxes, landmarks
 
