@@ -12,8 +12,6 @@ See all demos and comparisons [here](https://hectorrguez.github.io/libredub/).
   </picture>
 </p>
 
-*~$0.06/min reflects warm GPU compute on a rented RTX 5090; a first cold rental also covers downloading the 11 GB image and ~45 GB of model weights.*
-
 https://github.com/user-attachments/assets/553bb0de-3fac-430a-960d-9d0788e79b78
 
 ## Quickstart
