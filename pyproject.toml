@@ -19,6 +19,8 @@ dev = [
     "pytest>=8.3.0",
     "numpy>=1.26.0",
     "scipy>=1.13.0",
+    "opencv-python-headless>=4.10.0",
+    "Pillow>=10.4.0",
 ]
 
 [project.scripts]
