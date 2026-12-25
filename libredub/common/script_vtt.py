@@ -14,6 +14,7 @@ plain text editors while carrying everything Stages 3–4 need with zero sidecar
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,7 +133,7 @@ def _read_note(lines: list[str], plan: DubScriptPlan, declared_speakers: set[str
 
 def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
     """Parse a standard WebVTT dubbing script (with or without LibreDub `NOTE` blocks)."""
-    raw = vtt_path.read_text(encoding="utf-8-sig")
+    raw = html.unescape(vtt_path.read_text(encoding="utf-8-sig"))
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     raw = _HEADER_RE.sub("\n\n", raw)
     blocks = [b.strip() for b in _BLOCK_BREAK_RE.split(raw) if b.strip()]

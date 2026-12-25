@@ -301,6 +301,16 @@ def test_script_layout_variants_parse_the_same(tmp_path: Path, old: str, new: st
     ]
 
 
+def test_webvtt_character_escapes_are_decoded(tmp_path: Path) -> None:
+    script = (
+        "NOTE speaker Tom &amp; Ann | voice: Alto\n\nNOTE vocal: <sigh> Rock &amp; roll&nbsp;!\n\n"
+        "00:01.000 --> 00:02.000\n<v Tom &amp; Ann>Rock &amp; roll&nbsp;!</v>\n"
+    )
+    plan = _parse_script(tmp_path, script)
+    assert plan.speaker_casting == {"Tom & Ann": "Alto"}
+    assert [(s.speaker_id, s.translated_text) for s in plan.segments] == [("Tom & Ann", "<sigh> Rock & roll\u00a0!")]
+
+
 @pytest.mark.parametrize("gap", ["", " \n"], ids=["no_gap", "line_of_spaces"])
 def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap: str) -> None:
     script = f"00:01.000 --> 00:02.000\nUn.\n{gap}NOTE source: Two\nstyle: angry\n{gap}2\n00:03.000 --> 00:04.000\nDeux.\n"
