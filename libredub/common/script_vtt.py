@@ -1,4 +1,4 @@
-"""Standard W3C WebVTT dubbing script writer & parser (`dub_script.vtt`).
+"""Standard W3C WebVTT dubbing script parser (`dub_script.vtt`).
 
 Encodes all Stage 2 (Director) metadata cleanly inside standard WebVTT `NOTE` blocks so the
 same `.vtt` file works natively in DaVinci Resolve, Adobe Premiere Pro, Subtitle Edit, and
@@ -7,7 +7,7 @@ plain text editors while carrying everything Stages 3–4 need with zero sidecar
 - Header `NOTE libredub: v1 | src=... | tgt=... | accent=...`
 - Per-speaker `NOTE speaker SPEAKER_XX | ref: MM:SS.mmm-MM:SS.mmm, ... | voice: ... | visual: ...`
   (original-audio reference windows decouple voice cloning from any cue timing edits!)
-- Per-cue `NOTE source: <original line>` paired directly above `style: ... | energy: ... | slot: ... | vocal: ...`
+- Per-cue `NOTE source: <original line>` paired directly above `style: ... | energy: ... | vocal: ...`
 - Standard `<v SPEAKER_XX>clean dialogue</v>` cues (100% clean subtitle display).
 """
 
@@ -17,10 +17,9 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
 
-from libredub.common.subtitles import _clean_text, format_vtt_timestamp
-from libredub.types import FaceSlot, SpeechSegment
+from libredub.common.speech import strip_vocal_tags
+from libredub.types import SpeechSegment
 
 _TIMESTAMP_LINE_RE = re.compile(
     r"^(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3})\s*-->\s*(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3})(?:\s+.*)?$"
@@ -52,20 +51,6 @@ def parse_vtt_timestamp(ts: str) -> float:
     return seconds
 
 
-def _format_ref_ts(seconds: float) -> str:
-    total_ms = max(0, int(round(float(seconds) * 1000)))
-    hours, rem = divmod(total_ms, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    secs, millis = divmod(rem, 1_000)
-    if hours > 0:
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
-    return f"{minutes:02d}:{secs:02d}.{millis:03d}"
-
-
-def _escape_note_val(val: str) -> str:
-    return re.sub(r"\s+", " ", str(val or "").replace("|", "/")).strip()
-
-
 def _parse_pipe_kv(body: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for chunk in body.split("|"):
@@ -81,13 +66,6 @@ def _parse_pipe_kv(body: str) -> dict[str, str]:
     return out
 
 
-def _merge_cue_meta(meta: dict[str, str], note: str) -> None:
-    kv = _parse_pipe_kv(note)
-    if "src" in kv and "source" not in kv:
-        kv["source"] = kv["src"]
-    meta.update(kv)
-
-
 def _parse_ref_ranges(raw: str) -> list[list[float]]:
     windows: list[list[float]] = []
     for m in _RANGE_RE.finditer(raw):
@@ -96,100 +74,6 @@ def _parse_ref_ranges(raw: str) -> list[list[float]]:
         if b > a + 0.05:
             windows.append([round(a, 3), round(b, 3)])
     return windows
-
-
-def write_dub_script_vtt(
-    output_path: Path,
-    segments: Sequence[SpeechSegment],
-    *,
-    source_lang: str,
-    target_lang: str,
-    accent: str,
-    speaker_casting: Mapping[str, str] | None = None,
-    speaker_visuals: Mapping[str, str] | None = None,
-    speaker_ref_windows: Mapping[str, Sequence[Sequence[float]]] | None = None,
-) -> Path:
-    """Write a W3C-valid WebVTT dubbing script containing all Stage 2 plan metadata in `NOTE` blocks."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    casting = dict(speaker_casting or {})
-    visuals = dict(speaker_visuals or {})
-    refs = dict(speaker_ref_windows or {})
-
-    lines: list[str] = ["WEBVTT", ""]
-
-    hdr_parts = [
-        "libredub: v1",
-        f"src={_escape_note_val(source_lang)}",
-        f"tgt={_escape_note_val(target_lang)}",
-        f"accent={_escape_note_val(accent)}",
-    ]
-    lines.append("NOTE " + " | ".join(hdr_parts))
-    lines.append("")
-
-    # Deterministic speaker order across casting, visuals, refs, and segments
-    spk_order: list[str] = []
-    for spk in (
-        list(casting.keys())
-        + list(visuals.keys())
-        + list(refs.keys())
-        + [s.speaker_id for s in segments]
-    ):
-        spk_s = str(spk or "").strip()
-        if spk_s and spk_s not in spk_order:
-            spk_order.append(spk_s)
-
-    if spk_order:
-        for spk in spk_order:
-            parts = [f"speaker {spk}"]
-            win_list = refs.get(spk) or []
-            if win_list:
-                formatted = ", ".join(
-                    f"{_format_ref_ts(float(w[0]))}-{_format_ref_ts(float(w[1]))}"
-                    for w in win_list
-                    if len(w) >= 2 and float(w[1]) > float(w[0])
-                )
-                if formatted:
-                    parts.append(f"ref: {formatted}")
-            if casting.get(spk):
-                parts.append(f"voice: {_escape_note_val(casting[spk])}")
-            if visuals.get(spk):
-                parts.append(f"visual: {_escape_note_val(visuals[spk])}")
-            lines.append("NOTE " + " | ".join(parts))
-        lines.append("")
-
-    for idx, seg in enumerate(segments, start=1):
-        raw_target = (seg.translated_text if seg.translated_text is not None else seg.text).strip()
-        clean_target = _clean_text(raw_target) or raw_target
-        source_line = _escape_note_val(seg.text) if (seg.text or "").strip() else ""
-        meta_parts: list[str] = []
-        if (seg.delivery_style or "").strip():
-            meta_parts.append(f"style: {_escape_note_val(seg.delivery_style)}")
-        if abs(float(seg.energy_offset_db or 0.0)) >= 0.05:
-            meta_parts.append(f"energy: {float(seg.energy_offset_db):+.1f}dB")
-        if seg.speaker_slot in ("left", "right"):
-            meta_parts.append(f"slot: {seg.speaker_slot}")
-        if raw_target != clean_target and "<" in raw_target:
-            meta_parts.append(f"vocal: {_escape_note_val(raw_target)}")
-
-        if source_line and meta_parts:
-            lines.append(f"NOTE source: {source_line}")
-            lines.append(" | ".join(meta_parts))
-            lines.append("")
-        elif source_line:
-            lines.append(f"NOTE source: {source_line}")
-            lines.append("")
-        elif meta_parts:
-            lines.append("NOTE " + " | ".join(meta_parts))
-            lines.append("")
-
-        lines.append(str(idx))
-        lines.append(f"{format_vtt_timestamp(seg.start)} --> {format_vtt_timestamp(seg.end)}")
-        spk = (seg.speaker_id or "SPEAKER_00").strip()
-        lines.append(f"<v {spk}>{clean_target}</v>")
-        lines.append("")
-
-    output_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    return output_path
 
 
 def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
@@ -218,33 +102,11 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                 if not nl:
                     continue
                 low = nl.lower()
-                if low.startswith(("libredub:", "dubsync:")):
-                    rest = nl.split(":", 1)[1].strip()
-                    rest_low = rest.lower()
-                    # Also accept legacy/alternate single-speaker lines like:
-                    #   NOTE libredub: speaker_casting SPEAKER_00=...
-                    #   NOTE libredub: speaker_visuals SPEAKER_00=...
-                    #   NOTE libredub: speaker_ref_windows SPEAKER_00=0.85-2.50, 8.90-10.75
-                    alt_m = re.match(
-                        r"^(speaker_casting|speaker_visuals|speaker_ref_windows)\s+([A-Za-z0-9_-]+)\s*[=:]\s*(.+)$",
-                        rest,
-                        flags=re.IGNORECASE,
-                    )
-                    if alt_m:
-                        kind, spk_id, val = alt_m.group(1).lower(), alt_m.group(2).strip(), alt_m.group(3).strip()
-                        if kind == "speaker_casting" and val:
-                            plan.speaker_casting[spk_id] = val
-                        elif kind == "speaker_visuals" and val:
-                            plan.speaker_visuals[spk_id] = val
-                        elif kind == "speaker_ref_windows" and val:
-                            parsed_refs = _parse_ref_ranges(val)
-                            if parsed_refs:
-                                plan.speaker_ref_windows[spk_id] = parsed_refs
-                    elif rest_low:
-                        kv = _parse_pipe_kv(rest)
-                        plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
-                        plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
-                        plan.accent = kv.get("accent", plan.accent)
+                if low.startswith("libredub:"):
+                    kv = _parse_pipe_kv(nl.split(":", 1)[1])
+                    plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
+                    plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
+                    plan.accent = kv.get("accent", plan.accent)
                 elif low.startswith("speaker "):
                     parts = [p.strip() for p in nl.split("|")]
                     spk_id = parts[0][len("speaker "):].strip()
@@ -259,7 +121,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                             if parsed_refs:
                                 plan.speaker_ref_windows[spk_id] = parsed_refs
                 else:
-                    _merge_cue_meta(pending_cue_meta, nl)
+                    pending_cue_meta.update(_parse_pipe_kv(nl))
             continue
 
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -285,7 +147,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         body_lines: list[str] = []
         for ln in b_lines[ts_idx + 1 :]:
             if ln.startswith("NOTE ") or ln == "NOTE":
-                _merge_cue_meta(pending_cue_meta, ln[4:].strip())
+                pending_cue_meta.update(_parse_pipe_kv(ln[4:]))
                 continue
             body_lines.append(ln)
 
@@ -310,7 +172,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
 
         # Preserve inline vocal tags ONLY if the human did not alter the clean caption text
         vocal_raw = pending_cue_meta.get("vocal", "").strip()
-        if vocal_raw and _clean_text(vocal_raw) == _clean_text(cue_text):
+        if vocal_raw and strip_vocal_tags(vocal_raw) == strip_vocal_tags(cue_text):
             translated_text = vocal_raw
         else:
             translated_text = cue_text
@@ -326,9 +188,6 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             except ValueError:
                 energy_db = 0.0
 
-        raw_slot = pending_cue_meta.get("slot", "").strip().lower()
-        speaker_slot: FaceSlot = raw_slot if raw_slot in ("left", "right") else "auto"
-
         plan.segments.append(
             SpeechSegment(
                 index=seg_idx,
@@ -336,7 +195,6 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                 end=end_s,
                 text=source_text,
                 speaker_id=speaker_id,
-                speaker_slot=speaker_slot,
                 translated_text=translated_text,
                 delivery_style=delivery_style,
                 energy_offset_db=energy_db,

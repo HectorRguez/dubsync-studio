@@ -18,7 +18,7 @@ from libredub.common.nle_bundle import (
     export_nle_bundle,
     probe_video_stream_info,
 )
-from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
+from libredub.common.script_vtt import parse_dub_script_vtt
 from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
 from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
 from libredub.types import AlignedClip, SpeechSegment
@@ -50,49 +50,30 @@ def _make_test_mp4(path: Path, *, w: int = 320, h: int = 180, fps: str = "24000/
     return path
 
 
-def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> None:
-    segs = [
-        SpeechSegment(
-            index=0,
-            start=1.2,
-            end=3.48,
-            text="We can't go back now!",
-            speaker_id="SPEAKER_00",
-            speaker_slot="left",
-            translated_text="<sigh> ¡No podemos volver atrás ahora!",
-            delivery_style="urgent, shouting",
-            energy_offset_db=1.5,
-        ),
-        SpeechSegment(
-            index=1,
-            start=3.64,
-            end=5.12,
-            text="Then we finish it here.",
-            speaker_id="SPEAKER_01",
-            speaker_slot="auto",
-            translated_text="Entonces lo terminamos aquí.",
-            delivery_style="calm",
-            energy_offset_db=0.0,
-        ),
-    ]
-    vtt = tmp_path / "dub_script.vtt"
-    write_dub_script_vtt(
-        vtt,
-        segs,
-        source_lang="en",
-        target_lang="es",
-        accent="Spain (Castilian Madrid)",
-        speaker_casting={"SPEAKER_00": "Mid-30s male baritone", "SPEAKER_01": "Late-20s female"},
-        speaker_visuals={"SPEAKER_00": "Man left", "SPEAKER_01": "Woman right"},
-        speaker_ref_windows={"SPEAKER_00": [[0.8, 4.2], [11.5, 16.9]], "SPEAKER_01": [[3.6, 5.1]]},
-    )
+def test_webvtt_script_parsing_and_human_edit_precedence(tmp_path: Path) -> None:
+    raw_text = """WEBVTT
 
-    raw_text = vtt.read_text(encoding="utf-8")
-    # Cue body itself stays free of `<sigh>` so NLE subtitle tracks stay clean,
-    # and `NOTE source:` sits cleanly on its own line above `style:` for easy bilingual QC.
-    assert "<v SPEAKER_00>¡No podemos volver atrás ahora!</v>" in raw_text
-    assert "NOTE speaker SPEAKER_00 | ref: 00:00.800-00:04.200, 00:11.500-00:16.900" in raw_text
-    assert "NOTE source: We can't go back now!\nstyle: urgent, shouting | energy: +1.5dB | slot: left" in raw_text
+NOTE libredub: v1 | src=en | tgt=es | accent=Spain (Castilian Madrid)
+
+NOTE speaker SPEAKER_00 | ref: 00:00.800-00:04.200, 00:11.500-00:16.900 | voice: Mid-30s male baritone | visual: Man left
+NOTE speaker SPEAKER_01 | ref: 00:03.600-00:05.100 | voice: Late-20s female | visual: Woman right
+
+NOTE source: We can't go back now!
+style: urgent, shouting | energy: +1.5dB | vocal: <sigh> ¡No podemos volver atrás ahora!
+
+1
+00:00:01.200 --> 00:00:03.480
+<v SPEAKER_00>¡No podemos volver atrás ahora!</v>
+
+NOTE source: Then we finish it here.
+style: calm
+
+2
+00:00:03.640 --> 00:00:05.120
+<v SPEAKER_01>Entonces lo terminamos aquí.</v>
+"""
+    vtt = tmp_path / "dub_script.vtt"
+    vtt.write_text(raw_text, encoding="utf-8")
 
     # Legacy single-line `NOTE source: ... | style: ...` remains backward-compatible
     legacy_vtt = tmp_path / "legacy.vtt"
@@ -119,7 +100,6 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
     assert parsed.segments[0].translated_text == "<sigh> ¡No podemos volver atrás ahora!"
     assert parsed.segments[0].delivery_style == "urgent, shouting"
     assert parsed.segments[0].energy_offset_db == pytest.approx(1.5)
-    assert parsed.segments[0].speaker_slot == "left"
 
     # Editing ONLY the cue text (leaving old NOTE vocal untouched) overrides stale `NOTE vocal:`
     edited_vtt = tmp_path / "edited.vtt"
@@ -144,31 +124,17 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
     assert parsed_stripped.segments[0].speaker_id == "SPEAKER_00"
     assert parsed_stripped.segments[0].translated_text == "Hola mundo."
 
-    # Alternate/legacy header keys and cue-embedded `NOTE style=...` lines parse cleanly without
-    # collapsing speakers or feeding NOTE text into dialogue
+    # A `NOTE style=...` line inside a cue is read as metadata and never reaches the dialogue
     alt_vtt = tmp_path / "alt.vtt"
     alt_vtt.write_text(
-        "WEBVTT\n\n"
-        "NOTE libredub: source_lang=en | target_lang=es | accent=Spain (Castilian Madrid)\n"
-        "NOTE libredub: speaker_casting SPEAKER_01=Bright female, 30s\n"
-        "NOTE libredub: speaker_visuals SPEAKER_01=Woman in sunglasses\n"
-        "NOTE libredub: speaker_ref_windows SPEAKER_01=2.00-5.50\n\n"
-        "00:00:02.000 --> 00:00:05.500\n"
-        "NOTE style=Teasing banter | energy=+0.5dB | src=You give up easily.\n"
+        "WEBVTT\n\n00:00:02.000 --> 00:00:05.500\n"
+        "NOTE style=Teasing banter | energy=+0.5dB | source=You give up easily.\n"
         "<v SPEAKER_01>Te rindes muy fácil. <chuckle>\n",
         encoding="utf-8",
     )
-    parsed_alt = parse_dub_script_vtt(alt_vtt)
-    assert parsed_alt.source_lang == "en"
-    assert parsed_alt.target_lang == "es"
-    assert parsed_alt.speaker_casting["SPEAKER_01"] == "Bright female, 30s"
-    assert parsed_alt.speaker_visuals["SPEAKER_01"] == "Woman in sunglasses"
-    assert parsed_alt.speaker_ref_windows["SPEAKER_01"] == [[2.0, 5.5]]
-    assert len(parsed_alt.segments) == 1
-    assert parsed_alt.segments[0].speaker_id == "SPEAKER_01"
-    assert parsed_alt.segments[0].translated_text == "Te rindes muy fácil. <chuckle>"
-    assert parsed_alt.segments[0].delivery_style == "Teasing banter"
-    assert parsed_alt.segments[0].text == "You give up easily."
+    (seg,) = parse_dub_script_vtt(alt_vtt).segments
+    assert (seg.speaker_id, seg.translated_text) == ("SPEAKER_01", "Te rindes muy fácil. <chuckle>")
+    assert (seg.text, seg.delivery_style) == ("You give up easily.", "Teasing banter")
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:

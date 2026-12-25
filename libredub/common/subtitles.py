@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from libredub.common.speech import strip_vocal_tags
 from libredub.types import SpeechSegment
 
 DEFAULT_MAX_CHARS_PER_LINE = 42
 DEFAULT_MAX_LINES = 2
-
-_WHITESPACE_RE = re.compile(r"\s+")
-_VOCAL_TAG_RE = re.compile(r"<[^<>]{1,32}>")
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 
 
 @dataclass(frozen=True)
@@ -46,12 +42,6 @@ def format_vtt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
 
-def _clean_text(text: str) -> str:
-    cleaned = _VOCAL_TAG_RE.sub(" ", text)
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
-    return _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned).strip()
-
-
 def _split_long_word(word: str, max_chars: int) -> list[str]:
     if len(word) <= max_chars or max_chars < 2:
         return [word]
@@ -59,7 +49,7 @@ def _split_long_word(word: str, max_chars: int) -> list[str]:
 
 
 def _wrap_into_lines(text: str, max_chars_per_line: int) -> list[str]:
-    cleaned = _clean_text(text)
+    cleaned = strip_vocal_tags(text)
     if not cleaned:
         return []
     if len(cleaned) <= max_chars_per_line:
@@ -114,13 +104,6 @@ def _split_text_into_cue_chunks(text: str) -> list[str]:
     return chunks
 
 
-def _speaker_label_prefix(seg: SpeechSegment, *, unique_slots: bool = True) -> str:
-    if unique_slots and seg.speaker_slot in ("left", "right"):
-        return f"[{seg.speaker_slot.upper()}] "
-    spk = (seg.speaker_id or "").strip()
-    return f"[{spk}] " if spk else ""
-
-
 def build_subtitle_cues(
     segments: Sequence[SpeechSegment],
     *,
@@ -129,22 +112,14 @@ def build_subtitle_cues(
     include_speaker_labels: bool = False,
 ) -> list[SubtitleCue]:
     """Build ordered, non-overlapping subtitle cues from ASR or Voice-placed segments."""
-    # Use [LEFT]/[RIGHT] when each speaker owns a unique slot; for 3+ speakers, show [SPEAKER_XX]
-    spk_slots: dict[str, str] = {}
-    for s in segments:
-        if s.speaker_id:
-            spk_slots.setdefault(s.speaker_id, s.speaker_slot)
-    slot_vals = list(spk_slots.values())
-    unique_slots = len(spk_slots) <= 2 and len(set(slot_vals)) == len(slot_vals)
-
     raw_entries: list[tuple[float, float, str]] = []
     for seg in sorted(segments, key=lambda s: (s.start, s.index)):
         text = (seg.translated_text or seg.text) if use_translated else seg.text
-        cleaned = _clean_text(text)
+        cleaned = strip_vocal_tags(text)
         if not cleaned:
             continue
         if include_speaker_labels:
-            cleaned = f"{_speaker_label_prefix(seg, unique_slots=unique_slots)}{cleaned}"
+            cleaned = f"[{seg.speaker_id}] {cleaned}"
 
         start, end = segment_placements[seg.index] if use_translated else (seg.start, seg.end)
         start_s = max(0.0, float(start))
@@ -224,7 +199,7 @@ def generate_subtitle_files(
       so captions stay 100% synced with the mastered dubbed audio.
     - ``subtitles_source.srt`` & ``subtitles_source.vtt`` use the original Stage 2 Director
       timestamps.
-    - Speaker labels (e.g. ``[LEFT]`` / ``[RIGHT]``) appear when there are several speakers.
+    - Speaker labels (e.g. ``[SPEAKER_00]``) appear when there are several speakers.
     """
     job_dir.mkdir(parents=True, exist_ok=True)
     include_speaker_labels = len({s.speaker_id for s in segments}) > 1

@@ -493,21 +493,18 @@ def export_nle_bundle(
 
     # 2. 48 kHz 24-bit PCM background & continuous per-speaker stems
     bg_out: Path | None = None
-    if bg_stem_wav is not None and bg_stem_wav.exists():
+    if bg_stem_wav is not None:
         bg_out = stems_dir / "bg_music_sfx.wav"
         convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
 
     for spk_id, spk_wav in sorted(speaker_dry_tracks.items()):
-        if spk_wav.exists():
-            safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk_id)
-            convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)
+        safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk_id)
+        convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)
 
     # 3. Per-speaker individual timed dialogue clips (48 kHz 24-bit WAV)
     speaker_clips_otio: dict[str, list[tuple[AlignedClip, str]]] = {}
     speaker_clips_fcp7: dict[str, list[tuple[AlignedClip, str]]] = {}
     for clip in sorted(aligned_clips, key=lambda c: (c.start_s, c.index)):
-        if not clip.audio_path.exists():
-            continue
         spk = clip.speaker_id or "SPEAKER_00"
         safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk)
         out_name = f"line_{clip.index + 1:03d}_{safe_spk}.wav"
@@ -520,15 +517,13 @@ def export_nle_bundle(
     alpha_otio_list: list[tuple[AlphaOverlaySpan, str]] = []
     alpha_fcp7_list: list[tuple[AlphaOverlaySpan, str]] = []
     for sp in sorted(alpha_overlays, key=lambda x: x.start_s):
-        if not sp.mov_path.exists():
-            continue
         alpha_otio_list.append((sp, _to_otio_abs_path(sp.mov_path)))
         alpha_fcp7_list.append((sp, _to_fcp7_pathurl(sp.mov_path)))
 
     # 5. Subtitles
-    if subtitles_vtt is not None and subtitles_vtt.exists():
+    if subtitles_vtt is not None:
         shutil.copy2(subtitles_vtt, bundle_dir / f"subtitles_{target_lang}.vtt")
-    if subtitles_srt is not None and subtitles_srt.exists():
+    if subtitles_srt is not None:
         shutil.copy2(subtitles_srt, bundle_dir / f"subtitles_{target_lang}.srt")
 
     # 6. Native timeline exports (.otioz self-contained + local .otio + FCP7 .xml)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ from typing import Any
 
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import AlphaOverlaySpan, export_nle_bundle, probe_video_stream_info
-from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
+from libredub.common.script_vtt import parse_dub_script_vtt
 from libredub.common.subtitles import generate_subtitle_files
 from libredub.config import BUNDLED_ANCHOR_MODEL, FPS, Settings
 from libredub.gpu.client import GPUClient, create_gpu_client
@@ -309,16 +310,7 @@ def run_voice_stage(
     # Mirror the working script in work_dir/dub_script.vtt if caller passed a different path
     canon_vtt = work_dir / "dub_script.vtt"
     if script_vtt.resolve() != canon_vtt.resolve():
-        write_dub_script_vtt(
-            canon_vtt,
-            placed_segments,
-            source_lang=options.source_lang,
-            target_lang=options.target_lang,
-            accent=options.accent,
-            speaker_casting=dict(parsed.speaker_casting),
-            speaker_visuals=dict(parsed.speaker_visuals),
-            speaker_ref_windows=ref_windows,
-        )
+        shutil.copyfile(script_vtt, canon_vtt)
 
     # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
     # Subtract any shots already resolved in an existing face_overrides.json so re-runs report 0 once handled.

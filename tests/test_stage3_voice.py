@@ -194,7 +194,6 @@ def test_vocal_tag_time_is_not_flagged_as_overlong() -> None:
         start=10.0,
         end=12.2,
         speaker_id="SPEAKER_01",
-        speaker_slot="auto",
         text="<chuckle> Te rindes muy fácil.",
         delivery_style="teasing",
         energy_offset_db=0.0,

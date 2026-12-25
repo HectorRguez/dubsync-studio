@@ -14,7 +14,6 @@ class TTSBatch:
 
     index: int  # anchor segment index (first segment in the batch)
     speaker_id: str
-    speaker_slot: str
     start: float
     end: float
     text: str
@@ -146,7 +145,6 @@ def coalesce_tts_batches(
             TTSBatch(
                 index=grp[0].index,
                 speaker_id=grp[0].speaker_id,
-                speaker_slot=grp[0].speaker_slot,
                 start=grp[0].start,
                 end=grp[-1].end,
                 text=_join_batch_texts(grp),
