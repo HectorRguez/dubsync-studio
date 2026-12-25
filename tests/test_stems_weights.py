@@ -238,6 +238,23 @@ def test_crowd_gate_env_overrides(monkeypatch) -> None:
     assert weights.crowd_sep_mode() == "auto"
 
 
+def test_denoiser_does_not_repeat_a_tail_the_previous_chunk_already_covers() -> None:
+    torch = pytest.importorskip("torch")
+    denoiser = object.__new__(gpu_stems._ResembleDenoiser)
+    denoiser.device, denoiser.window = "cpu", torch.hann_window(1680)
+
+    def _net(x):
+        # Keeps everything (mask 1, unchanged phase) in a long chunk, and removes everything in a fragment under 2 s
+        mask, imag = torch.full_like(x[:, 0], 20.0 if x.shape[-1] > 210 else -20.0), torch.zeros_like(x[:, 0])
+        return torch.stack([mask, imag, torch.full_like(imag, 20.0)], dim=1)
+
+    denoiser.net = _net
+    wav = _stereo(_tone(9.6, -20.0))
+    dry, noise = denoiser.denoise_stereo(wav)
+    body = slice(0, -1680)  # the last STFT window is never exact
+    assert np.allclose(dry[body], wav[body], atol=1e-3) and np.allclose(noise[body], 0.0, atol=1e-3)
+
+
 def test_write_mono_16k_wav(tmp_path, sf_formats) -> None:
     dur_s = 2.5
     t = np.arange(int(dur_s * SR)) / SR
