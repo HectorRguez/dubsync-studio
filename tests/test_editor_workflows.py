@@ -212,6 +212,8 @@ _COMPACT_SCRIPT = """WEBVTT
 
 NOTE libredub: v1 | source_lang=en | target_lang=fr | accent=France
 
+NOTE speaker B0 | voice: Calm alto
+
 NOTE source: One
 style: calm
 
@@ -242,11 +244,12 @@ style: angry
         ("00:00:03.000 --> 00:00:04.000", "00:00:03,000 --> 00:00:04,000"),
         ("00:00:03.000 --> 00:00:04.000", "00:00:03 --> 00:00:04"),
         ("NOTE source: Two", "NOTE old takes:\n<v B0>Two.</v>\n- 00:03.500 -> 00:04.100\n1:00 → 1:05 tightened\n\nNOTE source: Two"),
+        ("<v B0>", "[B0] "),
     ],
     ids=[
         "as_documented", "note_touches_cue", "named_cue_id", "blank_line_with_spaces", "no_blank_lines",
         "line_of_spaces_inside_cue", "header_touches_webvtt", "header_in_code_fence", "srt_commas", "whole_seconds",
-        "comment_with_old_cues",
+        "comment_with_old_cues", "bracketed_speaker",
     ],
 )
 def test_script_layout_variants_parse_the_same(tmp_path: Path, old: str, new: str) -> None:
@@ -281,16 +284,25 @@ def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap:
         ("00:00:04.000", "00:00:02.000", "00:00:03.000 --> 00:00:02.000"),
         ("Deux.</v>", "Deux.</v>\n<v A0>Trois.</v>", "<v A0>Trois."),
         ("<v B0>", "- <v B0>", "at the start of the text"),
+        ("<v B0>", "[Laughs] ", "[Laughs] Deux."),
     ],
     ids=[
         "bad_timestamp", "bracketed_timing", "short_arrow_untagged", "short_arrow_touches_note", "no_timing_under_note",
         "bad_timing_touches_cue", "unicode_arrow_touches_cue", "second_paragraph", "countdown_without_timing", "blank_line_below_timing",
-        "ends_before_start", "two_speakers", "dash_before_speaker",
+        "ends_before_start", "two_speakers", "dash_before_speaker", "bracketed_sound",
     ],
 )
 def test_script_cue_that_cannot_be_dubbed_as_written_is_reported(tmp_path: Path, old: str, new: str, quoted: str) -> None:
     with pytest.raises(ValueError, match=re.escape(quoted)):
         _parse_script(tmp_path, _COMPACT_SCRIPT.replace(old, new))
+
+
+def test_bracketed_word_is_a_speaker_only_when_every_cue_has_a_label(tmp_path: Path) -> None:
+    script = "00:01.000 --> 00:02.000\n[LEFT] Un.\n\n00:03.000 --> 00:04.000\n<v RIGHT>Deux.\n"
+    segments = _parse_script(tmp_path, script).segments
+    assert [(s.speaker_id, s.translated_text) for s in segments] == [("LEFT", "Un."), ("RIGHT", "Deux.")]
+    with pytest.raises(ValueError, match=re.escape("[LEFT] Un.")):
+        _parse_script(tmp_path, script.replace("<v RIGHT>", ""))
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:

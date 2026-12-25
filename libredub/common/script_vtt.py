@@ -104,7 +104,7 @@ def _words_and_marks(text: str) -> list[str]:
     return re.findall(r"\w+|[^\w\s]", strip_vocal_tags(text))
 
 
-def _read_note_line(line: str, plan: DubScriptPlan, cue_meta: dict[str, str]) -> None:
+def _read_note_line(line: str, plan: DubScriptPlan, declared_speakers: set[str], cue_meta: dict[str, str]) -> None:
     """Store a header or speaker line in ``plan`` and any other line in ``cue_meta``."""
     nl = line.strip()
     if nl.startswith("NOTE"):
@@ -119,6 +119,7 @@ def _read_note_line(line: str, plan: DubScriptPlan, cue_meta: dict[str, str]) ->
         parts = [p.strip() for p in nl.split("|")]
         spk_id = parts[0][len("speaker "):].strip()
         if spk_id:
+            declared_speakers.add(spk_id)
             kv = _parse_pipe_kv(" | ".join(parts[1:]))
             if "voice" in kv and kv["voice"]:
                 plan.speaker_casting[spk_id] = kv["voice"]
@@ -139,6 +140,9 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
 
     plan = DubScriptPlan()
     pending_cue_meta: dict[str, str] = {}
+    declared_speakers: set[str] = set()
+    bracketed_cues: list[tuple[str, str]] = []
+    has_unlabelled_cue = False
     seg_idx = 0
 
     for block in blocks:
@@ -150,7 +154,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             if _CUE_INSIDE_NOTE_RE.search(block):
                 raise ValueError(f"{_NO_TIMING_ERROR}: {block!r}")
             for line in block.splitlines():
-                _read_note_line(line, plan, pending_cue_meta)
+                _read_note_line(line, plan, declared_speakers, pending_cue_meta)
             continue
 
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -179,7 +183,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                 body_lines.append(ln)
                 continue
             note_meta = trailing_meta if body_lines else pending_cue_meta
-            _read_note_line(ln, plan, note_meta)
+            _read_note_line(ln, plan, declared_speakers, note_meta)
         # A note below the dialogue is for the next cue when this cue already has one like it
         next_cue_meta: dict[str, str] = {}
         if trailing_meta.keys() & pending_cue_meta.keys():
@@ -200,6 +204,9 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             if bm:
                 speaker_id = bm.group(1).strip()
                 cue_text = bm.group(2).strip()
+                bracketed_cues.append((speaker_id, block))
+            elif payload_raw:
+                has_unlabelled_cue = True
 
         if any(name.strip() != speaker_id for name in _VOICE_TAG_RE.findall(cue_text)):
             raise ValueError(f"Script cue must have one speaker, with its <v> tag at the start of the text: {block!r}")
@@ -242,6 +249,15 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         )
         seg_idx += 1
         pending_cue_meta = next_cue_meta
+
+    # `[Laughs]` looks like the label `[Alice]`: trust it only if no speaker is declared and every cue has a label
+    if declared_speakers or has_unlabelled_cue:
+        for name, block in bracketed_cues:
+            if not name.startswith("SPEAKER_") and name not in declared_speakers:
+                raise ValueError(
+                    f"Script cue starts with [{name}], which is not a declared speaker. Write a sound as a vocal tag "
+                    f"such as <laugh>, or declare the speaker with NOTE speaker {name}: {block!r}"
+                )
 
     return plan
 
