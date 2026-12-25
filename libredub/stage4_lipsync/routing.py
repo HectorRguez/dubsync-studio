@@ -367,7 +367,7 @@ def resolve_render_jobs(
 ) -> tuple[list[dict], dict]:
     """Turn the `(shot_id, speaker_id) -> track | None` assignments (Light-ASD + `face_overrides.json`) into render jobs.
 
-    Pairs nobody assigned (e.g. ambiguous shots beyond the contact sheet) render only when the shot has a single face.
+    Pairs nobody assigned (e.g. an ambiguous shot without an override) render only when the shot has a single face.
     """
     cut_set = {int(c) for c in cut_indices}
     n_frames = int(total_frames)

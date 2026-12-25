@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 import libredub.gpu.server as server_mod
+import libredub.stages as stages_mod
 from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
 from libredub.gpu.jobs import JobStore, parse_multipart_form
@@ -66,6 +67,29 @@ def _make_jpg_bytes(tmp_path: Path) -> bytes:
     return p.read_bytes()
 
 
+def _two_face_tracks(kf_jpg: bytes, *, n_shots: int = 1, shot_frames: int = 75) -> dict[str, Any]:
+    """Stage 1 result where every shot shows two faces that Light-ASD cannot tell apart."""
+    n = shot_frames
+    return {
+        "total_frames": n_shots * n,
+        "cut_indices": [i * n for i in range(n_shots)],
+        "shots": [
+            {
+                "shot_id": i,
+                "s0": i * n,
+                "s1": (i + 1) * n,
+                "keyframe_jpg": kf_jpg,
+                "tracks": [
+                    {"track_id": 0, "obs_range": [0, n - 1], "bboxes": [[20, 20, 120, 120]] * n, "asd_scores": [0.05] * n},
+                    {"track_id": 1, "obs_range": [0, n - 1], "bboxes": [[180, 20, 280, 120]] * n, "asd_scores": [0.02] * n},
+                ],
+            }
+            for i in range(n_shots)
+        ],
+        "stats": {},
+    }
+
+
 class _StubWorker:
     def __init__(self, tmp_path: Path) -> None:
         self.kf_jpg = _make_jpg_bytes(tmp_path)
@@ -73,6 +97,7 @@ class _StubWorker:
         bg_wav.write_bytes(_make_wav_bytes(3.0, sr=44100, freq=180.0))
         self.bg_flac = encode_wav_to_flac_bytes(bg_wav)
         self.short_take_wav = _make_wav_bytes(0.6, sr=24000, freq=340.0)
+        self.raw_tracks = _two_face_tracks(self.kf_jpg)
         self.prepare_calls: list[dict[str, Any]] = []
         self.rendered_jobs: list[dict[str, Any]] = []
         self.rendered_nle = False
@@ -97,24 +122,7 @@ class _StubWorker:
                     {"start_s": 1.6, "end_s": 2.6, "duration_s": 1.0, "after_word": "star.", "window": [0.2, 2.6]}
                 ],
             }
-        raw_tracks = {
-            "total_frames": 75,
-            "cut_indices": [],
-            "shots": [
-                {
-                    "shot_id": 0,
-                    "s0": 0,
-                    "s1": 75,
-                    "keyframe_jpg": self.kf_jpg,
-                    "tracks": [
-                        {"track_id": 0, "obs_range": [0, 74], "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},
-                        {"track_id": 1, "obs_range": [0, 74], "bboxes": [[180, 20, 280, 120]] * 75, "asd_scores": [0.02] * 75},
-                    ],
-                }
-            ],
-            "stats": {},
-        }
-        return self.bg_flac, stats, raw_tracks
+        return self.bg_flac, stats, self.raw_tracks
 
     def convert_voices_batch(self, _ref_windows, clips_by_speaker, **_kw):
         return {key: wav for pairs in clips_by_speaker.values() for key, wav in pairs}, {"usd": 0.0005}
@@ -445,6 +453,31 @@ def test_render_options_in_the_body_keep_the_face_overrides(
     monkeypatch.setattr(store, "run_render", lambda _worker, **kwargs: kwargs)
     r = httpx.post(f"{base_url}/v1/jobs/j/render", json=body, headers={"Authorization": f"Bearer {token}"})
     assert r.json()["nle_bundle"] is ("nle_bundle" in body) and r.json()["face_overrides_obj"] == overrides
+
+
+def test_ambiguous_shots_beyond_one_sheet_get_another(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_url, token, worker, _store, tmp_path = http_job_env
+    monkeypatch.setattr(stages_mod, "MAX_SHEET_PANELS", 2)
+    worker.raw_tracks = _two_face_tracks(worker.kf_jpg, n_shots=3, shot_frames=25)
+    mp4_bytes = _make_mp4(tmp_path / "clip.mp4").read_bytes()
+
+    with httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {token}"}, timeout=60.0) as client:
+        job_id = client.post("/v1/jobs/prepare", content=mp4_bytes).json()["job_id"]
+        voice = client.post(f"/v1/jobs/{job_id}/voice", content=SAMPLE_VTT.encode("utf-8")).json()
+        assert voice["ambiguous_shots_count"] == 3
+        json_url = voice["files"]["ambiguous_shots_json"]
+        shots = client.get(json_url).json()["shots"]
+        sheets = ["ambiguous_shots.jpg", "ambiguous_shots.jpg", "ambiguous_shots_2.jpg"]
+        assert [(s["shot_id"], s["sheet"]) for s in shots] == list(enumerate(sheets))
+        for sheet in set(sheets):
+            assert client.get(json_url.replace("ambiguous_shots.json", sheet)).content[:2] == b"\xff\xd8"
+
+        # The next overrides replace the saved ones, so settled shots stay listed until none is left
+        for settled, listed in (([0], 3), ([0, 1, 2], 0)):
+            overrides = [{"shot_id": i, "speaker_id": "SPEAKER_00", "track_id": 0} for i in settled]
+            assert client.post(f"/v1/jobs/{job_id}/render", json=overrides).status_code == 200
+            voice = client.post(f"/v1/jobs/{job_id}/voice", content=SAMPLE_VTT.encode("utf-8")).json()
+            assert voice["ambiguous_shots_count"] == listed
 
 
 def test_contact_sheet_accepts_any_speaker_name(tmp_path: Path) -> None:

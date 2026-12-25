@@ -37,7 +37,11 @@ from libredub.stage4_lipsync.routing import (
     build_speaker_render_turns,
     classify_shots_by_asd,
 )
-from libredub.stage4_lipsync.vision_tiebreak import build_contact_sheet_ffmpeg, select_anchor_shots
+from libredub.stage4_lipsync.vision_tiebreak import (
+    MAX_SHEET_PANELS,
+    build_contact_sheet_ffmpeg,
+    select_anchor_shots,
+)
 from libredub.types import AlignedClip, DubOptions, SpeechSegment
 
 
@@ -68,7 +72,7 @@ def _build_overview_contact_sheet(raw_tracks: dict[str, Any], out_jpg: Path, *, 
                 "active_speakers": [],  # nobody has said who speaks yet
             }
         )
-    picked = select_anchor_shots(candidates, max_panels=24)
+    picked = select_anchor_shots(candidates)
     sheet = build_contact_sheet_ffmpeg(picked, ffmpeg_bin=ffmpeg_bin)
     if not sheet:
         return None
@@ -311,37 +315,34 @@ def run_voice_stage(
         shutil.copyfile(script_vtt, canon_vtt)
 
     # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
-    # Subtract any shots already resolved in an existing face_overrides.json so re-runs report 0 once handled.
+    # Re-runs report 0 once face_overrides.json settles every shot. Until then list them all, settled ones too:
+    # the agent's next face_overrides.json replaces this one.
     _clear, unclear, _asd_stats = _classify_faces(raw_tracks, placed_segments)
     existing_overrides_path = work_dir / "face_overrides.json"
     if unclear and existing_overrides_path.exists():
         try:
             existing_ov = parse_face_overrides(existing_overrides_path)
-            unclear = [
-                c
-                for c in unclear
-                if any(
-                    (int(c["shot_id"]), str(sp["speaker_id"])) not in existing_ov
-                    for sp in c["active_speakers"]
-                )
-            ]
+            if all((int(c["shot_id"]), str(sp["speaker_id"])) in existing_ov for c in unclear for sp in c["active_speakers"]):
+                unclear = []
         except (ValueError, TypeError) as exc:
             log(f"Warning: ignoring unreadable {existing_overrides_path.name} ({exc}).")
     ambig_jpg = work_dir / "ambiguous_shots.jpg"
     ambig_json = work_dir / "ambiguous_shots.json"
-    ambig_jpg_out: str | None = None
-    ambig_json_out: str | None = None
+    for stale in (ambig_json, *work_dir.glob("ambiguous_shots*.jpg")):
+        stale.unlink(missing_ok=True)
     if unclear:
-        anchors = select_anchor_shots(unclear, max_panels=24)
-        sheet = build_contact_sheet_ffmpeg(anchors, ffmpeg_bin=settings.ffmpeg_bin)
-        if sheet:
-            ambig_jpg.write_bytes(sheet)
-            ambig_jpg_out = str(ambig_jpg)
+        sheets: list[Path] = []
+        for i in range(0, len(unclear), MAX_SHEET_PANELS):
+            sheets.append(work_dir / f"ambiguous_shots_{len(sheets) + 1}.jpg" if sheets else ambig_jpg)
+            panels = unclear[i : i + MAX_SHEET_PANELS]
+            jpg = build_contact_sheet_ffmpeg(panels, ffmpeg_bin=settings.ffmpeg_bin)
+            if jpg:
+                sheets[-1].write_bytes(jpg)
         _write_json(
             ambig_json,
             {
                 "instructions": (
-                    "Inspect ambiguous_shots.jpg and write face_overrides.json as "
+                    "Inspect the image each shot names as its `sheet` (same folder or URL path as this file) and write face_overrides.json as "
                     '{"assignments": [{"shot_id": <int>, "speaker_id": "<SPEAKER_ID>", "track_id": <int or null>}]}'
                 ),
                 "speaker_visuals": dict(parsed.speaker_visuals),
@@ -353,15 +354,12 @@ def run_voice_stage(
                         "num_faces": int(c["num_faces"]),
                         "speaking": [str(sp["speaker_id"]) for sp in c["active_speakers"]],
                         "available_tracks": [int(tr["track_id"]) for tr in c["tracks"]],
+                        "sheet": sheets[i // MAX_SHEET_PANELS].name,
                     }
-                    for c in anchors
+                    for i, c in enumerate(unclear)
                 ],
             },
         )
-        ambig_json_out = str(ambig_json)
-    else:
-        ambig_jpg.unlink(missing_ok=True)
-        ambig_json.unlink(missing_ok=True)
 
     voice_state_p = work_dir / "voice" / "voice_state.json"
     voice_usd_total = voice.gpu_cost_usd
@@ -393,8 +391,8 @@ def run_voice_stage(
         "flagged_timing_count": voice.flagged_count,
         "timing_report_json": str(timing_report) if timing_report.exists() else None,
         "ambiguous_shots_count": len(unclear),
-        "ambiguous_shots_jpg": ambig_jpg_out,
-        "ambiguous_shots_json": ambig_json_out,
+        "ambiguous_shots_jpg": str(ambig_jpg) if ambig_jpg.exists() else None,
+        "ambiguous_shots_json": str(ambig_json) if unclear else None,
         "face_overrides_target": str(work_dir / "face_overrides.json"),
     }
     if summary["flagged_timing_count"] == 0:

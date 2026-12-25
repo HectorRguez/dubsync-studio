@@ -8,23 +8,26 @@ from typing import Sequence
 
 from libredub.common.ffmpeg import run_ffmpeg
 
+# More panels than this on one sheet are too small to read.
+MAX_SHEET_PANELS = 24
 
-def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> list[dict]:
-    """Select up to `max_panels` anchor shots for visual inspection.
 
-    For videos with <= `max_panels` active shots, ALL active shots are selected directly.
+def select_anchor_shots(candidates: Sequence[dict]) -> list[dict]:
+    """Select up to `MAX_SHEET_PANELS` anchor shots for visual inspection.
+
+    For videos with <= `MAX_SHEET_PANELS` active shots, ALL active shots are selected directly.
     For longer videos, takes the 3 longest shots per face count, prioritizes multi-face
     shots, and fills remaining slots uniformly across the timeline.
     """
     ordered = sorted(candidates, key=lambda c: int(c["shot_id"]))
-    if len(ordered) <= max_panels:
+    if len(ordered) <= MAX_SHEET_PANELS:
         return ordered
 
     selected_ids: set[int] = set()
     per_face_count: dict[int, int] = {}
     for c in sorted(ordered, key=lambda x: int(x.get("total_speech_f", 0)), reverse=True):
         n_faces = int(c["num_faces"])
-        if per_face_count.get(n_faces, 0) < 3 and len(selected_ids) < max_panels:
+        if per_face_count.get(n_faces, 0) < 3 and len(selected_ids) < MAX_SHEET_PANELS:
             selected_ids.add(int(c["shot_id"]))
             per_face_count[n_faces] = per_face_count.get(n_faces, 0) + 1
 
@@ -33,12 +36,12 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
         key=lambda x: int(x.get("total_speech_f", 0)),
         reverse=True,
     ):
-        if len(selected_ids) >= max_panels:
+        if len(selected_ids) >= MAX_SHEET_PANELS:
             break
         selected_ids.add(int(c["shot_id"]))
 
     remaining = [c for c in ordered if int(c["shot_id"]) not in selected_ids]
-    need = max_panels - len(selected_ids)
+    need = MAX_SHEET_PANELS - len(selected_ids)
     for k in range(need):
         selected_ids.add(int(remaining[int(k * (len(remaining) / need))]["shot_id"]))
 
