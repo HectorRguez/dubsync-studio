@@ -1,6 +1,6 @@
-"""Ungated model weight management for single-GPU LibreDub (16 GB+ CUDA GPUs).
+"""Ungated model weight management for single-GPU LibreDub.
 
-Uses `LIBREDUB_MODELS_DIR` if set, otherwise `/models` (or `./models` if present).
+Uses `LIBREDUB_MODELS_DIR` if set, else `/models` if it exists, else `./models`.
 """
 
 from __future__ import annotations
@@ -29,8 +29,7 @@ TBDUB_TEACHER_CKPT = "tbdub_teacher.safetensors"
 
 DRAMA3_GGUF_REPO = "Jmica/Drama-3-GGUF"
 DRAMA3_GGUF_FILENAME = "drama-3-backbone-8bit-F32-routers-BF16-embed-head-experts-Q4_K_S.gguf"
-INDUCTOR_CACHE_SUBDIR = "inductor_cache_sm120_pt211"
-AUDIOCPP_SERVER_BIN = os.environ.get("AUDIOCPP_SERVER_BIN", "/opt/audio.cpp/build/bin/audiocpp_server")
+AUDIOCPP_SERVER_BIN = os.environ.get("AUDIOCPP_SERVER_BIN", "/usr/local/bin/audiocpp_server")
 
 
 def models_root() -> Path:
@@ -51,8 +50,6 @@ def crowd_sep_mode() -> str:
 
 def _run_parallel(tasks: Sequence[Callable[[], object]]) -> None:
     """Run download tasks concurrently; re-raises the first failure once every task has finished."""
-    if not tasks:
-        return
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(task) for task in tasks]
     for future in futures:
@@ -76,9 +73,8 @@ def drama3_gguf_path() -> Path:
     return base / drama3_gguf_filename()
 
 
-def inductor_cache_dir(profile: "GPUProfile | None" = None) -> Path:
-    subdir = profile.inductor_cache_subdir() if profile is not None else INDUCTOR_CACHE_SUBDIR
-    p = models_root() / subdir
+def inductor_cache_dir(profile: "GPUProfile") -> Path:
+    p = models_root() / profile.inductor_cache_subdir()
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -104,22 +100,8 @@ def ensure_stems_weights(include_crowd: bool = True) -> Path:
     return stems_dir
 
 
-_DENOISER_MIN_BYTES = 10_000_000
-
-
 def _fetch_resemble_denoiser(den_path: Path) -> None:
-    """Fetch the 21 MB denoiser from `LIBREDUB_RESEMBLE_DENOISER_URL`, else slice it out of the full HF checkpoint."""
-    url = (os.environ.get("LIBREDUB_RESEMBLE_DENOISER_URL") or "").strip()
-    if url:
-        try:
-            _download_url(url, den_path)
-            if den_path.stat().st_size >= _DENOISER_MIN_BYTES:
-                return
-            reason = f"only {den_path.stat().st_size} bytes"
-        except (OSError, ValueError) as exc:
-            reason = type(exc).__name__
-        print(f"[weights] LIBREDUB_RESEMBLE_DENOISER_URL download failed ({reason}); using Hugging Face.", flush=True)
-
+    """Slice the 21 MB denoiser out of the full Hugging Face checkpoint."""
     import torch
     from huggingface_hub import hf_hub_download
 
@@ -151,18 +133,18 @@ def ensure_vision_asd_weights() -> tuple[Path, Path, Path]:
         tasks.append(lambda: _download_url(RETINAFACE_R34_URL, retina_path))
     if _missing(asd_path, 2_000_000):
         tasks.append(lambda: _download_url(LIGHT_ASD_URL, asd_path))
-    if _missing(den_path, _DENOISER_MIN_BYTES):
+    if _missing(den_path, 10_000_000):
         tasks.append(lambda: _fetch_resemble_denoiser(den_path))
     _run_parallel(tasks)
 
     return retina_path, asd_path, den_path
 
 
-def ensure_openvoice_v2_weights(root: Path | None = None) -> tuple[Path, Path, Path]:
+def ensure_openvoice_v2_weights() -> tuple[Path, Path, Path]:
     """Ensure MIT OpenVoice v2 source + converter weights (~131 MB) exist."""
     from huggingface_hub import hf_hub_download
 
-    base = root or models_root()
+    base = models_root()
     repo_dir = base / "openvoice_repo"
     ov_dir = base / "openvoice_v2"
     ov_dir.mkdir(parents=True, exist_ok=True)
@@ -171,14 +153,12 @@ def ensure_openvoice_v2_weights(root: Path | None = None) -> tuple[Path, Path, P
 
     if not (repo_dir / "openvoice" / "models.py").exists():
         tmp_repo = base / f".openvoice_repo_tmp_{os.getpid()}"
-        if tmp_repo.exists():
-            shutil.rmtree(tmp_repo, ignore_errors=True)
+        shutil.rmtree(tmp_repo, ignore_errors=True)
         subprocess.run(
             ["git", "clone", "--depth", "1", "https://github.com/myshell-ai/OpenVoice.git", str(tmp_repo)],
             check=True,
         )
-        if repo_dir.exists():
-            shutil.rmtree(repo_dir, ignore_errors=True)
+        shutil.rmtree(repo_dir, ignore_errors=True)
         tmp_repo.rename(repo_dir)
 
     if not cfg_p.exists() or cfg_p.stat().st_size < 100:
@@ -244,7 +224,6 @@ def ensure_tbdub_weights() -> tuple[Path, Path]:
 def ensure_all_weights() -> dict[str, float | int]:
     """Download all ungated weights into `models_root()` (idempotent)."""
     t0 = time.monotonic()
-    inductor_cache_dir()
     ensure_stems_weights()
     ensure_tbdub_weights()
     retina_p, asd_p, den_p = ensure_vision_asd_weights()

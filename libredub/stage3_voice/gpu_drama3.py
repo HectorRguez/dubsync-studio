@@ -114,7 +114,7 @@ class AudioCppDrama3Engine:
     """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 (16 GB+ GPUs)."""
 
     model_path: str
-    server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server"
+    server_bin: str = "/usr/local/bin/audiocpp_server"
     port: int = 8012
     served_model_name: str = "fishaudio/drama-3"
     voice_dir: Path | None = None
@@ -137,7 +137,7 @@ class AudioCppDrama3Engine:
         profile: "GPUProfile",
         *,
         model_path: str,
-        server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server",
+        server_bin: str = "/usr/local/bin/audiocpp_server",
         port: int = 8012,
         voice_dir: Path | None = None,
     ) -> "AudioCppDrama3Engine":
