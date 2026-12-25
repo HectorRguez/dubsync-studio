@@ -188,14 +188,9 @@ class _LightASDScorer:
         self.device = device if torch.cuda.is_available() else "cpu"
         self.net = _ASDWrap().to(self.device)
         sd = torch.load(str(weights_path), map_location=self.device, weights_only=False)
-        own = self.net.state_dict()
-        loaded = 0
-        for name, param in sd.items():
-            if name in own and own[name].shape == param.shape:
-                own[name].copy_(param)
-                loaded += 1
-        if loaded < 40:
-            raise RuntimeError(f"Light-ASD checkpoint mismatch: loaded only {loaded} tensors from {weights_path}")
+        missing, _ = self.net.load_state_dict(sd, strict=False)
+        if missing:
+            raise RuntimeError(f"Light-ASD checkpoint mismatch: {len(missing)} missing keys")
         self.net.eval()
 
     def score_track(self, audio_mfcc_shot: "np.ndarray", video_gray_112: "np.ndarray") -> list[float]:
@@ -213,50 +208,23 @@ class _LightASDScorer:
             for dur_s in (1, 2, 4):
                 step_v = dur_s * 25
                 step_a = dur_s * 100
-                n_chunks = int(math.ceil(t_len / float(step_v)))
-                full_v: list[np.ndarray] = []
-                full_a: list[np.ndarray] = []
-                tail_v: np.ndarray | None = None
-                tail_a: np.ndarray | None = None
-                for ci in range(n_chunks):
-                    v_sl = vid[ci * step_v : (ci + 1) * step_v]
-                    a_sl = aud[ci * step_a : (ci + 1) * step_a]
-                    if v_sl.shape[0] < 1 or a_sl.shape[0] < 4:
-                        continue
-                    if v_sl.shape[0] == step_v and a_sl.shape[0] == step_a:
-                        full_v.append(v_sl)
-                        full_a.append(a_sl)
-                    else:
-                        tail_v, tail_a = v_sl, a_sl
+                n_full = t_len // step_v
+                batches: list[tuple[np.ndarray, np.ndarray]] = []
+                if n_full:
+                    full_a = aud[: n_full * step_a].reshape(n_full, step_a, 13)
+                    full_v = vid[: n_full * step_v].reshape(n_full, step_v, 112, 112)
+                    batches.append((full_a, full_v))
+                if t_len % step_v:
+                    batches.append((aud[None, n_full * step_a :], vid[None, n_full * step_v :]))
 
                 chunk_out: list[np.ndarray] = []
-                if full_v:
-                    t_a = torch.from_numpy(np.stack(full_a, axis=0)).float().to(self.device, non_blocking=True)
-                    t_v = torch.from_numpy(np.stack(full_v, axis=0)).float().to(self.device, non_blocking=True)
-                    if use_cuda:
-                        with torch.amp.autocast("cuda", dtype=torch.float16):
-                            feat = self.net.model.forward_av(t_a, t_v)
-                            sc = self.net.lossAV(feat).float()
-                    else:
-                        feat = self.net.model.forward_av(t_a, t_v)
-                        sc = self.net.lossAV(feat)
-                    chunk_out.append(sc.cpu().numpy().reshape(-1))
-                if tail_v is not None and tail_a is not None:
-                    t_a = torch.from_numpy(tail_a).float().unsqueeze(0).to(self.device, non_blocking=True)
-                    t_v = torch.from_numpy(tail_v).float().unsqueeze(0).to(self.device, non_blocking=True)
-                    if use_cuda:
-                        with torch.amp.autocast("cuda", dtype=torch.float16):
-                            feat = self.net.model.forward_av(t_a, t_v)
-                            sc = self.net.lossAV(feat).float()
-                    else:
-                        feat = self.net.model.forward_av(t_a, t_v)
-                        sc = self.net.lossAV(feat)
-                    chunk_out.append(sc.cpu().numpy().reshape(-1))
-                if chunk_out:
-                    cat = np.concatenate(chunk_out)[:t_len]
-                    if len(cat) < t_len:
-                        cat = np.pad(cat, (0, t_len - len(cat)), mode="edge")
-                    dur_scores.append(cat)
+                for a_np, v_np in batches:
+                    t_a = torch.from_numpy(a_np).float().to(self.device, non_blocking=True)
+                    t_v = torch.from_numpy(v_np).float().to(self.device, non_blocking=True)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                        sc = self.net.lossAV(self.net.model.forward_av(t_a, t_v))
+                    chunk_out.append(sc.float().cpu().numpy())
+                dur_scores.append(np.concatenate(chunk_out))
 
         mean_sc = np.mean(np.stack(dur_scores, axis=0), axis=0)
         # Light 5-frame smoothing matches Columbia_test.py visualization
@@ -450,10 +418,9 @@ def _plan_shot(shot: dict) -> dict:
         cy_arr = 0.5 * (sub[:, 1] + sub[:, 3])
         half_arr = 0.5 * np.maximum(sub[:, 2] - sub[:, 0], sub[:, 3] - sub[:, 1])
         k_med = min(13, span_n if span_n % 2 else span_n - 1)
-        if k_med >= 3:
-            cx_arr = medfilt(cx_arr, kernel_size=k_med)
-            cy_arr = medfilt(cy_arr, kernel_size=k_med)
-            half_arr = medfilt(half_arr, kernel_size=k_med)
+        cx_arr = medfilt(cx_arr, kernel_size=k_med)
+        cy_arr = medfilt(cy_arr, kernel_size=k_med)
+        half_arr = medfilt(half_arr, kernel_size=k_med)
         crop_boxes.append(
             [_asd_crop_box(float(cx), float(cy), float(h)) for cx, cy, h in zip(cx_arr, cy_arr, half_arr)]
         )

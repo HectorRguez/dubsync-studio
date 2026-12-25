@@ -152,30 +152,6 @@ class _RetinaFaceGPU:
         self._priors_cache[key] = priors
         return priors
 
-    @staticmethod
-    def _nms(boxes, scores, iou_thresh: float = 0.40):
-        import numpy as np
-
-        if len(scores) == 0:
-            return []
-        x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        areas = np.maximum(0.0, x2 - x1 + 1.0) * np.maximum(0.0, y2 - y1 + 1.0)
-        order = scores.argsort()[::-1]
-        keep: list[int] = []
-        while order.size > 0:
-            i = int(order[0])
-            keep.append(i)
-            if order.size == 1:
-                break
-            xx1 = np.maximum(x1[i], x1[order[1:]])
-            yy1 = np.maximum(y1[i], y1[order[1:]])
-            xx2 = np.minimum(x2[i], x2[order[1:]])
-            yy2 = np.minimum(y2[i], y2[order[1:]])
-            inter = np.maximum(0.0, xx2 - xx1 + 1.0) * np.maximum(0.0, yy2 - yy1 + 1.0)
-            ovr = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
-            order = order[np.where(ovr <= iou_thresh)[0] + 1]
-        return keep
-
     def detect_dims(self, full_w: int, full_h: int) -> tuple[int, int]:
         scale = min(1.0, float(self.max_width) / float(max(1, full_w, full_h)))
         det_w = max(64, int(round((full_w * scale) / 32.0)) * 32)
@@ -197,6 +173,7 @@ class _RetinaFaceGPU:
         """
         import numpy as np
         import torch
+        from torchvision.ops import nms
 
         det_w, det_h = self.detect_dims(full_w, full_h)
         priors = self._get_priors(det_h, det_w)
@@ -245,7 +222,9 @@ class _RetinaFaceGPU:
                 top_idx = np.argpartition(sc_m, -400)[-400:]
                 boxes, landmarks, sc_m = boxes[top_idx], landmarks[top_idx], sc_m[top_idx]
 
-            keep = self._nms(boxes, sc_m)
+            # +1 px on the far edges: IoU counts whole pixels, as the 0.40 threshold expects
+            nms_boxes = torch.from_numpy(boxes + np.float32([0, 0, 1, 1]))
+            keep = nms(nms_boxes, torch.from_numpy(sc_m), 0.40).tolist()
             cands: list[tuple[float, tuple]] = []
             for ki in keep:
                 bx1, by1, bx2, by2 = (
