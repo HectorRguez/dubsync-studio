@@ -38,6 +38,12 @@ def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None
     assert tails[0]["after_word"] == "star."
 
 
+@pytest.mark.parametrize(("start", "end"), [(0.5, 0.9), (2.1, 2.4)])
+def test_untranscribed_vocal_tail_stays_inside_its_window(start, end) -> None:
+    (tail,) = find_untranscribed_vocal_tails([(1.0, 2.0)], [{"w": "hi", "start": start, "end": end}])
+    assert (tail["start_s"], tail["end_s"], tail["duration_s"]) == (1.0, 2.0, 1.0)
+
+
 def test_anchor_locale_and_gender_resolution() -> None:
     assert resolve_anchor_locale("es", "Spain (Castilian Madrid)") == "es-ES"
     assert resolve_anchor_locale("es", "Mexico (Latin America)") == "es-419"

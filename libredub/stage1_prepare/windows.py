@@ -226,7 +226,12 @@ def find_untranscribed_vocal_tails(
                 }
             )
 
-        inside = [(max(ws, s), min(we, e), txt) for s, e, txt in parsed_words if e >= ws - 0.15 and s <= we + 0.15]
+        # A word up to 0.15 s outside the window still counts, as a zero-length one at the window's edge.
+        inside = [
+            (min(we, max(ws, s)), max(ws, min(we, e)), txt)
+            for s, e, txt in parsed_words
+            if e >= ws - 0.15 and s <= we + 0.15
+        ]
         if not inside:
             prev_word = next((txt for s, e, txt in reversed(parsed_words) if e <= ws + 0.2), "")
             add_tail(ws, we, prev_word, "untranscribed vocalization (possible laugh, chuckle, sigh, gasp, or quiet interjection)")
