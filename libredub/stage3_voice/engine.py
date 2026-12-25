@@ -1,8 +1,8 @@
 """Stage 3b/3c — GPU voice work (OpenVoice v2 timbre, Drama 3 lines) behind an on-disk cache.
 
 Two caches in `<out>/voice/` make `--script` resumes cheap and keep unedited lines identical:
-  - `anchor_cache/`: each speaker's cloned anchor. Editing lines or cue times reuses it; changing the
-    casting, gender, accent, language, reference windows, or source video rebuilds it.
+  - `anchor_cache/`: each speaker's cloned anchor. Changing the casting, gender, accent, language, reference
+    windows, or source video rebuilds it. Without a `ref:` note, the windows come from the cues, so editing one can too.
   - `drama3_cache/`: each synthesized line, keyed by its text, style, speaker, and anchor.
 """
 
