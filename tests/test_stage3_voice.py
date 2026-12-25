@@ -66,6 +66,14 @@ def test_vocal_tag_stripping_and_speech_units() -> None:
         ("en-GB", "Take the plate. Go home", 6.6),
         ("zh", "我们今天必须把这件事情做完", 13.0),
         ("zh_CN", "我们今天必须把这件事情做完", 13.0),
+        ("ru", "Привет как твоя война сегодня", 10.0),
+        ("hi", "नमस्ते आप कैसे हैं", 7.0),
+        ("ar", "مرحبا كيف حالك اليوم", 10.0),
+        ("fr", "l’homme d’hier", 3.0),
+        ("pt", "não", 1.0),
+        ("es", "Ángel", 2.0),
+        ("tr", "kısa bir İstanbul", 6.0),
+        ("es", "En 1999 y 2026", 18.0),
     ],
 )
 def test_speech_units_per_language(lang: str, text: str, units: float) -> None:
