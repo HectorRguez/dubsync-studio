@@ -1,8 +1,8 @@
-"""Local HTTP RPC server for the single-GPU worker.
+"""LibreDub GPU worker HTTP server (`/v1/jobs/*` and the CLI's `/rpc`).
 
 Security design:
   - JSON-only transport (zero `pickle`): thumbnail bytes inside `raw_tracks` are base64-encoded in JSON.
-  - Binds `127.0.0.1` by default; refuses non-loopback binds (`0.0.0.0`) without `LIBREDUB_WORKER_TOKEN`.
+  - Binds `127.0.0.1` without `LIBREDUB_WORKER_TOKEN`, `0.0.0.0` with it; `--allow-insecure-no-auth` overrides.
   - No arbitrary local filesystem `video_path` inputs accepted over RPC.
 """
 
@@ -12,7 +12,7 @@ import argparse
 import json
 import os
 import re
-import threading
+import shutil
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,34 +35,12 @@ _JOB_RENDER_RE = re.compile(r"^/v1/jobs/([^/]+)/render$")
 _JOB_FILES_RE = re.compile(r"^/v1/jobs/([^/]+)/files/(.+)$")
 _JOB_ITEM_RE = re.compile(r"^/v1/jobs/([^/]+)$")
 
-_SINGLETON_LOCK = threading.Lock()
-_SINGLETON_WORKER: LibreDubWorker | None = None
 
-
-def get_worker() -> LibreDubWorker:
-    global _SINGLETON_WORKER
-    if _SINGLETON_WORKER is not None:
-        return _SINGLETON_WORKER
-    with _SINGLETON_LOCK:
-        if _SINGLETON_WORKER is None:
-            w = LibreDubWorker()
-            w.startup()
-            _SINGLETON_WORKER = w
-        return _SINGLETON_WORKER
-
-
-def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | None = None) -> dict[str, Any]:
-    """Dispatch a single JSON RPC action to the local GPU worker."""
+def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker) -> dict[str, Any]:
+    """Dispatch a single JSON RPC action to the GPU worker."""
     act = str(action or "").strip().lower()
-    if act == "health":
-        return {"ok": True, "status": "ready"}
-    if act == "ensure_weights":
-        return {"ok": True, "result": ensure_all_weights()}
-
     if "stage_job_id" in payload:
         payload = {**payload, "stage_job_id": validate_job_id(payload["stage_job_id"])}
-
-    w = worker or get_worker()
 
     if act == "prepare":
         video_bytes = _b64d(payload.get("video_b64"))
@@ -72,7 +50,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
         if payload.get("transcribe"):
             kwargs["transcribe"] = True
             kwargs["source_lang"] = str(payload.get("source_lang") or "")
-        bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(video_bytes, **kwargs)
+        bg_flac, stems_stats, raw_tracks = worker.prepare_media_and_stems(video_bytes, **kwargs)
         return {
             "ok": True,
             "bg_flac_b64": _b64e(bg_flac),
@@ -87,7 +65,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
             for spk, pairs in raw_clips.items()
         }
         fb_bytes = _b64d(payload.get("fallback_video_b64"))
-        converted, stats = w.convert_voices_batch(
+        converted, stats = worker.convert_voices_batch(
             payload.get("speaker_ref_windows") or {},
             clips_by_spk,
             stage_job_id=str(payload["stage_job_id"]),
@@ -107,7 +85,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
                 "wav_bytes": _b64d(info.get("wav_b64")),
                 "text": str(info.get("text") or ""),
             }
-        wavs_out, stats = w.synthesize_drama3_batch(refs_in, payload.get("jobs") or [])
+        wavs_out, stats = worker.synthesize_drama3_batch(refs_in, payload.get("jobs") or [])
         return {
             "ok": True,
             "wavs_b64": {k: _b64e(v) for k, v in wavs_out.items()},
@@ -117,7 +95,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
     if act == "render":
         video_bytes = _b64d(payload.get("video_b64"))
         audio_map = {str(k): _b64d(v) for k, v in (payload.get("audio_bytes_map_b64") or {}).items()}
-        mp4_bytes, stats = w.run_lipsync_slice(
+        mp4_bytes, stats = worker.run_lipsync_slice(
             video_bytes,
             payload.get("render_jobs") or [],
             audio_map,
@@ -132,17 +110,17 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
         }
 
     if act == "reset_timeline":
-        w.reset_timeline()
+        worker.reset_timeline()
         return {"ok": True}
 
     if act == "get_timeline":
-        return {"ok": True, "events": _to_json_safe(w.get_timeline())}
+        return {"ok": True, "events": _to_json_safe(worker.get_timeline())}
 
     if act == "preload":
-        return {"ok": True, "scheduled": w.preload_engine(str(payload.get("target") or ""))}
+        return {"ok": True, "scheduled": worker.preload_engine(str(payload.get("target") or ""))}
 
     if act == "cleanup":
-        return {"ok": True, "removed": w.cleanup_job(str(payload.get("stage_job_id") or ""))}
+        return {"ok": True, "removed": worker.cleanup_job(str(payload.get("stage_job_id") or ""))}
 
     raise ValueError(f"Unknown RPC action: {action!r}")
 
@@ -155,7 +133,7 @@ def create_http_server(
     token: str = "",
     job_store: JobStore | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and the CLI's `POST /rpc`)."""
+    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and `POST /rpc`)."""
     store = job_store or JobStore()
 
     class _Handler(BaseHTTPRequestHandler):
@@ -194,21 +172,18 @@ def create_http_server(
                 return b""
             return self.rfile.read(length)
 
-        def _stream_body_to_file(self, dst_path: Path) -> int:
+        def _stream_body_to_file(self, dst_path: Path) -> None:
             length = self._content_length()
             if length <= 0:
                 raise JobError(400, "Empty upload body")
             remaining = length
-            written = 0
             with dst_path.open("wb") as fh:
                 while remaining > 0:
                     chunk = self.rfile.read(min(1024 * 1024, remaining))
                     if not chunk:
                         break
                     fh.write(chunk)
-                    written += len(chunk)
                     remaining -= len(chunk)
-            return written
 
         def _parse_url(self) -> tuple[str, dict[str, str]]:
             parsed = urllib.parse.urlsplit(self.path)
@@ -235,11 +210,7 @@ def create_http_server(
                     self.send_header("Content-Length", str(size))
                     self.end_headers()
                     with artifact.open("rb") as fh:
-                        while True:
-                            chunk = fh.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
+                        shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
                 except JobError as exc:
                     self._send_json(exc.status, {"ok": False, "error": exc.message})
                 except Exception as exc:
@@ -260,8 +231,6 @@ def create_http_server(
                 self._send_json(200, store.delete_job(job_id))
             except JobError as exc:
                 self._send_json(exc.status, {"ok": False, "error": exc.message})
-            except json.JSONDecodeError as exc:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
@@ -400,7 +369,8 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
             "Refusing to bind non-loopback address without LIBREDUB_WORKER_TOKEN. "
             "Set LIBREDUB_WORKER_TOKEN or bind 127.0.0.1."
         )
-    worker = get_worker()
+    worker = LibreDubWorker()
+    worker.startup()
     httpd = create_http_server(bind_host, port, worker=worker, token=token)
     print(
         f"[LibreDubWorker] HTTP server listening on http://{bind_host}:{port} "
@@ -415,7 +385,7 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="LibreDub GPU worker server")
+    parser = argparse.ArgumentParser(description="LibreDub GPU worker HTTP server")
     parser.add_argument(
         "--host",
         default=os.environ.get("LIBREDUB_WORKER_HOST") or os.environ.get("DUBSYNC_WORKER_HOST") or "",

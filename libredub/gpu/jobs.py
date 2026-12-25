@@ -1,8 +1,7 @@
 """Stateful HTTP job management for zero-CLI Docker/Vast.ai agent workflows (`/v1/jobs/*`).
 
 Runs `run_prepare_stage`, `run_voice_stage`, and `run_render_stage` directly in-process against the
-loaded `LibreDubWorker` so callers only need `curl`—zero local `pip install`, Python, or `ffmpeg`,
-and source video is uploaded once as raw binary instead of 3x base64 JSON.
+loaded `LibreDubWorker` so callers only need `curl` and upload the source video once, as raw binary.
 """
 
 from __future__ import annotations
@@ -26,13 +25,8 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _EXTRA_MIME: dict[str, str] = {
-    ".mp4": "video/mp4",
-    ".mov": "video/quicktime",
     ".wav": "audio/wav",
     ".flac": "audio/flac",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
     ".json": "application/json; charset=utf-8",
     ".vtt": "text/vtt; charset=utf-8",
     ".srt": "text/plain; charset=utf-8",
@@ -44,8 +38,6 @@ _EXTRA_MIME: dict[str, str] = {
 
 
 class JobError(Exception):
-    """HTTP-typed job error with an explicit status code."""
-
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = int(status)
@@ -80,8 +72,6 @@ def sanitize_filename(name: str | None, default: str = "input.mp4") -> str:
 
 def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
     """Parse `multipart/form-data` using Python stdlib (`email.parser`), returning `(fields, files)`."""
-    if not content_type or "multipart/form-data" not in content_type.lower():
-        raise JobError(400, "Expected multipart/form-data content type")
     header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
     msg = BytesParser(policy=email_default_policy).parsebytes(header + body)
     if not msg.is_multipart():
@@ -117,12 +107,10 @@ class JobStore:
         self.root_dir = (root_dir or default_root).resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
-    def _job_dir(self, job_id: str, *, must_exist: bool = True) -> Path:
+    def _job_dir(self, job_id: str) -> Path:
         jid = validate_job_id(job_id)
-        jdir = (self.root_dir / jid).resolve()
-        if not jdir.is_relative_to(self.root_dir) or jdir == self.root_dir:
-            raise JobError(400, f"Invalid job_id: {job_id!r}")
-        if must_exist and not jdir.is_dir():
+        jdir = self.root_dir / jid
+        if not jdir.is_dir():
             raise JobError(404, f"Unknown job_id: {jid}")
         return jdir
 
@@ -139,20 +127,20 @@ class JobStore:
             raise JobError(404, f"Source video missing for job {jdir.name}")
         return src
 
-    def _file_url(self, job_id: str, work_dir: Path, abs_path: str | Path | None) -> str | None:
-        if not abs_path:
-            return None
-        p = Path(abs_path).resolve()
+    def _file_urls(self, job_id: str, work_dir: Path, paths: dict[str, str | Path | None]) -> dict[str, str]:
+        """Download URLs for the paths that exist inside `work_dir`."""
         w = work_dir.resolve()
-        if not p.is_file() or not p.is_relative_to(w):
-            return None
-        rel = p.relative_to(w).as_posix()
-        return f"/v1/jobs/{job_id}/files/{rel}"
+        urls: dict[str, str] = {}
+        for key, path in paths.items():
+            p = Path(path).resolve() if path else None
+            if p and p.is_file() and p.is_relative_to(w):
+                urls[key] = f"/v1/jobs/{job_id}/files/{p.relative_to(w).as_posix()}"
+        return urls
 
     def allocate_job(self, filename: str | None = None) -> tuple[str, Path, Path, Path]:
         """Create a fresh job directory and return `(job_id, job_dir, source_video_path, work_dir)`."""
         job_id = f"job_{uuid.uuid4().hex[:12]}"
-        jdir = self._job_dir(job_id, must_exist=False)
+        jdir = self.root_dir / job_id
         input_dir = jdir / "input"
         work_dir = jdir / "work"
         input_dir.mkdir(parents=True, exist_ok=True)
@@ -170,7 +158,6 @@ class JobStore:
         work_dir: Path,
         source_lang: str = "",
         with_whisper: bool = False,
-        settings: Settings | None = None,
     ) -> dict[str, Any]:
         if not source_video.is_file() or source_video.stat().st_size == 0:
             raise JobError(400, "Empty video upload")
@@ -178,7 +165,7 @@ class JobStore:
             json.dumps({"job_id": job_id, "source_video": str(source_video.resolve())}, indent=2),
             encoding="utf-8",
         )
-        cfg = settings or Settings.from_env()
+        cfg = Settings.from_env()
         gpu = GPUClient(_worker=worker, backend_name="local_gpu")
         res = run_prepare_stage(
             source_video,
@@ -188,14 +175,10 @@ class JobStore:
             with_whisper=with_whisper,
             gpu_client=gpu,
         )
-        files = {
-            k: url
-            for k, url in {
-                "proxy_mp4": self._file_url(job_id, work_dir, res.get("proxy_mp4")),
-                "contact_sheet_jpg": self._file_url(job_id, work_dir, res.get("contact_sheet_jpg")),
-                "transcript_json": self._file_url(job_id, work_dir, res.get("transcript_json")),
-            }.items()
-            if url
+        paths = {
+            "proxy_mp4": res.get("proxy_mp4"),
+            "contact_sheet_jpg": res.get("contact_sheet_jpg"),
+            "transcript_json": res.get("transcript_json"),
         }
         return {
             "ok": True,
@@ -203,10 +186,10 @@ class JobStore:
             "duration_s": res["duration_s"],
             "prepare_s": res["prepare_s"],
             "shots": res["shots"],
-            "shot_boundaries": res.get("shot_boundaries") or [],
+            "shot_boundaries": res["shot_boundaries"],
             "speech_windows": res["speech_windows"],
-            "untranscribed_vocal_tails": res.get("untranscribed_vocal_tails") or [],
-            "files": files,
+            "untranscribed_vocal_tails": res["untranscribed_vocal_tails"],
+            "files": self._file_urls(job_id, work_dir, paths),
         }
 
     def run_voice(
@@ -215,42 +198,37 @@ class JobStore:
         *,
         job_id: str,
         script_vtt_bytes: bytes,
-        settings: Settings | None = None,
     ) -> dict[str, Any]:
         if not script_vtt_bytes or not script_vtt_bytes.strip():
             raise JobError(400, "Empty dub_script.vtt payload")
-        jdir = self._job_dir(job_id, must_exist=True)
+        jdir = self._job_dir(job_id)
         src_video = self._load_source_video(jdir)
         work_dir = jdir / "work"
         script_path = work_dir / "dub_script.vtt"
         script_path.write_bytes(script_vtt_bytes)
 
-        cfg = settings or Settings.from_env()
+        cfg = Settings.from_env()
         gpu = GPUClient(_worker=worker, backend_name="local_gpu")
         try:
             res = run_voice_stage(src_video, script_path, work_dir, cfg, gpu_client=gpu)
         except ValueError as exc:
             raise JobError(400, str(exc)) from exc
 
-        files = {
-            k: url
-            for k, url in {
-                "dubbed_audio_wav": self._file_url(job_id, work_dir, res.get("dubbed_audio_wav")),
-                "timing_report_json": self._file_url(job_id, work_dir, res.get("timing_report_json")),
-                "ambiguous_shots_jpg": self._file_url(job_id, work_dir, res.get("ambiguous_shots_jpg")),
-                "ambiguous_shots_json": self._file_url(job_id, work_dir, res.get("ambiguous_shots_json")),
-            }.items()
-            if url
+        paths = {
+            "dubbed_audio_wav": res.get("dubbed_audio_wav"),
+            "timing_report_json": res.get("timing_report_json"),
+            "ambiguous_shots_jpg": res.get("ambiguous_shots_jpg"),
+            "ambiguous_shots_json": res.get("ambiguous_shots_json"),
         }
         return {
             "ok": True,
             "job_id": job_id,
             "voice_s": res["voice_s"],
-            "anchor_model": res.get("anchor_model"),
-            "gpu_cost_usd": res.get("gpu_cost_usd", 0.0),
+            "anchor_model": res["anchor_model"],
+            "gpu_cost_usd": res["gpu_cost_usd"],
             "flagged_timing_count": res["flagged_timing_count"],
             "ambiguous_shots_count": res["ambiguous_shots_count"],
-            "files": files,
+            "files": self._file_urls(job_id, work_dir, paths),
         }
 
     def run_render(
@@ -262,9 +240,8 @@ class JobStore:
         nle_bundle: bool = False,
         enable_subtitles: bool = True,
         burn_subtitles: bool = False,
-        settings: Settings | None = None,
     ) -> dict[str, Any]:
-        jdir = self._job_dir(job_id, must_exist=True)
+        jdir = self._job_dir(job_id)
         src_video = self._load_source_video(jdir)
         work_dir = jdir / "work"
         ov_path: Path | None = None
@@ -272,7 +249,7 @@ class JobStore:
             ov_path = work_dir / "face_overrides.json"
             ov_path.write_text(json.dumps(face_overrides_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        cfg = settings or Settings.from_env()
+        cfg = Settings.from_env()
         gpu = GPUClient(_worker=worker, backend_name="local_gpu")
         try:
             res = run_render_stage(
@@ -288,16 +265,12 @@ class JobStore:
         except FileNotFoundError as exc:
             raise JobError(400, str(exc)) from exc
 
-        files = {
-            k: url
-            for k, url in {
-                "final_dubbed_mp4": self._file_url(job_id, work_dir, res.get("final_dubbed_mp4")),
-                "metrics_json": self._file_url(job_id, work_dir, work_dir / "metrics.json"),
-                "timeline_otioz": self._file_url(job_id, work_dir, work_dir / "nle_bundle" / "timeline.otioz"),
-                "timeline_otio": self._file_url(job_id, work_dir, work_dir / "nle_bundle" / "timeline.otio"),
-                "timeline_fcp7_xml": self._file_url(job_id, work_dir, work_dir / "nle_bundle" / "timeline_fcp7.xml"),
-            }.items()
-            if url
+        paths = {
+            "final_dubbed_mp4": res.get("final_dubbed_mp4"),
+            "metrics_json": work_dir / "metrics.json",
+            "timeline_otioz": work_dir / "nle_bundle" / "timeline.otioz",
+            "timeline_otio": work_dir / "nle_bundle" / "timeline.otio",
+            "timeline_fcp7_xml": work_dir / "nle_bundle" / "timeline_fcp7.xml",
         }
         return {
             "ok": True,
@@ -305,12 +278,12 @@ class JobStore:
             "render_s": res["render_s"],
             "costs_usd": res["costs_usd"],
             "usd_per_min": res["usd_per_min"],
-            "files": files,
+            "files": self._file_urls(job_id, work_dir, paths),
         }
 
     def resolve_artifact(self, job_id: str, relpath: str) -> Path:
         """Strictly resolve `relpath` inside `<job_dir>/work`, blocking any traversal or symlink escape."""
-        jdir = self._job_dir(job_id, must_exist=True)
+        jdir = self._job_dir(job_id)
         work_root = (jdir / "work").resolve()
         raw = str(relpath or "")
         if not raw or "\x00" in raw or raw.startswith("/") or "\\" in raw:
@@ -326,6 +299,6 @@ class JobStore:
         return candidate
 
     def delete_job(self, job_id: str) -> dict[str, Any]:
-        jdir = self._job_dir(job_id, must_exist=True)
+        jdir = self._job_dir(job_id)
         shutil.rmtree(jdir)
         return {"ok": True, "job_id": job_id, "deleted": True}

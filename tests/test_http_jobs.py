@@ -191,12 +191,14 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         assert "transcript_json" in prep["files"]
         assert "contact_sheet_jpg" in prep["files"]
 
-        # Download prepare artifacts
         r_tr = client.get(prep["files"]["transcript_json"], headers=auth)
         assert r_tr.status_code == 200
         assert r_tr.json()["full_text"] == "You're a rock star."
         r_proxy = client.get(prep["files"]["proxy_mp4"], headers=auth)
-        assert r_proxy.status_code == 200 and len(r_proxy.content) > 100
+        assert r_proxy.status_code == 200
+        assert r_proxy.content == (store.root_dir / job_id / "work" / "prepare" / "proxy.mp4").read_bytes()
+        assert client.get(prep["files"]["proxy_mp4"]).status_code == 401
+        assert client.delete(f"/v1/jobs/{job_id}").status_code == 401
 
         # 3. Upload dub_script.vtt as raw body (curl --data-binary style)
         r_voice = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=SAMPLE_VTT.encode("utf-8"))
@@ -208,7 +210,6 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         assert "ambiguous_shots_jpg" in voice["files"]
         assert "ambiguous_shots_json" in voice["files"]
 
-        # Download timing_report.json & ambiguous_shots.jpg
         r_timing = client.get(voice["files"]["timing_report_json"], headers=auth)
         assert r_timing.status_code == 200 and "flagged" in r_timing.json()
         r_ambig = client.get(voice["files"]["ambiguous_shots_jpg"], headers=auth)
@@ -239,7 +240,8 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         assert worker.rendered_jobs[0]["track_id"] == 1
 
         r_mp4 = client.get(ren["files"]["final_dubbed_mp4"], headers=auth)
-        assert r_mp4.status_code == 200 and len(r_mp4.content) > 1000
+        assert r_mp4.status_code == 200
+        assert r_mp4.content == (store.root_dir / job_id / "work" / "final_dubbed.mp4").read_bytes()
         r_otioz = client.get(ren["files"]["timeline_otioz"], headers=auth)
         assert r_otioz.status_code == 200 and r_otioz.content[:2] == b"PK"
 
@@ -269,7 +271,7 @@ def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
         assert r_prep.status_code == 200
         job_id = r_prep.json()["job_id"]
 
-        # URL-encoded traversal & raw traversal & symlink escape
+        # URL-encoded traversal and a malformed job_id
         assert client.get(f"/v1/jobs/{job_id}/files/%2e%2e%2fjob.json", headers=auth).status_code == 400
         assert client.get(f"/v1/jobs/{job_id}/files/prepare/%2e%2e%2f%2e%2e%2fjob.json", headers=auth).status_code == 400
         assert client.get("/v1/jobs/bad..id/files/prepare/proxy.mp4", headers=auth).status_code == 400
