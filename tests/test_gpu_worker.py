@@ -12,6 +12,7 @@ import pytest
 import libredub.gpu.worker as worker_mod
 from libredub.gpu.jobs import JobStore
 from libredub.gpu.server import create_http_server
+from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.worker import LibreDubWorker
 
 
@@ -29,7 +30,7 @@ def worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
     monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda **_k: ("pipeline", "prompt"))
     monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda pipeline, prompt, **_k: "fast_fn")
     monkeypatch.setattr(worker_mod, "_run_tbdub_slice_impl", _render)
-    w = LibreDubWorker()
+    w = LibreDubWorker(gpu_profile=build_gpu_profile(name="RTX 5090", total_vram_gib=32.0, cc_major=12, cc_minor=0))
     yield w
     w.shutdown()
 

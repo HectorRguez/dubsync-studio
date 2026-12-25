@@ -14,6 +14,7 @@ def _smooth_track_bboxes(raw_xyxy: "np.ndarray") -> list[list[int]]:
     shots without colliding with `replace_latent_borders` or edge tapers.
     """
     import numpy as np
+    from scipy.ndimage import uniform_filter1d
     from scipy.signal import savgol_filter
 
     n = len(raw_xyxy)
@@ -25,11 +26,7 @@ def _smooth_track_bboxes(raw_xyxy: "np.ndarray") -> list[list[int]]:
         wl = min(15, n if n % 2 == 1 else n - 1)
         arr = savgol_filter(arr, window_length=wl, polyorder=2, axis=0, mode="mirror")
     if n >= 3:
-        w = min(5, n)
-        pad = w // 2
-        padded = np.pad(arr, ((pad, pad), (0, 0)), mode="edge")
-        csum = np.cumsum(np.vstack([np.zeros((1, 4), dtype=np.float32), padded]), axis=0)
-        arr = (csum[w : w + n] - csum[:n]) / float(w)
+        arr = uniform_filter1d(arr, size=min(5, n), axis=0, mode="nearest")
 
     cx = 0.5 * (arr[:, 0] + arr[:, 2])
     bw = np.maximum(16.0, arr[:, 2] - arr[:, 0])

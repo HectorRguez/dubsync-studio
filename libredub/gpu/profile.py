@@ -213,26 +213,14 @@ def build_gpu_profile(
 
 
 def detect_gpu_profile(device_index: int = 0) -> GPUProfile:
-    """Detect the active CUDA GPU's profile (falls back to a safe 32 GB sm_120 default if CUDA is unavailable)."""
-    try:
-        import torch
+    """Detect the active CUDA GPU's profile (raises torch's own error when no CUDA GPU is usable)."""
+    import torch
 
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(device_index)
-            major, minor = torch.cuda.get_device_capability(device_index)
-            total_gib = float(props.total_memory) / float(1024**3)
-            return build_gpu_profile(
-                name=str(props.name),
-                total_vram_gib=total_gib,
-                cc_major=int(major),
-                cc_minor=int(minor),
-            )
-    except Exception:
-        pass
-    # Fallback when called in CPU-only environments or unit tests without CUDA
+    props = torch.cuda.get_device_properties(device_index)
+    major, minor = torch.cuda.get_device_capability(device_index)
     return build_gpu_profile(
-        name="NVIDIA GeForce RTX 5090",
-        total_vram_gib=32.0,
-        cc_major=12,
-        cc_minor=0,
+        name=str(props.name),
+        total_vram_gib=float(props.total_memory) / float(1024**3),
+        cc_major=int(major),
+        cc_minor=int(minor),
     )

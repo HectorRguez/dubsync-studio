@@ -17,6 +17,7 @@ import libredub.stages as stages_mod
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes, transcode_director_proxy
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
+from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.worker import LibreDubWorker
 from libredub.stages import run_prepare_stage, run_voice_stage
 
@@ -289,7 +290,7 @@ def gpu_worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
     monkeypatch.setattr(worker_mod, "_extract_tracks_and_asd_gpu", _tracks)
     monkeypatch.setattr(worker_mod, "_RetinaFaceGPU", lambda *a, **k: None)
     monkeypatch.setattr(worker_mod, "_LightASDScorer", lambda *a, **k: None)
-    w = LibreDubWorker()
+    w = LibreDubWorker(gpu_profile=build_gpu_profile(name="RTX 5090", total_vram_gib=32.0, cc_major=12, cc_minor=0))
     yield w
     w.shutdown()
 
