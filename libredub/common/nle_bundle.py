@@ -286,7 +286,8 @@ def build_fcp7_xml(
     """Build a clean FCP7 xmeml v5 timeline (works natively in DaVinci Resolve & Premiere Pro 24/25/26+)."""
     tb = vinfo.fcp7_timebase
     ntsc = "TRUE" if vinfo.is_ntsc else "FALSE"
-    rate = vinfo.fps
+    # Editors place clips at the declared rate, which only approximates the average rate of a variable-rate source
+    rate = tb * 1000 / 1001 if vinfo.is_ntsc else tb
     total_frames = max(1, int(round(vinfo.duration_s * rate)))
 
     xmeml = ET.Element("xmeml", version="5")

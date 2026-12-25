@@ -15,6 +15,8 @@ import pytest
 from libredub.common.ffmpeg import run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import (
     AlphaOverlaySpan,
+    VideoStreamInfo,
+    build_fcp7_xml,
     export_nle_bundle,
     probe_video_stream_info,
 )
@@ -266,6 +268,23 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     assert bg_info["codec_name"] == "pcm_s24le"
     assert int(bg_info["sample_rate"]) == 48000
     assert int(bg_info["channels"]) == 2
+
+
+@pytest.mark.parametrize("fps", [(25, 1), (30000, 1001), (59, 2), (2300, 77)])
+def test_fcp7_clips_sit_at_their_time_at_the_declared_rate(fps: tuple[int, int]) -> None:
+    clip = AlignedClip(index=0, start_s=500.0, end_s=502.0, audio_path=Path("line.wav"), speaker_id="SPEAKER_00")
+    xml = build_fcp7_xml(
+        timeline_name="t",
+        vinfo=VideoStreamInfo(320, 180, *fps, duration_s=600.0),
+        source_rel_url="clip.mp4",
+        bg_stem_rel_url=None,
+        alpha_spans=[],
+        speaker_clips={"SPEAKER_00": [(clip, "line.wav")]},
+    )
+    seq = ET.fromstring(xml).find("sequence")
+    rate = int(seq.findtext("rate/timebase")) * (1000 / 1001 if seq.findtext("rate/ntsc") == "TRUE" else 1)
+    assert int(seq.findtext("duration")) / rate == pytest.approx(600.0, abs=0.02)
+    assert int(seq.findtext("media/audio/track/clipitem/start")) / rate == pytest.approx(500.0, abs=0.02)
 
 
 def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
