@@ -23,6 +23,7 @@ from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
 from libredub.gpu.jobs import JobStore, parse_multipart_form
 from libredub.gpu.server import create_http_server
+from libredub.stage4_lipsync.vision_tiebreak import build_contact_sheet_ffmpeg
 
 
 def _make_wav_bytes(duration_s: float = 1.5, sr: int = 24000, freq: float = 320.0) -> bytes:
@@ -441,3 +442,10 @@ def test_render_options_in_the_body_keep_the_face_overrides(
     monkeypatch.setattr(store, "run_render", lambda _worker, **kwargs: kwargs)
     r = httpx.post(f"{base_url}/v1/jobs/j/render", json=body, headers={"Authorization": f"Bearer {token}"})
     assert r.json()["nle_bundle"] is ("nle_bundle" in body) and r.json()["face_overrides_obj"] == overrides
+
+
+def test_contact_sheet_accepts_any_speaker_name(tmp_path: Path) -> None:
+    shot = {"shot_id": 0, "time_range": "0.0s-1.0s", "num_faces": 1, "keyframe_jpg": _make_jpg_bytes(tmp_path)}
+    names = ("O'Brien", "A%B:[x];", "a\\b")
+    sheet = build_contact_sheet_ffmpeg([{**shot, "active_speakers": [{"speaker_id": name}]} for name in names])
+    assert sheet[:2] == b"\xff\xd8"

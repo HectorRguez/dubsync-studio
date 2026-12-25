@@ -47,15 +47,9 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
 
 
 def _escape_drawtext(text: str) -> str:
-    return (
-        text.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-        .replace(",", "\\,")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
+    """Escape `text` for `drawtext=text='...'`: once for the option value, then once for the quotes around it."""
+    option = text.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+    return option.replace("'", "'\\''")
 
 
 def build_contact_sheet_ffmpeg(
@@ -107,8 +101,8 @@ def build_contact_sheet_ffmpeg(
             filter_parts.append(
                 f"[{idx}:v]scale={cell_w}:{img_h}:flags=lanczos,setsar=1,"
                 f"pad={cell_w}:{cell_h}:0:{bar_h}:color=0x181c24,"
-                f"drawtext=text='{hdr1}':x=8:y={y1}:fontsize={font_sz}:fontcolor=white,"
-                f"drawtext=text='{hdr2}':x=8:y={y2}:fontsize={font_sz}:fontcolor=0xa0f0ff,"
+                f"drawtext=expansion=none:text='{hdr1}':x=8:y={y1}:fontsize={font_sz}:fontcolor=white,"
+                f"drawtext=expansion=none:text='{hdr2}':x=8:y={y2}:fontsize={font_sz}:fontcolor=0xa0f0ff,"
                 f"drawbox=x=0:y=0:w={cell_w}:h={cell_h}:color=0x464c5a:t=1{lbl}"
             )
             stack_inputs.append(lbl)
