@@ -66,13 +66,15 @@ def test_anchor_locale_and_gender_resolution() -> None:
             "en",
             "en-US",
             "en|English|American English|US English|en_US|General American|New England|Sharp American"
-            "|Milwaukee Midwestern|American, not British|U.S., not British|Ukrainian|English (United States)",
+            "|Milwaukee Midwestern|American, not British|U.S., not British|Ukrainian|English (United States)"
+            "|not British|non-British|not a British accent|no British",
         ),
         (
             "en",
             "en-GB",
             "British English|RP|Received Pronunciation English|London|UK|U.K. English|en_GB|England|Scottish|Irish|Welsh"
-            "|Australian|New Zealand English|British, not American|English (United Kingdom)|English (Ireland)",
+            "|Australian|New Zealand English|British, not American|English (United Kingdom)|English (Ireland)"
+            "|BBC English|Queen's English|King’s English|not American, British|not American but British|non-rhotic British",
         ),
         ("es", "es-ES", "es|Spanish|Castellano|España|Madrid|Iberian|es_ES|Platinum blonde voice"),
         ("es", "es-419", "Latino|LATAM|Mexican|México|es-MX|es_419|CDMX|Colombian|Cuban|Afrocaribeño|Caribbean|Mexican with a Siberian edge"),

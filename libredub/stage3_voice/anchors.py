@@ -52,10 +52,12 @@ _ES_LATAM_RE = re.compile(
 # The first region named wins. "English" alone is no hint: with tgt=en it only names the language.
 _EN_REGION_RE = re.compile(
     r"\b(?:(?P<us>america|united states|new england|(?:u\.?s|usa)\b)"
-    r"|british|britain|united kingdom|england|london|received pronunciation|scottish|scotland|irish|ireland"
-    r"|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp|au|nz|ie)\b)",
+    r"|british|britain|united kingdom|england|london|received pronunciation|(?:queen|king)['’]?s english|scottish|scotland|irish"
+    r"|ireland|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp|bbc|au|nz|ie)\b)",
     re.IGNORECASE,
 )
+# "not a British accent", "sin acento latino", "non-British"; a contrast after "but" or "sino" is wanted again
+_NEGATED_RE = re.compile(r"\b(?:non[- ]\w+|(?:not|no|sin)\s(?:(?!\b(?:but|sino)\b)[^,;.()])*)", re.IGNORECASE)
 
 _FEMALE_RE = re.compile(
     r"\b(female|woman|women|girl|lady|alto|mezzo|soprano|mother|mom|daughter|sister|actress|feminine|mujer|chica|femenin[ao])\b",
@@ -80,7 +82,7 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
     raw_lang = (target_lang or "").strip()
     norm = raw_lang.replace("_", "-").lower()
-    acc = (accent or "").replace("_", "-")
+    acc = _NEGATED_RE.sub("", (accent or "").replace("_", "-"))
 
     # 1. Exact locale match on target_lang (e.g. "es-ES", "es_419", "en-GB", "pt-BR")
     if norm in by_lower:
