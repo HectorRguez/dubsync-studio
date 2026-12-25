@@ -10,19 +10,14 @@ def _landmarks_plausible(xyxy, landmarks) -> bool:
     """Return True when 5-point landmarks are laid out like an upright face inside `xyxy`.
 
     Only vertical order and rough containment are checked. Horizontal eye/mouth spacing is ignored on purpose:
-    both eyes collapse onto one x in a 90-degree profile. Rejects inverted, collapsed, scattered or non-finite points.
-    `landmarks` is `(left eye, right eye, nose, left mouth, right mouth)` as 5 `(x, y)` pairs or 10 flat values.
+    both eyes collapse onto one x in a 90-degree profile. Rejects inverted, collapsed or scattered points.
+    `landmarks` is `(left eye, right eye, nose, left mouth, right mouth)` as 5 `(x, y)` pairs.
     """
     import numpy as np
 
-    pts = np.asarray(landmarks, dtype=np.float64).reshape(-1)
-    if pts.size != 10 or not np.all(np.isfinite(pts)):
-        return False
-    pts = pts.reshape(5, 2)
+    pts = np.asarray(landmarks, dtype=np.float64)
     x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
     w, h = x2 - x1, y2 - y1
-    if w <= 0.0 or h <= 0.0:
-        return False
 
     # Boxes are clipped to the frame while landmarks may sit slightly outside it, so allow generous slack.
     if np.any(pts[:, 0] < x1 - 0.35 * w) or np.any(pts[:, 0] > x2 + 0.35 * w):
@@ -38,11 +33,9 @@ def _landmarks_plausible(xyxy, landmarks) -> bool:
 
 
 class _RetinaFaceGPU:
-    """Single robust pure-PyTorch FP16 CUDA face detector (RetinaFace ResNet-34, MIT `yakhyo/retinaface-pytorch`).
+    """Pure-PyTorch FP16 face detector (RetinaFace ResNet-34, MIT `yakhyo/retinaface-pytorch`).
 
-    Runs at every frame (25 fps, stride=1) in native PyTorch CUDA FP16 (`~13.2s` for 3,500 frames on RTX 5090,
-    ZERO ONNX Runtime CUDA/cuDNN dependency), returning both high-confidence and low-confidence detections
-    for standard 2-stage BYTE/OC-SORT tracking across 90-degree side profiles, pans, dark cinema, and crossings.
+    Runs on every 25 fps frame and also keeps low-confidence detections for the second BYTE/OC-SORT matching stage.
     """
 
     def __init__(self, weights_path: Path, *, max_width: int = 640, device: str = "cuda:0") -> None:
@@ -129,8 +122,6 @@ class _RetinaFaceGPU:
         self.provider = "PyTorchCUDA_FP16" if self.device.startswith("cuda") else "PyTorchCPU"
         self.net = _RetinaR34().to(self.device).eval()
         sd = torch.load(str(weights_path), map_location=self.device, weights_only=False)
-        if isinstance(sd, dict) and "state_dict" in sd:
-            sd = sd["state_dict"]
         missing, unexpected = self.net.load_state_dict(sd, strict=False)
         if missing:
             raise RuntimeError(f"RetinaFace-R34 checkpoint mismatch: {len(missing)} missing keys")
@@ -197,9 +188,6 @@ class _RetinaFaceGPU:
         *,
         full_w: int,
         full_h: int,
-        low_thresh: float = 0.25,
-        nms_thresh: float = 0.40,
-        max_faces: int = 8,
     ) -> list[list[tuple]]:
         """Run GPU RetinaFace on BGR frames already sized to `detect_dims()`.
 
@@ -209,9 +197,6 @@ class _RetinaFaceGPU:
         """
         import numpy as np
         import torch
-
-        if not bgr_frames:
-            return []
 
         det_w, det_h = self.detect_dims(full_w, full_h)
         priors = self._get_priors(det_h, det_w)
@@ -229,7 +214,7 @@ class _RetinaFaceGPU:
                 locs_t, confs_t, landms_t = self.net(t_in)
             scores_t = confs_t[:, :, 1].float()
             # Filter candidates on GPU before copying to CPU (transfers ~1% of anchors instead of 100%!)
-            keep_mask = scores_t >= low_thresh
+            keep_mask = scores_t >= 0.25
             nonzero_idx = torch.nonzero(keep_mask, as_tuple=False)
             if nonzero_idx.numel() == 0:
                 return [[] for _ in range(len(bgr_frames))]
@@ -253,14 +238,14 @@ class _RetinaFaceGPU:
             sc_m = sc_sel[s_i:e_i]
 
             boxes, landmarks = _decode_retinaface_detections(
-                loc_m, landm_m, pri_m, det_w=det_w, det_h=det_h, full_w=full_w, full_h=full_h
+                loc_m, landm_m, pri_m, full_w=full_w, full_h=full_h
             )
 
             if len(sc_m) > 400:
                 top_idx = np.argpartition(sc_m, -400)[-400:]
                 boxes, landmarks, sc_m = boxes[top_idx], landmarks[top_idx], sc_m[top_idx]
 
-            keep = self._nms(boxes, sc_m, iou_thresh=nms_thresh)
+            keep = self._nms(boxes, sc_m)
             cands: list[tuple[float, tuple]] = []
             for ki in keep:
                 bx1, by1, bx2, by2 = (
@@ -293,7 +278,7 @@ class _RetinaFaceGPU:
                 )
                 cands.append((bw * bh * sc, (cx, cy, bx1, by1, bx2, by2, sc, lm_pts)))
             cands.sort(key=lambda item: item[0], reverse=True)
-            results[bi] = [item[1] for item in cands[:max_faces]]
+            results[bi] = [item[1] for item in cands[:8]]
         return results
 
 
@@ -302,8 +287,6 @@ def _decode_retinaface_detections(
     landms,
     priors,
     *,
-    det_w: int,
-    det_h: int,
     full_w: int,
     full_h: int,
 ):
@@ -319,10 +302,7 @@ def _decode_retinaface_detections(
     locs_a = np.asarray(locs, dtype=np.float32)
     landms_a = np.asarray(landms, dtype=np.float32)
     pri_a = np.asarray(priors, dtype=np.float32)
-    inv_sx = float(full_w) / float(max(1, det_w))
-    inv_sy = float(full_h) / float(max(1, det_h))
-    sx = float(det_w) * inv_sx
-    sy = float(det_h) * inv_sy
+    sx, sy = float(full_w), float(full_h)
 
     cx_n = pri_a[:, 0] + locs_a[:, 0] * 0.1 * pri_a[:, 2]
     cy_n = pri_a[:, 1] + locs_a[:, 1] * 0.1 * pri_a[:, 3]

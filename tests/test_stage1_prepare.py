@@ -139,7 +139,7 @@ def test_compute_mfcc_13_returns_expected_frame_shape() -> None:
     sr = 16000
     t = np.linspace(0.0, 1.0, sr, endpoint=False)
     pcm = (0.3 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
-    mfcc = _compute_mfcc_13(pcm, sample_rate=sr)
+    mfcc = _compute_mfcc_13(pcm)
     assert mfcc.ndim == 2 and mfcc.shape[1] == 13
     assert 95 <= mfcc.shape[0] <= 105  # 100 fps (10 ms hop)
 
@@ -163,7 +163,7 @@ def test_vocal_envelope_is_the_source_minus_background_and_yields_speech_windows
 
 
 def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
-    # Single anchor centered at (0.5, 0.5) with normalized size (0.25, 0.50) on det=640x352 -> full=1280x720
+    # Single anchor centered at (0.5, 0.5) with normalized size (0.25, 0.50) on full=1280x720
     priors = np.array([[0.50, 0.50, 0.25, 0.50]], dtype=np.float32)
     locs = np.array([[1.0, -0.5, 0.0, 0.0]], dtype=np.float32)
     # 5 landmarks encoded with variance 0.1 relative to prior center & size
@@ -172,7 +172,7 @@ def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
         dtype=np.float32,
     )
     boxes, lm = _decode_retinaface_detections(
-        locs, landms, priors, det_w=640, det_h=352, full_w=1280, full_h=720
+        locs, landms, priors, full_w=1280, full_h=720
     )
     assert boxes.shape == (1, 4)
     assert lm.shape == (1, 5, 2)
@@ -283,10 +283,6 @@ def test_landmarks_plausible_accepts_real_poses_and_rejects_non_faces() -> None:
     assert not _ok((*_FRONTAL[:2], (0.5, 0.10), *_FRONTAL[3:]))  # nose above the eyes
     assert not _ok((*_FRONTAL[:2], (0.5, 1.10), *_FRONTAL[3:]))  # nose below the mouth
     assert not _ok(((1.6, 0.38), *_FRONTAL[1:]))  # scattered far outside the box
-    assert not _ok(((float("nan"), 0.38), *_FRONTAL[1:]))
-    assert not _landmarks_plausible(box, [1.0, 2.0])
-    # Flat 10-value landmarks are accepted too
-    assert _landmarks_plausible(box, [v for lx, ly in _FRONTAL for v in (100.0 + lx * 100.0, 50.0 + ly * 130.0)])
 
 
 def test_ocsort_spawns_at_070_and_byte_keeps_low_confidence_profiles() -> None:
@@ -549,7 +545,9 @@ def test_extract_reads_video_once_and_streams_long_videos(tmp_path, monkeypatch)
     def _run(max_ram: int) -> tuple[dict, np.ndarray, int]:
         reads.clear()
         asd = _Asd()
-        out = _extract_tracks_and_asd_gpu(str(video), _Faces(), asd, vocals, max_ram_gray_frames=max_ram)
+        out = _extract_tracks_and_asd_gpu(
+            str(video), _Faces(), asd, wait_clean_vocals_fn=lambda: vocals, max_ram_gray_frames=max_ram
+        )
         return out, asd.crops[0], len(reads)
 
     ram, ram_crops, ram_reads = _run(n)
@@ -562,7 +560,7 @@ def test_extract_reads_video_once_and_streams_long_videos(tmp_path, monkeypatch)
         assert crops.shape == (n, 112, 112)
         assert np.allclose(crops.mean(axis=(1, 2)), levels, atol=1.0)
         (shot,) = out["shots"]
-        assert (shot["s0"], shot["s1"], shot["keyframe_idx"]) == (0, n, n // 2)
+        assert (shot["s0"], shot["s1"]) == (0, n)
         assert shot["tracks"][0]["asd_scores"] == [1.0] * n
         img = image.open(io.BytesIO(shot["keyframe_jpg"]))
         assert img.size == (512, 288)

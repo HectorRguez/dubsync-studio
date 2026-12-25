@@ -324,7 +324,7 @@ def gpu_worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
         bg_wav_out_path.write_bytes(b"RIFF")
         return b"", {"total_s": 1.0}
 
-    def _tracks(_video: str, *_models: Any, fps: float, wait_clean_vocals_fn: Any) -> dict[str, Any]:
+    def _tracks(_video: str, *_models: Any, wait_clean_vocals_fn: Any) -> dict[str, Any]:
         assert wait_clean_vocals_fn().exists()
         return {"total_frames": 25, "shots": [], "stats": {}}
 

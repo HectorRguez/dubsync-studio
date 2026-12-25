@@ -267,15 +267,14 @@ class LibreDubWorker:
                     )
                     norm_s = f_norm.result()
 
-                    def _wait_clean_vocals() -> Path | None:
+                    def _wait_clean_vocals() -> Path:
                         f_stems.result()
-                        return clean_vox_16k if clean_vox_16k.exists() else None
+                        return clean_vox_16k
 
                     raw_tracks = _extract_tracks_and_asd_gpu(
                         str(video_25fps),
                         _RetinaFaceGPU(retina_p, max_width=640),
                         _LightASDScorer(asd_p, device="cuda:0"),
-                        fps=25.0,
                         wait_clean_vocals_fn=_wait_clean_vocals,
                     )
                     bg_flac, stems_stats = f_stems.result()

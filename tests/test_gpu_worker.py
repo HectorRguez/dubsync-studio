@@ -73,7 +73,7 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
             clean_vocals_16k_path.write_bytes(b"16k")
         return b"bg", {"total_s": 1.0}
 
-    def _tracks(video: str, *_models: Any, fps: float, wait_clean_vocals_fn: Any) -> dict[str, Any]:
+    def _tracks(video: str, *_models: Any, wait_clean_vocals_fn: Any) -> dict[str, Any]:
         assert Path(video).exists() and wait_clean_vocals_fn().exists()
         return {"total_frames": 25, "shots": [], "stats": {}}
 

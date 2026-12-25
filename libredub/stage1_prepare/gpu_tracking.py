@@ -178,7 +178,7 @@ def _drop_spurious_tracks(tracks: list[dict], slen: int, full_w: int, full_h: in
             x1 <= edge_px or y1 <= edge_px or x2 >= full_w - edge_px or y2 >= full_h - edge_px
             for x1, y1, x2, y2 in boxes
         )
-        return area, len(boxes) / float(max(1, slen)), touches_edge
+        return area, len(boxes) / slen, touches_edge
 
     stats = [_stats(tr) for tr in tracks]
     max_area = max(area for area, _, _ in stats)

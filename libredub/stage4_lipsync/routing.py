@@ -234,7 +234,6 @@ def build_shot_routing_candidates(
                 "s0": s0,
                 "s1": s1,
                 "time_range": f"{s0 / fps:.1f}s-{s1 / fps:.1f}s",
-                "keyframe_idx": int(shot.get("keyframe_idx", (s0 + s1) // 2)),
                 "keyframe_jpg": bytes(shot.get("keyframe_jpg") or b""),
                 "num_faces": len(tracks),
                 "total_speech_f": sum(d["total_f"] for d in active_speakers),

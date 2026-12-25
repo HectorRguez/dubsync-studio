@@ -25,32 +25,24 @@ def _group_words_into_segments(
     max_words: int = 24,
 ) -> list[dict[str, Any]]:
     """Group word-level timestamps into readable clause/sentence turns for the calling agent."""
-    segments: list[dict[str, Any]] = []
-    cur: list[dict[str, Any]] = []
+    groups: list[list[dict[str, Any]]] = [[]]
     for w in words:
+        cur = groups[-1]
         if cur:
-            prev = cur[-1]
-            gap = float(w["start"]) - float(prev["end"])
-            ends_sentence = str(prev["w"]).rstrip().endswith((".", "!", "?"))
+            gap = float(w["start"]) - float(cur[-1]["end"])
+            ends_sentence = str(cur[-1]["w"]).rstrip().endswith((".", "!", "?"))
             if gap >= pause_split_s or (ends_sentence and (gap >= 0.25 or len(cur) >= 8)) or len(cur) >= max_words:
-                segments.append(
-                    {
-                        "start": round(float(cur[0]["start"]), 2),
-                        "end": round(float(cur[-1]["end"]), 2),
-                        "text": " ".join(str(x["w"]) for x in cur),
-                    }
-                )
-                cur = []
-        cur.append(dict(w))
-    if cur:
-        segments.append(
-            {
-                "start": round(float(cur[0]["start"]), 2),
-                "end": round(float(cur[-1]["end"]), 2),
-                "text": " ".join(str(x["w"]) for x in cur),
-            }
-        )
-    return segments
+                groups.append([])
+        groups[-1].append(w)
+    return [
+        {
+            "start": round(float(g[0]["start"]), 2),
+            "end": round(float(g[-1]["end"]), 2),
+            "text": " ".join(str(x["w"]) for x in g),
+        }
+        for g in groups
+        if g
+    ]
 
 
 def transcribe_whisper_turbo(
@@ -72,8 +64,6 @@ def transcribe_whisper_turbo(
     dtype = torch.bfloat16 if use_cuda else torch.float32
 
     arr, sr = sf.read(str(wav_16k), dtype="float32")
-    if arr.ndim > 1:
-        arr = arr.mean(axis=1)
 
     model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=dtype, low_cpu_mem_usage=True).to(run_device)
     proc = AutoProcessor.from_pretrained(model_id)

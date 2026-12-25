@@ -99,7 +99,6 @@ class _StubWorker:
                     "shot_id": 0,
                     "s0": 0,
                     "s1": 75,
-                    "keyframe_idx": 20,
                     "keyframe_jpg": self.kf_jpg,
                     "tracks": [
                         {"track_id": 0, "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},

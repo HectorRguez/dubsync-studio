@@ -176,7 +176,6 @@ def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> Non
                         "shot_id": 0,
                         "s0": 0,
                         "s1": 75,
-                        "keyframe_idx": 20,
                         "keyframe_jpg": kf_jpg,
                         "tracks": [
                             {"track_id": 0, "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},
