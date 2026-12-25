@@ -143,6 +143,21 @@ def test_lost_connection_names_the_worker_and_the_stage() -> None:
         client.render([], {}, stage_job_id="j1")
 
 
+def test_worker_that_dies_during_a_stage_is_not_reported_as_a_failed_preload() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def _die() -> None:
+            conn, _ = listener.accept()
+            listener.close()
+            conn.recv(65536)
+            conn.close()
+
+        threading.Thread(target=_die, daemon=True).start()
+        client = GPUClient(worker_url=f"http://127.0.0.1:{listener.getsockname()[1]}")
+        with pytest.raises(RuntimeError, match="failed during 'render'"):
+            client.render([], {}, stage_job_id="j1")
+
+
 def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LIBREDUB_WORKER_TOKEN", raising=False)
     monkeypatch.delenv("DUBSYNC_WORKER_TOKEN", raising=False)
