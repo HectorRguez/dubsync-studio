@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from libredub.common.ffmpeg import BT709_FILTER, BT709_FLAGS
+from libredub.common.nle_bundle import probe_video_stream_info
 from libredub.config import FPS
 from libredub.gpu.profile import GPUProfile
 from libredub.gpu.weights import TBDUB_TEACHER_CKPT, ensure_tbdub_weights
@@ -171,7 +172,6 @@ def _run_fast_tbdub_span(
 
     clip_times: list[float] = []
     latent_segments = []
-    prepare_audio_kv = getattr(fast_model_fn, "prepare_clip_audio_kv", None)
 
     offload_dit = fast_model_fn.offload_to_cpu
     should_offload_dit = fast_model_fn.offload_dit_for_vae
@@ -257,26 +257,17 @@ def _run_fast_tbdub_span(
                 .to(device="cuda:0", dtype=torch.bfloat16, non_blocking=True)
             )
 
-            audio_kv_cache = (
-                prepare_audio_kv(pipeline.dit, audio_feats, sequential_cfg=sequential_cfg)
-                if prepare_audio_kv is not None
-                else None
+            audio_kv_cache = fast_model_fn.prepare_clip_audio_kv(
+                pipeline.dit, audio_feats, sequential_cfg=sequential_cfg
             )
 
             if sequential_cfg:
                 zero_ref = torch.zeros_like(ref_latents)
-                zero_aud = torch.zeros_like(audio_feats)
-                ref_3 = ref_2 = aud_3 = aud_2 = None
+                ref_3 = ref_2 = None
             else:
-                zero_ref = zero_aud = None
+                zero_ref = None
                 ref_3 = torch.cat([torch.zeros_like(ref_latents), ref_latents, ref_latents], dim=0)
                 ref_2 = torch.cat([ref_latents, ref_latents], dim=0)
-                if audio_kv_cache is None:
-                    aud_3 = torch.cat([torch.zeros_like(audio_feats), torch.zeros_like(audio_feats), audio_feats], dim=0)
-                    aud_2 = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)
-                else:
-                    aud_3 = audio_feats
-                    aud_2 = audio_feats
 
             for step_i, (ts_gpu, t_norm_t, s_clamp_t, a_s, step_branch) in enumerate(step_schedules):
                 ref_noised = get_xt_from_x0(ref_latents, noise, s_clamp_t)
@@ -284,13 +275,12 @@ def _run_fast_tbdub_span(
                     latents, ref_noised, start_frame=MOTION_LATENT_NUM_FRAMES, border_width=1
                 )
 
-                def _dit(ref, audio, kv_key: int | None = None):
+                def _dit(ref, kv_key: int | None = None):
                     return fast_model_fn(
                         pipeline.dit,
                         latents=latents,
                         timestep=ts_gpu,
                         ref_latents=ref,
-                        audio_feats=audio,
                         motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
                         audio_kv_cache=audio_kv_cache,
                         audio_kv_key=kv_key,
@@ -301,21 +291,21 @@ def _run_fast_tbdub_span(
                         t_norm_t, float(TBDUB_REF_CFG_SCALE), trans_p1=0.8, trans_p2=0.4, trans_width=0.1
                     )
                     if sequential_cfg:
-                        np_nega = _dit(zero_ref, zero_aud, 0)
-                        np_r = _dit(ref_latents, zero_aud, 0)
-                        np_ra = _dit(ref_latents, audio_feats, 1)
+                        np_nega = _dit(zero_ref, 0)
+                        np_r = _dit(ref_latents, 0)
+                        np_ra = _dit(ref_latents, 1)
                     else:
-                        np_nega, np_r, np_ra = _dit(ref_3, aud_3).chunk(3, dim=0)
+                        np_nega, np_r, np_ra = _dit(ref_3).chunk(3, dim=0)
                     noise_pred = np_nega + r_s * (np_r - np_nega) + a_s * (np_ra - np_r)
                 elif step_branch == 2:
                     if sequential_cfg:
-                        np_r = _dit(ref_latents, zero_aud, 0)
-                        np_ra = _dit(ref_latents, audio_feats, 1)
+                        np_r = _dit(ref_latents, 0)
+                        np_ra = _dit(ref_latents, 1)
                     else:
-                        np_r, np_ra = _dit(ref_2, aud_2).chunk(2, dim=0)
+                        np_r, np_ra = _dit(ref_2).chunk(2, dim=0)
                     noise_pred = np_r + a_s * (np_ra - np_r)
                 else:
-                    noise_pred = _dit(ref_latents, audio_feats, 1 if sequential_cfg else None)
+                    noise_pred = _dit(ref_latents, 1 if sequential_cfg else None)
                 latents = pipeline.scheduler.step(noise_pred, timesteps[step_i], latents)
                 latents[:, :, :MOTION_LATENT_NUM_FRAMES] = motion_latents
 
@@ -339,7 +329,7 @@ def _run_fast_tbdub_span(
 
             motion_latents = latents[:, :, -MOTION_LATENT_NUM_FRAMES:].clone()
             latent_segments.append(latents if clip_idx == 0 else latents[:, :, MOTION_LATENT_NUM_FRAMES:])
-            del ref_latents, ref_3, ref_2, aud_3, aud_2, zero_ref, zero_aud, audio_feats, noise
+            del ref_latents, ref_3, ref_2, zero_ref, audio_feats, noise
             latents = audio_kv_cache = None  # `_dit` closes over these two, so release them by rebinding.
             clip_start += stride
 
@@ -512,74 +502,43 @@ class _StreamingVideoEncoder:
 
 
 def _decode_video_frames_rgb(video_path: Path) -> list:
-    """Fast RGB24 video decode using FFmpeg (NVDEC `-hwaccel cuda` -> multithreaded CPU -> OpenCV fallback).
-
-    Eliminates single-threaded OpenCV decode and per-frame `cv2.cvtColor(BGR2RGB)` overhead.
-    """
+    """Fast RGB24 video decode using FFmpeg (NVDEC `-hwaccel cuda` -> multithreaded CPU)."""
     import numpy as np
 
-    w, h = 0, 0
-    try:
-        probe = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
-                str(video_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-        )
-        dims = probe.stdout.strip().splitlines()[0].split("x")
-        w, h = int(dims[0]), int(dims[1])
-    except Exception:
-        w, h = 0, 0
+    info = probe_video_stream_info(video_path)
+    w, h = info.width, info.height
+    frame_bytes = w * h * 3
+    decode_plans = []
+    if _probe_nvenc_available():
+        decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "cuda", "-i", str(video_path)])
+    decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(video_path)])
 
-    if w > 0 and h > 0:
-        frame_bytes = w * h * 3
-        decode_plans = []
-        if _probe_nvenc_available():
-            decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "cuda", "-i", str(video_path)])
-        decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(video_path)])
-
-        for base_cmd in decode_plans:
-            cmd = [*base_cmd, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 4)
-            assert proc.stdout is not None
-            frames: list[np.ndarray] = []
+    error = ""
+    for base_cmd in decode_plans:
+        cmd = [*base_cmd, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=frame_bytes * 4)
+        assert proc.stdout is not None
+        frames: list[np.ndarray] = []
+        try:
+            while True:
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                frames.append(np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy())
+            proc.stdout.close()
+            rc = proc.wait(timeout=10)
+            error = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+        except Exception as exc:
+            error = str(exc)
             try:
-                while True:
-                    raw = proc.stdout.read(frame_bytes)
-                    if len(raw) < frame_bytes:
-                        break
-                    frames.append(np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy())
-                proc.stdout.close()
-                rc = proc.wait(timeout=10)
+                proc.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                frames = []
-                rc = -1
-            if frames and rc == 0:
-                return frames
-
-    # Safe fallback to OpenCV
-    import cv2
-
-    frames_cv: list[np.ndarray] = []
-    cap = cv2.VideoCapture(str(video_path))
-    try:
-        while True:
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            frames_cv.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    finally:
-        cap.release()
-    return frames_cv
+                pass
+            frames = []
+            rc = -1
+        if frames and rc == 0:
+            return frames
+    raise RuntimeError(f"Could not decode {video_path}: {error}")
 
 
 def _load_tbdub_pipeline(*, profile: GPUProfile):

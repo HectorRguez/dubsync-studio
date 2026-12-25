@@ -692,9 +692,8 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile):
         latents: torch.Tensor,
         timestep: torch.Tensor,
         ref_latents: torch.Tensor,
-        audio_feats: torch.Tensor,
+        audio_kv_cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]],
         motion_latents_num_frames: int = 2,
-        audio_kv_cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] | None = None,
         audio_kv_key: int | None = None,
     ) -> torch.Tensor:
         t_val = timestep.to(dtype=latents.dtype, device=latents.device).reshape(1)
@@ -703,17 +702,7 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile):
         t_mod_2 = dit_model.time_projection(t_emb_2).unflatten(1, (6, dim))
 
         B_sz = int(ref_latents.shape[0])
-        cache_key = B_sz if audio_kv_key is None else int(audio_kv_key)
-        if audio_kv_cache is not None and cache_key in audio_kv_cache:
-            ka_list, va_list = audio_kv_cache[cache_key]
-        else:
-            ae = dit_model.audio_embedding(audio_feats)
-            f_lat, s_a = int(ae.shape[1]), int(ae.shape[2])
-            ae_flat = ae.reshape(B_sz * f_lat, s_a, dim)
-            ka_list, va_list = [], []
-            for k_l, nk_l, v_l in aud_kv_layers:
-                ka_list.append(nk_l(k_l(ae_flat)).view(B_sz * f_lat, s_a, num_heads, head_dim).transpose(1, 2).contiguous())
-                va_list.append(v_l(ae_flat).view(B_sz * f_lat, s_a, num_heads, head_dim).transpose(1, 2).contiguous())
+        ka_list, va_list = audio_kv_cache[B_sz if audio_kv_key is None else audio_kv_key]
 
         if latents.shape[0] != B_sz:
             latents = latents.expand(B_sz, -1, -1, -1, -1)
