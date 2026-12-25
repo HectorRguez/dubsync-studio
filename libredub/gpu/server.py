@@ -274,16 +274,10 @@ def create_http_server(
                     job_id = urllib.parse.unquote(m_voice.group(1))
                     raw = self._read_body_bytes()
                     if "multipart/form-data" in ctype.lower():
-                        fields, files = parse_multipart_form(ctype, raw)
-                        if files:
-                            _, script_bytes = files.get("script") or files.get("file") or next(iter(files.values()))
-                        elif "script_vtt" in fields or "script" in fields:
-                            script_bytes = (fields.get("script_vtt") or fields.get("script") or "").encode("utf-8")
-                        else:
+                        _, files = parse_multipart_form(ctype, raw)
+                        if not files:
                             raise JobError(400, "Missing dub_script.vtt in multipart form (use -F script=@dub_script.vtt)")
-                    elif "application/json" in ctype.lower():
-                        body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-                        script_bytes = str(body.get("script_vtt") or body.get("script") or "").encode("utf-8")
+                        _, script_bytes = files.get("script") or files.get("file") or next(iter(files.values()))
                     else:
                         script_bytes = raw
                     out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
@@ -299,31 +293,20 @@ def create_http_server(
                     face_overrides_obj: dict[str, Any] | list[Any] | None = None
                     raw = self._read_body_bytes()
                     if raw.strip():
-                        if "multipart/form-data" in ctype.lower():
-                            fields, files = parse_multipart_form(ctype, raw)
-                            nle_bundle = parse_bool_flag(fields.get("nle_bundle"), nle_bundle)
-                            burn_subtitles = parse_bool_flag(fields.get("burn_subtitles"), burn_subtitles)
-                            no_subtitles = parse_bool_flag(fields.get("no_subtitles"), no_subtitles)
-                            if files:
-                                _, ov_bytes = files.get("face_overrides") or files.get("file") or next(iter(files.values()))
-                                face_overrides_obj = json.loads(ov_bytes.decode("utf-8"))
-                            elif fields.get("face_overrides"):
-                                face_overrides_obj = json.loads(fields["face_overrides"])
+                        body = json.loads(raw.decode("utf-8"))
+                        if isinstance(body, dict) and (
+                            "nle_bundle" in body
+                            or "burn_subtitles" in body
+                            or "no_subtitles" in body
+                            or "face_overrides" in body
+                        ):
+                            nle_bundle = parse_bool_flag(body.get("nle_bundle"), nle_bundle)
+                            burn_subtitles = parse_bool_flag(body.get("burn_subtitles"), burn_subtitles)
+                            no_subtitles = parse_bool_flag(body.get("no_subtitles"), no_subtitles)
+                            if body.get("face_overrides") is not None:
+                                face_overrides_obj = body["face_overrides"]
                         else:
-                            body = json.loads(raw.decode("utf-8"))
-                            if isinstance(body, dict) and (
-                                "nle_bundle" in body
-                                or "burn_subtitles" in body
-                                or "no_subtitles" in body
-                                or "face_overrides" in body
-                            ):
-                                nle_bundle = parse_bool_flag(body.get("nle_bundle"), nle_bundle)
-                                burn_subtitles = parse_bool_flag(body.get("burn_subtitles"), burn_subtitles)
-                                no_subtitles = parse_bool_flag(body.get("no_subtitles"), no_subtitles)
-                                if body.get("face_overrides") is not None:
-                                    face_overrides_obj = body["face_overrides"]
-                            else:
-                                face_overrides_obj = body
+                            face_overrides_obj = body
                     out = store.run_render(
                         worker,
                         job_id=job_id,
