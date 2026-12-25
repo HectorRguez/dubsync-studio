@@ -5,13 +5,14 @@ Uses `LIBREDUB_MODELS_DIR` if set, otherwise `/models` (or `./models` if present
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import shutil
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Sequence
 
 if TYPE_CHECKING:
     from libredub.gpu.profile import GPUProfile
@@ -42,6 +43,28 @@ def models_root() -> Path:
     return Path.cwd() / "models"
 
 
+def crowd_sep_mode() -> str:
+    """Crowd separation mode from `LIBREDUB_CROWD_SEP`: `auto` (default, also for unknown values), `on`, or `off`."""
+    mode = os.environ.get("LIBREDUB_CROWD_SEP", "auto").strip().lower()
+    return mode if mode in ("on", "off") else "auto"
+
+
+def _run_parallel(tasks: Sequence[Callable[[], object]]) -> None:
+    """Run download tasks concurrently; re-raises the first failure once every task has finished."""
+    if not tasks:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(task) for task in tasks]
+    for future in futures:
+        future.result()
+
+
+def _download_url(url: str, dst: Path) -> None:
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    urllib.request.urlretrieve(url, str(tmp))
+    tmp.replace(dst)
+
+
 def drama3_gguf_filename() -> str:
     env_fn = (os.environ.get("LIBREDUB_DRAMA3_GGUF_FILENAME") or "").strip()
     return env_fn or DRAMA3_GGUF_FILENAME
@@ -60,17 +83,56 @@ def inductor_cache_dir(profile: "GPUProfile | None" = None) -> Path:
     return p
 
 
-def ensure_stems_weights() -> Path:
-    """Ensure BS-RoFormer Music + Mel-Band RoFormer Crowd checkpoints exist."""
+def ensure_stems_weights(include_crowd: bool = True) -> Path:
+    """Ensure the BS-RoFormer Music checkpoint and, unless excluded, the Mel-Band RoFormer Crowd one exist.
+
+    `LIBREDUB_CROWD_SEP=off` always excludes the crowd checkpoint, since nothing would use it.
+    """
     from audio_separator.separator import Separator
 
     stems_dir = models_root() / "audio_separator"
     stems_dir.mkdir(parents=True, exist_ok=True)
-    for ckpt in (MUSIC_STEM_CKPT, CROWD_STEM_CKPT):
-        if not (stems_dir / ckpt).exists():
-            sep = Separator(model_file_dir=str(stems_dir))
-            sep.download_model_files(ckpt)
+    ckpts = [MUSIC_STEM_CKPT]
+    if include_crowd and crowd_sep_mode() != "off":
+        ckpts.append(CROWD_STEM_CKPT)
+    missing = [(ckpt, Separator(model_file_dir=str(stems_dir))) for ckpt in ckpts if not (stems_dir / ckpt).exists()]
+    if len(missing) > 1:
+        # Every download first fetches the shared model index to one per-process temp path, so
+        # cache it before the threads start or they would overwrite each other's copy.
+        missing[0][1].list_supported_model_files()
+    _run_parallel([lambda sep=sep, ckpt=ckpt: sep.download_model_files(ckpt) for ckpt, sep in missing])
     return stems_dir
+
+
+_DENOISER_MIN_BYTES = 10_000_000
+
+
+def _fetch_resemble_denoiser(den_path: Path) -> None:
+    """Fetch the 21 MB denoiser from `LIBREDUB_RESEMBLE_DENOISER_URL`, else slice it out of the full HF checkpoint."""
+    url = (os.environ.get("LIBREDUB_RESEMBLE_DENOISER_URL") or "").strip()
+    if url:
+        try:
+            _download_url(url, den_path)
+            if den_path.stat().st_size >= _DENOISER_MIN_BYTES:
+                return
+            reason = f"only {den_path.stat().st_size} bytes"
+        except (OSError, ValueError) as exc:
+            reason = type(exc).__name__
+        print(f"[weights] LIBREDUB_RESEMBLE_DENOISER_URL download failed ({reason}); using Hugging Face.", flush=True)
+
+    import torch
+    from huggingface_hub import hf_hub_download
+
+    raw_ckpt = hf_hub_download(
+        repo_id="ResembleAI/resemble-enhance",
+        filename="enhancer_stage2/ds/G/default/mp_rank_00_model_states.pt",
+    )
+    full_sd = torch.load(raw_ckpt, map_location="cpu", weights_only=False)
+    mod = full_sd.get("module", full_sd)
+    den_sd = {k[len("denoiser.net."):]: v.cpu() for k, v in mod.items() if k.startswith("denoiser.net.")}
+    tmp = den_path.with_suffix(".pt.tmp")
+    torch.save(den_sd, str(tmp))
+    tmp.replace(den_path)
 
 
 def ensure_vision_asd_weights() -> tuple[Path, Path, Path]:
@@ -81,29 +143,17 @@ def ensure_vision_asd_weights() -> tuple[Path, Path, Path]:
     asd_path = dst_dir / "light_asd_talkset.model"
     den_path = dst_dir / "resemble_denoiser.pt"
 
-    for url, dst, min_sz in (
-        (RETINAFACE_R34_URL, retina_path, 50_000_000),
-        (LIGHT_ASD_URL, asd_path, 2_000_000),
-    ):
-        if not dst.exists() or dst.stat().st_size < min_sz:
-            tmp = dst.with_suffix(dst.suffix + ".tmp")
-            urllib.request.urlretrieve(url, str(tmp))
-            tmp.replace(dst)
+    def _missing(path: Path, min_bytes: int) -> bool:
+        return not path.exists() or path.stat().st_size < min_bytes
 
-    if not den_path.exists() or den_path.stat().st_size < 10_000_000:
-        import torch
-        from huggingface_hub import hf_hub_download
-
-        raw_ckpt = hf_hub_download(
-            repo_id="ResembleAI/resemble-enhance",
-            filename="enhancer_stage2/ds/G/default/mp_rank_00_model_states.pt",
-        )
-        full_sd = torch.load(raw_ckpt, map_location="cpu", weights_only=False)
-        mod = full_sd.get("module", full_sd)
-        den_sd = {k[len("denoiser.net."):]: v.cpu() for k, v in mod.items() if k.startswith("denoiser.net.")}
-        tmp = den_path.with_suffix(".pt.tmp")
-        torch.save(den_sd, str(tmp))
-        tmp.replace(den_path)
+    tasks: list[Callable[[], object]] = []
+    if _missing(retina_path, 50_000_000):
+        tasks.append(lambda: _download_url(RETINAFACE_R34_URL, retina_path))
+    if _missing(asd_path, 2_000_000):
+        tasks.append(lambda: _download_url(LIGHT_ASD_URL, asd_path))
+    if _missing(den_path, _DENOISER_MIN_BYTES):
+        tasks.append(lambda: _fetch_resemble_denoiser(den_path))
+    _run_parallel(tasks)
 
     return retina_path, asd_path, den_path
 
@@ -181,9 +231,13 @@ def ensure_tbdub_weights() -> tuple[Path, Path]:
         ("facebook/hubert-large-ll60k", "preprocessor_config.json", hubert_dir),
         ("facebook/hubert-large-ll60k", "pytorch_model.bin", hubert_dir),
     ]
-    for repo, fn, dst in hf_files:
-        if not (dst / fn).exists():
-            hf_hub_download(repo_id=repo, filename=fn, local_dir=str(dst))
+    _run_parallel(
+        [
+            lambda repo=repo, fn=fn, dst=dst: hf_hub_download(repo_id=repo, filename=fn, local_dir=str(dst))
+            for repo, fn, dst in hf_files
+            if not (dst / fn).exists()
+        ]
+    )
     return tbdub_dir, hubert_dir
 
 

@@ -8,12 +8,26 @@ from pathlib import Path
 
 from libredub.stage4_lipsync.gpu_composite import _smooth_track_bboxes
 
-from libredub.stage1_prepare.gpu_faces import _RetinaFaceGPU
+from libredub.stage1_prepare.gpu_faces import _landmarks_plausible, _RetinaFaceGPU
 from libredub.stage1_prepare.gpu_tracking import (
     _interpolate_track_landmarks,
     _merge_scene_cuts,
     _track_shot_ocsort,
 )
+
+# Longest video (3 min at 25 fps) whose detector-size grayscale frames stay in RAM: ~1 GB at 640x352.
+_MAX_RAM_GRAY_FRAMES = 4500
+_TRACK_PALETTE = (
+    (0, 230, 255),
+    (80, 255, 110),
+    (255, 165, 0),
+    (255, 80, 220),
+    (255, 235, 60),
+    (150, 160, 255),
+    (255, 110, 100),
+    (240, 240, 240),
+)
+
 
 def _compute_mfcc_13(wav_16k_int16: "np.ndarray", sample_rate: int = 16000) -> "np.ndarray":
     """Pure NumPy/SciPy 13-dim MFCC matching `python_speech_features.mfcc(wav, 16000, numcep=13)`."""
@@ -288,6 +302,212 @@ class _LightASDScorer:
         return [round(float(v), 3) for v in mean_sc[:t_vid].tolist()]
 
 
+def _asd_crop_box(cx: float, cy: float, half: float, *, crop_scale: float = 0.40) -> tuple[int, int, int, int]:
+    """Light-ASD face crop `(x1, y1, x2, y2)` in full-frame pixels; may extend past the frame."""
+    half = max(8.0, float(half))
+    y1 = int(round(cy - half))
+    y2 = max(y1 + 2, int(round(cy + half * (1.0 + 2.0 * crop_scale))))
+    x1 = int(round(cx - half * (1.0 + crop_scale)))
+    x2 = max(x1 + 2, int(round(cx + half * (1.0 + crop_scale))))
+    return x1, y1, x2, y2
+
+
+def _asd_warp_matrix(box: tuple[int, int, int, int], sx: float, sy: float) -> "np.ndarray":
+    """Affine map from a 112x112 Light-ASD input pixel to the pixel of a frame scaled by `(sx, sy)`.
+
+    Same sampling as resizing `box` to 224x224 and taking the central 112x112, but `box` stays in full-frame
+    pixels, so a half-size frame is sampled at the exact same place instead of at re-rounded coordinates.
+    """
+    import numpy as np
+
+    x1, y1, x2, y2 = box
+    ax, ay = (x2 - x1) / 224.0, (y2 - y1) / 224.0
+    return np.array(
+        [
+            [ax * sx, 0.0, (x1 + 56.5 * ax) * sx - 0.5],
+            [0.0, ay * sy, (y1 + 56.5 * ay) * sy - 0.5],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _asd_crop_112(gray: "np.ndarray", box: tuple[int, int, int, int], full_w: int, full_h: int) -> "np.ndarray":
+    """Sample one 112x112 Light-ASD input from a grayscale frame of any size (off-frame pixels become 110)."""
+    import cv2
+
+    fh, fw = gray.shape
+    return cv2.warpAffine(
+        gray,
+        _asd_warp_matrix(box, fw / float(full_w), fh / float(full_h)),
+        (112, 112),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=110,
+    )
+
+
+def _downscaled_gray(bgr: "np.ndarray") -> "np.ndarray":
+    """Grayscale of a downscaled frame, sharpened back to about full-resolution contrast for Light-ASD.
+
+    Downscaling softens faces, which raises Light-ASD logits by 0.3-1.3 (most on small faces): enough to push silent
+    listeners over the fixed speaking threshold in `classify_shots_by_asd`. This unsharp mask cuts that to ~0.3.
+    """
+    import cv2
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.addWeighted(gray, 2.0, cv2.GaussianBlur(gray, (0, 0), 1.0), -1.0, 0.0)
+
+
+def _pick_keyframe_rel(tracks_obs: list[dict[int, tuple]], obs_ranges: list[list[int]], slen: int) -> int:
+    """Pick the shot-relative frame that best shows every tracked face.
+
+    Most active tracks wins. Among ties inside the middle half of the shot: most faces really detected with plausible
+    landmarks, then visible face area (within 10% counts as equal), then closest to the midpoint. When every tie is
+    outside the middle half, the closest one to the midpoint wins.
+    """
+    mid = slen // 2
+    active = [sum(1 for r0, r1 in obs_ranges if r0 <= k <= r1) for k in range(slen)]
+    best = max(active, default=0)
+    ties = [k for k in range(slen) if active[k] == best]
+    if not ties:
+        return mid
+    central = [k for k in ties if 0.25 * slen <= k <= 0.75 * slen]
+    if not central:
+        return min(ties, key=lambda k: abs(k - mid))
+
+    def _visible(k: int) -> tuple[int, float]:
+        faces = [obs[k] for obs in tracks_obs if k in obs]
+        valid = sum(1 for fc in faces if len(fc) < 8 or fc[7] is None or _landmarks_plausible(fc[2:6], fc[7]))
+        area = sum((float(fc[4]) - float(fc[2])) * (float(fc[5]) - float(fc[3])) for fc in faces)
+        return valid, area
+
+    seen = {k: _visible(k) for k in central}
+    most_valid = max(valid for valid, _ in seen.values())
+    central = [k for k in central if seen[k][0] == most_valid]
+    max_area = max(seen[k][1] for k in central)
+    return min((k for k in central if seen[k][1] >= 0.90 * max_area), key=lambda k: abs(k - mid))
+
+
+def _keyframe_dims(num_tracks: int) -> tuple[int, int]:
+    """Keyframe JPEG size: the contact-sheet tile size, or larger when many faces share the shot."""
+    return (640, 360) if num_tracks >= 4 else (512, 288)
+
+
+def _layout_track_labels(
+    face_boxes: list[tuple[int, int, int, int]],
+    label_sizes: list[tuple[int, int]],
+    img_w: int,
+    img_h: int,
+) -> list[tuple[int, int, int, int]]:
+    """Place one label per face box, inside the image, off other labels and (when possible) off every face."""
+
+    def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+        return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+    placed: list[tuple[int, int, int, int]] = []
+    for (x1, y1, x2, y2), (lw, lh) in zip(face_boxes, label_sizes):
+        spots = [(x1, y1 - lh - 1), (x2 - lw, y1 - lh - 1), (x1, y2 + 2), (x2 - lw, y2 + 2), (x2 + 2, y1), (x1 - lw - 2, y1)]
+        # Crowded faces: step further out above and below the box.
+        for step in range(1, 5):
+            spots += [(x1, y1 - (step + 1) * (lh + 1)), (x1, y2 + 2 + step * (lh + 1))]
+        rects = []
+        for lx, ly in spots:
+            lx = max(0, min(img_w - lw, lx))
+            ly = max(0, min(img_h - lh, ly))
+            rects.append((lx, ly, lx + lw, ly + lh))
+        # `min` keeps the first (closest) spot among equals; covering another label is worse than covering a face.
+        placed.append(
+            min(
+                rects,
+                key=lambda r: (sum(_overlap(r, p) for p in placed), sum(_overlap(r, f) for f in face_boxes)),
+            )
+        )
+    return placed
+
+
+def _render_keyframe_jpg(bgr: "np.ndarray", keyframe_boxes: list[list[float]], full_w: int, full_h: int) -> bytes:
+    """Render a frame with `T0..Tn` face boxes as a JPEG sized by `_keyframe_dims`."""
+    import io
+
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+
+    img_w, img_h = _keyframe_dims(len(keyframe_boxes))
+    interp = cv2.INTER_AREA if bgr.shape[1] >= img_w else cv2.INTER_CUBIC
+    pil_img = Image.fromarray(cv2.cvtColor(cv2.resize(bgr, (img_w, img_h), interpolation=interp), cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = ImageFont.load_default(size=16 if img_w >= 640 else 14)
+
+    sx, sy = img_w / float(max(1, full_w)), img_h / float(max(1, full_h))
+    face_boxes: list[tuple[int, int, int, int]] = []
+    label_sizes: list[tuple[int, int]] = []
+    for tid, (bx1, by1, bx2, by2) in enumerate(keyframe_boxes):
+        x1 = max(1, min(img_w - 6, int(round(bx1 * sx))))
+        y1 = max(1, min(img_h - 6, int(round(by1 * sy))))
+        x2 = max(x1 + 4, min(img_w - 2, int(round(bx2 * sx))))
+        y2 = max(y1 + 4, min(img_h - 2, int(round(by2 * sy))))
+        face_boxes.append((x1, y1, x2, y2))
+        _, _, tw, th = draw.textbbox((0, 0), f"T{tid}", font=font)
+        label_sizes.append((int(math.ceil(tw)) + 6, int(math.ceil(th)) + 4))
+
+    for tid, rect in enumerate(face_boxes):
+        draw.rectangle(rect, outline=_TRACK_PALETTE[tid % len(_TRACK_PALETTE)], width=2)
+    # Labels go last so that no neighbouring face box is drawn across one.
+    for tid, (lx1, ly1, lx2, ly2) in enumerate(_layout_track_labels(face_boxes, label_sizes, img_w, img_h)):
+        draw.rectangle((lx1, ly1, lx2 - 1, ly2 - 1), fill=(10, 12, 16))
+        draw.text((lx1 + 3, ly1 + 1), f"T{tid}", fill=_TRACK_PALETTE[tid % len(_TRACK_PALETTE)], font=font)
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue()
+
+
+def _plan_shot(shot: dict, full_w: int, full_h: int) -> dict:
+    """Interpolate a shot's tracks and choose its keyframe and Light-ASD crop boxes (no pixels needed)."""
+    import numpy as np
+    from scipy.signal import medfilt
+
+    s0, slen = int(shot["s0"]), int(shot["s1"]) - int(shot["s0"])
+    xs = np.arange(slen, dtype=np.float32)
+    xyxys: list[np.ndarray] = []
+    obs_ranges: list[list[int]] = []
+    crop_boxes: list[list[tuple[int, int, int, int]]] = []
+    for tr in shot["tracks"]:
+        obs_idx = np.array(sorted(tr["obs"]), dtype=np.int32)
+        xyxy_obs = np.array([tr["obs"][int(i)][2:6] for i in obs_idx], dtype=np.float32)
+        xyxy = np.empty((slen, 4), dtype=np.float32)
+        for c in range(4):
+            xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
+        r0, r1 = int(obs_idx[0]), int(obs_idx[-1])
+        xyxys.append(xyxy)
+        obs_ranges.append([r0, r1])
+
+        sub = xyxy[r0 : r1 + 1]
+        span_n = len(sub)
+        cx_arr = 0.5 * (sub[:, 0] + sub[:, 2])
+        cy_arr = 0.5 * (sub[:, 1] + sub[:, 3])
+        half_arr = 0.5 * np.maximum(sub[:, 2] - sub[:, 0], sub[:, 3] - sub[:, 1])
+        k_med = min(13, span_n if span_n % 2 == 1 else max(1, span_n - 1))
+        if k_med >= 3:
+            cx_arr = medfilt(cx_arr, kernel_size=k_med)
+            cy_arr = medfilt(cy_arr, kernel_size=k_med)
+            half_arr = medfilt(half_arr, kernel_size=k_med)
+        crop_boxes.append(
+            [_asd_crop_box(float(cx), float(cy), float(h)) for cx, cy, h in zip(cx_arr, cy_arr, half_arr)]
+        )
+
+    kf_rel = _pick_keyframe_rel([tr["obs"] for tr in shot["tracks"]], obs_ranges, slen)
+    return {
+        "xyxys": xyxys,
+        "bboxes": [_smooth_track_bboxes(xyxy, full_w, full_h, 0) for xyxy in xyxys],
+        "landmarks": [_interpolate_track_landmarks(tr["obs"], slen) for tr in shot["tracks"]],
+        "obs_ranges": obs_ranges,
+        "crop_boxes": crop_boxes,
+        "kf_rel": kf_rel,
+        "kf_idx": s0 + kf_rel,
+    }
+
+
 def _extract_tracks_and_asd_gpu(
     video_25fps_path: str,
     retinaface: _RetinaFaceGPU,
@@ -297,21 +517,24 @@ def _extract_tracks_and_asd_gpu(
     batch_size: int = 64,
     fps: float = 25.0,
     wait_clean_vocals_fn=None,
+    max_ram_gray_frames: int = _MAX_RAM_GRAY_FRAMES,
 ) -> dict:
-    """Single-model 25 fps GPU RetinaFace-R34 (pipelined decode||GPU bs=64) + OC-SORT + Light-ASD."""
-    import io
+    """Single-model 25 fps GPU RetinaFace-R34 (pipelined decode||GPU bs=64) + OC-SORT + Light-ASD.
+
+    Up to `max_ram_gray_frames` frames, the detection pass keeps detector-size grayscale frames in RAM, so Light-ASD
+    needs no second decode and only one keyframe per shot is read back. Longer videos are streamed a second time.
+    """
     import queue
     import threading
     import wave
     import cv2
     import numpy as np
-    from PIL import Image, ImageDraw
-    from scipy.signal import medfilt
 
     t0 = time.monotonic()
     cap0 = cv2.VideoCapture(video_25fps_path)
     full_w = int(cap0.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
     full_h = int(cap0.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    n_frames_hint = int(cap0.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     cap0.release()
 
     # Pass 1: Pipelined background CPU decode + det resize + 96x54 cut thumbnails || GPU RetinaFace-R34 (bs=64)
@@ -324,7 +547,13 @@ def _extract_tracks_and_asd_gpu(
     det_w, det_h = retinaface.detect_dims(full_w, full_h)
     need_resize = (det_w != full_w or det_h != full_h)
 
+    # None once the video proves too long (or when there is no Light-ASD to feed).
+    ram_grays: list[np.ndarray] | None = (
+        [] if light_asd is not None and n_frames_hint <= max_ram_gray_frames else None
+    )
+
     def _decode_worker() -> None:
+        nonlocal ram_grays
         cap = cv2.VideoCapture(video_25fps_path)
         prev_thumb = None
         buf: list[np.ndarray] = []
@@ -343,6 +572,13 @@ def _extract_tracks_and_asd_gpu(
                     if dv > 7.5:
                         cand_diffs.append((f_idx, dv))
                 prev_thumb = cur_thumb
+                if ram_grays is not None:
+                    if f_idx < max_ram_gray_frames:
+                        ram_grays.append(
+                            _downscaled_gray(det_fr) if need_resize else cv2.cvtColor(det_fr, cv2.COLOR_BGR2GRAY)
+                        )
+                    else:
+                        ram_grays = None  # the container under-reported its length
                 buf.append(det_fr)
                 if len(buf) >= batch_size:
                     frame_q.put(buf)
@@ -381,7 +617,7 @@ def _extract_tracks_and_asd_gpu(
         if slen < 4:
             shot_tracks_raw.append({"shot_id": shot_id, "s0": s0, "s1": s1, "tracks": []})
             continue
-        valid_tracks = _track_shot_ocsort(all_frame_faces, s0, s1, full_w)
+        valid_tracks = _track_shot_ocsort(all_frame_faces, s0, s1, full_w, full_h)
         if len(valid_tracks) >= 2:
             multiface_shots += 1
         shot_tracks_raw.append({"shot_id": shot_id, "s0": s0, "s1": s1, "tracks": valid_tracks})
@@ -399,58 +635,78 @@ def _extract_tracks_and_asd_gpu(
                 pcm_i16 = pcm_i16.reshape(-1, wf.getnchannels()).mean(axis=1).astype(np.int16)
         full_mfcc = _compute_mfcc_13(pcm_i16, sample_rate=sr_v)
 
-    # Pass 3: Single sequential decode for Light-ASD 112x112 grayscale crops + 320x180 fallback thumbnails
+    # Pass 3: Light-ASD 112x112 crops (from RAM, or streamed for long videos) + one full-res keyframe per shot
     t_asd0 = time.monotonic()
-    palette = [(0, 230, 255), (80, 255, 110), (255, 165, 0), (255, 80, 220), (255, 235, 60)]
-    cell_w, img_h = 320, 180
-    sx_t = cell_w / float(max(1, full_w))
-    sy_t = img_h / float(max(1, full_h))
-    crop_scale = 0.40
+    need_crops = light_asd is not None and full_mfcc is not None
+    stream_crops = need_crops and ram_grays is None
 
     shots_out: list[dict] = []
     asd_tracks_scored = 0
 
-    # Prefetch face-bearing shot frames in a background decoder thread overlapped with GPU Light-ASD!
+    # Prepare each shot's pixels in a background thread overlapped with GPU Light-ASD. Only 112x112 crops and one
+    # keyframe per shot are queued, so memory stays bounded even for a very long single shot.
     shot_q: queue.Queue = queue.Queue(maxsize=2)
     shot_err: list[BaseException] = []
 
-    def _shot_decode_worker() -> None:
+    def _shot_pixels_worker() -> None:
         cap2 = cv2.VideoCapture(video_25fps_path)
         cur_f = 0
         try:
             for sh in shot_tracks_raw:
                 if not sh["tracks"]:
-                    shot_q.put((sh, None))
+                    shot_q.put((sh, None, [], None))
                     continue
                 s0, s1 = int(sh["s0"]), int(sh["s1"])
-                while cur_f < s0:
-                    if not cap2.grab():
-                        break
-                    cur_f += 1
-                shot_bgrs: list[np.ndarray] = []
-                while cur_f < s1:
+                plan = _plan_shot(sh, full_w, full_h)
+                crops: list[np.ndarray] = []
+                if need_crops:
+                    crops = [np.full((len(boxes), 112, 112), 110, dtype=np.uint8) for boxes in plan["crop_boxes"]]
+
+                def _fill_crops(gray: np.ndarray, rel: int) -> None:
+                    for tid, boxes in enumerate(plan["crop_boxes"]):
+                        k = rel - plan["obs_ranges"][tid][0]
+                        if 0 <= k < len(boxes):
+                            crops[tid][k] = _asd_crop_112(gray, boxes[k], full_w, full_h)
+
+                kf_bgr = None
+                if stream_crops:
+                    while cur_f < s0 and cap2.grab():
+                        cur_f += 1
+                    while cur_f < s1:
+                        ok, fr = cap2.read()
+                        if not ok or fr is None:
+                            break
+                        _fill_crops(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), cur_f - s0)
+                        if cur_f == plan["kf_idx"]:
+                            kf_bgr = fr
+                        cur_f += 1
+                else:
+                    if need_crops:
+                        for rel in range(s1 - s0):
+                            _fill_crops(ram_grays[s0 + rel], rel)
+                    cap2.set(cv2.CAP_PROP_POS_FRAMES, plan["kf_idx"])
                     ok, fr = cap2.read()
-                    if not ok or fr is None:
-                        break
-                    shot_bgrs.append(fr)
-                    cur_f += 1
-                shot_q.put((sh, shot_bgrs))
+                    if ok and fr is not None:
+                        kf_bgr = fr
+                    elif ram_grays is not None:  # unseekable file: a soft gray keyframe beats none
+                        kf_bgr = cv2.cvtColor(ram_grays[plan["kf_idx"]], cv2.COLOR_GRAY2BGR)
+                shot_q.put((sh, plan, crops, kf_bgr))
         except BaseException as exc:
             shot_err.append(exc)
         finally:
             cap2.release()
             shot_q.put(None)
 
-    shot_thread = threading.Thread(target=_shot_decode_worker, daemon=True)
+    shot_thread = threading.Thread(target=_shot_pixels_worker, daemon=True)
     shot_thread.start()
 
     while True:
         item = shot_q.get()
         if item is None:
             break
-        sh, shot_bgrs = item
+        sh, plan, crops, kf_bgr = item
         s0, s1 = int(sh["s0"]), int(sh["s1"])
-        slen = max(1, s1 - s0)
+        slen = s1 - s0
         trs = sh["tracks"]
         if not trs:
             shots_out.append(
@@ -464,83 +720,13 @@ def _extract_tracks_and_asd_gpu(
                 }
             )
             continue
-        if not shot_bgrs:
-            continue
-        actual_slen = len(shot_bgrs)
-        xs = np.arange(actual_slen, dtype=np.float32)
-
-        built_xyxy: list[np.ndarray] = []
-        built_bboxes: list[list[list[int]]] = []
-        built_landmarks: list[list[list[list[float]]] | None] = []
-        obs_ranges: list[list[int]] = []
-        for tr in trs:
-            obs_idx = np.array(sorted(k for k in tr["obs"].keys() if 0 <= k < actual_slen), dtype=np.int32)
-            if len(obs_idx) == 0:
-                obs_idx = np.array([0], dtype=np.int32)
-                xyxy_obs = np.array([[0.0, 0.0, 64.0, 64.0]], dtype=np.float32)
-            else:
-                xyxy_obs = np.array([tr["obs"][int(i)][2:6] for i in obs_idx], dtype=np.float32)
-            xyxy = np.empty((actual_slen, 4), dtype=np.float32)
-            for c in range(4):
-                xyxy[:, c] = np.interp(xs, obs_idx, xyxy_obs[:, c])
-            built_xyxy.append(xyxy)
-            built_bboxes.append(_smooth_track_bboxes(xyxy, full_w, full_h, 0))
-            built_landmarks.append(_interpolate_track_landmarks(tr["obs"], actual_slen))
-            obs_ranges.append([int(obs_idx[0]), int(obs_idx[-1])])
-
-        # Score every track in this shot with Light-ASD (ROI crop first -> pad only border pixels, ~50x less RAM traffic!)
-        shot_grays: list[np.ndarray | None] = [None] * actual_slen
+        # Score every track in this shot with Light-ASD
         asd_by_track: list[list[float]] = []
-        for tid, xyxy in enumerate(built_xyxy):
-            if light_asd is None or full_mfcc is None:
+        for tid, (r0, r1) in enumerate(plan["obs_ranges"]):
+            if not need_crops:
                 asd_by_track.append([])
                 continue
-            r0, r1 = obs_ranges[tid][0], obs_ranges[tid][1]
-            span_n = max(1, r1 - r0 + 1)
-            sub_xy = xyxy[r0 : r1 + 1]
-            cx_arr = 0.5 * (sub_xy[:, 0] + sub_xy[:, 2])
-            cy_arr = 0.5 * (sub_xy[:, 1] + sub_xy[:, 3])
-            s_arr = 0.5 * np.maximum(sub_xy[:, 2] - sub_xy[:, 0], sub_xy[:, 3] - sub_xy[:, 1])
-            k_med = min(13, span_n if span_n % 2 == 1 else max(1, span_n - 1))
-            if k_med >= 3:
-                cx_arr = medfilt(cx_arr, kernel_size=k_med)
-                cy_arr = medfilt(cy_arr, kernel_size=k_med)
-                s_arr = medfilt(s_arr, kernel_size=k_med)
-
-            crops_112 = np.empty((span_n, 112, 112), dtype=np.uint8)
-            for k in range(span_n):
-                fi_rel = r0 + k
-                fr_gray = shot_grays[fi_rel]
-                if fr_gray is None:
-                    fr_gray = cv2.cvtColor(shot_bgrs[fi_rel], cv2.COLOR_BGR2GRAY)
-                    shot_grays[fi_rel] = fr_gray
-                fh, fw = fr_gray.shape
-                bs = max(8.0, float(s_arr[k]))
-                cy_k = float(cy_arr[k])
-                cx_k = float(cx_arr[k])
-                y1c = int(round(cy_k - bs))
-                y2c = max(y1c + 2, int(round(cy_k + bs * (1.0 + 2.0 * crop_scale))))
-                x1c = int(round(cx_k - bs * (1.0 + crop_scale)))
-                x2c = max(x1c + 2, int(round(cx_k + bs * (1.0 + crop_scale))))
-                sy1, sy2 = max(0, y1c), min(fh, y2c)
-                sx1, sx2 = max(0, x1c), min(fw, x2c)
-                if sy1 == y1c and sy2 == y2c and sx1 == x1c and sx2 == x2c:
-                    roi = fr_gray[sy1:sy2, sx1:sx2]
-                elif sy2 > sy1 and sx2 > sx1:
-                    roi = cv2.copyMakeBorder(
-                        fr_gray[sy1:sy2, sx1:sx2],
-                        sy1 - y1c,
-                        y2c - sy2,
-                        sx1 - x1c,
-                        x2c - sx2,
-                        cv2.BORDER_CONSTANT,
-                        value=110,
-                    )
-                else:
-                    roi = np.full((max(2, y2c - y1c), max(2, x2c - x1c)), 110, dtype=np.uint8)
-                face224 = cv2.resize(roi, (224, 224), interpolation=cv2.INTER_LINEAR)
-                crops_112[k] = face224[56:168, 56:168]
-
+            span_n = r1 - r0 + 1
             mfcc_start = (s0 + r0) * 4
             mfcc_end = mfcc_start + span_n * 4
             if mfcc_end <= len(full_mfcc):
@@ -550,30 +736,20 @@ def _extract_tracks_and_asd_gpu(
                 pad_n = max(0, span_n * 4 - len(avail_sl))
                 aud_slice = np.vstack([avail_sl, np.zeros((pad_n, 13), dtype=np.float32)]) if len(avail_sl) else np.zeros((span_n * 4, 13), dtype=np.float32)
 
-            sub_scores = light_asd.score_track(aud_slice, crops_112)
-            # Expand to full shot length [0..actual_slen-1] with -4.0 outside observed frames
-            full_sc = [-4.0] * actual_slen
+            sub_scores = light_asd.score_track(aud_slice, crops[tid])
+            # Expand to full shot length [0..slen-1] with -4.0 outside observed frames
+            full_sc = [-4.0] * slen
             for k, val in enumerate(sub_scores):
-                if r0 + k < actual_slen:
+                if r0 + k < slen:
                     full_sc[r0 + k] = val
             asd_by_track.append(full_sc)
             asd_tracks_scored += 1
 
-        # Pick clean keyframe (frame where max tracks are observed, preferring middle) for fallback Vision sheet
-        best_rel = actual_slen // 2
-        best_cnt = -1
-        for cand_r in range(0, actual_slen, max(1, actual_slen // 20)):
-            cnt = sum(1 for r0, r1 in obs_ranges if r0 <= cand_r <= r1)
-            if cnt > best_cnt:
-                best_cnt = cnt
-                best_rel = cand_r
-        kf_idx = s0 + best_rel
-
         out_tracks: list[dict] = []
         for tid, tr in enumerate(trs):
-            xyxy = built_xyxy[tid]
+            xyxy = plan["xyxys"][tid]
             sc_list = asd_by_track[tid]
-            r0, r1 = obs_ranges[tid]
+            r0, r1 = plan["obs_ranges"][tid]
             obs_sc = sc_list[r0 : r1 + 1] if sc_list else []
             asd_mean = round(float(np.mean(obs_sc)), 3) if obs_sc else None
             asd_p75 = round(float(np.percentile(obs_sc, 75)), 3) if obs_sc else None
@@ -581,43 +757,27 @@ def _extract_tracks_and_asd_gpu(
                 "track_id": tid,
                 "cx_norm": round(float(tr["cx"]) / max(1.0, float(full_w)), 4),
                 "area": round(float(np.mean((xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1]))), 1),
-                "bboxes": built_bboxes[tid],
-                "keyframe_box": [round(float(v), 1) for v in xyxy[best_rel].tolist()],
+                "bboxes": plan["bboxes"][tid],
+                "keyframe_box": [round(float(v), 1) for v in xyxy[plan["kf_rel"]].tolist()],
                 "obs_range": [r0, r1],
                 "asd_scores": sc_list,
                 "asd_mean": asd_mean,
                 "asd_p75": asd_p75,
             }
-            if built_landmarks[tid] is not None:
-                track_entry["landmarks"] = built_landmarks[tid]
+            if plan["landmarks"][tid] is not None:
+                track_entry["landmarks"] = plan["landmarks"][tid]
             out_tracks.append(track_entry)
 
-        # Render compact 320x180 JPEG fallback thumbnail with T0/T1/T2 colored boxes
-        thumb_rgb = cv2.cvtColor(cv2.resize(shot_bgrs[best_rel], (cell_w, img_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(thumb_rgb)
-        draw = ImageDraw.Draw(pil_img)
-        for tr_d in out_tracks:
-            tid = int(tr_d["track_id"])
-            col = palette[tid % len(palette)]
-            bx1, by1, bx2, by2 = tr_d["keyframe_box"]
-            rx1 = max(1, min(cell_w - 6, int(round(bx1 * sx_t))))
-            ry1 = max(1, min(img_h - 6, int(round(by1 * sy_t))))
-            rx2 = max(rx1 + 4, min(cell_w - 2, int(round(bx2 * sx_t))))
-            ry2 = max(ry1 + 4, min(img_h - 2, int(round(by2 * sy_t))))
-            draw.rectangle([rx1, ry1, rx2, ry2], outline=col, width=3)
-            ly = max(2, ry1 - 14)
-            draw.rectangle([rx1, ly, rx1 + 24, ly + 13], fill=(10, 12, 16))
-            draw.text((rx1 + 3, ly + 1), f"T{tid}", fill=col)
-        buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=82, optimize=True)
-
+        kf_jpg = b""
+        if kf_bgr is not None:
+            kf_jpg = _render_keyframe_jpg(kf_bgr, [t["keyframe_box"] for t in out_tracks], full_w, full_h)
         shots_out.append(
             {
                 "shot_id": sh["shot_id"],
                 "s0": s0,
-                "s1": s0 + actual_slen,
-                "keyframe_idx": kf_idx,
-                "keyframe_jpg": buf.getvalue(),
+                "s1": s1,
+                "keyframe_idx": plan["kf_idx"],
+                "keyframe_jpg": kf_jpg,
                 "tracks": out_tracks,
             }
         )
@@ -644,6 +804,7 @@ def _extract_tracks_and_asd_gpu(
             "scene_cuts": len(cuts) - 1,
             "multiface_shots": multiface_shots,
             "asd_tracks_scored": asd_tracks_scored,
+            "asd_frames_from": "stream" if stream_crops else "ram" if need_crops else "none",
             "det_s": round(t_det, 2),
             "ocsort_s": round(t_trk, 3),
             "asd_s": round(t_asd, 2),

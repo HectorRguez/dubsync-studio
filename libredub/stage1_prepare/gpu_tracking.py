@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import math
 
+from libredub.stage1_prepare.gpu_faces import _landmarks_plausible
+
+
 def _merge_scene_cuts(
     raw_cuts: list[int],
     cand_diffs: list[tuple[int, float]],
@@ -151,22 +154,67 @@ def _iou_matrix_xyxy(boxes_a, boxes_b):
     return inter / np.maximum(1.0, area_a[:, None] + area_b[None, :] - inter)
 
 
+def _can_spawn_track(fc: tuple) -> bool:
+    """A detection may start a track unless its landmarks are impossible (legacy 7-tuples always may)."""
+    if len(fc) < 8 or fc[7] is None:
+        return True
+    return _landmarks_plausible(fc[2:6], fc[7])
+
+
+def _drop_spurious_tracks(tracks: list[dict], slen: int, full_w: int, full_h: int) -> list[dict]:
+    """Drop tiny flicker tracks, and small frame-edge tracks beside a dominant foreground face.
+
+    The largest track of a shot is always kept, so a shot with any tracked face never ends up empty.
+    """
+    if len(tracks) < 2:
+        return tracks
+    frame_area = float(full_w) * float(full_h)
+    edge_px = 8.0
+
+    def _stats(tr: dict) -> tuple[float, float, bool]:
+        boxes = [tuple(float(v) for v in fc[2:6]) for fc in tr["obs"].values()]
+        area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in boxes) / float(len(boxes))
+        touches_edge = any(
+            x1 <= edge_px or y1 <= edge_px or x2 >= full_w - edge_px or y2 >= full_h - edge_px
+            for x1, y1, x2, y2 in boxes
+        )
+        return area, len(boxes) / float(max(1, slen)), touches_edge
+
+    stats = [_stats(tr) for tr in tracks]
+    max_area = max(area for area, _, _ in stats)
+    dominant = max_area >= 0.025 * frame_area or (min(full_w, full_h) >= 720 and max_area >= 25000.0)
+
+    kept: list[dict] = []
+    for tr, (area, coverage, touches_edge) in zip(tracks, stats):
+        if area < max_area:
+            if area < 0.003 * frame_area and coverage < 0.25:
+                continue
+            if dominant and touches_edge and area < 0.25 * max_area and coverage < 0.95:
+                continue
+        kept.append(tr)
+    return kept
+
+
 def _track_shot_ocsort(
     all_frame_faces: list[list[tuple]],
     s0: int,
     s1: int,
     full_w: int,
+    full_h: int | None = None,
     *,
-    high_thresh: float = 0.55,
+    high_thresh: float = 0.70,
     iou_thresh: float = 0.25,
     max_age: int = 25,
 ) -> list[dict]:
-    """Standard 25 fps OC-SORT + BYTE two-stage face tracker within shot `[s0, s1)` (MIT, zero heuristics).
+    """Standard 25 fps OC-SORT + BYTE two-stage face tracker within shot `[s0, s1)` (MIT).
 
     At 25 fps, faces move only ~2-6 px between frames:
       1. High-conf detections (`>= high_thresh`) match active Kalman tracks via IoU + OC-SORT direction.
       2. Unmatched active tracks match low-conf detections (`0.25..high_thresh`, e.g. 90-deg side profiles) via IoU (BYTE).
       3. Remaining unmatched high-conf detections recover recently occluded tracks via last-observed IoU (OC-SORT).
+
+    Only high-conf detections with plausible landmarks spawn tracks. When `full_h` is given, spurious edge and
+    flicker tracks are dropped at the end (see `_drop_spurious_tracks`).
     """
     import numpy as np
     from scipy.optimize import linear_sum_assignment
@@ -243,9 +291,9 @@ def _track_shot_ocsort(
                     matched_tr.add(ti)
                     matched_hi.add(di)
 
-        # Spawn new tracks only from unmatched high-confidence detections
+        # Spawn new tracks only from unmatched high-confidence detections that look like a face
         for di, fc in enumerate(hi_dets):
-            if di in matched_hi:
+            if di in matched_hi or not _can_spawn_track(fc):
                 continue
             tr = _KalmanBoxTracker((float(fc[2]), float(fc[3]), float(fc[4]), float(fc[5])), rel_i)
             tr.obs[rel_i] = fc
@@ -262,11 +310,13 @@ def _track_shot_ocsort(
         trackers = alive
 
     all_trs = finished + trackers
-    min_obs = max(4, min(15, int(0.10 * slen)))
+    min_obs = max(5, min(15, int(0.12 * slen))) if slen >= 6 else 4
     valid: list[dict] = []
     for tr in all_trs:
         if len(tr.obs) >= min_obs:
             valid.append({"obs": tr.obs, "cx": tr.cx_sum / float(len(tr.obs))})
+    if full_h is not None:
+        valid = _drop_spurious_tracks(valid, slen, full_w, int(full_h))
     valid.sort(key=lambda d: d["cx"])
     return valid
 

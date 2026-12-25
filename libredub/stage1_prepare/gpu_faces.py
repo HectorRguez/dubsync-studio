@@ -5,6 +5,38 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+
+def _landmarks_plausible(xyxy, landmarks) -> bool:
+    """Return True when 5-point landmarks are laid out like an upright face inside `xyxy`.
+
+    Only vertical order and rough containment are checked. Horizontal eye/mouth spacing is ignored on purpose:
+    both eyes collapse onto one x in a 90-degree profile. Rejects inverted, collapsed, scattered or non-finite points.
+    `landmarks` is `(left eye, right eye, nose, left mouth, right mouth)` as 5 `(x, y)` pairs or 10 flat values.
+    """
+    import numpy as np
+
+    pts = np.asarray(landmarks, dtype=np.float64).reshape(-1)
+    if pts.size != 10 or not np.all(np.isfinite(pts)):
+        return False
+    pts = pts.reshape(5, 2)
+    x1, y1, x2, y2 = (float(v) for v in xyxy[:4])
+    w, h = x2 - x1, y2 - y1
+    if w <= 0.0 or h <= 0.0:
+        return False
+
+    # Boxes are clipped to the frame while landmarks may sit slightly outside it, so allow generous slack.
+    if np.any(pts[:, 0] < x1 - 0.35 * w) or np.any(pts[:, 0] > x2 + 0.35 * w):
+        return False
+    if np.any(pts[:, 1] < y1 - 0.35 * h) or np.any(pts[:, 1] > y2 + 0.35 * h):
+        return False
+
+    eye_y = float(pts[:2, 1].mean())
+    nose_y = float(pts[2, 1])
+    mouth_y = float(pts[3:, 1].mean())
+    # Averaging each pair tolerates head roll; the nose gets slack for heads tipped far up or down.
+    return mouth_y - eye_y >= 0.12 * h and eye_y - 0.08 * h <= nose_y <= mouth_y + 0.08 * h
+
+
 class _RetinaFaceGPU:
     """Single robust pure-PyTorch FP16 CUDA face detector (RetinaFace ResNet-34, MIT `yakhyo/retinaface-pytorch`).
 

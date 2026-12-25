@@ -7,10 +7,98 @@ import os
 import subprocess
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from libredub.gpu.weights import CROWD_STEM_CKPT, MUSIC_STEM_CKPT, ensure_vision_asd_weights, models_root
-from libredub.stage1_prepare.windows import vocal_envelope_db
+from libredub.gpu.weights import (
+    CROWD_STEM_CKPT,
+    MUSIC_STEM_CKPT,
+    crowd_sep_mode,
+    ensure_vision_asd_weights,
+    models_root,
+)
+
+if TYPE_CHECKING:
+    import numpy as np
+
+# Pass 2 is skipped only when the vocal stem's pauses are both near-silent and far below its speech.
+_CROWD_GATE_MAX_P20_DB = -52.0
+_CROWD_GATE_MIN_SPREAD_DB = 28.0
+_CROWD_GATE_MIN_CLIP_S = 3.0
+_CROWD_GATE_EDGE_SILENCE_DB = -70.0
+
+
+def _rms_envelope_db(wav_stereo: "np.ndarray", sr: int, fps: float = 25.0) -> list[float]:
+    """Per-frame mono RMS (dBFS, floored at -120) of a float `[samples, channels]` signal."""
+    import numpy as np
+
+    win = max(1, int(round(sr / float(fps))))
+    n_wins = len(wav_stereo) // win
+    if n_wins <= 0:
+        return []
+    mono = wav_stereo[: n_wins * win].mean(axis=1, dtype=np.float32).reshape(n_wins, win)
+    rms = np.sqrt(np.mean(mono * mono, axis=1, dtype=np.float64))
+    return (20.0 * np.log10(np.maximum(rms, 1e-6))).tolist()
+
+
+def _write_mono_16k_wav(wav_stereo: "np.ndarray", sr: int, out_path: Path) -> None:
+    """Downmix a float `[samples, channels]` signal to a 16 kHz mono PCM16 WAV."""
+    import numpy as np
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mono = wav_stereo.mean(axis=1, dtype=np.float32)
+    if sr != 44100:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "pipe:0",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                str(out_path),
+            ],
+            input=mono.astype("<f4").tobytes(),
+            check=True,
+        )
+        return
+
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    mono_16k = resample_poly(mono, 160, 441) if len(mono) else mono
+    sf.write(str(out_path), np.clip(mono_16k, -1.0, 1.0), 16000, subtype="PCM_16")
+
+
+def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> tuple[bool, dict]:
+    """Decide whether the Pass-1 vocal stem needs Pass-2 crowd separation (`LIBREDUB_CROWD_SEP=auto|on|off`).
+
+    `auto` skips Pass 2 only for recordings whose pauses drop to near-silence, judged on 200 ms RMS frames.
+    Silent lead-in and lead-out are ignored, so padding around a noisy clip cannot pass for clean pauses.
+    """
+    import numpy as np
+
+    mode = crowd_sep_mode()
+    # Louder channel per frame, since a wide stereo crowd partly cancels in a mono downmix.
+    env = np.max([_rms_envelope_db(bs_vox_wav[:, c : c + 1], sr, fps=5.0) for c in range(bs_vox_wav.shape[1])], axis=0)
+    audible = np.flatnonzero(env > _CROWD_GATE_EDGE_SILENCE_DB)
+    if len(audible):
+        env = env[audible[0] : audible[-1] + 1]
+    p20, p90 = (float(v) for v in np.percentile(env, (20, 90))) if len(env) else (-120.0, -120.0)
+
+    if mode == "auto":
+        clean = (
+            len(env) / 5.0 >= _CROWD_GATE_MIN_CLIP_S
+            and p20 < _CROWD_GATE_MAX_P20_DB
+            and p90 - p20 >= _CROWD_GATE_MIN_SPREAD_DB
+        )
+        run = not clean
+    else:
+        run = mode == "on"
+    return run, {
+        "crowd_sep_mode": mode,
+        "crowd_pass_skipped": not run,
+        "bs_vox_p20_db": round(p20, 1),
+        "bs_vox_p90_db": round(p90, 1),
+    }
 
 
 class _ResembleDenoiser:
@@ -211,7 +299,11 @@ class _ResembleDenoiser:
 
 
 def _build_stems_separators() -> tuple:
-    """Load BS-RoFormer Music + Mel-Band RoFormer Crowd + MIT Resemble-Enhance 44.1 kHz Denoiser onto GPU."""
+    """Load BS-RoFormer Music + Mel-Band RoFormer Crowd + MIT Resemble-Enhance 44.1 kHz Denoiser onto GPU.
+
+    The crowd entry depends on `LIBREDUB_CROWD_SEP`: a loaded separator (`on`), `None` (`off`), or a cached
+    zero-argument loader (`auto`) so clean clips never download or load that checkpoint.
+    """
     from audio_separator.separator import Separator
 
     def _load(ckpt: str):
@@ -233,7 +325,14 @@ def _build_stems_separators() -> tuple:
         return sep
 
     _, _, denoiser_ckpt = ensure_vision_asd_weights()
-    return _load(MUSIC_STEM_CKPT), _load(CROWD_STEM_CKPT), _ResembleDenoiser(denoiser_ckpt, device="cuda:0")
+    mode = crowd_sep_mode()
+    if mode == "off":
+        crowd = None
+    elif mode == "on":
+        crowd = _load(CROWD_STEM_CKPT)
+    else:
+        crowd = lru_cache(maxsize=1)(lambda: _load(CROWD_STEM_CKPT))
+    return _load(MUSIC_STEM_CKPT), crowd, _ResembleDenoiser(denoiser_ckpt, device="cuda:0")
 
 
 def _run_stems_impl(
@@ -243,6 +342,7 @@ def _run_stems_impl(
     clean_vocals_44k_path: Path,
     clean_vocals_16k_path: Path | None = None,
     asr_vocals_16k_path: Path | None = None,
+    bg_wav_out_path: Path | None = None,
 ) -> tuple[bytes, dict]:
     """3-Pass Surgical Audio Separation (BS-RoFormer Music -> RoFormer Crowd -> RoFormer Denoise) on GPU.
 
@@ -250,7 +350,11 @@ def _run_stems_impl(
     folding the real room ambience into `bg_stem` (eliminating pause noise-gate dropouts!) while
     preserving studio-clean dry vocals for Light-ASD (16 kHz) and zero-hiss voice cloning (44.1 kHz).
 
+    `separators` is `(music, crowd, denoiser)`, where `crowd` may be a separator, a zero-argument loader,
+    or `None`. Pass 2 is skipped when `_should_run_crowd_pass` finds no crowd bed in the vocal stem.
+
     Returns `(bg_stem_flac, stats)`; `stats` carries the two loudness envelopes later stages need.
+    With `bg_wav_out_path`, the background goes straight to that PCM16 WAV and the returned bytes are empty.
     """
     import numpy as np
     import soundfile as sf
@@ -301,7 +405,6 @@ def _run_stems_impl(
         p2_dir.mkdir()
 
         _set_sep_out_dir(sep1, p1_dir)
-        _set_sep_out_dir(sep2, p2_dir)
 
         t1 = time.monotonic()
         p1_files = sep1.separate(str(in_wav))
@@ -318,35 +421,41 @@ def _run_stems_impl(
                 else:
                     bs_bg = p
         assert bs_vox is not None and bs_bg is not None
+        bs_vox_wav, vox_sr = _read_stereo_44k(bs_vox)
         if asr_vocals_16k_path is not None:
-            asr_vocals_16k_path.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(bs_vox),
-                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                    str(asr_vocals_16k_path),
-                ],
-                check=True,
-            )
+            _write_mono_16k_wav(bs_vox_wav, vox_sr, asr_vocals_16k_path)
 
-        t2 = time.monotonic()
-        # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.
-        p2_in = work / "pass2_in.wav"
-        os.link(bs_vox, p2_in)
-        p2_files = sep2.separate(str(p2_in))
-        t_p2 = time.monotonic() - t2
+        run_crowd, crowd_stats = _should_run_crowd_pass(bs_vox_wav, vox_sr)
+        if sep2 is None and run_crowd:
+            # Built with LIBREDUB_CROWD_SEP=off: there is no crowd model to run.
+            run_crowd = False
+            crowd_stats.update(crowd_sep_mode="off", crowd_pass_skipped=True)
 
-        crowd_p = _find_stem(p2_files, p2_dir, ("(crowd)",))
-        fg_vox_noisy_p = _find_stem(p2_files, p2_dir, ("(other)", "(no crowd)"))
-        assert crowd_p is not None and fg_vox_noisy_p is not None
+        t_p2 = 0.0
+        if run_crowd:
+            if not hasattr(sep2, "separate"):
+                sep2 = sep2()
+            _set_sep_out_dir(sep2, p2_dir)
+            t2 = time.monotonic()
+            # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.
+            p2_in = work / "pass2_in.wav"
+            os.link(bs_vox, p2_in)
+            p2_files = sep2.separate(str(p2_in))
+            t_p2 = time.monotonic() - t2
+
+            crowd_p = _find_stem(p2_files, p2_dir, ("(crowd)",))
+            fg_vox_noisy_p = _find_stem(p2_files, p2_dir, ("(other)", "(no crowd)"))
+            assert crowd_p is not None and fg_vox_noisy_p is not None
+            crowd_wav, _ = _read_stereo_44k(crowd_p)
+            noisy_vox_wav, _ = _read_stereo_44k(fg_vox_noisy_p)
+        else:
+            crowd_wav = np.zeros_like(bs_vox_wav)
+            noisy_vox_wav = bs_vox_wav
 
         # Pass 3: MIT Resemble-Enhance 44.1 kHz pure-PyTorch Speech Denoiser ->
         # complementary STFT mask cleanly separates studio dry speech from real cabin/room/fan noise!
         t3 = time.monotonic()
         music_wav, sr = _read_stereo_44k(bs_bg)
-        crowd_wav, _ = _read_stereo_44k(crowd_p)
-        noisy_vox_wav, _ = _read_stereo_44k(fg_vox_noisy_p)
         dry_vox_wav, room_noise_wav = denoiser.denoise_stereo(noisy_vox_wav, sr=sr)
         t_p3 = time.monotonic() - t3
 
@@ -385,28 +494,30 @@ def _run_stems_impl(
         if not vocals_rms_10hz_db:
             vocals_rms_10hz_db = [-80.0]
 
-        clean_vocals_44k_path.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(clean_vocals_44k_path), np.clip(dry_vox_wav, -0.99, 0.99), sr, subtype="PCM_16")
-        if clean_vocals_16k_path is not None:
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(clean_vocals_44k_path),
-                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                    str(clean_vocals_16k_path),
-                ],
-                check=True,
-            )
+        # Dry vocals alone, not `source - bg`: `combined_bg` may hold an attenuated crowd, whose remainder
+        # would otherwise count as speech.
+        vocal_env_25hz_db = _rms_envelope_db(dry_vox_wav, sr)
 
-        bg_out = work / "bg_stem.flac"
-        sf.write(str(bg_out), combined_bg, sr, format="FLAC", subtype="PCM_16")
-        bg_bytes = bg_out.read_bytes()
-        source_pcm, _ = sf.read(str(in_wav), dtype="int16", always_2d=True)
-        bg_pcm, _ = sf.read(str(bg_out), dtype="int16", always_2d=True)
-        vocal_env_25hz_db = vocal_envelope_db(source_pcm, bg_pcm, sr)
+        clean_vocals_44k_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_vox_out = np.clip(dry_vox_wav, -0.99, 0.99)
+        sf.write(str(clean_vocals_44k_path), clean_vox_out, sr, subtype="PCM_16")
+        if clean_vocals_16k_path is not None:
+            _write_mono_16k_wav(clean_vox_out, sr, clean_vocals_16k_path)
+
+        if bg_wav_out_path is not None:
+            bg_wav_out_path.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(bg_wav_out_path), combined_bg, sr, format="WAV", subtype="PCM_16")
+            bg_bytes = b""
+            bg_size = bg_wav_out_path.stat().st_size
+        else:
+            bg_out = work / "bg_stem.flac"
+            sf.write(str(bg_out), combined_bg, sr, format="FLAC", subtype="PCM_16")
+            bg_bytes = bg_out.read_bytes()
+            bg_size = len(bg_bytes)
 
     return bg_bytes, {
-        "bg_kb": round(len(bg_bytes) / 1024.0, 1),
+        "bg_kb": round(bg_size / 1024.0, 1),
+        **crowd_stats,
         "pass1_s": round(t_p1, 2),
         "pass2_s": round(t_p2, 2),
         "pass3_denoise_s": round(t_p3, 2),

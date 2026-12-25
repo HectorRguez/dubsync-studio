@@ -81,7 +81,7 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
             used_vocals.append(vocals.read_bytes())
             return {"anchor": b"cloned"}, {}
 
-    monkeypatch.setattr(worker_mod, "ensure_stems_weights", lambda: None)
+    monkeypatch.setattr(worker_mod, "ensure_stems_weights", lambda **_: None)
     monkeypatch.setattr(worker_mod, "ensure_vision_asd_weights", lambda: (None, None, None))
     monkeypatch.setattr(worker_mod, "ensure_openvoice_v2_weights", lambda: ())
     monkeypatch.setattr(worker_mod, "_build_stems_separators", lambda: ())

@@ -25,6 +25,7 @@ from libredub.gpu.profile import GPUProfile, detect_gpu_profile
 from libredub.gpu.timeline import GanttRecorder
 from libredub.gpu.weights import (
     AUDIOCPP_SERVER_BIN,
+    crowd_sep_mode,
     drama3_gguf_path,
     ensure_drama3_weights,
     ensure_openvoice_v2_weights,
@@ -141,7 +142,10 @@ class LibreDubWorker:
         Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
         behind Stage 2 directing, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
         Serialized safely by `self._gpu_lock` so active GPU stages never collide.
+        `LIBREDUB_DISABLE_PRELOAD=1` turns this into a no-op that returns `False`.
         """
+        if os.environ.get("LIBREDUB_DISABLE_PRELOAD", "").strip() == "1":
+            return False
         tgt = str(target or "").strip().lower()
         if tgt not in ("drama3", "tbdub"):
             return False
@@ -149,18 +153,23 @@ class LibreDubWorker:
         def _bg_load() -> None:
             try:
                 with self._gpu_lock:
-                    if tgt == "drama3":
-                        if self._active_engine == "drama3" and self._drama3_engine and self._drama3_engine.state == "awake":
-                            return
-                        self._prepare_for_engine("drama3")
-                        ensure_drama3_weights()
-                        assert self._drama3_engine is not None
-                        self._drama3_engine.ensure_awake(self._recorder)
-                    elif tgt == "tbdub":
-                        if self._active_engine == "tbdub" and self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
-                            return
-                        self._prepare_for_engine("tbdub")
-                        self._ensure_tbdub_loaded()
+                    try:
+                        if tgt == "drama3":
+                            if self._active_engine == "drama3" and self._drama3_engine and self._drama3_engine.state == "awake":
+                                return
+                            self._prepare_for_engine("drama3")
+                            ensure_drama3_weights()
+                            assert self._drama3_engine is not None
+                            self._drama3_engine.ensure_awake(self._recorder)
+                        elif tgt == "tbdub":
+                            if self._active_engine == "tbdub" and self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
+                                return
+                            self._prepare_for_engine("tbdub")
+                            self._ensure_tbdub_loaded()
+                    except Exception:
+                        # Release a half-loaded engine so the stage that needs it retries with free VRAM.
+                        self._prepare_for_engine("idle")
+                        raise
             except Exception as exc:
                 print(f"[LibreDubWorker/preload] Background preload '{tgt}' skipped: {exc}", flush=True)
 
@@ -201,7 +210,13 @@ class LibreDubWorker:
         stage_job_id: str,
         transcribe: bool = False,
         source_lang: str = "",
+        bg_wav_out_path: Path | None = None,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        """Run Stage 1 and return `(bg_stem_flac, stems_stats, raw_tracks)`.
+
+        With `bg_wav_out_path` (callers sharing this disk) the background stem goes straight to that WAV
+        and the returned bytes are empty.
+        """
         t0 = time.monotonic()
         if stage_job_id not in self._recent_job_ids:
             self._recent_job_ids.append(stage_job_id)
@@ -212,11 +227,15 @@ class LibreDubWorker:
         with self._gpu_lock:
             self._prepare_for_engine("stems")
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                # Start 25fps NVENC normalization IMMEDIATELY so it overlaps with RoFormer + Resemble loading!
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                # Overlap 25fps NVENC normalization with both weight downloads from the start.
                 f_norm = pool.submit(normalize_video_to_25fps_bt709, source_mp4, video_25fps)
+                f_vision = pool.submit(ensure_vision_asd_weights)
 
-                ensure_stems_weights()
+                ensure_stems_weights(include_crowd=(crowd_sep_mode() == "on"))
+                # `_build_stems_separators` ensures the same vision files itself; finish this download first
+                # so the two never write one temp file at once.
+                retina_p, asd_p, _ = f_vision.result()
                 if self._stems_seps is None:
                     with self._recorder.span(
                         stage="Stage 1 Prepare",
@@ -238,6 +257,8 @@ class LibreDubWorker:
                     }
                     if asr_vox_16k is not None:
                         stems_kwargs["asr_vocals_16k_path"] = asr_vox_16k
+                    if bg_wav_out_path is not None:
+                        stems_kwargs["bg_wav_out_path"] = bg_wav_out_path
                     f_stems = pool.submit(
                         _run_stems_impl,
                         source_mp4,
@@ -250,7 +271,6 @@ class LibreDubWorker:
                         f_stems.result()
                         return clean_vox_16k if clean_vox_16k.exists() else None
 
-                    retina_p, asd_p, _ = ensure_vision_asd_weights()
                     raw_tracks = _extract_tracks_and_asd_gpu(
                         str(video_25fps),
                         _RetinaFaceGPU(retina_p, max_width=640),
@@ -342,7 +362,7 @@ class LibreDubWorker:
                 self._prepare_for_engine("openvoice")
                 keep_drama3_hot = False
                 openvoice_device = "cuda:0"
-                ensure_stems_weights()
+                ensure_stems_weights(include_crowd=(crowd_sep_mode() == "on"))
                 source_mp4, *_ = self._stage_job(stage_job_id, fallback_video_bytes)
                 _run_stems_impl(source_mp4, _build_stems_separators(), clean_vocals_44k_path=clean_44k)
                 self._free_local_torch()

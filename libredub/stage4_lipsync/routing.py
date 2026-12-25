@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -16,6 +17,9 @@ from libredub.stage1_prepare.windows import group_segments_by_speaker
 from libredub.types import SpeechSegment
 
 DRY_MASTER_KEY = "dubbed_vocals_dry.wav"
+
+# Flash/tail shots below this length (<0.36s at 25 fps) are too short for Light-ASD or a human-readable tiebreak.
+MIN_ESCALATION_FRAMES = 9
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,7 @@ def build_render_jobs(
 ) -> tuple[list[dict], dict]:
     """Return `(render_jobs, stats)` for the final line timings; each job names the dry vocal track it follows."""
     total_frames = int(raw_tracks.get("total_frames") or 0)
+    cut_indices = raw_tracks.get("cut_indices") or raw_tracks.get("cuts") or ()
     turns = [
         {
             **t,
@@ -42,19 +47,34 @@ def build_render_jobs(
             if t["speaker_id"] in speaker_dry_tracks
             else DRY_MASTER_KEY,
         }
-        for t in build_speaker_render_turns(segments, total_frames=total_frames, fps=FPS)
+        for t in build_speaker_render_turns(segments, total_frames=total_frames, fps=FPS, cut_indices=cut_indices)
     ]
     return resolve_render_jobs(
         build_shot_routing_candidates(raw_tracks, turns, fps=FPS),
         faces.tracks,
         total_frames=total_frames,
-        cut_indices=raw_tracks.get("cut_indices") or raw_tracks.get("cuts") or [],
+        cut_indices=cut_indices,
     )
 
 
 # ----------------------------------------------------------------------
 # Who speaks in which shot
 # ----------------------------------------------------------------------
+def _merge_turns(turns: Sequence[tuple[int, int]], *, gap_f: int, cuts: Sequence[int]) -> list[list[int]]:
+    """Merge turns at most `gap_f` frames apart, never bridging a gap that contains a scene cut (`cuts` sorted)."""
+    merged: list[list[int]] = []
+    for f0, f1 in sorted(turns):
+        if merged and f0 <= merged[-1][1] + gap_f:
+            prev_end = merged[-1][1]
+            next_cut = bisect_left(cuts, prev_end)
+            crosses_cut = f0 >= prev_end and next_cut < len(cuts) and cuts[next_cut] <= f0
+            if not crosses_cut:
+                merged[-1][1] = max(prev_end, f1)
+                continue
+        merged.append([f0, f1])
+    return merged
+
+
 def build_speaker_render_turns(
     segments: Sequence[SpeechSegment],
     *,
@@ -62,6 +82,7 @@ def build_speaker_render_turns(
     fps: float = 25.0,
     pad_s: float = 0.28,
     merge_gap_s: float = 1.00,
+    cut_indices: Sequence[int] = (),
 ) -> list[dict]:
     """Build per-speaker active frame turns (`union(raw, placed)`) + unpadded `src_turns` for ASD routing.
 
@@ -69,6 +90,9 @@ def build_speaker_render_turns(
       - `turns`: padded `union(raw, placed)` frame spans for TBDub lip-sync rendering
       - `src_turns`: unpadded original `[seg.start, seg.end]` source speech spans so Light-ASD
         evaluates strictly over original spoken frames (never padded silent tails).
+
+    With `cut_indices` (first frame of each shot), padding stops at the cuts around the speech itself and
+    gaps containing a cut are never bridged, so a turn only enters a shot the line really plays over.
     """
     if total_frames <= 0 or not segments:
         return []
@@ -76,6 +100,7 @@ def build_speaker_render_turns(
     grouped = group_segments_by_speaker(segments)
     gap_frames = int(round(merge_gap_s * fps))
     src_gap_frames = max(2, int(round(0.20 * fps)))
+    cuts = sorted({int(c) for c in cut_indices})
     payloads: list[dict] = []
 
     for spk_id, spk_segs in grouped.items():
@@ -99,26 +124,23 @@ def build_speaker_render_turns(
                 continue
             f0 = max(0, int(math.floor((s_sec - pad_s) * fps)))
             f1 = min(total_frames, int(math.ceil((e_sec + pad_s) * fps)))
+            if cuts:
+                # First/last frames of the unpadded line; the epsilon keeps a line ending exactly on a cut before it.
+                first_f = int(math.floor(s_sec * fps + 1e-6))
+                last_f = max(first_f, int(math.ceil(e_sec * fps - 1e-6)) - 1)
+                prev_cut, next_cut = bisect_right(cuts, first_f) - 1, bisect_right(cuts, last_f)
+                if prev_cut >= 0:
+                    f0 = max(f0, cuts[prev_cut])
+                if next_cut < len(cuts):
+                    f1 = min(f1, cuts[next_cut])
             if f1 > f0:
                 raw_turns.append((f0, f1))
 
         if not raw_turns:
             continue
 
-        merged: list[list[int]] = []
-        for f0, f1 in sorted(raw_turns):
-            if merged and f0 <= merged[-1][1] + gap_frames:
-                merged[-1][1] = max(merged[-1][1], f1)
-            else:
-                merged.append([f0, f1])
-
-        merged_src: list[list[int]] = []
-        for sf0, sf1 in sorted(src_raw_turns):
-            if merged_src and sf0 <= merged_src[-1][1] + src_gap_frames:
-                merged_src[-1][1] = max(merged_src[-1][1], sf1)
-            else:
-                merged_src.append([sf0, sf1])
-
+        merged = _merge_turns(raw_turns, gap_f=gap_frames, cuts=cuts)
+        merged_src = _merge_turns(src_raw_turns, gap_f=src_gap_frames, cuts=cuts)
         payloads.append({"speaker_id": spk_id, "turns": merged, "src_turns": merged_src or merged})
     return payloads
 
@@ -150,7 +172,11 @@ def build_shot_routing_candidates(
     """Pair tracked face shots with overlapping speaker turns (zero spatial/seat_x heuristics).
 
     Each `speaker_turns` entry has:
-      `{"speaker_id": str, "audio_key": str, "turns": [[f0, f1, ...], ...]}`
+      `{"speaker_id": str, "audio_key": str, "turns": [[f0, f1, ...], ...], "src_turns": [[f0, f1], ...]}`
+
+    When `src_turns` is present, a speaker joins a shot only if they really spoke in it (`>= 2` source frames).
+    Padding, bridging or dub timing that merely spills over a cut would score Light-ASD on someone else's lips.
+    Entries without `src_turns` fall back to `turns`.
     """
     n_frames = int(raw_tracks["total_frames"])
     shots = raw_tracks.get("shots") or []
@@ -174,13 +200,20 @@ def build_shot_routing_candidates(
                     ivs.append((a, b))
             merged = _merge_frame_spans(ivs, n_frames=n_frames, gap_f=25)
             if merged:
+                src_turns = sj.get("src_turns")
+                has_src = src_turns is not None
                 src_ivs: list[tuple[int, int]] = []
-                for st in sj.get("src_turns") or sj.get("turns") or []:
+                for st in (src_turns if has_src else sj.get("turns")) or []:
                     sa = max(s0, int(st[0]))
                     sb = min(s1, int(st[1]))
                     if sb - sa >= 2:
                         src_ivs.append((sa, sb))
-                merged_src = _merge_frame_spans(src_ivs, n_frames=n_frames, gap_f=6) or merged
+                if has_src and not src_ivs:
+                    continue
+                # `_merge_frame_spans` drops spans under 4 frames: keep the real ones rather than padded frames.
+                merged_src = _merge_frame_spans(src_ivs, n_frames=n_frames, gap_f=6) or (
+                    sorted(src_ivs) if has_src else merged
+                )
                 active_speakers.append(
                     {
                         "speaker_id": str(sj["speaker_id"]),
@@ -289,11 +322,21 @@ def classify_shots_by_asd(
         collision between two speakers, missing `asd_scores`, or genuine simultaneous crosstalk
         (`>=2` speakers overlapping by `>= crosstalk_min_frames` with `>=2` active faces) -> escalate
         ONLY that shot to `ambiguous_candidates` for Hydrogen Vision tiebreak.
+      - Shots under `MIN_ESCALATION_FRAMES` never escalate: what Light-ASD cannot settle is skipped (`None`).
     """
     asd_assignments: dict[tuple[int, str], int | None] = {}
     ambiguous_candidates: list[dict] = []
     asd_rendered = 0
     asd_skipped = 0
+
+    def _escalate_or_skip(c: dict) -> None:
+        nonlocal asd_skipped
+        if int(c["s1"]) - int(c["s0"]) >= MIN_ESCALATION_FRAMES:
+            ambiguous_candidates.append(c)
+            return
+        for sp in c["active_speakers"]:
+            asd_assignments[(int(c["shot_id"]), str(sp["speaker_id"]))] = None
+            asd_skipped += 1
 
     for c in candidates:
         sid = int(c["shot_id"])
@@ -305,7 +348,7 @@ def classify_shots_by_asd(
 
         # If any track lacks Light-ASD scores (e.g. legacy tracks or mock unit tests), delegate to Vision.
         if any(not tr.get("asd_scores") for tr in tracks):
-            ambiguous_candidates.append(c)
+            _escalate_or_skip(c)
             continue
 
         # Compute (speaker_id, track_id) -> ASD score over each speaker's original source speech spans
@@ -342,7 +385,7 @@ def classify_shots_by_asd(
                     break
 
         if has_crosstalk:
-            ambiguous_candidates.append(c)
+            _escalate_or_skip(c)
             continue
 
         shot_tentative: dict[tuple[int, str], int | None] = {}
@@ -374,7 +417,7 @@ def classify_shots_by_asd(
                 break
 
         if shot_ambiguous:
-            ambiguous_candidates.append(c)
+            _escalate_or_skip(c)
         else:
             for k, v in shot_tentative.items():
                 asd_assignments[k] = v

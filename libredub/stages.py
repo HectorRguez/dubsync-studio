@@ -10,9 +10,13 @@ directly with zero external LLM API keys:
 
 from __future__ import annotations
 
+import copy
+import inspect
 import json
+import os
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -102,6 +106,48 @@ def parse_face_overrides(path: Path) -> dict[tuple[int, str], int | None]:
     return out
 
 
+class _BgWavWorker:
+    """Stand-in for an in-process worker that has Stage 1 write the background stem straight to `bg_wav`."""
+
+    def __init__(self, worker: Any, bg_wav: Path) -> None:
+        self._worker = worker
+        self._bg_wav = bg_wav
+
+    def prepare_media_and_stems(self, video_bytes: bytes, **kwargs: Any) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        return self._worker.prepare_media_and_stems(video_bytes, bg_wav_out_path=self._bg_wav, **kwargs)
+
+
+def _client_writing_bg_wav(gpu: GPUClient, bg_wav: Path) -> GPUClient:
+    """Client whose `prepare()` skips the FLAC round trip when its worker runs in this process and supports it."""
+    worker = getattr(gpu, "_worker", None)
+    prepare_fn = getattr(worker, "prepare_media_and_stems", None)
+    if not isinstance(gpu, GPUClient) or not callable(prepare_fn):
+        return gpu
+    if "bg_wav_out_path" not in inspect.signature(prepare_fn).parameters:
+        return gpu
+    local = copy.copy(gpu)
+    local._worker = _BgWavWorker(worker, bg_wav)
+    return local
+
+
+def _preload_next_engine(gpu: GPUClient, target: str, *, caller_owns_gpu: bool) -> None:
+    """Warm the next stage's engine in the background while the agent thinks. Never raises.
+
+    Skipped for an in-process worker this stage created itself: that process is about to exit, which would
+    waste the load and orphan the detached `audiocpp_server`.
+    """
+    if os.environ.get("LIBREDUB_DISABLE_PRELOAD", "").strip() == "1":
+        return
+    if not caller_owns_gpu and getattr(gpu, "_worker", None) is not None:
+        return
+    try:
+        preload = getattr(gpu, "preload", None) or getattr(gpu, "preload_engine", None)
+        if callable(preload):
+            preload(target)
+    except Exception:
+        pass
+
+
 # ----------------------------------------------------------------------
 # Step 1: Prepare
 # ----------------------------------------------------------------------
@@ -131,27 +177,36 @@ def run_prepare_stage(
         f"Stage 1 (Prepare): separating stems, tracking faces"
         f"{', and transcribing with Whisper v3 Turbo' if with_whisper else ''} on {gpu.backend_name}..."
     )
-    bg_flac, stats, raw_tracks = gpu.prepare(
-        video_bytes,
-        stage_job_id=job_id,
-        transcribe=with_whisper,
-        source_lang=source_lang,
-    )
-    bg_flac_path = work_dir / "bg_stem.flac"
     bg_wav = work_dir / "bg_stem.wav"
-    bg_flac_path.write_bytes(bg_flac)
-    run_ffmpeg(
-        ["-i", str(bg_flac_path), "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(bg_wav)],
-        ffmpeg_bin=settings.ffmpeg_bin,
-    )
-    bg_flac_path.unlink(missing_ok=True)
+    bg_wav_partial = work_dir / "bg_stem.partial.wav"
+    bg_wav_partial.unlink(missing_ok=True)
+    proxy_mp4 = prep_dir / "proxy.mp4"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Compact proxy for native audio/video agents (and lightweight preview), encoded while the GPU works
+        f_proxy = pool.submit(transcode_director_proxy, source_video, proxy_mp4, ffmpeg_bin=settings.ffmpeg_bin)
+        bg_flac, stats, raw_tracks = _client_writing_bg_wav(gpu, bg_wav_partial).prepare(
+            video_bytes,
+            stage_job_id=job_id,
+            transcribe=with_whisper,
+            source_lang=source_lang,
+        )
+        f_proxy.result()
+
+    if bg_flac:
+        bg_flac_path = work_dir / "bg_stem.flac"
+        bg_flac_path.write_bytes(bg_flac)
+        run_ffmpeg(
+            ["-i", str(bg_flac_path), "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(bg_wav)],
+            ffmpeg_bin=settings.ffmpeg_bin,
+        )
+        bg_flac_path.unlink(missing_ok=True)
+    elif bg_wav_partial.exists():
+        bg_wav_partial.replace(bg_wav)
+    else:
+        raise RuntimeError("Stage 1 returned no background stem.")
 
     vocal_env = list(stats.get("vocal_env_25hz_db") or [])
     speech_windows = extract_vocal_windows_from_envelope(vocal_env, fps=FPS)
-
-    # Compact proxy for native audio/video agents (and lightweight preview)
-    proxy_mp4 = prep_dir / "proxy.mp4"
-    transcode_director_proxy(source_video, proxy_mp4, ffmpeg_bin=settings.ffmpeg_bin)
 
     # Shot overview contact sheet (for visual speaker context on text+image agents)
     overview_jpg = _build_overview_contact_sheet(
@@ -184,6 +239,7 @@ def run_prepare_stage(
         "total_frames": int(raw_tracks.get("total_frames") or 0),
     }
     _write_json(prep_dir / "state.json", state)
+    _preload_next_engine(gpu, "drama3", caller_owns_gpu=gpu_client is not None)
 
     summary = {
         "work_dir": str(work_dir),
@@ -309,7 +365,10 @@ def run_voice_stage(
     # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
     # Subtract any shots already resolved in an existing face_overrides.json so re-runs report 0 once handled.
     turns = build_speaker_render_turns(
-        placed_segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS
+        placed_segments,
+        total_frames=int(raw_tracks.get("total_frames") or 0),
+        fps=FPS,
+        cut_indices=raw_tracks.get("cut_indices") or [],
     )
     _clear, unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
     existing_overrides_path = work_dir / "face_overrides.json"
@@ -407,6 +466,9 @@ def run_voice_stage(
         "ambiguous_shots_json": ambig_json_out,
         "face_overrides_target": str(work_dir / "face_overrides.json"),
     }
+    if summary["flagged_timing_count"] == 0:
+        # Clean timing means render comes next; otherwise the agent re-runs voice and Drama 3 must stay loaded.
+        _preload_next_engine(gpu, "tbdub", caller_owns_gpu=gpu_client is not None)
     log(
         f"Voice done in {voice_state['voice_s']:.1f}s "
         f"(flagged_timing={summary['flagged_timing_count']}, ambiguous_shots={summary['ambiguous_shots_count']})."
@@ -463,7 +525,12 @@ def run_render_stage(
     target_lang = str(vstate.get("target_lang") or "es")
 
     # Resolve faces: Light-ASD clear + agent face_overrides.json
-    turns = build_speaker_render_turns(segments, total_frames=int(raw_tracks.get("total_frames") or 0), fps=FPS)
+    turns = build_speaker_render_turns(
+        segments,
+        total_frames=int(raw_tracks.get("total_frames") or 0),
+        fps=FPS,
+        cut_indices=raw_tracks.get("cut_indices") or [],
+    )
     clear, _unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
     overrides: dict[tuple[int, str], int | None] = {}
     ov_path = face_overrides_path or (work_dir / "face_overrides.json")

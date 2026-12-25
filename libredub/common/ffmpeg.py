@@ -100,28 +100,32 @@ def transcode_director_proxy(
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Create a compact <=640px (longest edge) H.264 + 96k AAC proxy MP4 for agent inspection."""
+    """Create a compact <=640px (longest edge) H.264 + 96k AAC proxy MP4 for agent inspection.
+
+    Uses hardware `h264_nvenc` with automatic `libx264` fallback.
+    """
     proxy_mp4.parent.mkdir(parents=True, exist_ok=True)
-    run_ffmpeg(
-        [
-            "-i",
-            str(source_video),
-            "-vf",
-            _longest_edge_scale_filter(640),
-            "-c:v",
-            "libx264",
-            "-crf",
-            "26",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "96k",
-            str(proxy_mp4),
-        ],
-        ffmpeg_bin=ffmpeg_bin,
+    plans = (
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-pix_fmt", "yuv420p"],
+        ["-c:v", "libx264", "-crf", "26", "-preset", "fast", "-pix_fmt", "yuv420p"],
     )
-    return proxy_mp4
+    tmp = proxy_mp4.with_name(f"{proxy_mp4.stem}.partial.mp4")
+    error = ""
+    try:
+        for codec in plans:
+            try:
+                run_ffmpeg(
+                    ["-i", str(source_video), "-vf", _longest_edge_scale_filter(640), *codec,
+                     "-c:a", "aac", "-b:a", "96k", str(tmp)],
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+            except RuntimeError as exc:
+                error = str(exc)
+                continue
+            if tmp.exists() and tmp.stat().st_size > 0:
+                tmp.replace(proxy_mp4)
+                return proxy_mp4
+            error = "FFmpeg wrote no output"
+    finally:
+        tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"Proxy transcode failed for {source_video}: {error}")

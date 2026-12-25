@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from libredub.stage1_prepare.gpu_active_speaker import _compute_mfcc_13
-from libredub.stage1_prepare.gpu_faces import _decode_retinaface_detections
+from libredub.stage1_prepare.gpu_active_speaker import (
+    _asd_crop_box,
+    _asd_warp_matrix,
+    _compute_mfcc_13,
+    _extract_tracks_and_asd_gpu,
+    _keyframe_dims,
+    _layout_track_labels,
+    _pick_keyframe_rel,
+)
+from libredub.stage1_prepare.gpu_faces import _decode_retinaface_detections, _landmarks_plausible
 from libredub.stage1_prepare.gpu_tracking import (
     _interpolate_track_landmarks,
     _merge_scene_cuts,
@@ -240,3 +249,321 @@ def test_ocsort_carries_landmarks_and_interpolates_with_legacy_fallback() -> Non
     # Legacy 7-tuple observations (no landmarks) return None cleanly
     legacy_obs = {k: v[:7] for k, v in obs.items()}
     assert _interpolate_track_landmarks(legacy_obs, 20) is None
+
+
+# ----------------------------------------------------------------------
+# Face filters, keyframes and single-pass Light-ASD crops
+# ----------------------------------------------------------------------
+_FRONTAL = ((0.30, 0.38), (0.70, 0.38), (0.50, 0.58), (0.35, 0.78), (0.65, 0.78))
+
+
+def _det(x: float, y: float, w: float, h: float, score: float = 0.99, layout=_FRONTAL) -> tuple:
+    """8-tuple detection for a face box; `layout` holds box-relative landmarks (None = legacy 7-tuple)."""
+    base = (x + w / 2, y + h / 2, x, y, x + w, y + h, score)
+    return base if layout is None else (*base, tuple((x + lx * w, y + ly * h) for lx, ly in layout))
+
+
+def _flipped(layout) -> tuple:
+    return tuple((lx, 1.0 - ly) for lx, ly in layout)
+
+
+def test_landmarks_plausible_accepts_real_poses_and_rejects_non_faces() -> None:
+    box = (100.0, 50.0, 200.0, 180.0)
+
+    def _ok(layout) -> bool:
+        return _landmarks_plausible(box, [(100.0 + lx * 100.0, 50.0 + ly * 130.0) for lx, ly in layout])
+
+    profile = ((0.20, 0.38), (0.20, 0.38), (-0.05, 0.56), (0.18, 0.78), (0.18, 0.78))
+    three_quarter = ((0.15, 0.36), (0.45, 0.38), (0.15, 0.58), (0.20, 0.78), (0.42, 0.80))
+    rolled_40deg = ((0.45, 0.22), (0.80, 0.50), (0.48, 0.55), (0.22, 0.62), (0.48, 0.85))
+    assert _ok(_FRONTAL) and _ok(profile) and _ok(three_quarter) and _ok(rolled_40deg)
+
+    assert not _ok(_flipped(_FRONTAL))  # upside-down
+    assert not _ok(((0.5, 0.5),) * 5)  # collapsed to a point
+    assert not _ok((*_FRONTAL[:2], (0.5, 0.10), *_FRONTAL[3:]))  # nose above the eyes
+    assert not _ok((*_FRONTAL[:2], (0.5, 1.10), *_FRONTAL[3:]))  # nose below the mouth
+    assert not _ok(((1.6, 0.38), *_FRONTAL[1:]))  # scattered far outside the box
+    assert not _ok(((float("nan"), 0.38), *_FRONTAL[1:]))
+    assert not _landmarks_plausible(box, [1.0, 2.0])
+    # Flat 10-value landmarks are accepted too
+    assert _landmarks_plausible(box, [v for lx, ly in _FRONTAL for v in (100.0 + lx * 100.0, 50.0 + ly * 130.0)])
+
+
+def test_ocsort_spawns_at_070_and_byte_keeps_low_confidence_profiles() -> None:
+    def _run(scores: list[float], layout=_FRONTAL) -> list[dict]:
+        faces = [[_det(400 + 2 * f, 200, 120, 150, sc, layout)] for f, sc in enumerate(scores)]
+        return _track_shot_ocsort(faces, 0, len(faces), 1280, 720)
+
+    # Never reaching 0.70 spawns nothing (0.55 used to be enough), with or without landmarks
+    assert _run([0.65] * 30) == []
+    assert _run([0.65] * 30, layout=None) == []
+    # Once spawned, a face dropping to 0.30 (side profile, motion blur) stays on one track throughout
+    tracks = _run([0.95] * 5 + [0.30] * 20 + [0.95] * 5)
+    assert len(tracks) == 1
+    assert sorted(tracks[0]["obs"]) == list(range(30))
+
+
+def test_ocsort_only_gates_track_spawning_on_landmarks() -> None:
+    inverted = _flipped(_FRONTAL)
+    never_a_face = [[_det(400, 200, 120, 150, 0.95, inverted)] for _ in range(30)]
+    assert _track_shot_ocsort(never_a_face, 0, 30, 1280, 720) == []
+    # Legacy 7-tuples carry no landmarks and still spawn
+    legacy = [[_det(400, 200, 120, 150, 0.95, None)] for _ in range(30)]
+    assert len(_track_shot_ocsort(legacy, 0, 30, 1280, 720)) == 1
+    # A running track keeps going through frames whose landmarks go bad
+    mixed = [[_det(400, 200, 120, 150, 0.95, _FRONTAL if f < 5 else inverted)] for f in range(30)]
+    tracks = _track_shot_ocsort(mixed, 0, 30, 1280, 720)
+    assert len(tracks) == 1 and len(tracks[0]["obs"]) == 30
+
+
+def test_ocsort_drops_edge_corner_track_beside_dominant_face() -> None:
+    # Charade S01: 193x256 foreground face + chair corner in the top-right edge for 62% of the shot
+    def _shot(corner: tuple, corner_frames: range, face: tuple = (602, 149, 193, 256)) -> list[dict]:
+        faces = [[_det(*face)] + ([_det(*corner)] if f in corner_frames else []) for f in range(130)]
+        return _track_shot_ocsort(faces, 0, 130, 1280, 720)
+
+    corner = (1180, 0, 90, 115)
+    assert [round(t["cx"]) for t in _shot(corner, range(32, 112))] == [698]
+    # Kept: present all shot, away from the edge, or no dominant face to compare with
+    assert len(_shot(corner, range(130))) == 2
+    assert len(_shot((1100, 60, 90, 115), range(32, 112))) == 2
+    assert len(_shot(corner, range(32, 112), face=(602, 149, 110, 140))) == 2
+    # Kept: a second speaker leaning in from the edge at a comparable size
+    assert len(_shot((1100, 100, 178, 200), range(32, 112))) == 2
+    # Without `full_h` the frame geometry is unknown, so nothing is dropped
+    faces = [[_det(602, 149, 193, 256)] + ([_det(*corner)] if 32 <= f < 112 else []) for f in range(130)]
+    assert len(_track_shot_ocsort(faces, 0, 130, 1280)) == 2
+
+
+def test_ocsort_drops_tiny_flicker_but_keeps_mid_ground_speakers() -> None:
+    # Charade S06 (127 frames): wide shot, mid-ground speakers, and passers-by of 14-21% coverage
+    faces = []
+    for f in range(127):
+        fr = [_det(303, 86, 56, 90), _det(560, 300, 85, 124)]
+        if f < 97:
+            fr.append(_det(897, 311, 59, 74))  # small (4366 px) but present 76% of the shot
+        if 90 <= f < 108:
+            fr.append(_det(1060, 301, 32, 49))
+        if 27 <= f < 54:
+            fr.append(_det(760, 378, 47, 47))
+        faces.append(fr)
+    tracks = _track_shot_ocsort(faces, 0, 127, 1280, 720)
+    assert [round(t["cx"]) for t in tracks] == [331, 602, 926]
+
+    # The only face of a shot survives, however small and brief
+    alone = [[_det(760, 378, 47, 47)] if 27 <= f < 54 else [] for f in range(127)]
+    assert len(_track_shot_ocsort(alone, 0, 127, 1280, 720)) == 1
+
+
+def test_ocsort_min_obs_rejects_four_frame_flicker_but_not_very_short_shots() -> None:
+    faces = [[_det(400, 200, 120, 150)] if f < 4 else [] for f in range(30)]
+    assert _track_shot_ocsort(faces, 0, 30, 1280, 720) == []
+    assert len(_track_shot_ocsort(faces, 0, 4, 1280, 720)) == 1
+
+
+def test_keyframe_prefers_midpoint_over_frame_zero_on_ties() -> None:
+    face = {k: _det(500, 150, 190, 250) for k in range(100)}
+    assert _pick_keyframe_rel([face], [[0, 99]], 100) == 50
+    assert _pick_keyframe_rel([{0: face[0]}], [[0, 0]], 1) == 0
+
+    # Most faces still wins over the midpoint, taking the tie closest to it
+    late = {k: _det(900, 150, 190, 250) for k in range(80, 100)}
+    assert _pick_keyframe_rel([face, late], [[0, 99], [80, 99]], 100) == 80
+
+
+def test_keyframe_prefers_detected_plausible_and_larger_faces_in_middle_half() -> None:
+    def _pick(face_at) -> int:
+        obs = {k: fc for k in range(100) if (fc := face_at(k)) is not None}
+        return _pick_keyframe_rel([obs], [[0, 99]], 100)
+
+    # Midpoint falls in a detection gap / on implausible landmarks: step to the nearest good frame
+    assert _pick(lambda k: None if 45 <= k <= 56 else _det(500, 150, 190, 250)) == 44
+    bad = _flipped(_FRONTAL)
+    assert _pick(lambda k: _det(500, 150, 190, 250, layout=bad if 45 <= k <= 56 else _FRONTAL)) == 44
+    # A clearly larger face later in the middle half wins; one outside the middle half does not
+    assert _pick(lambda k: _det(500, 150, 190 * (1.5 if k >= 65 else 1), 250)) == 65
+    assert _pick(lambda k: _det(500, 150, 190 * (1.5 if k >= 90 else 1), 250)) == 50
+
+
+def test_keyframe_dims_and_label_layout_keep_every_label_readable() -> None:
+    assert [_keyframe_dims(n) for n in (1, 3, 4, 8)] == [(512, 288), (512, 288), (640, 360), (640, 360)]
+
+    # Charade S06 keyframe boxes scaled to 640x360, plus faces in the image corners
+    s06 = [(151, 43, 180, 88), (212, 192, 241, 234), (247, 203, 271, 242), (256, 173, 287, 215),
+           (428, 189, 451, 214), (449, 156, 478, 197), (484, 151, 501, 175), (487, 147, 507, 179)]  # fmt: skip
+    corners = [(1, 1, 40, 50), (600, 1, 638, 50), (1, 310, 40, 358), (600, 310, 638, 358)]
+    for boxes in (s06, corners):
+        labels = _layout_track_labels(boxes, [(24, 20)] * len(boxes), 640, 360)
+        for i, (x1, y1, x2, y2) in enumerate(labels):
+            assert 0 <= x1 and 0 <= y1 and x2 <= 640 and y2 <= 360
+            for ox1, oy1, ox2, oy2 in labels[:i]:
+                assert x2 <= ox1 or ox2 <= x1 or y2 <= oy1 or oy2 <= y1
+
+
+def test_asd_crop_from_detector_size_gray_matches_full_res_coordinates() -> None:
+    from scipy.ndimage import map_coordinates
+
+    full_w, full_h, det_w, det_h = 1280, 720, 640, 352  # sx=0.5 but sy=0.489: axes scale differently
+    box = _asd_crop_box(700.3, 300.7, 128.4)
+    assert box == (521, 172, 880, 532)
+
+    def _source_xy(sx: float, sy: float) -> tuple[np.ndarray, np.ndarray]:
+        m = _asd_warp_matrix(box, sx, sy)
+        d = np.arange(112, dtype=np.float64)
+        # Pixel index -> continuous full-frame position (pixel centres sit at +0.5)
+        return (m[0, 0] * d + m[0, 2] + 0.5) / sx, (m[1, 1] * d + m[1, 2] + 0.5) / sy
+
+    full_x, full_y = _source_xy(1.0, 1.0)
+    det_x, det_y = _source_xy(det_w / full_w, det_h / full_h)
+    assert np.allclose(full_x, det_x) and np.allclose(full_y, det_y)
+    # The input is the central half of the crop box
+    assert np.allclose([full_x.mean(), full_y.mean()], [(521 + 880) / 2, (172 + 532) / 2])
+    assert np.isclose(full_x[-1] - full_x[0], 111 * (880 - 521) / 224)
+
+    # Same gray values, sampled from the same scene rendered at both sizes
+    def _scene(w: int, h: int) -> np.ndarray:
+        x = (np.arange(w) + 0.5) / w
+        y = (np.arange(h) + 0.5) / h
+        return 128.0 + 60.0 * np.sin(14.0 * x)[None, :] + 50.0 * np.cos(11.0 * y)[:, None]
+
+    def _crop(w: int, h: int) -> np.ndarray:
+        m = _asd_warp_matrix(box, w / full_w, h / full_h)
+        d = np.arange(112, dtype=np.float64)
+        yy, xx = np.meshgrid(m[1, 1] * d + m[1, 2], m[0, 0] * d + m[0, 2], indexing="ij")
+        return map_coordinates(_scene(w, h), [yy, xx], order=1)
+
+    assert np.max(np.abs(_crop(full_w, full_h) - _crop(det_w, det_h))) < 0.5
+
+
+def test_asd_crop_112_matches_resize_and_pads_off_frame() -> None:
+    cv2 = pytest.importorskip("cv2")
+    from libredub.stage1_prepare.gpu_active_speaker import _asd_crop_112
+
+    rng = np.random.default_rng(0)
+    full = cv2.GaussianBlur(rng.integers(0, 256, (720, 1280), dtype=np.uint8), (0, 0), 6)
+    full = cv2.normalize(full, None, 0, 255, cv2.NORM_MINMAX)
+    x1, y1, x2, y2 = box = _asd_crop_box(700.3, 300.7, 128.4)
+    reference = cv2.resize(full[y1:y2, x1:x2], (224, 224), interpolation=cv2.INTER_LINEAR)[56:168, 56:168]
+    crop = _asd_crop_112(full, box, 1280, 720)
+    assert crop.shape == (112, 112) and crop.dtype == np.uint8
+    assert np.mean(np.abs(crop.astype(int) - reference)) < 1.0
+
+    det = cv2.resize(full, (640, 352), interpolation=cv2.INTER_AREA)
+    assert np.mean(np.abs(_asd_crop_112(det, box, 1280, 720).astype(int) - reference)) < 3.0
+    # Off-frame area uses the neutral 110 fill
+    assert np.all(_asd_crop_112(full, _asd_crop_box(-900.0, 300.0, 100.0), 1280, 720) == 110)
+
+
+def test_downscaled_gray_restores_full_res_sharpness() -> None:
+    cv2 = pytest.importorskip("cv2")
+    from libredub.stage1_prepare.gpu_active_speaker import _asd_crop_112, _downscaled_gray
+
+    # Softened Light-ASD input reads as speech, so RAM crops must keep the detail level of full-res ones
+    noise = np.random.default_rng(0).integers(0, 256, (720, 1280, 3), dtype=np.uint8)
+    # sigma 1 loses about as much detail (~40%) in the downscale as real mid-ground film faces do
+    full = cv2.normalize(cv2.GaussianBlur(noise, (0, 0), 1), None, 0, 255, cv2.NORM_MINMAX)
+    det = cv2.resize(full, (640, 352), interpolation=cv2.INTER_AREA)
+    box = _asd_crop_box(700.0, 300.0, 60.0)
+
+    def _detail(gray: np.ndarray) -> float:
+        return float(cv2.Laplacian(_asd_crop_112(gray, box, 1280, 720), cv2.CV_64F).std())
+
+    target = _detail(cv2.cvtColor(full, cv2.COLOR_BGR2GRAY))
+    plain = _detail(cv2.cvtColor(det, cv2.COLOR_BGR2GRAY))
+    assert plain < target
+    assert abs(_detail(_downscaled_gray(det)) - target) < abs(plain - target)
+    flat = np.full((352, 640, 3), 140, dtype=np.uint8)
+    assert np.all(_downscaled_gray(flat) == 140)
+
+
+@pytest.mark.parametrize(("n_faces", "dims"), [(1, (512, 288)), (3, (512, 288)), (4, (640, 360)), (8, (640, 360))])
+def test_render_keyframe_jpg_is_native_size(n_faces: int, dims: tuple[int, int]) -> None:
+    pytest.importorskip("cv2")
+    image = pytest.importorskip("PIL.Image")
+    import io
+
+    from libredub.stage1_prepare.gpu_active_speaker import _render_keyframe_jpg
+
+    boxes = [[100.0 + 140 * i, 200.0, 190.0 + 140 * i, 320.0] for i in range(n_faces)]
+    jpg = _render_keyframe_jpg(np.full((720, 1280, 3), 90, dtype=np.uint8), boxes, 1280, 720)
+    img = image.open(io.BytesIO(jpg))
+    assert img.format == "JPEG" and img.size == dims
+
+
+def test_extract_reads_video_once_and_streams_long_videos(tmp_path, monkeypatch) -> None:
+    cv2 = pytest.importorskip("cv2")
+    image = pytest.importorskip("PIL.Image")
+    import io
+    import wave
+
+    # Frame brightness encodes the frame index, so crops and keyframes can be traced back to their frame
+    n = 40
+    video, vocals = tmp_path / "v.mp4", tmp_path / "a.wav"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (1280, 720))
+    for f in range(n):
+        writer.write(np.full((720, 1280, 3), 30 + 5 * f, dtype=np.uint8))
+    writer.release()
+    with wave.open(str(vocals), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * int(16000 * n / 25))
+
+    reads = []
+    real_capture = cv2.VideoCapture
+    cap = real_capture(str(video))
+    levels = [cv2.cvtColor(cap.read()[1], cv2.COLOR_BGR2GRAY).mean() for _ in range(n)]  # as decoded, ~5 apart
+    cap.release()
+
+    class _CountingCapture:
+        def __init__(self, path: str) -> None:
+            self._cap = real_capture(path)
+
+        def read(self):
+            reads.append(1)
+            return self._cap.read()
+
+        def __getattr__(self, name: str):
+            return getattr(self._cap, name)
+
+    monkeypatch.setattr(cv2, "VideoCapture", _CountingCapture)
+
+    class _Faces:
+        provider = "fake"
+
+        def detect_dims(self, w: int, h: int) -> tuple[int, int]:
+            return 640, 352
+
+        def detect_batch(self, frames, *, full_w: int, full_h: int) -> list[list[tuple]]:
+            return [[_det(500, 200, 190, 250)] for _ in frames]
+
+    class _Asd:
+        def __init__(self) -> None:
+            self.crops: list[np.ndarray] = []
+
+        def score_track(self, mfcc: np.ndarray, crops: np.ndarray) -> list[float]:
+            assert mfcc.shape == (4 * len(crops), 13)
+            self.crops.append(crops)
+            return [1.0] * len(crops)
+
+    def _run(max_ram: int) -> tuple[dict, np.ndarray, int]:
+        reads.clear()
+        asd = _Asd()
+        out = _extract_tracks_and_asd_gpu(str(video), _Faces(), asd, vocals, max_ram_gray_frames=max_ram)
+        return out, asd.crops[0], len(reads)
+
+    ram, ram_crops, ram_reads = _run(n)
+    stream, stream_crops, stream_reads = _run(n - 1)
+    assert ram["stats"]["asd_frames_from"] == "ram" and stream["stats"]["asd_frames_from"] == "stream"
+    assert ram_reads == n + 1 + 1  # one pass (plus its end-of-file read) and a single keyframe
+    assert stream_reads == 2 * n + 1
+
+    for out, crops in ((ram, ram_crops), (stream, stream_crops)):
+        assert crops.shape == (n, 112, 112)
+        assert np.allclose(crops.mean(axis=(1, 2)), levels, atol=1.0)
+        (shot,) = out["shots"]
+        assert (shot["s0"], shot["s1"], shot["keyframe_idx"]) == (0, n, n // 2)
+        assert shot["tracks"][0]["asd_scores"] == [1.0] * n
+        img = image.open(io.BytesIO(shot["keyframe_jpg"]))
+        assert img.size == (512, 288)
+        assert abs(img.convert("L").getpixel((20, 270)) - levels[n // 2]) <= 2.0

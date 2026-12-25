@@ -69,7 +69,8 @@ def build_contact_sheet_ffmpeg(
     """Assemble a high-legibility shot contact sheet JPEG via FFmpeg (~0.2s, 0 PIL/cv2 deps).
 
     Uses larger 512x288 tiles in a 3-column grid (or 480x270 in 4 columns for >12 shots) so
-    multi-face track labels (`T0..T7`) remain readable without manual zoom-cropping.
+    multi-face track labels (`T0..T7`) remain readable without manual zoom-cropping. Stage 1 keyframes come in at
+    512x288 (used as is) or 640x360 (4+ faces, scaled down), so no tile is ever upscaled.
     """
     panels = [c for c in anchor_candidates if c.get("keyframe_jpg")]
     if not panels:
@@ -107,7 +108,7 @@ def build_contact_sheet_ffmpeg(
 
             lbl = f"[p{idx}]"
             filter_parts.append(
-                f"[{idx}:v]scale={cell_w}:{img_h},"
+                f"[{idx}:v]scale={cell_w}:{img_h}:flags=lanczos,setsar=1,"
                 f"pad={cell_w}:{cell_h}:0:{bar_h}:color=0x181c24,"
                 f"drawtext=text='{hdr1}':x=8:y={y1}:fontsize={font_sz}:fontcolor=white,"
                 f"drawtext=text='{hdr2}':x=8:y={y2}:fontsize={font_sz}:fontcolor=0xa0f0ff,"
