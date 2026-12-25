@@ -178,7 +178,9 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             if _TIMING_LIKE_RE.match(ln):
                 raise ValueError(f"{_NO_TIMING_ERROR}: {ln!r}")
             starts_note = ln.startswith("NOTE ") or ln == "NOTE"
-            in_note = starts_note or (in_note and _NOTE_CONTINUATION_RE.match(ln) is not None)
+            # Below the dialogue, a note goes on to the end of the block unless a voice tag shows speech
+            continues_note = _NOTE_CONTINUATION_RE.match(ln) or (body_lines and not re.search(r"</?v\b", ln))
+            in_note = starts_note or (in_note and bool(continues_note))
             if not in_note:
                 body_lines.append(ln)
                 continue
@@ -208,7 +210,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             elif payload_raw:
                 has_unlabelled_cue = True
 
-        if any(name.strip() != speaker_id for name in _VOICE_TAG_RE.findall(cue_text)):
+        if any(not vm or name.strip() != speaker_id for name in _VOICE_TAG_RE.findall(cue_text)):
             raise ValueError(f"Script cue must have one speaker, with its <v> tag at the start of the text: {block!r}")
 
         cue_text = re.sub(r"</v>\s*$", "", cue_text).strip()

@@ -271,6 +271,24 @@ def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap:
 
 
 @pytest.mark.parametrize(
+    ("note", "source", "style"),
+    [
+        ("NOTE source: I told him this:\nwe are leaving tonight\nstyle: calm", "I told him this:", "calm"),
+        ("NOTE He mumbles here,\nso I guessed the last word.", "Un.", ""),
+    ],
+    ids=["wrapped_source", "two_line_comment"],
+)
+@pytest.mark.parametrize("gap", ["", "\n"], ids=["no_gap", "blank_line"])
+def test_every_line_of_a_note_touching_the_dialogue_is_left_unspoken(
+    tmp_path: Path, note: str, source: str, style: str, gap: str
+) -> None:
+    script = f"00:01.000 --> 00:02.000\n<v A0>Un.</v>\n{note}\n{gap}2\n00:03.000 --> 00:04.000\n<v A0>Deux.</v>\n"
+    first, second = _parse_script(tmp_path, script).segments
+    assert (first.translated_text, first.text, first.delivery_style) == ("Un.", source, style)
+    assert second.translated_text == "Deux."
+
+
+@pytest.mark.parametrize(
     ("old", "new", "quoted"),
     [
         ("00:00:03.000 -->", "00:00:03;000 -->", "00:00:03;000 --> 00:00:04.000"),
@@ -285,13 +303,16 @@ def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap:
         ("00:00:04.000\n", "00:00:04.000\n\n", "<v B0>Deux."),
         ("00:00:04.000", "00:00:02.000", "00:00:03.000 --> 00:00:02.000"),
         ("Deux.</v>", "Deux.</v>\n<v A0>Trois.</v>", "<v A0>Trois."),
+        ("\n\nNOTE source: Two\nstyle: angry\n\n2\n00:00:03.000 --> 00:00:04.000", "\nNOTE source: Two", "<v B0>Deux."),
         ("<v B0>", "- <v B0>", "at the start of the text"),
+        ("<v B0>", "NOTE He mumbles here,\nso I guessed.\n<v SPEAKER_00>", "at the start of the text"),
         ("<v B0>", "[Laughs] ", "[Laughs] Deux."),
     ],
     ids=[
         "bad_timestamp", "bracketed_timing", "short_arrow_untagged", "short_arrow_touches_note", "no_timing_under_note",
         "bad_timing_touches_cue", "unicode_arrow_touches_cue", "second_paragraph", "countdown_without_timing", "blank_line_below_timing",
-        "ends_before_start", "two_speakers", "dash_before_speaker", "bracketed_sound",
+        "ends_before_start", "two_speakers", "no_timing_under_touching_note", "dash_before_speaker",
+        "wrapped_note_above_dialogue", "bracketed_sound",
     ],
 )
 def test_script_cue_that_cannot_be_dubbed_as_written_is_reported(tmp_path: Path, old: str, new: str, quoted: str) -> None:
