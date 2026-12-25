@@ -40,6 +40,13 @@ def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:
     assert 2.7 <= windows[1][0] <= 2.9 and 4.3 <= windows[1][1] <= 4.5
 
 
+def test_extract_vocal_windows_finds_the_only_line_of_a_mostly_silent_clip() -> None:
+    env = [-75.0] * 2500
+    assert extract_vocal_windows_from_envelope(env) == []
+    env[500:600] = [-15.0] * 100  # 4 s of 100 s
+    assert extract_vocal_windows_from_envelope(env) == [(20.0, 24.0)]
+
+
 def test_extract_vocal_windows_preserves_quiet_chuckle_despite_later_shouting() -> None:
     # 10 seconds @ 25 fps = 250 frames:
     # - 0.72s-2.56s (f18-f64): normal dialogue (-15 dB)

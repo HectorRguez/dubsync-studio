@@ -166,8 +166,11 @@ def extract_vocal_windows_from_envelope(
     vals = [float(x) for x in vocal_rms_db]
     sorted_db = sorted(vals)
     p95_db = sorted_db[int(0.95 * (n_f - 1))]
-    if p95_db < -60.0:
-        return []
+    if p95_db < -60.0:  # speech fills less than 5% of the clip, or there is none
+        audible = [v for v in sorted_db if v >= -58.0]
+        if not audible:
+            return []
+        p95_db = audible[int(0.95 * (len(audible) - 1))]
 
     core_db = max(-58.0, p95_db - 22.0)
     tail_db = max(-58.0, p95_db - 30.0)
