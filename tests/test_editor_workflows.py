@@ -217,6 +217,11 @@ def test_note_inside_a_cue_is_metadata_not_dialogue(tmp_path: Path, note: str) -
         (" | tgt", "\ntgt"),
         (" | ", "\n"),
         (" | ", " |\n  "),
+        ("00:01.000-00:03.000, 00:05.000-00:07.000", "00:01,000-00:03,000, 00:05,000-00:07,000"),
+        ("00:01.000-00:03.000, 00:05.000-00:07.000", "00:01,0-00:03,0,00:05,00-00:07,00"),
+        ("00:01.000-00:03.000, 00:05.000-00:07.000", "1,000-3,000, 5,0-7,0"),
+        ("00:01.000-00:03.000, 00:05.000-00:07.000", "00:01-00:03,00:05-00:07"),
+        ("00:01.000-00:03.000, 00:05.000-00:07.000", "1-3,5-7"),
         ("00:03.000, ", "00:03.000,\n"),
         ("00:03.000, ", "00:03.000\n"),
         ("Bright female alto", "Bright\nfemale alto"),
@@ -229,7 +234,7 @@ def test_note_inside_a_cue_is_metadata_not_dialogue(tmp_path: Path, note: str) -
         ("Woman in red", "Woman in red\nSPEAKER_01 | ref: 00:11-00:13 | voice: Male baritone"),
     ],
 )
-def test_wrapped_header_and_speaker_notes_are_read_whole(tmp_path: Path, old: str, new: str) -> None:
+def test_header_and_speaker_note_variants_are_read_whole(tmp_path: Path, old: str, new: str) -> None:
     notes = (
         "NOTE libredub: v1 | src=en | tgt=es | accent=Mexico City\n"
         "NOTE speaker S0 | ref: 00:01.000-00:03.000, 00:05.000-00:07.000 | voice: Bright female alto | visual: Woman in red\n"

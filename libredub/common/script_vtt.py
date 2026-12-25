@@ -49,8 +49,10 @@ _FIELD_BREAK_RE = re.compile(r"\||\n(?=(?:ref|voice|visual|src|source_lang|tgt|t
 _NO_TIMING_ERROR = (
     "Script text needs a timing line like 00:00:01.200 --> 00:00:03.480 directly above it (keep a comment in a NOTE block of its own)"
 )
+_REF_CLOCK = r"(?:(?:\d{1,2}:)?\d{1,2}:)?\d+"
+# After the end of a span, a comma is a decimal mark unless the digits behind it start the next span
 _RANGE_RE = re.compile(
-    r"((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)\s*[-–]\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)"
+    rf"({_REF_CLOCK}(?:[.,]\d+)?)\s*[-–]\s*({_REF_CLOCK}(?:\.\d+|,\d+(?![\d:]|\s*[-–]\s*\d))?)"
 )
 
 
