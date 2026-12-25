@@ -257,6 +257,9 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         r_render2 = client.post(f"/v1/jobs/{job_id}/render", headers=auth)
         assert r_render2.status_code == 200
         assert worker.rendered_jobs[0]["track_id"] == 1
+        # The second voice run was cached and free; the bill still includes the first one
+        assert voice["gpu_cost_usd"] > r_voice2.json()["gpu_cost_usd"] == 0.0
+        assert r_render2.json()["costs_usd"] == ren["costs_usd"]
         # The timeline of the first render does not belong to this one
         assert set(r_render2.json()["files"]) == {"final_dubbed_mp4", "metrics_json"}
         assert worker.audio_formats == [b"RIFF"]

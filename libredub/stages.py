@@ -363,7 +363,14 @@ def run_voice_stage(
         ambig_jpg.unlink(missing_ok=True)
         ambig_json.unlink(missing_ok=True)
 
+    voice_state_p = work_dir / "voice" / "voice_state.json"
+    voice_usd_total = voice.gpu_cost_usd
+    if voice_state_p.exists():
+        previous = json.loads(voice_state_p.read_text(encoding="utf-8"))
+        if previous.get("job_id") == job_id:  # a new prepare starts a new bill
+            voice_usd_total += previous["gpu_cost_usd"]
     voice_state = {
+        "job_id": job_id,
         "target_lang": options.target_lang,
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
         "dubbed_vocals_dry_wav": str(voice.dubbed_vocals_dry_wav),
@@ -372,9 +379,9 @@ def run_voice_stage(
         "segment_placements": {str(k): list(v) for k, v in voice.segment_placements.items()},
         "segments": [asdict(s) for s in placed_segments],
         "voice_s": round(time.monotonic() - t0, 2),
-        "gpu_cost_usd": voice.gpu_cost_usd,
+        "gpu_cost_usd": voice_usd_total,
     }
-    _write_json(work_dir / "voice" / "voice_state.json", voice_state)
+    _write_json(voice_state_p, voice_state)
 
     timing_report = work_dir / "voice" / "timing_report.json"
     summary = {
