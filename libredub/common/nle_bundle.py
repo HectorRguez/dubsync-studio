@@ -2,7 +2,7 @@
 
 Outputs an editor-ready folder alongside the standard dubbed MP4:
   - `media/source/<source_video>`                  (V1 original untouched master)
-  - `media/lipsync/shot_NNN_<SPEAKER>_alpha.mov`   (V2 trimmed ProRes 4444 straight-alpha mouth patches)
+  - `media/lipsync/shot_NNN_<SPEAKER>_alpha.mov`   (V2+ trimmed ProRes 4444 straight-alpha mouth patches)
   - `media/stems/bg_music_sfx.wav`                 (A1 48 kHz 24-bit PCM background stem)
   - `media/stems/dub_<SPEAKER>.wav`                (per-speaker continuous 48 kHz 24-bit dry stems)
   - `media/stems/clips/line_NNN_<SPEAKER>.wav`     (A2+ individual timed 48 kHz 24-bit line clips)
@@ -183,6 +183,24 @@ def _build_sparse_track_children(
     return children
 
 
+def _overlay_lanes(
+    alpha_spans: Sequence[tuple[AlphaOverlaySpan, str]], rate: float
+) -> list[list[tuple[int, int, str, str]]]:
+    """Split overlays into video tracks of `(start_f, dur_f, name, rel_url)`: two mouths moving at once need two tracks."""
+    lanes: list[list[tuple[int, int, str, str]]] = []
+    for span, rel_url in sorted(alpha_spans, key=lambda x: x[0].start_s):
+        sf = int(round(span.start_s * rate))
+        ef = max(sf + 1, int(round(span.end_s * rate)))
+        for lane in lanes:
+            if lane[-1][0] + lane[-1][1] <= sf:
+                break
+        else:
+            lane = []
+            lanes.append(lane)
+        lane.append((sf, ef - sf, span.mov_path.name, rel_url))
+    return lanes
+
+
 def build_otio_timeline(
     *,
     timeline_name: str,
@@ -203,13 +221,8 @@ def build_otio_timeline(
 
     tracks: list[dict[str, Any]] = [v1_track]
 
-    if alpha_spans:
-        v2_items: list[tuple[int, int, str, str]] = []
-        for span, rel_url in alpha_spans:
-            sf = int(round(span.start_s * rate))
-            ef = max(sf + 1, int(round(span.end_s * rate)))
-            v2_items.append((sf, ef - sf, span.mov_path.name, rel_url))
-        tracks.append(_otio_track("V2_LipSync_Alpha", "Video", _build_sparse_track_children(v2_items, rate)))
+    for idx, lane in enumerate(_overlay_lanes(alpha_spans, rate), start=2):
+        tracks.append(_otio_track(f"V{idx}_LipSync_Alpha", "Video", _build_sparse_track_children(lane, rate)))
 
     if bg_stem_rel_url:
         tracks.append(
@@ -346,17 +359,15 @@ def build_fcp7_xml(
         is_video=True,
     )
 
-    if alpha_spans:
-        v2 = ET.SubElement(video, "track")
-        for span, rel_url in sorted(alpha_spans, key=lambda x: x[0].start_s):
-            sf = int(round(span.start_s * rate))
-            ef = max(sf + 1, int(round(span.end_s * rate)))
+    for lane in _overlay_lanes(alpha_spans, rate):
+        vt = ET.SubElement(video, "track")
+        for sf, dur_f, name, rel_url in lane:
             _add_clipitem(
-                v2,
-                name=span.mov_path.name,
+                vt,
+                name=name,
                 rel_url=rel_url,
                 start_f=sf,
-                end_f=ef,
+                end_f=sf + dur_f,
                 is_video=True,
             )
 
@@ -563,6 +574,7 @@ def export_nle_bundle(
         "Track Layout:\n"
         "  V1   Original untouched master video\n"
         "  V2   Trimmed ProRes 4444 straight-alpha lip-sync mouth overlays (press D in Resolve / Shift+E in Premiere to bypass any shot)\n"
+        "  V3+  More of these overlays, only where two speakers' patches overlap in time\n"
         "  A1   Clean music & SFX stem (48 kHz 24-bit PCM WAV)\n"
         "  A2+  Per-speaker dry dialogue clips placed at exact timestamps (continuous stems also in media/stems/dub_*.wav)\n",
         encoding="utf-8",

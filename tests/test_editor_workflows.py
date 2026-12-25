@@ -195,7 +195,7 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
         speaker_dry_tracks={"SPEAKER_00": spk0_wav},
         aligned_clips=[AlignedClip(index=0, start_s=0.25, end_s=1.05, audio_path=line0_wav, speaker_id="SPEAKER_00")],
         alpha_overlays=[
-            AlphaOverlaySpan(start_s=0.25, end_s=0.5, mov_path=alpha_mov)
+            AlphaOverlaySpan(start_s=start_s, end_s=start_s + 0.25, mov_path=alpha_mov) for start_s in (0.25, 0.4, 0.75)
         ],
         segments=[SpeechSegment(index=0, start=0.25, end=1.05, text="Hi", speaker_id="SPEAKER_00", translated_text="Hola")],
     )
@@ -203,13 +203,15 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     otio = json.loads((bundle / "timeline.otio").read_text(encoding="utf-8"))
     assert otio["OTIO_SCHEMA"] == "Timeline.1"
     track_names = [t["name"] for t in otio["tracks"]["children"]]
-    assert track_names == ["V1_Original", "V2_LipSync_Alpha", "A1_Music_SFX", "A2_SPEAKER_00"]
-    # Frame counts at 24000/1001 fps: the overlay sits at 0.25-0.5 s and the dialogue line at 0.25-1.05 s
-    _v1, v2, _a1, a2 = (
+    assert track_names == ["V1_Original", "V2_LipSync_Alpha", "V3_LipSync_Alpha", "A1_Music_SFX", "A2_SPEAKER_00"]
+    # Frame counts at 24000/1001 fps: the dialogue line sits at 0.25-1.05 s and the overlays at 0.25, 0.4 and 0.75 s,
+    # where the second one overlaps the first and needs its own track
+    _v1, v2, v3, _a1, a2 = (
         [(ch["OTIO_SCHEMA"], ch["source_range"]["duration"]["value"]) for ch in t["children"]]
         for t in otio["tracks"]["children"]
     )
-    assert v2 == [("Gap.1", 6), ("Clip.2", 6)]
+    assert v2 == [("Gap.1", 6), ("Clip.2", 6), ("Gap.1", 6), ("Clip.2", 6)]
+    assert v3 == [("Gap.1", 10), ("Clip.2", 6)]
     assert a2 == [("Gap.1", 6), ("Clip.2", 19)]
     # Zero stray effects anywhere (prevents Resolve OTIO crash bug) and raw absolute paths (no file://)
     for t in otio["tracks"]["children"]:
@@ -243,7 +245,13 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     assert xml_root.findtext(".//sequence/rate/timebase") == "24"
     assert xml_root.findtext(".//sequence/rate/ntsc") == "TRUE"
     pathurls = [el.text or "" for el in xml_root.findall(".//file/pathurl")]
-    assert len(pathurls) == 4 and all(u.startswith("file://localhost/") for u in pathurls)
+    assert len(pathurls) == 6 and all(u.startswith("file://localhost/") for u in pathurls)
+
+    video_tracks = [
+        [(int(clip.findtext("start")), int(clip.findtext("end"))) for clip in track.findall("clipitem")]
+        for track in xml_root.findall(".//video/track")
+    ]
+    assert video_tracks == [[(0, 48)], [(6, 12), (18, 24)], [(10, 16)]]
 
     bg_info = json.loads(
         subprocess.check_output(
