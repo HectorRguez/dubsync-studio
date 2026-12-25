@@ -44,12 +44,23 @@ _BASE_LANG_DEFAULTS: dict[str, str] = {
     "zh": "zh-CN",
 }
 
-_ES_SPAIN_HINTS = ("spain", "españa", "espana", "castilian", "castellano", "madrid", "iberian", "peninsular", "es-es", "es_es")
-_ES_LATAM_HINTS = (
-    "latam", "latin", "mexic", "méxic", "colomb", "argentin", "chile", "peru", "perú",
-    "venezuel", "ecuador", "uruguay", "paraguay", "boliv", "guatemal", "cuba", "carib", "419", "mx",
+# Hints match from the start of a word, so "Mexican" counts as "mexic" but "Siberian" is not "iberian".
+_ES_SPAIN_RE = re.compile(
+    r"\b(spain|españa|espana|castilian|castellano|madrid|iberian|peninsular|es-es)",
+    re.IGNORECASE,
 )
-_EN_GB_HINTS = ("uk", "gb", "british", "britain", "england", "english", "london", "rp", "scottish", "irish", "welsh", "austral", "en-gb", "en_gb")
+_ES_LATAM_RE = re.compile(
+    r"\b(latam|latin|mexic|méxic|colomb|argentin|chile|peru|perú|venezuel|ecuador|uruguay|paraguay|boliv|guatemal"
+    r"|(afro)?(cuba|carib)|(419|(cd)?mx)\b)",
+    re.IGNORECASE,
+)
+# The first region named wins. "English" alone is no hint: with tgt=en it only names the language.
+_EN_REGION_RE = re.compile(
+    r"\b(?:(?P<us>america|united states|new england|(?:u\.?s|usa)\b)"
+    r"|british|britain|united kingdom|england|london|received pronunciation|scottish|scotland|irish|ireland"
+    r"|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp)\b)",
+    re.IGNORECASE,
+)
 
 _FEMALE_RE = re.compile(
     r"\b(female|woman|women|girl|lady|alto|mezzo|soprano|mother|mom|daughter|sister|actress|feminine|mujer|chica|femenin[ao])\b",
@@ -87,7 +98,7 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
     raw_lang = (target_lang or "").strip()
     norm = raw_lang.replace("_", "-").lower()
-    acc = (accent or "").strip().lower()
+    acc = (accent or "").replace("_", "-")
 
     # 1. Exact locale match on target_lang (e.g. "es-ES", "es_419", "en-GB", "pt-BR")
     if norm in by_lower:
@@ -97,14 +108,15 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
     # 2. Regional accent routing for languages with multiple bundled locales
     if base == "es":
-        if any(h in acc for h in _ES_SPAIN_HINTS):
+        if _ES_SPAIN_RE.search(acc):
             return "es-ES"
-        if any(h in acc for h in _ES_LATAM_HINTS):
+        if _ES_LATAM_RE.search(acc):
             return "es-419"
         return _BASE_LANG_DEFAULTS["es"]
 
     if base == "en":
-        if any(h in acc for h in _EN_GB_HINTS):
+        region = _EN_REGION_RE.search(acc)
+        if region and not region["us"]:
             return "en-GB"
         return _BASE_LANG_DEFAULTS["en"]
 

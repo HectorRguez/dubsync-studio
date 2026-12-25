@@ -107,6 +107,29 @@ def test_zero_api_key_defaults_to_bundled_native_anchors() -> None:
         resolve_anchor_locale("xx")
 
 
+@pytest.mark.parametrize(
+    ("lang", "locale", "accents"),
+    [
+        (
+            "en",
+            "en-US",
+            "en|English|American English|US English|en_US|General American|New England|Sharp American"
+            "|Milwaukee Midwestern|American, not British|U.S., not British|Ukrainian|English (United States)",
+        ),
+        (
+            "en",
+            "en-GB",
+            "British English|RP|Received Pronunciation English|London|UK|U.K. English|en_GB|England|Scottish|Irish|Welsh"
+            "|Australian|New Zealand English|British, not American|English (United Kingdom)|English (Ireland)",
+        ),
+        ("es", "es-ES", "es|Spanish|Castellano|España|Madrid|Iberian|es_ES|Platinum blonde voice"),
+        ("es", "es-419", "Latino|LATAM|Mexican|México|es-MX|es_419|CDMX|Colombian|Cuban|Afrocaribeño|Caribbean|Mexican with a Siberian edge"),
+    ],
+)
+def test_accent_hints_match_words_not_substrings(lang: str, locale: str, accents: str) -> None:
+    assert {a: resolve_anchor_locale(lang, a) for a in accents.split("|")} == dict.fromkeys(accents.split("|"), locale)
+
+
 def test_composable_agent_stages_end_to_end_zero_api_keys(tmp_path: Path) -> None:
     """Full loop (`prepare --with-whisper` -> author VTT -> `voice` -> `face_overrides.json` -> `render`) with $0 API keys."""
     src_mp4 = _make_mp4(tmp_path / "clip.mp4", duration_s=3.0)
