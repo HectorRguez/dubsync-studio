@@ -50,7 +50,7 @@ def _strip_runaway_silence_tail(wav_path: Path) -> None:
     if first_loud is None:
         return
 
-    gap_wins, min_speech_wins = 30, 3  # 1.5 s of silence, after at least 0.15 s of speech
+    gap_wins, void_wins, min_speech_wins = 30, 60, 3  # 1.5 s and 3.0 s of silence, after at least 0.15 s of speech
     quiet_run = 0
     cut_win: int | None = None
     for wi in range(first_loud + min_speech_wins, n_wins):
@@ -59,13 +59,11 @@ def _strip_runaway_silence_tail(wav_path: Path) -> None:
         else:
             quiet_run += 1
             if quiet_run >= gap_wins:
-                void_start_win = wi - quiet_run + 1
-                # Count how much loud audio remains after the void; if tiny click/hallucination
-                # or void itself is massive (>= 3.0s), cut cleanly at void_start_win.
+                # Count how much loud audio remains after the void; if it is a click or brief hallucination
+                # (<= 0.5s) or the void itself is massive (>= 3.0s), cut cleanly where it starts.
                 rem_loud = sum(1 for x in is_loud[wi + 1 :] if x)
-                rem_total = n_wins - void_start_win
-                if rem_loud <= 10 or rem_total >= int(round(3.0 / 0.05)):
-                    cut_win = void_start_win
+                if rem_loud <= 10 or quiet_run >= void_wins:
+                    cut_win = wi - quiet_run + 1
                     break
 
     if cut_win is None:

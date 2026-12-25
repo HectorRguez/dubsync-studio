@@ -7,6 +7,9 @@ import struct
 import wave
 from pathlib import Path
 
+import pytest
+
+from libredub.common.pcm import read_pcm16, write_pcm16
 from libredub.common.speech import estimate_speech_units, strip_vocal_tags
 from libredub.stage3_voice.anchors import build_native_anchors
 from libredub.stage3_voice.batching import (
@@ -89,6 +92,27 @@ def test_trim_silence_atempo_bounds_and_anchor_pause_compression(tmp_path: Path)
     assert abs(wav_duration(gapped) - 1.345) < 0.05  # both phrases and a 160 ms pause, minus the 15 ms crossfade
 
 
+@pytest.mark.parametrize(
+    ("pause_s", "tail_s", "kept_s"),
+    [
+        (1.6, 1.5, 4.1),  # a dramatic pause followed by the rest of the line
+        (2.9, 2.0, 5.9),
+        (1.6, 0.1, 1.0),  # a click after dead air
+        (8.0, 0.1, 1.0),
+        (3.5, 2.0, 1.0),  # a hallucinated phrase after a runaway void
+    ],
+)
+def test_trim_keeps_speech_after_a_pause_but_cuts_runaway_tails(
+    tmp_path: Path, pause_s: float, tail_s: float, kept_s: float
+) -> None:
+    line = read_pcm16(_write_tone_wav(tmp_path / "line.wav", tone_s=1.0, tail_sil_s=pause_s))
+    tail = read_pcm16(_write_tone_wav(tmp_path / "tail.wav", tone_s=tail_s))
+    assert line and tail
+    write_pcm16(tmp_path / "take.wav", line[0] + tail[0], channels=1, sample_rate=24000)
+    trimmed = trim_tts_silence(tmp_path / "take.wav", tmp_path / "trimmed.wav")
+    assert abs(wav_duration(trimmed) - kept_s) < 0.1
+
+
 def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
     from libredub.stage3_voice.mix import _measure_integrated_lufs, _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
 
@@ -155,7 +179,6 @@ def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
 
 
 def test_bundled_native_anchors_catalog_and_zero_fallback() -> None:
-    import pytest
     from libredub.stage3_voice.anchors import ANCHORS_DIR, load_anchor_manifest
 
     manifest = load_anchor_manifest()
