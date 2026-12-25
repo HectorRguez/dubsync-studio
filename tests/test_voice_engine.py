@@ -74,6 +74,7 @@ def _dub(
     segments: list[SpeechSegment],
     *,
     casting: dict[str, str] | None = None,
+    visuals: dict[str, str] | None = None,
     refs: dict[str, list[list[float]]] | None = None,
 ) -> VoiceResult:
     settings = Settings()
@@ -91,7 +92,7 @@ def _dub(
     )
     return run_voice_synthesis(
         segments, None, out, engine=engine, options=options, speaker_casting=casting,
-        total_duration_s=8.0, settings=settings,
+        speaker_visuals=visuals, total_duration_s=8.0, settings=settings,
     )
 
 
@@ -141,6 +142,14 @@ def test_recasting_or_new_clone_reference_rebuilds_only_that_voice(tmp_path: Pat
     assert (gpu.anchors_created, gpu.lines_spoken) == (3, ["Muy bien, gracias por preguntar."])
     _dub(gpu, tmp_path, _script(), refs={"SPEAKER_00": [[0.4, 2.0]], "SPEAKER_01": [[3.0, 5.0]]})
     assert gpu.anchors_created == 4
+
+
+def test_correcting_the_gender_in_a_visual_note_rebuilds_the_voice(tmp_path: Path) -> None:
+    gpu = _FakeGPU()
+    casting = {"SPEAKER_00": "Warm, calm", "SPEAKER_01": "Calm female"}
+    for visual, created in (("Woman in red", 2), ("Man in red", 3), ("Man in blue", 3)):
+        _dub(gpu, tmp_path, _script(), casting=casting, visuals={"SPEAKER_00": visual})
+        assert gpu.anchors_created == created
 
 
 def test_failed_line_in_pass_1_is_reported_and_retried_alone(tmp_path: Path) -> None:

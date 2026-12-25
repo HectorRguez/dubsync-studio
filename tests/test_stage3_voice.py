@@ -208,6 +208,8 @@ def test_bundled_native_anchors_catalog_and_zero_fallback() -> None:
             assert p.exists(), f"Missing bundled anchor {p}"
             assert p.read_bytes()[:4] == b"fLaC", f"{p} must be FLAC"
             assert len(entry["text"].strip()) >= 15
+    texts = [entry["text"] for genders in manifest.values() for entry in genders.values()]
+    assert len(set(texts)) == len(texts), "the voice cache tells anchors apart by their text"
 
     res = build_native_anchors(
         ["SPEAKER_00", "SPEAKER_01"],

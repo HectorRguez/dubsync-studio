@@ -2,7 +2,7 @@
 
 Two caches in `<out>/voice/` make `--script` resumes cheap and keep unedited lines identical:
   - `anchor_cache/`: each speaker's cloned anchor. Editing lines or cue times reuses it; changing the
-    casting, accent, language, reference windows, or source video rebuilds it.
+    casting, gender, accent, language, reference windows, or source video rebuilds it.
   - `drama3_cache/`: each synthesized line, keyed by its text, style, speaker, and anchor.
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from libredub.common.script_vtt import hash_voice_job
 from libredub.config import BUNDLED_ANCHOR_MODEL
@@ -71,13 +71,14 @@ class VoiceEngine:
         digest = hashlib.sha256(json.dumps([recipe, windows]).encode("utf-8")).hexdigest()[:20]
         return self._anchor_cache / f"{digest}.wav"
 
-    def cached_anchors(self, speaker_ids: Iterable[str]) -> dict[str, Anchor]:
-        """Return the cloned anchors that earlier runs already built for these speakers."""
+    def cached_anchors(self, native_anchors: dict[str, tuple[Path, str]]) -> dict[str, Anchor]:
+        """Return the cloned anchors that earlier runs already built from these native anchors."""
         found: dict[str, Anchor] = {}
-        for spk in speaker_ids:
+        for spk, (_path, text) in native_anchors.items():
             wav, txt = self._anchor_path(spk), self._anchor_path(spk).with_suffix(".txt")
-            if wav.exists() and txt.exists():
-                found[spk] = (wav.read_bytes(), txt.read_text(encoding="utf-8"))
+            # Every bundled recording speaks its own text, so the text tells which one a cached voice came from.
+            if wav.exists() and txt.exists() and txt.read_text(encoding="utf-8") == text:
+                found[spk] = (wav.read_bytes(), text)
         if found:
             self._log(f"Stage 3: reusing cached voice(s) for {', '.join(sorted(found))}.")
         return found

@@ -157,20 +157,19 @@ def _prepare_anchors(
     log: Callable[[str], None],
 ) -> tuple[dict[str, Anchor], float]:
     """Return `(anchors, gpu_usd)`, building only the speakers missing from the cache."""
-    speakers = sorted({b.speaker_id for b in batches})
-    anchors = engine.cached_anchors(speakers)
-    todo = [spk for spk in speakers if spk not in anchors]
-    if not todo:
-        return anchors, 0.0
     native = build_native_anchors(
-        todo,
+        {b.speaker_id for b in batches},
         speaker_casting=speaker_casting,
         speaker_visuals=speaker_visuals,
         target_lang=options.target_lang,
         accent=options.accent,
         log=log,
     )
-    cloned, stats = engine.convert_anchors(native)
+    anchors = engine.cached_anchors(native)
+    todo = {spk: anchor for spk, anchor in native.items() if spk not in anchors}
+    if not todo:
+        return anchors, 0.0
+    cloned, stats = engine.convert_anchors(todo)
     return {**anchors, **cloned}, float(stats.get("usd") or 0.0)
 
 
