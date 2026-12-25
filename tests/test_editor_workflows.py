@@ -181,6 +181,11 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
 
 def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None:
     src_mp4 = _make_test_mp4(tmp_path / "clip.mp4", w=320, h=180, fps="24000/1001", dur_s=2.0)
+    # An earlier export of another cut under the same name must not survive in the bundle
+    old_copy = tmp_path / "nle_bundle" / "media" / "source" / "clip.mp4"
+    old_copy.parent.mkdir(parents=True)
+    old_copy.write_bytes(b"previous cut")
+    old_copy.chmod(0o444)
     bg_wav = _make_sine_wav(tmp_path / "bg.wav", dur_s=2.0)
     spk0_wav = _make_sine_wav(tmp_path / "spk0.wav", dur_s=2.0)
     line0_wav = _make_sine_wav(tmp_path / "line0.wav", dur_s=0.8)
@@ -201,6 +206,8 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
         ],
         segments=[SpeechSegment(index=0, start=0.25, end=1.05, text="Hi", speaker_id="SPEAKER_00", translated_text="Hola")],
     )
+
+    assert (bundle / "media" / "source" / "clip.mp4").read_bytes() == src_mp4.read_bytes()
 
     otio = json.loads((bundle / "timeline.otio").read_text(encoding="utf-8"))
     assert otio["OTIO_SCHEMA"] == "Timeline.1"

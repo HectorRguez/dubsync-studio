@@ -15,6 +15,7 @@ Outputs an editor-ready folder alongside the standard dubbed MP4:
 from __future__ import annotations
 
 import copy
+import filecmp
 import json
 import shutil
 import subprocess
@@ -505,7 +506,8 @@ def export_nle_bundle(
 
     # 1. Source master reference
     src_dest = src_dir / source_video.name
-    if not src_dest.exists():
+    if not src_dest.exists() or not filecmp.cmp(source_video, src_dest):
+        src_dest.unlink(missing_ok=True)  # copy2 also copies the mode, so an old copy can be read-only
         shutil.copy2(source_video, src_dest)
 
     # 2. 48 kHz 24-bit PCM background & continuous per-speaker stems
