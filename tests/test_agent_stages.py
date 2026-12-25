@@ -90,3 +90,21 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
     assert "--direct " not in agents_md
     languages = sorted({locale.split("-")[0] for locale in load_anchor_manifest()})
     assert f"Target languages (`tgt`): {', '.join(languages)}." in agents_md
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        (["voice", "--script", "script.vtt"], "does not name its target language"),
+        (["render"], "Run `libredub prepare"),
+    ],
+)
+def test_cli_explains_input_mistakes_without_a_traceback(
+    command: list[str], message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("clip.mp4").touch()
+    Path("script.vtt").write_text("WEBVTT\n\n00:00.200 --> 00:01.600\nTu es une star.\n", encoding="utf-8")
+    assert cli_main([*command, "clip.mp4", "--out", "work"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("Error: ") and message in err

@@ -318,6 +318,12 @@ def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
         sym.symlink_to(outside)
         assert client.get(f"/v1/jobs/{job_id}/files/escape.txt", headers=auth).status_code == 403
 
+        # A script that does not name its target language is refused, not dubbed into Spanish
+        for header in ("", "NOTE libredub: v1 | from=en | to=fr\n\n"):
+            script = f"WEBVTT\n\n{header}00:00.200 --> 00:01.600\nTu es une star.\n"
+            r_voice = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=script.encode("utf-8"))
+            assert r_voice.status_code == 400 and "tgt=" in r_voice.json()["error"]
+
         # Empty upload and malformed JSON return 400
         assert client.post("/v1/jobs/prepare?src=en", headers=auth, content=b"").status_code == 400
         assert client.post(f"/v1/jobs/{job_id}/render", headers=auth, content=b"{bad json").status_code == 400

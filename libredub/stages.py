@@ -244,20 +244,24 @@ def run_voice_stage(
 ) -> dict[str, Any]:
     """Run Stage 3 voice synthesis from an agent/user-authored WebVTT script and check for timing/face issues."""
     t0 = time.monotonic()
-    gpu = gpu_client or create_gpu_client(settings)
+    parsed = parse_dub_script_vtt(script_vtt)
+    if not parsed.segments:
+        raise ValueError(f"Script VTT contains no valid cues: {script_vtt}")
+    if not parsed.target_lang:
+        raise ValueError(
+            f"Script VTT does not name its target language: {script_vtt}. "
+            "Add a header block such as `NOTE libredub: v1 | src=en | tgt=es`."
+        )
 
+    gpu = gpu_client or create_gpu_client(settings)
     if not (work_dir / "prepare" / "state.json").exists():
         run_prepare_stage(source_video, work_dir, settings, gpu_client=gpu)
     prep_state, raw_tracks = _load_prepare_state(work_dir)
 
-    parsed = parse_dub_script_vtt(script_vtt)
-    if not parsed.segments:
-        raise ValueError(f"Script VTT contains no valid cues: {script_vtt}")
-
     options = DubOptions(
         source_lang=parsed.source_lang or "en",
-        target_lang=parsed.target_lang or "es",
-        accent=parsed.accent or parsed.target_lang or "es",
+        target_lang=parsed.target_lang,
+        accent=parsed.accent or parsed.target_lang,
     )
     vocal_rms_10hz = prep_state.get("vocal_rms_10hz_db")
     derived_refs = build_speaker_reference_windows(parsed.segments, source_vocal_rms_10hz_db=vocal_rms_10hz)

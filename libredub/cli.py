@@ -71,30 +71,34 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.from_env()
     out_dir = args.out.expanduser().resolve()
 
-    if args.cmd == "prepare":
-        res = run_prepare_stage(
-            src_mp4, out_dir, settings, source_lang=args.src, with_whisper=bool(args.with_whisper)
-        )
-    elif args.cmd == "voice":
-        script_vtt = args.script.expanduser().resolve()
-        if not script_vtt.exists():
-            print(f"Error: script VTT not found: {script_vtt}", file=sys.stderr)
-            return 1
-        res = run_voice_stage(src_mp4, script_vtt, out_dir, settings)
-    else:
-        ov = args.face_overrides.expanduser().resolve() if args.face_overrides else None
-        if ov is not None and not ov.exists():
-            print(f"Error: face overrides file not found: {ov}", file=sys.stderr)
-            return 1
-        res = run_render_stage(
-            src_mp4,
-            out_dir,
-            settings,
-            face_overrides_path=ov,
-            nle_bundle=bool(args.nle_bundle),
-            enable_subtitles=not args.no_subtitles,
-            burn_subtitles=bool(args.burn_subtitles),
-        )
+    try:
+        if args.cmd == "prepare":
+            res = run_prepare_stage(
+                src_mp4, out_dir, settings, source_lang=args.src, with_whisper=bool(args.with_whisper)
+            )
+        elif args.cmd == "voice":
+            script_vtt = args.script.expanduser().resolve()
+            if not script_vtt.exists():
+                print(f"Error: script VTT not found: {script_vtt}", file=sys.stderr)
+                return 1
+            res = run_voice_stage(src_mp4, script_vtt, out_dir, settings)
+        else:
+            ov = args.face_overrides.expanduser().resolve() if args.face_overrides else None
+            if ov is not None and not ov.exists():
+                print(f"Error: face overrides file not found: {ov}", file=sys.stderr)
+                return 1
+            res = run_render_stage(
+                src_mp4,
+                out_dir,
+                settings,
+                face_overrides_path=ov,
+                nle_bundle=bool(args.nle_bundle),
+                enable_subtitles=not args.no_subtitles,
+                burn_subtitles=bool(args.burn_subtitles),
+            )
+    except (FileNotFoundError, ValueError) as exc:  # a missing earlier stage, or a mistake in an input file
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
     return 0
 
