@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import pytest
 
-from libredub.common.ffmpeg import run_ffmpeg, transcode_director_proxy
+from libredub.common.ffmpeg import normalize_video_to_25fps_bt709, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import (
     AlphaOverlaySpan,
     VideoStreamInfo,
@@ -43,9 +43,9 @@ def _make_sine_wav(path: Path, dur_s: float = 1.0, sr: int = 44100) -> Path:
 def _make_test_mp4(path: Path, *, w: int = 320, h: int = 180, fps: str = "24000/1001", dur_s: float = 1.2) -> Path:
     run_ffmpeg(
         [
-            "-f", "lavfi", "-i", f"color=c=#334466:s={w}x{h}:r={fps}:d={dur_s}",
+            "-f", "lavfi", "-i", f"testsrc=s={w}x{h}:r={fps}:d={dur_s}",
             "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={dur_s}",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-c:v", "libx264", "-pix_fmt", "yuv444p", "-c:a", "aac", "-shortest",  # yuv420p cannot hold odd sizes
             str(path),
         ]
     )
@@ -309,9 +309,21 @@ def test_probe_uses_the_stream_rate_when_there_is_no_average(tmp_path: Path) -> 
     assert probe_video_stream_info(clip).fps == 60
 
 
-def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
-    vert_src = _make_test_mp4(tmp_path / "vert.mp4", w=720, h=1280, fps="30/1", dur_s=0.4)
-    proxy = transcode_director_proxy(vert_src, tmp_path / "vert_proxy.mp4")
-    info = probe_video_stream_info(proxy)
-    assert info.height == 640
-    assert info.width == 360
+@pytest.mark.parametrize(
+    ("source", "expected_proxy", "expected_normalized"),
+    [
+        ((360, 720), (320, 640), (360, 720)),
+        ((720, 360), (640, 320), (720, 360)),
+        ((161, 91), (160, 90), (160, 90)),
+        ((91, 161), (90, 160), (90, 160)),
+    ],
+)
+def test_proxy_and_normalized_video_sizes(
+    tmp_path: Path, source: tuple[int, int], expected_proxy: tuple[int, int], expected_normalized: tuple[int, int]
+) -> None:
+    src = _make_test_mp4(tmp_path / "src.mp4", w=source[0], h=source[1], fps="30/1", dur_s=0.2)
+    normalized = tmp_path / "normalized.mp4"
+    normalize_video_to_25fps_bt709(src, normalized)
+    proxy = transcode_director_proxy(src, tmp_path / "proxy.mp4")
+    sizes = [(info.width, info.height) for info in map(probe_video_stream_info, (proxy, normalized))]
+    assert sizes == [expected_proxy, expected_normalized]

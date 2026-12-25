@@ -10,6 +10,8 @@ from pathlib import Path
 
 from libredub.config import FPS
 
+# H.264 yuv420p needs even dimensions, so an odd source loses its last column or row.
+EVEN_SIZE_FILTER = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"
 # Convert to BT.709 limited range and tag it. `setparams` tags the frames themselves: newer FFmpeg (seen on 8.0)
 # writes those tags and ignores the output flags, which older versions (6.x) still use.
 BT709_FILTER = (
@@ -96,15 +98,18 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
          "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0"],
     )
     _first_working_encode(
-        [["-i", str(source), "-an", "-vf", f"fps={FPS},{BT709_FILTER}", *codec, *BT709_FLAGS] for codec in plans],
+        [
+            ["-i", str(source), "-an", "-vf", f"fps={FPS},{EVEN_SIZE_FILTER},{BT709_FILTER}", *codec, *BT709_FLAGS]
+            for codec in plans
+        ],
         out_mp4,
         failure=f"25 fps normalization failed for {source}",
     )
     return time.monotonic() - t0
 
 
-# Shrink the longest edge to at most 640 px, keeping the aspect ratio.
-_PROXY_SCALE_FILTER = "scale='if(gte(iw,ih),min(640,iw),-2)':'if(gte(iw,ih),-2,min(640,ih))'"
+# Shrink the longest edge to at most 640 px, keeping the aspect ratio and even dimensions.
+_PROXY_SCALE_FILTER = "scale='if(gte(iw,ih),trunc(min(640,iw)/2)*2,-2)':'if(gte(iw,ih),-2,trunc(min(640,ih)/2)*2)'"
 
 
 def transcode_director_proxy(
