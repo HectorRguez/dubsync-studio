@@ -256,7 +256,8 @@ def _run_voice(
     run_prepare_stage(clip, work_dir, Settings(), gpu_client=_client(worker))
     worker.preloads.clear()
     script = work_dir / "dub_script.vtt"
-    script.write_text(SCRIPT_VTT, encoding="utf-8")
+    unused = "NOTE speaker SPEAKER_01 | ref: 00:02.000-00:02.300 | voice: Boy without a cue\n\n"
+    script.write_text(SCRIPT_VTT.replace("NOTE source", f"{unused}NOTE source"), encoding="utf-8")
     return worker, run_voice_stage(clip, script, work_dir, Settings(), gpu_client=_client(worker))
 
 

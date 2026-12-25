@@ -299,7 +299,9 @@ def run_voice_stage(
         )
     batches = plan_takes(parsed.segments)
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
-    for spk, spans in parsed.speaker_ref_windows.items():
+    speakers = {s.speaker_id for s in parsed.segments}
+    script_refs = {spk: spans for spk, spans in parsed.speaker_ref_windows.items() if spk in speakers}
+    for spk, spans in script_refs.items():
         ref_s = round(sum(max(0.0, min(b, duration_s) - a) for a, b in spans), 3)
         if ref_s < MIN_CLONE_REF_S:
             raise ValueError(
@@ -318,13 +320,13 @@ def run_voice_stage(
         accent=parsed.accent or parsed.target_lang,
     )
     vocal_rms_10hz = prep_state.get("vocal_rms_10hz_db")
-    for spk, spans in parsed.speaker_ref_windows.items():
+    for spk, spans in script_refs.items():
         if all(active_rms_db(vocal_rms_10hz, a, b, floor_db=MIN_CLONE_REF_DB) is None for a, b in spans):
             raise ValueError(
                 f"Speaker {spk}: nobody speaks in the `ref:` spans. Move them, or remove `ref:` to pick them automatically."
             )
     derived_refs = build_speaker_reference_windows(parsed.segments, source_vocal_rms_10hz_db=vocal_rms_10hz)
-    ref_windows = {**derived_refs, **parsed.speaker_ref_windows}
+    ref_windows = {**derived_refs, **script_refs}
 
     video_bytes = source_video.read_bytes()
     job_id = str(prep_state["job_id"])
