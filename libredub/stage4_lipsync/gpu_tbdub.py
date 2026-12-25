@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import math
 import os
 import queue
@@ -372,28 +373,22 @@ def _run_fast_tbdub_span(
     return out_frames, out_masks, clip_times, vae_s, post_s
 
 
-_NVENC_AVAILABLE: bool | None = None
-
-
-def _probe_nvenc_available() -> bool:
-    """Probe once per process whether hardware `h264_nvenc` is usable."""
-    global _NVENC_AVAILABLE
-    if _NVENC_AVAILABLE is not None:
-        return _NVENC_AVAILABLE
+@functools.lru_cache
+def _probe_nvenc_available(w: int, h: int) -> bool:
+    """Whether hardware `h264_nvenc` opens for frames of this size (it has a minimum and a maximum)."""
     try:
         res = subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04:r=25",
+                "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=0.04:r=25",
                 "-c:v", "h264_nvenc", "-f", "null", "-",
             ],
             capture_output=True,
             timeout=10,
         )
-        _NVENC_AVAILABLE = res.returncode == 0
     except Exception:
-        _NVENC_AVAILABLE = False
-    return _NVENC_AVAILABLE
+        return False
+    return res.returncode == 0
 
 
 def _build_h264_encode_cmd(enc_name: str, w: int, h: int, fps: int, crf: int, out_path: Path) -> list[str]:
@@ -408,7 +403,7 @@ def _build_h264_encode_cmd(enc_name: str, w: int, h: int, fps: int, crf: int, ou
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
         "-i", "pipe:0",
         "-c:v", enc_name, *rate_args,
-        "-profile:v", "high", "-level", "4.1",
+        "-profile:v", "high",
         *gop_args,
         "-video_track_timescale", "12800",
         "-vf", BT709_FILTER,
@@ -428,7 +423,7 @@ class _StreamingVideoEncoder:
 
     def __init__(self, out_path: Path, width: int, height: int, fps: int = 25, *, crf: int = 18) -> None:
         self.out_path = out_path
-        self.enc_name = "h264_nvenc" if _probe_nvenc_available() else "libx264"
+        self.enc_name = "h264_nvenc" if _probe_nvenc_available(width, height) else "libx264"
         cmd = _build_h264_encode_cmd(self.enc_name, width, height, fps, crf, out_path)
         self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self._q: queue.Queue = queue.Queue(maxsize=64)
@@ -509,7 +504,7 @@ def _decode_video_frames_rgb(video_path: Path) -> list:
     w, h = info.width, info.height
     frame_bytes = w * h * 3
     decode_plans = []
-    if _probe_nvenc_available():
+    if _probe_nvenc_available(w, h):
         decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "cuda", "-i", str(video_path)])
     decode_plans.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(video_path)])
 

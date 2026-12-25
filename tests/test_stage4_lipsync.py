@@ -138,6 +138,26 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
         assert abs(float(decoded_all[i][:, :, 0].mean()) - float(frames[i][:, :, 0].mean())) < 8.0
 
 
+def test_sources_larger_than_nvenc_can_encode_render_on_the_cpu(monkeypatch, tmp_path) -> None:
+    from libredub.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder
+
+    w, h = 5120, 1440
+
+    def _nvenc_up_to_4096px(cmd, **_kwargs):
+        size = next(arg for arg in cmd if arg.startswith("color=")).split("s=")[1].split(":")[0]
+        return subprocess.CompletedProcess(cmd, returncode=int(max(map(int, size.split("x"))) > 4096))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", _nvenc_up_to_4096px)
+        enc = _StreamingVideoEncoder(tmp_path / "wide.mp4", w, h)
+    enc.write(np.zeros((h, w, 3), dtype=np.uint8))
+    assert enc.finish()[0] == "libx264"
+    level = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=level", "-of", "csv=p=0", str(enc.out_path)]
+    )
+    assert int(level) == 51  # 4.1, which NVENC refuses above 1080p, would be 41
+
+
 def _start_stub_encoder(monkeypatch, tmp_path, script: str):
     from libredub.stage4_lipsync import gpu_tbdub
 

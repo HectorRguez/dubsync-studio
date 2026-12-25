@@ -12,7 +12,9 @@ FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04
 ARG CUDA_ARCH="86;89;120"
 ARG TORCH_CUDA_ARCH_LIST="8.6;8.9;12.0"
 
+# The NVIDIA toolkit mounts the NVENC library only when `video` is listed.
 ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     VIRTUAL_ENV=/opt/venv \
