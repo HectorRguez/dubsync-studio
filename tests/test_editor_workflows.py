@@ -172,12 +172,11 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
-    src = np.full((128, 160, 3), 180, dtype=np.uint8)
     patch = np.full((64, 64, 3), 220, dtype=np.uint8)
     mask = np.zeros((64, 64), dtype=np.uint8)
     mask[16:48, 16:48] = 200
 
-    rgba = _build_straight_alpha_frame(src, patch, [40, 30, 104, 94], alpha=0.5, mask_u8=mask)
+    rgba = _build_straight_alpha_frame((128, 160), patch, [40, 30, 104, 94], alpha=0.5, mask_u8=mask)
     assert rgba.shape == (128, 160, 4)
     # Outside mask: alpha is 0 and RGB is zeroed (pure transparent cutout, compact ProRes)
     assert int(rgba[5, 5, 3]) == 0
@@ -190,7 +189,7 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
     assert tuple(int(v) for v in rgba[44, 70, :3]) == (220, 220, 220)
 
     mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
-    _encode_rgba_frames_prores4444([rgba] * 5, mov, src_fps=25, target_fps_str="24000/1001")
+    _encode_rgba_frames_prores4444([rgba] * 5, mov, target_fps_str="24000/1001")
     assert mov.exists() and mov.stat().st_size > 1000
 
     probe = json.loads(
@@ -217,7 +216,7 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
 
     rgba = np.full((180, 320, 4), 128, dtype=np.uint8)
     alpha_mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
-    _encode_rgba_frames_prores4444([rgba] * 6, alpha_mov, src_fps=25, target_fps_str="24000/1001")
+    _encode_rgba_frames_prores4444([rgba] * 6, alpha_mov, target_fps_str="24000/1001")
 
     bundle = export_nle_bundle(
         tmp_path / "nle_bundle",

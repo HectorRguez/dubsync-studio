@@ -508,7 +508,7 @@ class LibreDubWorker:
             return
         profile = self._get_profile()
         with self._recorder.span(stage="Stage 4 Lip-Sync", sub_stage="Load TBDub V1.1 + Wan2.2_VAE", engine="tbdub", phase="load"):
-            self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline(gpu_profile=profile)
+            self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline(profile=profile)
             self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb, gpu_profile=profile)
 
     def run_lipsync_slice(
@@ -554,7 +554,7 @@ class LibreDubWorker:
                         fast_model_fn=self._tbdub_fast_fn,
                         export_alpha_overlays=export_alpha_overlays,
                         source_fps_str=source_fps_str,
-                        gpu_profile=self._get_profile(),
+                        profile=self._get_profile(),
                     )
         wall_s = round(time.monotonic() - t0, 2)
         stats.update(load_and_decode_s=ready_s, wall_total_s=wall_s, actual_run_usd=gpu_cost_usd(wall_s))

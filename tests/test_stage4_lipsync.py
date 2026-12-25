@@ -39,11 +39,11 @@ def test_tbdub_fast_17nfe_cfg_schedule() -> None:
 
 def test_compute_span_preroll_at_cut_vs_start() -> None:
     # At frame 0, no preceding audio exists -> preroll=0
-    pre0, st0, dur0 = _compute_span_preroll(0, 50, max_preroll=5, fps=25.0)
+    pre0, st0, dur0 = _compute_span_preroll(0, 50)
     assert pre0 == 0 and st0 == 0.0 and dur0 == 2.0
 
     # At mid-video cut (f0=100 = 4.0s), grabs 5 preceding frames (200 ms) of real audio context
-    pre1, st1, dur1 = _compute_span_preroll(100, 150, max_preroll=5, fps=25.0)
+    pre1, st1, dur1 = _compute_span_preroll(100, 150)
     assert pre1 == 5
     assert abs(st1 - 3.8) < 1e-6
     assert abs(dur1 - 2.2) < 1e-6
@@ -98,7 +98,7 @@ def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
 
 
 def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
-    """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` (full + frame_range) roundtrip cleanly."""
+    """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` roundtrip cleanly."""
     from libredub.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
 
     h, w, n_frames = 64, 96, 20
@@ -139,11 +139,6 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     # Check mean color accuracy across frames (H.264 BT.709 4:2:0 roundtrip stays well within a few counts)
     for i in (0, 10, 19):
         assert abs(float(decoded_all[i][:, :, 0].mean()) - float(frames[i][:, :, 0].mean())) < 8.0
-
-    decoded_slice = _decode_video_frames_rgb(out_mp4, frame_range=(5, 13))
-    assert len(decoded_slice) == 8
-    assert np.array_equal(decoded_slice[0], decoded_all[5])
-    assert np.array_equal(decoded_slice[-1], decoded_all[12])
 
 
 def _start_stub_encoder(monkeypatch, tmp_path, script: str):
@@ -401,5 +396,5 @@ def test_gpu_seamless_composite_tighter_footprint_and_occlusion_safety() -> None
     _paste_virtual_padded(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
     # Right speaker's mouth region (x = 220 + 0.5*s = 348, y = 100 + 0.7*s = 279) is untouched by left paste
     assert tuple(int(v) for v in frame[100 + int(0.70 * s), 220 + int(0.50 * s)]) == (120, 120, 120)
-    rgba = _build_straight_alpha_frame(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
+    rgba = _build_straight_alpha_frame(frame.shape[:2], blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
     assert float((rgba[:, :, 3] > 0).mean()) < 0.05  # compact overlay within full 768x512 frame

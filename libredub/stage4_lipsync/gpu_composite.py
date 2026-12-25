@@ -172,7 +172,7 @@ def _paste_virtual_padded(
 
 
 def _build_straight_alpha_frame(
-    source_frame_rgb: "np.ndarray",
+    frame_hw: tuple[int, int],
     blended_crop: "np.ndarray",
     bbox: list[int],
     alpha: float = 1.0,
@@ -187,7 +187,7 @@ def _build_straight_alpha_frame(
     """
     import numpy as np
 
-    h, w = source_frame_rgb.shape[:2]
+    h, w = frame_hw
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
 
     x1, y1, x2, y2 = bbox
