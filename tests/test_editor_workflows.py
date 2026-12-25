@@ -140,18 +140,6 @@ style: calm
     assert parsed_stripped.segments[0].speaker_id == "SPEAKER_00"
     assert parsed_stripped.segments[0].translated_text == "Hola mundo."
 
-    # A `NOTE style=...` line inside a cue is read as metadata and never reaches the dialogue
-    alt_vtt = tmp_path / "alt.vtt"
-    alt_vtt.write_text(
-        "WEBVTT\n\n00:00:02.000 --> 00:00:05.500\n"
-        "NOTE style=Teasing banter | energy=+0.5dB | source=You give up easily.\n"
-        "<v SPEAKER_01>Te rindes muy fácil. <chuckle>\n",
-        encoding="utf-8",
-    )
-    (seg,) = parse_dub_script_vtt(alt_vtt).segments
-    assert (seg.speaker_id, seg.translated_text) == ("SPEAKER_01", "Te rindes muy fácil. <chuckle>")
-    assert (seg.text, seg.delivery_style) == ("You give up easily.", "Teasing banter")
-
 
 @pytest.mark.parametrize(
     ("line", "caption"),
@@ -201,6 +189,23 @@ def _parse_script(tmp_path: Path, script: str) -> DubScriptPlan:
     vtt = tmp_path / "dub_script.vtt"
     vtt.write_text(script, encoding="utf-8")
     return parse_dub_script_vtt(vtt)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "NOTE style=Teasing banter | energy=+0.5dB | source=You give up easily.",
+        "NOTE source: You give up easily.\nstyle: Teasing banter | energy: +0.5dB",
+    ],
+    ids=["one_line", "two_lines"],
+)
+def test_note_inside_a_cue_is_metadata_not_dialogue(tmp_path: Path, note: str) -> None:
+    script = f"WEBVTT\n\n00:00:02.000 --> 00:00:05.500\n{note}\n<v SPEAKER_01>Te rindes muy fácil. <chuckle>\n"
+    plan = _parse_script(tmp_path, script + "NOTE speaker SPEAKER_01 | voice: Calm alto\n")
+    assert plan.speaker_casting == {"SPEAKER_01": "Calm alto"}
+    (seg,) = plan.segments
+    assert (seg.speaker_id, seg.translated_text) == ("SPEAKER_01", "Te rindes muy fácil. <chuckle>")
+    assert (seg.text, seg.delivery_style, seg.energy_offset_db) == ("You give up easily.", "Teasing banter", 0.5)
 
 
 _COMPACT_SCRIPT = """WEBVTT
