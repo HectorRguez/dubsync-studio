@@ -241,6 +241,11 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         assert set(ren["costs_usd"]) == {"prepare_gpu", "voice_gpu", "render_gpu", "total"}
         assert len(worker.cleaned) == 1
 
+        # Malformed overrides are refused without replacing the stored ones
+        for bad in ({"shot_id": "one", "speaker_id": "S"}, {"shot_id": None, "speaker_id": "S"}):
+            r_bad = client.post(f"/v1/jobs/{job_id}/render", headers=auth, json={"assignments": [bad]})
+            assert r_bad.status_code == 400 and "Invalid face_overrides" in r_bad.json()["error"]
+
         # The stored face_overrides.json settles the ambiguous shot for later voice and render calls
         worker.rendered_jobs.clear()
         r_voice2 = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=SAMPLE_VTT.encode("utf-8"))

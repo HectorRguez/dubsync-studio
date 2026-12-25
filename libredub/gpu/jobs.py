@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
-from libredub.stages import run_prepare_stage, run_render_stage, run_voice_stage
+from libredub.stages import parse_face_overrides, run_prepare_stage, run_render_stage, run_voice_stage
 
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -274,7 +274,14 @@ class JobStore:
         ov_path: Path | None = None
         if face_overrides_obj is not None:
             ov_path = work_dir / "face_overrides.json"
-            ov_path.write_text(json.dumps(face_overrides_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Later voice and render calls read this file, so replace it only with one that parses.
+            draft = ov_path.with_suffix(".tmp")
+            draft.write_text(json.dumps(face_overrides_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                parse_face_overrides(draft)
+            except (TypeError, ValueError) as exc:
+                raise JobError(400, f"Invalid face_overrides: {exc}") from exc
+            draft.replace(ov_path)
 
         cfg = Settings.from_env()
         gpu = GPUClient(_worker=worker, backend_name="local_gpu")
