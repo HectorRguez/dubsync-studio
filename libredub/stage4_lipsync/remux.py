@@ -17,6 +17,14 @@ ISO639_1_TO_2: dict[str, str] = {
     "ja": "jpn",
     "ko": "kor",
     "zh": "zho",
+    "ar": "ara",
+    "ca": "cat",
+    "hi": "hin",
+    "nl": "nld",
+    "pl": "pol",
+    "ru": "rus",
+    "sv": "swe",
+    "tr": "tur",
 }
 
 def normalize_iso639_2(lang_code: str) -> str:

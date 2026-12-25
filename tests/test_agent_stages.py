@@ -10,6 +10,7 @@ from libredub.cli import main as cli_main
 from libredub.guide import AGENT_GUIDE
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
 from libredub.stage3_voice.anchors import infer_speaker_gender, load_anchor_manifest, load_native_anchor, resolve_anchor_locale
+from libredub.stage4_lipsync.remux import normalize_iso639_2
 
 
 def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None:
@@ -68,6 +69,10 @@ def test_anchor_locale_and_gender_resolution() -> None:
 )
 def test_accent_hints_match_words_not_substrings(lang: str, locale: str, accents: str) -> None:
     assert {a: resolve_anchor_locale(lang, a) for a in accents.split("|")} == dict.fromkeys(accents.split("|"), locale)
+
+
+def test_every_dub_language_has_a_subtitle_language_tag() -> None:
+    assert [locale for locale in load_anchor_manifest() if normalize_iso639_2(locale) == "und"] == []
 
 
 def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None:
