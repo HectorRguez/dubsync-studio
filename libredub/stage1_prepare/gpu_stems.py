@@ -21,11 +21,19 @@ from libredub.gpu.weights import (
 if TYPE_CHECKING:
     import numpy as np
 
-# Pass 2 is skipped only when the vocal stem's pauses are both near-silent and far below its speech.
+# Pass 2 is skipped only when the vocal stem's pauses are both near-silent and far below its speech, and
+# it holds no brief applause or group laughter.
 _CROWD_GATE_MAX_P20_DB = -52.0
 _CROWD_GATE_MIN_SPREAD_DB = 28.0
 _CROWD_GATE_MIN_CLIP_S = 3.0
 _CROWD_GATE_EDGE_SILENCE_DB = -70.0
+# (80 ms frames, highest mean periodicity) of a crowd stretch. The short one finds applause, even in a 0.8 s pause.
+# Group laughter needs the long one, because a single voice looks just as unpitched for 0.6 s. The 38 bundled voices
+# measure from 0.28 and 0.36 (one of them below 0.38), dense applause up to 0.14, synthetic laughter of 10 people
+# up to 0.38 and of 20 up to 0.30.
+_CROWD_STRETCHES = ((8, 0.22), (18, 0.38))
+_CROWD_MIN_AUDIBLE_SHARE = 0.8
+_CROWD_MAX_BELOW_SPEECH_DB = 20.0
 
 
 def _rms_envelope_db(wav_stereo: "np.ndarray", sr: int, fps: float = 25.0) -> list[float]:
@@ -51,10 +59,36 @@ def _write_mono_16k_wav(wav_stereo: "np.ndarray", out_path: Path) -> None:
     sf.write(str(out_path), np.clip(mono_16k, -1.0, 1.0), 16000, subtype="PCM_16")
 
 
+def _has_brief_crowd(wav: "np.ndarray", sr: int, min_db: float) -> bool:
+    """True when a mono signal holds a stretch above `min_db` without one clear pitch.
+
+    A voice repeats itself at its pitch period, so its autocorrelation peaks near 1. Claps do not repeat, and the
+    pitches of many people laughing blur each other.
+    """
+    import numpy as np
+
+    sr_low = sr // 4
+    win = sr_low * 2 // 25
+    frames = wav[: len(wav) // (4 * win) * (4 * win)].reshape(-1, win, 4)
+    audible = 10.0 * np.log10(np.maximum(np.mean(frames**2, axis=(1, 2)), 1e-12)) > min_db
+    acf = np.fft.irfft(np.abs(np.fft.rfft(frames.mean(axis=2), 1024)) ** 2)
+    lo, hi = sr_low // 400, sr_low // 80 + 1  # pitch periods of 80-400 Hz
+    periodicity = (acf[:, lo:hi] / (1.0 - np.arange(lo, hi) / win)).max(axis=1) / np.maximum(acf[:, 0], 1e-12)
+
+    for n_frames, max_periodicity in _CROWD_STRETCHES:
+        span = np.ones(n_frames) / n_frames
+        lasting = np.convolve(audible, span, "valid") >= _CROWD_MIN_AUDIBLE_SHARE
+        if np.any(lasting & (np.convolve(periodicity, span, "valid") < max_periodicity)):
+            return True
+    return False
+
+
 def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> bool:
     """Decide whether the Pass-1 vocal stem needs Pass-2 crowd separation (`LIBREDUB_CROWD_SEP=auto|on|off`).
 
-    `auto` skips Pass 2 only for recordings whose pauses drop to near-silence, judged on 200 ms RMS frames.
+    `auto` skips Pass 2 only for recordings whose pauses drop to near-silence, judged on 200 ms RMS frames, and that
+    hold no brief applause or group laughter. Laughter of fewer than about 10 people, or shorter than 1.2 s, is not
+    recognised; `on` separates it.
     Silent lead-in and lead-out are ignored, so padding around a noisy clip cannot pass for clean pauses.
     """
     import numpy as np
@@ -74,7 +108,9 @@ def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> bool:
         and p20 < _CROWD_GATE_MAX_P20_DB
         and p90 - p20 >= _CROWD_GATE_MIN_SPREAD_DB
     )
-    return not clean
+    return not clean or any(
+        _has_brief_crowd(bs_vox_wav[:, c], sr, p90 - _CROWD_MAX_BELOW_SPEECH_DB) for c in range(bs_vox_wav.shape[1])
+    )
 
 
 class _ResembleDenoiser:

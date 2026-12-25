@@ -12,9 +12,11 @@ import numpy as np
 import pytest
 from scipy.io import wavfile
 
+from libredub.common.ffmpeg import run_ffmpeg
 from libredub.gpu import weights
 from libredub.stage1_prepare import gpu_stems
 from libredub.stage1_prepare.windows import extract_vocal_windows_from_envelope
+from libredub.stage3_voice.anchors import ANCHORS_DIR
 
 SR = 44100
 
@@ -164,6 +166,36 @@ def test_soft_chuckle_stays_inside_vocal_window() -> None:
 def test_crowd_gate_skips_clean_studio_speech() -> None:
     wav = _stereo(_speech(8.0) + _noise(8.0, -65.0))
     assert gpu_stems._should_run_crowd_pass(wav, SR) is False
+
+
+def _laughter(dur_s: float, rms_db: float) -> np.ndarray:
+    """20 people going "ha ha" at their own pitch and pace."""
+    rng = np.random.default_rng(0)
+    t = np.arange(int(dur_s * SR)) / SR
+    x = np.zeros(len(t))
+    for hz, bursts_per_s, phase in rng.uniform((130, 4, 0), (380, 6, 1), (20, 3)):
+        pulses = np.cumsum(hz * (1 + 0.15 * np.sin(2 * np.pi * (t + phase)))) / SR % 1 < 0.1
+        x += (pulses - 0.1) * np.maximum(np.sin(2 * np.pi * (bursts_per_s * t + phase)), 0)
+    return x / np.sqrt(np.mean(x**2)) * _db(rms_db)
+
+
+@pytest.mark.parametrize(
+    ("crowd", "at_s", "level_db"),
+    [(_noise, 13.2, -22.0), (_noise, 17.0, -22.0), (_noise, 13.2, -38.0), (_laughter, 20.0, -22.0)],
+)
+def test_crowd_gate_runs_for_brief_applause_or_laughter_in_a_clean_clip(crowd, at_s, level_db) -> None:
+    clip = np.concatenate([_speech(20.0), np.zeros(4 * SR)]) + _noise(24.0, -70.0)
+    at = int(at_s * SR)
+    clip[at : at + 3 * SR] += crowd(3.0, level_db)
+    assert gpu_stems._should_run_crowd_pass(_stereo(clip), SR) is True
+
+
+def test_crowd_gate_does_not_take_hoarse_voices_for_a_crowd(tmp_path) -> None:
+    parts = []
+    for name in ("en-US_m", "ca-ES_m", "pl-PL_f"):  # bundled voices with an unclear pitch
+        run_ffmpeg(["-i", str(ANCHORS_DIR / f"{name}.flac"), "-ar", str(SR), str(tmp_path / f"{name}.wav")])
+        parts += [wavfile.read(tmp_path / f"{name}.wav")[1] / 32768.0, np.zeros(2 * SR)]
+    assert gpu_stems._should_run_crowd_pass(_stereo(np.concatenate(parts)), SR) is False
 
 
 @pytest.mark.parametrize("bed_db", [-30.0, -40.0, -48.0])
