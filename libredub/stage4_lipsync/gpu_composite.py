@@ -1,4 +1,4 @@
-"""Stage 4 (GPU) — 1.26x mouth-centered framing, pose-aware landmark lower-face prior, and OKLab V3_CRISP compositing."""
+"""Stage 4 (GPU) — mouth-centered framing, pose-aware landmark lower-face prior, and OKLab V3_CRISP compositing."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ def _smooth_track_bboxes(raw_xyxy: "np.ndarray") -> list[list[int]]:
     cx = 0.5 * (arr[:, 0] + arr[:, 2])
     bw = np.maximum(16.0, arr[:, 2] - arr[:, 0])
     bh = np.maximum(16.0, arr[:, 3] - arr[:, 1])
-    # Calibrated mouth-centered +6.0% y-shift and 1.26x virtual-padded square (0.84x of prior 1.50x)
-    # gives teeth ~1.4-1.6x more Wan2.2 32x32 VAE latent cells for crisp individual tooth separation.
+    # The +6% shift centers the crop on the mouth. The margins below make its side 1.40x the face
+    # height; the 1.26x minimum only applies to boxes more than ~1.11x wider than tall.
     cy = 0.5 * (arr[:, 1] + arr[:, 3]) + 0.060 * bh
 
     base_side = np.maximum(bw, bh) * 1.26
@@ -279,7 +279,7 @@ def _build_edge_tapers_gpu(bboxes: list[list[int]], full_w: int, full_h: int, si
 
 
 def _default_lower_face_prior_row() -> list[float]:
-    """Centered upright lower-face capsule parameters for 1.26x mouth-centered crops without landmarks."""
+    """Centered upright lower-face capsule parameters for mouth-centered crops without landmarks."""
     # [ox, oy, ux, uy, vx, vy, inv_d, c_lat, r_lat, c_down, r_down, eye_lo, eye_hi]
     return [0.50, 0.69, 1.0, 0.0, 0.0, 1.0, 1.0 / 0.32, 0.0, 0.72, 0.22, 0.58, -0.78, -0.58]
 

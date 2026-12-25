@@ -1,4 +1,4 @@
-"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
+"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & bbox smoothing."""
 
 from __future__ import annotations
 
@@ -56,15 +56,16 @@ def test_normalize_audio_active_rms_ignores_long_trailing_silence() -> None:
         assert float(np.sqrt(np.mean(normalized[:sr] ** 2))) == pytest.approx(1.0, abs=0.01)
 
 
-def test_smooth_track_bboxes_are_square_and_contain_the_face() -> None:
-    raw = np.array([[400 + (i % 3), 120, 600 + (i % 3), 340] for i in range(30)], dtype=np.float32)
+@pytest.mark.parametrize(("face_w", "side"), [(200, 308), (280, 354)])  # 1.40x height; 1.26x width for wide boxes
+def test_smooth_track_bboxes_are_square_and_contain_the_face(face_w, side) -> None:
+    raw = np.array([[400 + (i % 3), 120, 400 + face_w + (i % 3), 340] for i in range(30)], dtype=np.float32)
     smooth = _smooth_track_bboxes(raw)
     assert len(smooth) == 30
-    # 1.26x mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
+    # Mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
     for sbox, rbox in zip(smooth, raw):
         w = sbox[2] - sbox[0]
         h = sbox[3] - sbox[1]
-        assert w == h and w % 2 == 0 and w == 308
+        assert w == h and w % 2 == 0 and w == side
         assert (sbox[1] + sbox[3]) / 2 == pytest.approx(230 + 0.06 * 220, abs=1)  # shifted down to the mouth
         assert sbox[0] <= rbox[0] and sbox[2] >= rbox[2]
         assert sbox[1] <= rbox[1] and sbox[3] >= rbox[3]
