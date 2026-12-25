@@ -13,11 +13,7 @@ AUDIO_ATEMPO_MAX = 1.18
 FPS = 25
 
 # Estimated hourly GPU cost for metrics (override with LIBREDUB_GPU_HOURLY_USD)
-RTX5090_EST_USD_PER_HR = float(
-    os.environ.get("LIBREDUB_GPU_HOURLY_USD")
-    or os.environ.get("DUBSYNC_GPU_HOURLY_USD")
-    or "0.40"
-)
+RTX5090_EST_USD_PER_HR = float(os.environ.get("LIBREDUB_GPU_HOURLY_USD") or "0.40")
 
 
 def gpu_cost_usd(wall_s: float) -> float:
@@ -50,16 +46,8 @@ class Settings:
         _load_dotenv(Path.cwd() / ".env")
 
         return cls(
-            worker_url=(
-                os.environ.get("LIBREDUB_WORKER_URL")
-                or os.environ.get("DUBSYNC_WORKER_URL")
-                or ""
-            ).strip().rstrip("/"),
-            worker_token=(
-                os.environ.get("LIBREDUB_WORKER_TOKEN")
-                or os.environ.get("DUBSYNC_WORKER_TOKEN")
-                or ""
-            ).strip(),
+            worker_url=os.environ.get("LIBREDUB_WORKER_URL", "").strip().rstrip("/"),
+            worker_token=os.environ.get("LIBREDUB_WORKER_TOKEN", "").strip(),
             ffmpeg_bin=os.environ.get("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg",
             ffprobe_bin=os.environ.get("FFPROBE_BIN", "ffprobe").strip() or "ffprobe",
         )

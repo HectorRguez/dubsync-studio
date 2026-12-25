@@ -387,12 +387,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="LibreDub GPU worker HTTP server")
     parser.add_argument(
         "--host",
-        default=os.environ.get("LIBREDUB_WORKER_HOST") or os.environ.get("DUBSYNC_WORKER_HOST") or "",
+        default=os.environ.get("LIBREDUB_WORKER_HOST", ""),
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("LIBREDUB_WORKER_PORT") or os.environ.get("DUBSYNC_WORKER_PORT") or "8080"),
+        default=int(os.environ.get("LIBREDUB_WORKER_PORT") or "8080"),
     )
     parser.add_argument("--allow-insecure-no-auth", action="store_true")
     parser.add_argument("--ensure-weights", action="store_true", help="Download all ungated weights and exit.")

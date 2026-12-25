@@ -91,13 +91,6 @@ def parse_face_overrides(path: Path) -> dict[tuple[int, str], int | None]:
                 continue
             tid = item.get("track_id")
             out[(sid, spk)] = None if tid is None else int(tid)
-        return out
-    if isinstance(raw, dict):
-        for key, val in raw.items():
-            if ":" not in str(key):
-                continue
-            s_part, spk = str(key).split(":", 1)
-            out[(int(s_part), spk.strip())] = None if val is None else int(val)
     return out
 
 
@@ -469,35 +462,26 @@ def run_render_stage(
             kwargs: dict[str, Any] = {}
             if nle_bundle:
                 kwargs["export_alpha_overlays"] = True
-                try:
-                    info = probe_video_stream_info(source_video, ffprobe_bin=settings.ffprobe_bin)
-                    kwargs["source_fps_str"] = f"{info.fps_num}/{info.fps_den}"
-                except Exception as exc:
-                    log(f"Warning: could not read source frame rate ({exc}); overlays stay at 25 fps.")
+                info = probe_video_stream_info(source_video, ffprobe_bin=settings.ffprobe_bin)
+                kwargs["source_fps_str"] = f"{info.fps_num}/{info.fps_den}"
             silent_bytes, render_stats = gpu.render(
                 render_jobs, audio, stage_job_id=job_id, video_bytes=video_bytes, **kwargs
             )
             render_usd = float(render_stats.get("actual_run_usd") or 0.0)
-            raw_overlays = render_stats.pop("alpha_overlays", None)
             ov_dir = work_dir / "nle_bundle" / "media" / "lipsync"
-            for ov in raw_overlays or []:
-                if not ov.get("mov_bytes"):
-                    continue
-                idx = int(ov.get("span_index", 0))
+            for ov in render_stats.pop("alpha_overlays", []):
                 ov_dir.mkdir(parents=True, exist_ok=True)
-                mov_p = ov_dir / str(ov.get("filename") or f"shot_{idx + 1:03d}_alpha.mov")
+                mov_p = ov_dir / ov["filename"]
                 mov_p.write_bytes(ov["mov_bytes"])
                 overlays.append(
                     AlphaOverlaySpan(
-                        start_s=float(ov.get("start_s", 0.0)),
-                        end_s=float(ov.get("end_s", 0.0)),
+                        start_s=ov["start_s"],
+                        end_s=ov["end_s"],
                         mov_path=mov_p,
                     )
                 )
-            if silent_bytes:
-                silent_mp4 = work_dir / "lipsync_silent.mp4"
-                silent_mp4.write_bytes(silent_bytes)
-                rendered_video = silent_mp4
+            rendered_video = work_dir / "lipsync_silent.mp4"
+            rendered_video.write_bytes(silent_bytes)
 
         subs = (
             generate_subtitle_files(segments, work_dir, segment_placements=placements)

@@ -34,7 +34,7 @@ AUDIOCPP_SERVER_BIN = os.environ.get("AUDIOCPP_SERVER_BIN", "/usr/local/bin/audi
 
 def models_root() -> Path:
     """Resolve persistent model weight directory (`LIBREDUB_MODELS_DIR` or `/models`)."""
-    env_dir = (os.environ.get("LIBREDUB_MODELS_DIR") or os.environ.get("DUBSYNC_MODELS_DIR") or "").strip()
+    env_dir = os.environ.get("LIBREDUB_MODELS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
     if Path("/models").exists():
@@ -68,7 +68,7 @@ def drama3_gguf_filename() -> str:
 
 
 def drama3_gguf_path() -> Path:
-    custom = (os.environ.get("LIBREDUB_DRAMA3_GGUF_DIR") or os.environ.get("DUBSYNC_DRAMA3_GGUF_DIR") or "").strip()
+    custom = os.environ.get("LIBREDUB_DRAMA3_GGUF_DIR", "").strip()
     base = Path(custom) if custom else (models_root() / "jmica_gguf")
     return base / drama3_gguf_filename()
 
