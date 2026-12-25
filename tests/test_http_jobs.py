@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
 from libredub.gpu.jobs import JobStore
 from libredub.gpu.server import create_http_server
@@ -115,8 +116,11 @@ class _StubWorker:
     def synthesize_drama3_batch(self, _refs, jobs):
         return {j["key"]: self.short_take_wav for j in jobs}, {"usd": 0.001, "clips_synthesized": len(jobs)}
 
-    def run_lipsync_slice(self, video_bytes, render_jobs, _audio_map, **kw):
+    def run_lipsync_slice(self, video_bytes, render_jobs, audio_map, **kw):
+        if not video_bytes:
+            raise FileNotFoundError("Staged 25fps video missing for job")
         self.rendered_jobs = list(render_jobs)
+        self.audio_formats = [audio[:4] for audio in audio_map.values()]
         self.rendered_nle = bool(kw.get("export_alpha_overlays", False))
         return video_bytes, {"spans_rendered": len(render_jobs), "actual_run_usd": 0.005}
 
@@ -159,7 +163,7 @@ def http_job_env(tmp_path: Path):
         httpd.server_close()
 
 
-def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
+def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
     base_url, token, worker, store, tmp_path = http_job_env
     src_mp4 = _make_mp4(tmp_path / "clip.mp4", duration_s=3.0)
     mp4_bytes = src_mp4.read_bytes()
@@ -238,6 +242,19 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         assert r_voice2.json()["ambiguous_shots_count"] == 0
         assert client.post(f"/v1/jobs/{job_id}/render", headers=auth).status_code == 200
         assert worker.rendered_jobs[0]["track_id"] == 1
+        assert worker.audio_formats == [b"RIFF"]
+
+        # The CLI renders the same work folder on a remote worker, which gets the audio as FLAC
+        monkeypatch.setenv("LIBREDUB_WORKER_URL", "")
+        monkeypatch.setenv("LIBREDUB_WORKER_TOKEN", "")
+        work_dir = store.root_dir / job_id / "work"
+        (work_dir / "final_dubbed.mp4").unlink()
+        cli_args = ["render", str(src_mp4), "--out", str(work_dir), "--worker-url", base_url, "--worker-token", token]
+        assert cli_main(cli_args) == 0
+        assert worker.audio_formats == [b"fLaC"]
+        assert (work_dir / "final_dubbed.mp4").is_file()
+        assert json.loads((work_dir / "metrics.json").read_text(encoding="utf-8"))["backend"] == "http_gpu"
+        assert len(worker.cleaned) == 3 and len(set(worker.cleaned)) == 1
 
         r_mp4 = client.get(ren["files"]["final_dubbed_mp4"], headers=auth)
         assert r_mp4.status_code == 200
