@@ -199,7 +199,10 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         assert len(prep["untranscribed_vocal_tails"]) == 1
         assert "proxy_mp4" in prep["files"]
         assert "transcript_json" in prep["files"]
-        assert "contact_sheet_jpg" in prep["files"]
+        # The overview sheet leaves the line for speaker names blank: no script exists yet
+        r_sheet = client.get(prep["files"]["contact_sheet_jpg"], headers=auth)
+        crop = ["ffmpeg", "-v", "error", "-i", "-", "-vf", "crop=500:16:6:26", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+        assert max(subprocess.run(crop, input=r_sheet.content, capture_output=True, check=True).stdout) < 60
 
         r_tr = client.get(prep["files"]["transcript_json"], headers=auth)
         assert r_tr.status_code == 200

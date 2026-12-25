@@ -13,7 +13,7 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
     """Select up to `max_panels` anchor shots for visual inspection.
 
     For videos with <= `max_panels` active shots, ALL active shots are selected directly.
-    For longer videos, guarantees >=3 high-speech anchors per speaker, prioritizes multi-face
+    For longer videos, takes the 3 longest shots per face count, prioritizes multi-face
     shots, and fills remaining slots uniformly across the timeline.
     """
     ordered = sorted(candidates, key=lambda c: int(c["shot_id"]))
@@ -21,13 +21,12 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
         return ordered
 
     selected_ids: set[int] = set()
-    per_spk_counts: dict[str, int] = {}
+    per_face_count: dict[int, int] = {}
     for c in sorted(ordered, key=lambda x: int(x.get("total_speech_f", 0)), reverse=True):
-        for sp in c["active_speakers"]:
-            sid = sp["speaker_id"]
-            if per_spk_counts.get(sid, 0) < 3 and len(selected_ids) < max_panels:
-                selected_ids.add(int(c["shot_id"]))
-                per_spk_counts[sid] = per_spk_counts.get(sid, 0) + 1
+        n_faces = int(c["num_faces"])
+        if per_face_count.get(n_faces, 0) < 3 and len(selected_ids) < max_panels:
+            selected_ids.add(int(c["shot_id"]))
+            per_face_count[n_faces] = per_face_count.get(n_faces, 0) + 1
 
     for c in sorted(
         (x for x in ordered if int(x["num_faces"]) >= 2),
@@ -95,7 +94,7 @@ def build_contact_sheet_ffmpeg(
             spk_short = ", ".join(
                 sp["speaker_id"].replace("SPEAKER_", "S") for sp in c["active_speakers"][:3]
             )
-            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:54])
+            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:54]) if spk_short else ""
 
             lbl = f"[p{idx}]"
             filter_parts.append(

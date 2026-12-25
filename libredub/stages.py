@@ -65,7 +65,7 @@ def _build_overview_contact_sheet(raw_tracks: dict[str, Any], out_jpg: Path, *, 
                 "num_faces": len(tracks),
                 "total_speech_f": max(1, s1 - s0),
                 "keyframe_jpg": bytes(sh["keyframe_jpg"]),
-                "active_speakers": [{"speaker_id": f"{len(tracks)}f"}],
+                "active_speakers": [],  # nobody has said who speaks yet
             }
         )
     picked = select_anchor_shots(candidates, max_panels=24)
