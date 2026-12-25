@@ -29,6 +29,7 @@ from libredub.config import BUNDLED_ANCHOR_MODEL, FPS, MIN_CLONE_REF_DB, MIN_CLO
 from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.wire import _from_json_safe, _to_json_safe
 from libredub.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
+from libredub.stage3_voice.anchors import resolve_anchor_locale
 from libredub.stage3_voice.engine import VoiceEngine, _write_atomic
 from libredub.stage3_voice.synthesize import plan_takes, run_voice_synthesis
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
@@ -297,6 +298,7 @@ def run_voice_stage(
             f"Script VTT does not name its target language: {script_vtt}. "
             "Add a header block such as `NOTE libredub: v1 | src=en | tgt=es`."
         )
+    resolve_anchor_locale(parsed.target_lang, parsed.accent)  # raises for an unsupported language
     batches = plan_takes(parsed.segments)
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
     late = next((s for s in parsed.segments if s.start >= duration_s), None)

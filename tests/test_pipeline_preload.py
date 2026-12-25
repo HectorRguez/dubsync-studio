@@ -285,6 +285,7 @@ def test_voice_rejects_an_unusable_clone_reference_before_gpu_work(
     [
         ("¡Eres una estrella del rock and roll!", "<cough>", r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"),
         ("¡Eres una estrella del rock and roll!", "<cough>...", r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"),
+        ("tgt=es", "tgt=Spanish", "No bundled native anchor for target_lang='Spanish'"),
         ("00:00:00.200 --> 00:00:02.600", "00:00:20.200 --> 00:00:22.600", r"cue at 20\.2 s starts after the end of the 3\.0 s video"),
     ],
 )
