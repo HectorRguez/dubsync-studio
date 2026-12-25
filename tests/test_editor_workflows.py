@@ -59,7 +59,7 @@ def test_webvtt_script_parsing_and_human_edit_precedence(tmp_path: Path) -> None
 
 NOTE libredub: v1 | src=en | tgt=es | accent=Spain (Castilian Madrid)
 
-NOTE speaker SPEAKER_00 | ref: 00:00.800-00:04.200, 00:11.500-00:16.900 | voice: Mid-30s male baritone | visual: Man left
+NOTE speaker SPEAKER_00 | ref: 00:00.800-00:04.200, 00:11.500–00:16.900 | voice: Mid-30s male baritone | visual: Man left
 NOTE speaker SPEAKER_01 | ref: 00:03.600-00:05.100 | voice: Late-20s female | visual: Woman right
 
 NOTE source: We can't go back now!

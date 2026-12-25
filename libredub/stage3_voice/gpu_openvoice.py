@@ -6,6 +6,8 @@ import math
 import sys
 from pathlib import Path
 
+from libredub.config import MIN_CLONE_REF_DB, MIN_CLONE_REF_S
+
 OPENVOICE_TAU = 0.3
 
 
@@ -110,8 +112,6 @@ class _OpenVoiceV2Converter:
             for w in win_list:
                 s0 = max(0, int(round(float(w[0]) * ref_sr)))
                 s1 = min(ref_len, int(round(float(w[1]) * ref_sr)))
-                if s1 - s0 < int(0.15 * ref_sr):
-                    continue
                 need = int(round((20.0 - acc_s) * ref_sr))
                 if need <= 0:
                     break
@@ -124,14 +124,14 @@ class _OpenVoiceV2Converter:
                 ref_parts.append(piece)
                 acc_s += len(piece) / float(ref_sr)
 
-            if acc_s < 0.8:
+            if round(acc_s, 3) < MIN_CLONE_REF_S:
                 speakers_skipped[spk_id] = f"ref_too_short_{acc_s:.2f}s"
                 continue
 
             ref_concat = np.concatenate(ref_parts, axis=0)
             ref_rms = float(np.sqrt(np.mean(ref_concat**2)) + 1e-12)
             ref_rms_db = float(20.0 * math.log10(ref_rms))
-            if ref_rms_db < -58.0:
+            if ref_rms_db < MIN_CLONE_REF_DB:
                 speakers_skipped[spk_id] = f"ref_too_quiet_{ref_rms_db:.1f}dB"
                 continue
 

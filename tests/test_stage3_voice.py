@@ -196,6 +196,27 @@ def test_audiocpp_drama3_rtx5090_config_defaults() -> None:
     assert opts["fish_drama3.perf_mode"] == "cuda_perf"
 
 
+@pytest.mark.parametrize(
+    ("windows", "skipped"),
+    [
+        ([[1.24, 1.47], [1.69, 2.26]], "ref_too_quiet"),  # 0.8 s in total
+        ([[1.0, 1.7], [2.0, 2.14]], "ref_too_quiet"),
+        ([[1.0, 1.7]], "ref_too_short_0.70s"),
+    ],
+)
+def test_converter_accepts_every_reference_the_script_parser_accepts(
+    tmp_path: Path, windows: list[list[float]], skipped: str
+) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("soundfile")
+    from libredub.stage3_voice.gpu_openvoice import _OpenVoiceV2Converter
+
+    silence = _write_tone_wav(tmp_path / "vocals.wav", sr=44100, tone_s=3.0, amp=0.0)
+    converter = object.__new__(_OpenVoiceV2Converter)  # a silent source stops the conversion before the model is needed
+    _clips, stats = converter.convert_speaker_clips(silence, {"S": windows}, {"S": []})
+    assert stats["speakers_skipped"]["S"].startswith(skipped)
+
+
 def test_bundled_native_anchors_catalog_and_zero_fallback() -> None:
     from libredub.stage3_voice.anchors import ANCHORS_DIR, load_anchor_manifest
 

@@ -93,7 +93,7 @@ class _StubWorker:
 
     @staticmethod
     def _stage1_results() -> tuple[dict[str, Any], dict[str, Any]]:
-        stats = {"usd": 0.002, "vocals_rms_10hz_db": [-20.0] * 30, "vocal_env_25hz_db": [-18.0] * 75}
+        stats = {"usd": 0.002, "vocals_rms_10hz_db": [-20.0] * 20 + [-80.0] * 10, "vocal_env_25hz_db": [-18.0] * 75}
         shots = [{"shot_id": 0, "s0": 0, "s1": 40, "tracks": []}, {"shot_id": 1, "s0": 40, "s1": 75, "tracks": []}]
         return stats, {"total_frames": 75, "cut_indices": [0, 40], "shots": shots, "stats": {}}
 
@@ -249,6 +249,35 @@ def _run_voice(
     script = work_dir / "dub_script.vtt"
     script.write_text(SCRIPT_VTT, encoding="utf-8")
     return worker, run_voice_stage(clip, script, work_dir, Settings(), gpu_client=_client(worker))
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("00:01.000-00:01.600", "Speaker SPEAKER_00: `ref:` covers 0.6 s .* needs at least 0.8 s"),
+        ("00:01.000-00:01.300, 00:02.000-00:02.400", "`ref:` covers 0.7 s"),
+        ("00:02.500-00:04.000, 00:05.000-00:07.000", "`ref:` covers 0.5 s of the 3.0 s video"),
+        ("00:01.000 to 00:02.500", "`ref:` covers 0 s .* Write spans as MM:SS.mmm-MM:SS.mmm"),
+        ("00:01.000-00:03.000, 00:05.500-00:04.000", "`ref:` span 00:05.500-00:04.000 must end after it starts"),
+    ],
+)
+def test_voice_rejects_an_unusable_clone_reference_before_gpu_work(
+    tmp_path: Path, clip: Path, ref: str, message: str
+) -> None:
+    script = tmp_path / "dub_script.vtt"
+    script.write_text(SCRIPT_VTT.replace("00:00.200-00:01.500", ref), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(object()))
+
+
+def test_voice_rejects_a_clone_reference_without_speech(
+    fake_proxy: None, tmp_path: Path, clip: Path, bg_flac: bytes
+) -> None:
+    script = tmp_path / "dub_script.vtt"
+    script.write_text(SCRIPT_VTT.replace("00:00.200-00:01.500", "00:02.000-00:03.000"), encoding="utf-8")
+    worker = _StubWorker(bg_flac)
+    with pytest.raises(ValueError, match="Speaker SPEAKER_00: nobody speaks in the `ref:` spans"):
+        run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(worker))
 
 
 def test_voice_finds_the_background_of_a_moved_work_folder_or_stops(

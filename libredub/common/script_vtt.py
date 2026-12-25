@@ -26,7 +26,7 @@ _TIMESTAMP_LINE_RE = re.compile(
 )
 _VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.S)
 _RANGE_RE = re.compile(
-    r"((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)\s*-\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)"
+    r"((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)\s*[-–]\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)"
 )
 
 
@@ -71,8 +71,9 @@ def _parse_ref_ranges(raw: str) -> list[list[float]]:
     for m in _RANGE_RE.finditer(raw):
         a = parse_vtt_timestamp(m.group(1))
         b = parse_vtt_timestamp(m.group(2))
-        if b > a + 0.05:
-            windows.append([round(a, 3), round(b, 3)])
+        if b <= a:
+            raise ValueError(f"`ref:` span {m.group(0)} must end after it starts.")
+        windows.append([round(a, 3), round(b, 3)])
     return windows
 
 
@@ -117,9 +118,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                         if "visual" in kv and kv["visual"]:
                             plan.speaker_visuals[spk_id] = kv["visual"]
                         if "ref" in kv and kv["ref"]:
-                            parsed_refs = _parse_ref_ranges(kv["ref"])
-                            if parsed_refs:
-                                plan.speaker_ref_windows[spk_id] = parsed_refs
+                            plan.speaker_ref_windows[spk_id] = _parse_ref_ranges(kv["ref"])
                 else:
                     pending_cue_meta.update(_parse_pipe_kv(nl))
             continue

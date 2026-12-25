@@ -10,6 +10,8 @@ BUNDLED_ANCHOR_MODEL = "bundled-native"
 AUDIO_TARGET_LUFS = -16.0
 AUDIO_ATEMPO_MIN = 1.0
 AUDIO_ATEMPO_MAX = 1.18
+MIN_CLONE_REF_S = 0.8  # original speech OpenVoice needs to copy a voice
+MIN_CLONE_REF_DB = -58.0  # quieter references hold no usable speech
 FPS = 25
 
 

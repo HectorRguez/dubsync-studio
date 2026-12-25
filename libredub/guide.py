@@ -77,7 +77,7 @@ style: Warm, encouraging banter
 
 Rules:
 - **Syllable budget:** keep cue timestamps tight to speech (not padded with silence) at natural target-language cadence — **~5.0–5.5 syl/s EN**, **~6.5–7.5 ES/IT** (~1.25–1.35× EN syllables), **~6.0–6.8 FR**, **~5.8–6.2 DE/PT**.
-- **Clone refs (`ref:`):** 1–3 calm, non-overlapping baseline spans per speaker (never shouting, radio static, or laughs).
+- **Clone refs (`ref:`):** 1–3 calm, non-overlapping baseline spans per speaker, at least 0.8 s in total (never shouting, radio static, or laughs).
 - **Vocal tags:** preserve real reactions using ONLY `<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`, `<breath>`, `<short pause>`.
 
 ## 3. Voice, Timing & Faces (`POST /v1/jobs/$JOB_ID/voice`)

@@ -22,9 +22,10 @@ from typing import Any
 
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import AlphaOverlaySpan, export_nle_bundle, probe_video_stream_info
+from libredub.common.pcm import active_rms_db
 from libredub.common.script_vtt import parse_dub_script_vtt
 from libredub.common.subtitles import generate_subtitle_files
-from libredub.config import BUNDLED_ANCHOR_MODEL, FPS, Settings
+from libredub.config import BUNDLED_ANCHOR_MODEL, FPS, MIN_CLONE_REF_DB, MIN_CLONE_REF_S, Settings
 from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.wire import _from_json_safe, _to_json_safe
 from libredub.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
@@ -295,6 +296,14 @@ def run_voice_stage(
             f"Script VTT does not name its target language: {script_vtt}. "
             "Add a header block such as `NOTE libredub: v1 | src=en | tgt=es`."
         )
+    duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
+    for spk, spans in parsed.speaker_ref_windows.items():
+        ref_s = round(sum(max(0.0, min(b, duration_s) - a) for a, b in spans), 3)
+        if ref_s < MIN_CLONE_REF_S:
+            raise ValueError(
+                f"Speaker {spk}: `ref:` covers {ref_s} s of the {duration_s:.1f} s video, but cloning a voice needs at "
+                f"least {MIN_CLONE_REF_S} s. Write spans as MM:SS.mmm-MM:SS.mmm, or remove `ref:` to pick them automatically."
+            )
 
     gpu = gpu_client or create_gpu_client(settings)
     if not (work_dir / "prepare" / "state.json").exists():
@@ -307,12 +316,16 @@ def run_voice_stage(
         accent=parsed.accent or parsed.target_lang,
     )
     vocal_rms_10hz = prep_state.get("vocal_rms_10hz_db")
+    for spk, spans in parsed.speaker_ref_windows.items():
+        if all(active_rms_db(vocal_rms_10hz, a, b, floor_db=MIN_CLONE_REF_DB) is None for a, b in spans):
+            raise ValueError(
+                f"Speaker {spk}: nobody speaks in the `ref:` spans. Move them, or remove `ref:` to pick them automatically."
+            )
     derived_refs = build_speaker_reference_windows(parsed.segments, source_vocal_rms_10hz_db=vocal_rms_10hz)
     ref_windows = {**derived_refs, **parsed.speaker_ref_windows}
 
     video_bytes = source_video.read_bytes()
     job_id = str(prep_state["job_id"])
-    duration_s = float(prep_state["duration_s"])
 
     engine = VoiceEngine(
         gpu,
