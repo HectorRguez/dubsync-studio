@@ -6,12 +6,14 @@ loaded `LibreDubWorker` so callers only need `curl` and upload the source video 
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import mimetypes
 import os
 import re
 import shutil
+import threading
 import uuid
 from email.parser import BytesHeaderParser
 from email.policy import default as email_default_policy
@@ -132,6 +134,21 @@ class JobStore:
         default_root = Path(os.environ.get("LIBREDUB_JOBS_DIR") or "/tmp/libredub_jobs")
         self.root_dir = (root_dir or default_root).resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._busy: set[str] = set()
+        self._busy_lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def exclusive(self, job_id: str) -> Iterator[None]:
+        """Refuse a second request for a job while one runs: both would write the same files."""
+        jid = validate_job_id(job_id)
+        with self._busy_lock:
+            if jid in self._busy:
+                raise JobError(409, f"Job {jid} is still running an earlier request; try again when it has finished")
+            self._busy.add(jid)
+        try:
+            yield
+        finally:
+            self._busy.remove(jid)
 
     def _job_dir(self, job_id: str) -> Path:
         jid = validate_job_id(job_id)

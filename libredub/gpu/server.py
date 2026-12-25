@@ -227,7 +227,8 @@ def create_http_server(
                 return
             try:
                 job_id = urllib.parse.unquote(m_del.group(1))
-                out = store.delete_job(worker, job_id)
+                with store.exclusive(job_id):
+                    out = store.delete_job(worker, job_id)
             except Exception as exc:
                 self._send_exception(exc)
                 return
@@ -293,7 +294,8 @@ def create_http_server(
                             script_bytes = script_path.read_bytes()
                     else:
                         script_bytes = self._read_body_bytes()
-                    out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
+                    with store.exclusive(job_id):
+                        out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
 
                 elif m_render := _JOB_RENDER_RE.match(clean):
                     job_id = urllib.parse.unquote(m_render.group(1))
@@ -316,14 +318,15 @@ def create_http_server(
                                 raise JobError(400, f"Unknown keys in the render body: {', '.join(body)}")
                         else:
                             face_overrides_obj = body
-                    out = store.run_render(
-                        worker,
-                        job_id=job_id,
-                        face_overrides_obj=face_overrides_obj,
-                        nle_bundle=nle_bundle,
-                        enable_subtitles=not no_subtitles,
-                        burn_subtitles=burn_subtitles,
-                    )
+                    with store.exclusive(job_id):
+                        out = store.run_render(
+                            worker,
+                            job_id=job_id,
+                            face_overrides_obj=face_overrides_obj,
+                            nle_bundle=nle_bundle,
+                            enable_subtitles=not no_subtitles,
+                            burn_subtitles=burn_subtitles,
+                        )
 
                 elif clean == "/rpc":
                     body = json.loads(self._read_body_bytes().decode("utf-8"))

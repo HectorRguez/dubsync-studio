@@ -12,6 +12,7 @@ import subprocess
 import threading
 import tracemalloc
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -432,6 +433,35 @@ def test_failed_prepare_leaves_no_job_behind(
     assert worker.cleaned[-1:] == staged  # the worker's own copy of the video
     # The server log says where it failed, and the reply names the exception type.
     assert r.json()["error"] == "RuntimeError: CUDA out of memory" and "in _out_of_memory" in capfd.readouterr().err
+
+
+def test_a_job_runs_one_request_at_a_time(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_url, token, _worker, store, _ = http_job_env
+    job_id, job_dir, _, _ = store.allocate_job()
+    running, finish = threading.Event(), threading.Event()
+
+    def _voice(*_a: Any, **_k: Any) -> None:
+        running.set()
+        assert finish.wait(10.0)
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(store, "run_voice", _voice)
+    url = f"/v1/jobs/{job_id}"
+    with (
+        httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {token}"}, timeout=30.0) as client,
+        ThreadPoolExecutor() as pool,
+    ):
+        voice = pool.submit(client.post, f"{url}/voice", content=b"WEBVTT")
+        try:
+            assert running.wait(10.0)
+            for method, path in (("POST", f"{url}/voice"), ("POST", f"{url}/render"), ("DELETE", url)):
+                r = client.request(method, path)
+                assert r.status_code == 409 and "still running" in r.json()["error"]
+            assert job_dir.is_dir()
+        finally:
+            finish.set()
+        assert voice.result().status_code == 500
+        assert client.delete(url).status_code == 200 and not job_dir.exists()
 
 
 def test_download_survives_the_job_being_deleted(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
