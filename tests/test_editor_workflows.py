@@ -196,12 +196,16 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     alpha_mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
     _encode_rgba_frames_prores4444([rgba] * 6, alpha_mov, target_fps_str="24000/1001")
 
+    old_stem = tmp_path / "nle_bundle" / "media" / "stems" / "dub_02_Removed.wav"
+    old_stem.parent.mkdir(parents=True)
+    old_stem.touch()
+
     bundle = export_nle_bundle(
         tmp_path / "nle_bundle",
         source_video=src_mp4,
         target_lang="es",
         bg_stem_wav=bg_wav,
-        speaker_dry_tracks={"SPEAKER_00": spk0_wav},
+        speaker_dry_tracks={"SPEAKER_00": spk0_wav, "SPEAKER 00": spk0_wav},
         aligned_clips=[AlignedClip(index=0, start_s=0.25, end_s=1.05, audio_path=line0_wav, speaker_id="SPEAKER_00")],
         alpha_overlays=[
             AlphaOverlaySpan(start_s=start_s, end_s=start_s + 0.25, mov_path=alpha_mov) for start_s in (0.25, 0.4, 0.75)
@@ -263,6 +267,9 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
         for track in xml_root.findall(".//video/track")
     ]
     assert video_tracks == [[(0, 48)], [(6, 12), (18, 24)], [(10, 16)]]
+
+    stems = {p.name for p in (bundle / "media" / "stems").glob("*.wav")}
+    assert stems == {"bg_music_sfx.wav", "dub_01_SPEAKER_00.wav", "dub_02_SPEAKER_00.wav"}
 
     bg_info = json.loads(
         subprocess.check_output(

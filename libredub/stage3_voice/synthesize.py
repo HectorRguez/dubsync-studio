@@ -18,7 +18,7 @@ from typing import Callable, Iterable, Sequence, TypeVar
 
 from libredub.common.speech import estimate_speech_units, get_speech_pace
 from libredub.config import AUDIO_ATEMPO_MAX, AUDIO_ATEMPO_MIN, AUDIO_TARGET_LUFS, Settings
-from libredub.stage3_voice.anchors import build_native_anchors, safe_speaker_key
+from libredub.stage3_voice.anchors import build_native_anchors
 from libredub.stage3_voice.batching import TTSBatch, coalesce_tts_batches
 from libredub.stage3_voice.engine import Anchor, VoiceEngine
 from libredub.stage3_voice.mix import assemble_timeline_and_mix, isolate_speaker_audio_track
@@ -110,7 +110,7 @@ def run_voice_synthesis(
     dubbed_wav, dry_wav = job_dir / "dubbed_audio.wav", job_dir / "dubbed_vocals_dry.wav"
     speakers = sorted({c.speaker_id for c in clips})
     tracks = (
-        {spk: job_dir / f"speaker_{safe_speaker_key(spk).lower()}_dry.wav" for spk in speakers}
+        {spk: job_dir / f"speaker_{i:02d}_dry.wav" for i, spk in enumerate(speakers, start=1)}
         if len(speakers) > 1
         else {spk: dry_wav for spk in speakers}
     )

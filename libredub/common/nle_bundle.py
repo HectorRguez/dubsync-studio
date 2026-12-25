@@ -4,7 +4,7 @@ Outputs an editor-ready folder alongside the standard dubbed MP4:
   - `media/source/<source_video>`                  (V1 original untouched master)
   - `media/lipsync/shot_NNN_<SPEAKER>_alpha.mov`   (V2+ trimmed ProRes 4444 straight-alpha mouth patches)
   - `media/stems/bg_music_sfx.wav`                 (A1 48 kHz 24-bit PCM background stem)
-  - `media/stems/dub_<SPEAKER>.wav`                (per-speaker continuous 48 kHz 24-bit dry stems)
+  - `media/stems/dub_NN_<SPEAKER>.wav`             (per-speaker continuous 48 kHz 24-bit dry stems)
   - `media/stems/clips/line_NNN_<SPEAKER>.wav`     (A2+ individual timed 48 kHz 24-bit line clips)
   - `subtitles_<tgt>.vtt` & `.srt`                 (clean target captions)
   - `timeline.otioz`                               (Self-contained OTIOZ bundle — 1-click Resolve import, zero relink prompts)
@@ -516,9 +516,11 @@ def export_nle_bundle(
         bg_out = stems_dir / "bg_music_sfx.wav"
         convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
 
-    for spk_id, spk_wav in sorted(speaker_dry_tracks.items()):
+    for old_stem in stems_dir.glob("dub_*.wav"):  # numbers and names change with the script's speakers
+        old_stem.unlink()
+    for i, (spk_id, spk_wav) in enumerate(sorted(speaker_dry_tracks.items()), start=1):
         safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk_id)
-        convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)
+        convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{i:02d}_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)
 
     # 3. Per-speaker individual timed dialogue clips (48 kHz 24-bit WAV)
     speaker_clips_otio: dict[str, list[tuple[AlignedClip, str]]] = {}

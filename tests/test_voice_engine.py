@@ -57,14 +57,14 @@ class _FakeGPU:
         return out, {"usd": 0.002, "clips_failed": sorted(self.fail_texts)}
 
 
-def _script() -> list[SpeechSegment]:
+def _script(first: str = "SPEAKER_00", second: str = "SPEAKER_01") -> list[SpeechSegment]:
     def seg(i: int, start: float, end: float, spk: str, text: str) -> SpeechSegment:
         return SpeechSegment(index=i, start=start, end=end, text="source", speaker_id=spk, translated_text=text)
 
     return [
-        seg(0, 0.2, 2.2, "SPEAKER_00", "Hola, ¿qué tal estás tú hoy?"),
-        seg(1, 3.0, 5.0, "SPEAKER_01", "Muy bien, gracias por preguntar."),
-        seg(2, 6.0, 7.4, "SPEAKER_00", LONG_LINE),
+        seg(0, 0.2, 2.2, first, "Hola, ¿qué tal estás tú hoy?"),
+        seg(1, 3.0, 5.0, second, "Muy bien, gracias por preguntar."),
+        seg(2, 6.0, 7.4, first, LONG_LINE),
     ]
 
 
@@ -99,15 +99,16 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("first", "second"), [("SPEAKER_00", "SPEAKER_01"), ("Анна", "Борис")])
+def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path, first: str, second: str) -> None:
     gpu = _FakeGPU()
-    res = _dub(gpu, tmp_path, _script())
+    res = _dub(gpu, tmp_path, _script(first, second))
     assert gpu.anchors_created == 2
     assert res.flagged_count == 1
     report = json.loads((tmp_path / "voice" / "timing_report.json").read_text(encoding="utf-8"))
     assert report["flagged"][0]["batch_index"] == 2
     assert report["flagged"][0]["direction"] == "tighten"
-    for spk, audible, silent in (("SPEAKER_00", slice(4, 18), slice(30, 55)), ("SPEAKER_01", slice(32, 45), slice(0, 28))):
+    for spk, audible, silent in ((first, slice(4, 18), slice(30, 55)), (second, slice(32, 45), slice(0, 28))):
         levels = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(res.speaker_dry_tracks[spk]))
         assert min(levels[audible]) > -40.0 and max(levels[silent]) < -70.0
     assert res.gpu_cost_usd == pytest.approx(0.003)

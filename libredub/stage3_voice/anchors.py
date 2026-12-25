@@ -167,8 +167,3 @@ def build_native_anchors(
         log(f"[{spk}] Selected bundled native anchor {locale}_{gender} ({audio_path.name}).")
         by_speaker[spk] = (audio_path, text)
     return by_speaker
-
-
-def safe_speaker_key(speaker_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (speaker_id or "SPEAKER_00").strip()).strip("_")
-    return cleaned or "SPEAKER_00"
