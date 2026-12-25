@@ -26,7 +26,6 @@ def test_rtx5090_32gb_sm120_profile_preserves_full_blackwell_speed() -> None:
     assert p.dit_attention_backend == "sage2pp_fp8_sm120"
     assert p.vae_chunk_t == 4
     assert p.composite_batch_size == 64
-    assert p.offload_dit_for_vae is False
     assert p.offload_vae_for_dit is False
     assert p.dit_sequential_cfg is False
     assert p.stagger_tbdub_load is False
@@ -47,7 +46,6 @@ def test_rtx4090_24gb_sm89_profile_auto_config() -> None:
     assert p.composite_batch_size == 32
     assert p.empty_cache_before_vae is True
     assert p.stagger_tbdub_load is True
-    assert p.offload_dit_for_vae is False
     assert p.offload_vae_for_dit is False
     assert p.dit_sequential_cfg is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm89_pt211"
@@ -71,7 +69,6 @@ def test_rtx3090_24gb_sm86_profile_uses_ampere_int8_and_triton_sage() -> None:
     assert p.dit_linear_precision == "int8_rowwise"
     assert p.dit_attention_backend == "sage2_fp16_triton"
     assert p.vae_chunk_t == 2
-    assert p.offload_dit_for_vae is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm86_pt211"
 
 
@@ -91,7 +88,6 @@ def test_high_vram_and_legacy_cc_profiles() -> None:
     turing = build_gpu_profile(name="NVIDIA RTX Titan", total_vram_gib=24.0, cc_major=7, cc_minor=5)
     assert turing.dit_linear_precision == "bf16"
     assert turing.dit_attention_backend == "sdpa"
-    assert turing.offload_dit_for_vae is True
 
 
 def test_gpu_profile_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,6 +96,27 @@ def test_gpu_profile_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     p = build_gpu_profile(name="RTX 4090", total_vram_gib=24.0, cc_major=8, cc_minor=9)
     assert p.drama3_moe_cpu_expert_layers == 14
     assert p.drama3_context_length == 3072
+
+
+@pytest.mark.parametrize(
+    ("vram", "linear_backend", "setting", "expected"),
+    [
+        (31.84, "bf16", "", False),
+        (23.64, "fp8_rowwise", "", False),
+        (23.64, "int8_rowwise", "", False),
+        (23.64, "bf16", "", True),
+        (15.92, "fp8_rowwise", "", True),
+        (23.64, "bf16", "0", False),
+        (15.92, "fp8_rowwise", "0", False),
+        (31.84, "fp8_rowwise", "1", True),
+    ],
+)
+def test_dit_offload_follows_vram_and_kernel_unless_set(
+    monkeypatch: pytest.MonkeyPatch, vram: float, linear_backend: str, setting: str, expected: bool
+) -> None:
+    monkeypatch.setenv("LIBREDUB_OFFLOAD_DIT_FOR_VAE", setting)
+    p = build_gpu_profile(name="GPU", total_vram_gib=vram, cc_major=8, cc_minor=9)
+    assert p.offload_dit_for_vae(linear_backend) is expected
 
 
 def test_drama3_engine_config_24gb_vs_32gb() -> None:
@@ -245,7 +262,6 @@ def test_16gb_and_12gb_lossless_profiles() -> None:
     assert rtx4080.dit_attention_backend == "sage2pp_fp8_sm89"
     assert rtx4080.vae_chunk_t == 1
     assert rtx4080.composite_batch_size == 16
-    assert rtx4080.offload_dit_for_vae is True
     assert rtx4080.offload_vae_for_dit is True
     assert rtx4080.dit_sequential_cfg is True
     assert rtx4080.stagger_tbdub_load is True
@@ -258,7 +274,6 @@ def test_16gb_and_12gb_lossless_profiles() -> None:
     assert rtx5080.dit_attention_backend == "sage2pp_fp8_sm120"
     assert rtx5080.dit_sequential_cfg is True
     assert rtx5080.offload_vae_for_dit is True
-    assert rtx5080.offload_dit_for_vae is True
 
     # 12 GB class (RTX 4070 / 3060 12 GB): ~11.7 GiB usable
     rtx4070 = build_gpu_profile(name="NVIDIA GeForce RTX 4070", total_vram_gib=11.72, cc_major=8, cc_minor=9)

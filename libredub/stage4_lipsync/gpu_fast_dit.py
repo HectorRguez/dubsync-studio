@@ -624,5 +624,5 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile):
     fast_model_fn.prepare_clip_audio_kv = prepare_clip_audio_kv  # type: ignore[attr-defined]
     fast_model_fn.offload_to_cpu = offload_to_cpu  # type: ignore[attr-defined]
     fast_model_fn.onload_to_gpu = onload_to_gpu  # type: ignore[attr-defined]
-    fast_model_fn.offload_dit_for_vae = bool(profile.offload_dit_for_vae or (profile.is_low_vram and linear_backend == "bf16"))  # type: ignore[attr-defined]
+    fast_model_fn.offload_dit_for_vae = profile.offload_dit_for_vae(linear_backend)  # type: ignore[attr-defined]
     return fast_model_fn

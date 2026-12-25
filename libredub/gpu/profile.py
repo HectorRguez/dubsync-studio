@@ -34,7 +34,6 @@ class GPUProfile:
     dit_attention_backend: str  # "sage2pp_fp8_sm120" | "sage2pp_fp8_sm90" | "sage2pp_fp8_sm89" | "sage2_fp16_sm80" | "sage2_fp16_triton" | "sdpa"
     vae_chunk_t: int
     composite_batch_size: int
-    offload_dit_for_vae: bool
     offload_vae_for_dit: bool
     dit_sequential_cfg: bool
     empty_cache_before_vae: bool
@@ -51,6 +50,16 @@ class GPUProfile:
     @property
     def is_ultra_low_vram(self) -> bool:
         return self.total_vram_gib <= ULTRA_LOW_VRAM_THRESHOLD_GIB
+
+    def offload_dit_for_vae(self, linear_backend: str) -> bool:
+        """Whether the DiT moves to the CPU while the VAE decodes, given the linear kernel it runs with."""
+        env_offload = (os.environ.get("LIBREDUB_OFFLOAD_DIT_FOR_VAE") or "").strip().lower()
+        if env_offload in ("1", "true", "yes"):
+            return True
+        if env_offload in ("0", "false", "no"):
+            return False
+        # 24 GB cards only need it for unquantized BF16 weights (~12.6 GiB).
+        return self.is_ultra_low_vram or (self.is_low_vram and linear_backend == "bf16")
 
     def inductor_cache_subdir(self, torch_version: str = "") -> str:
         """Architecture- and PyTorch-version-scoped TorchInductor cache folder name.
@@ -174,8 +183,6 @@ def build_gpu_profile(
 
     # On <=18 GiB (16 GB / 12 GB cards), swap Wan2.2_VAE <-> DiT on CPU and run mathematically identical
     # B=1 sequential CFG to keep Stage 4 peak VRAM around ~9–11 GiB with zero quality loss.
-    # On 24 GB cards, also offload DiT during VAE decode if DiT falls back to unquantized BF16 (~12.6 GiB).
-    offload_dit = ultra_low_vram or (low_vram and dit_linear == "bf16")
     offload_vae = ultra_low_vram
     sequential_cfg = ultra_low_vram
 
@@ -184,12 +191,6 @@ def build_gpu_profile(
         sequential_cfg = True
     elif env_seq in ("0", "false", "no"):
         sequential_cfg = False
-
-    env_offload = (os.environ.get("LIBREDUB_OFFLOAD_DIT_FOR_VAE") or "").strip().lower()
-    if env_offload in ("1", "true", "yes"):
-        offload_dit = True
-    elif env_offload in ("0", "false", "no"):
-        offload_dit = False
 
     return GPUProfile(
         name=str(name or "Unknown GPU"),
@@ -204,7 +205,6 @@ def build_gpu_profile(
         dit_attention_backend=dit_attn,
         vae_chunk_t=vae_chunk_t,
         composite_batch_size=composite_batch,
-        offload_dit_for_vae=offload_dit,
         offload_vae_for_dit=offload_vae,
         dit_sequential_cfg=sequential_cfg,
         empty_cache_before_vae=low_vram,

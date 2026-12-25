@@ -83,7 +83,7 @@ class LibreDubWorker:
             f"drama3_ctx={self._drama3_engine.context_length}, "
             f"dit={profile.dit_linear_precision}+{profile.dit_attention_backend}, "
             f"vae_chunk_t={profile.vae_chunk_t}, seq_cfg={profile.dit_sequential_cfg}, "
-            f"swap_vae_dit={profile.offload_vae_for_dit}/{profile.offload_dit_for_vae}",
+            f"swap_vae_dit={profile.offload_vae_for_dit}/{profile.offload_dit_for_vae(profile.dit_linear_precision)}",
             flush=True,
         )
 
