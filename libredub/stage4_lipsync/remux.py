@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from libredub.common.ffmpeg import FRAME_SIZE_FILTER, run_ffmpeg
+from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, run_ffmpeg
 
 ISO639_1_TO_2: dict[str, str] = {
     "en": "eng",
@@ -99,5 +99,5 @@ def remux_high_quality_audio(
 
     audio = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     output = ["-movflags", "+faststart", *shortest, str(output_mp4)]
-    run_ffmpeg([*inputs, *maps, *video, *audio, *subtitles, *output], ffmpeg_bin=ffmpeg_bin)
+    run_ffmpeg([*inputs, *SOURCE_CLOCK, *maps, *video, *audio, *subtitles, *output], ffmpeg_bin=ffmpeg_bin)
     return output_mp4

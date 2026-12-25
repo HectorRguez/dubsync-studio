@@ -337,6 +337,25 @@ def test_noisy_clip_loads_lazy_crowd_model(tmp_path, sf_formats) -> None:
     assert sep2.calls == 1
 
 
+@pytest.mark.parametrize(
+    ("container", "gap_s", "beep_s"),
+    [("mp4", 0.5, 0.5), ("ts", 0.5, 0.5), ("mkv", 0.03, 0.0)],  # a gap below one video frame leaves the audio as it is
+)
+def test_audio_that_starts_after_the_video_keeps_its_time(tmp_path, sf_formats, container, gap_s, beep_s) -> None:
+    source = tmp_path / f"source.{container}"
+    run_ffmpeg([
+        "-f", "lavfi", "-i", "color=s=64x64:r=25:d=1", "-itsoffset", str(gap_s), "-f", "lavfi", "-i", "sine=d=0.3",
+        "-map", "0", "-map", "1", "-map", "1", "-bsf:a:1", "noise=drop=1",  # recordings can declare a track and leave it empty
+        "-c:v", "libx264", "-c:a", "mp2", str(source),
+    ])
+    speech, _, _, sep1, _ = _scene(crowd_db=None)
+    heard = []
+    separate = sep1.separate
+    sep1.separate = lambda path: heard.append(wavfile.read(path)[1][:, 0]) or separate(path)
+    gpu_stems._run_stems_impl(source, (sep1, None, _FakeDenoiser()), clean_vocals_44k_path=tmp_path / "clean.wav")
+    assert np.argmax(np.abs(heard[0]) > 1000) / SR == pytest.approx(beep_s, abs=0.015)
+
+
 def test_build_separators_defers_crowd_model(monkeypatch, tmp_path) -> None:
     loaded: list[str] = []
 

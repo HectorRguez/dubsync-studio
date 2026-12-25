@@ -10,6 +10,9 @@ from pathlib import Path
 
 from libredub.config import FPS
 
+# FFmpeg counts MPEG-TS and VOB times from the earliest track it reads. This extra output that writes nothing makes it
+# read all the playable ones, so that every output of the same source has the same time 0.
+SOURCE_CLOCK = ("-map", "0:v:u?", "-map", "0:a:u?", "-c", "copy", "-f", "null", "-")
 # DV, DVD and broadcast video can have non-square pixels, whose shape the raw frames of Stage 4 cannot carry.
 _SQUARE_PIXEL_FILTER = "scale='round(iw*max(1,sar))':'round(ih/min(1,sar))'"
 # H.264 yuv420p needs even dimensions, so an odd size loses its last column or row.
@@ -101,7 +104,10 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
     )
     _first_working_encode(
         [
-            ["-i", str(source), "-an", "-vf", f"fps={FPS},{FRAME_SIZE_FILTER},{BT709_FILTER}", *codec, *BT709_FLAGS]
+            [
+                "-i", str(source), *SOURCE_CLOCK,
+                "-an", "-vf", f"fps={FPS},{FRAME_SIZE_FILTER},{BT709_FILTER}", *codec, *BT709_FLAGS,
+            ]
             for codec in plans
         ],
         out_mp4,
@@ -134,7 +140,7 @@ def transcode_director_proxy(
     )
     _first_working_encode(
         [
-            ["-i", str(source_video), "-vf", _PROXY_SCALE_FILTER, *codec, "-c:a", "aac", "-b:a", "96k"]
+            ["-i", str(source_video), *SOURCE_CLOCK, "-vf", _PROXY_SCALE_FILTER, *codec, "-c:a", "aac", "-b:a", "96k"]
             for codec in plans
         ],
         proxy_mp4,

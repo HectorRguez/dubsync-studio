@@ -530,6 +530,27 @@ def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: 
     assert streams.split() == ["h264,214,90", "aac", *([] if burn_subtitles else ["mov_text,N/A,N/A"])]
 
 
+def test_video_that_starts_after_the_audio_keeps_its_time(tmp_path: Path) -> None:
+    source = tmp_path / "recording.ts"
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "sine=d=1", "-itsoffset", "0.6", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=0.4",
+            "-itsoffset", "0.6", "-f", "lavfi", "-i", "sine=d=0.4",  # the main audio track; the other one starts first
+            "-map", "1", "-map", "2", "-map", "0", "-c:v", "libx264", "-c:a", "mp2", str(source),
+        ]
+    )
+    normalized = tmp_path / "normalized.mp4"
+    normalize_video_to_25fps_bt709(source, normalized)
+    proxy = transcode_director_proxy(source, tmp_path / "proxy.mp4")
+    final = remux_high_quality_audio(source, _make_sine_wav(tmp_path / "dub.wav"), tmp_path / "final_dubbed.mp4")
+    for video in (normalized, proxy, final):
+        frame_times = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0", video],
+            text=True,
+        ).split()
+        assert float(frame_times[-1].strip(",")) == pytest.approx(0.96, abs=0.03)
+
+
 def test_final_mp4_is_not_recompressed_when_the_disk_is_full(tmp_path: Path) -> None:
     source = tmp_path / "lipsynced.mp4"
     run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=0.4", "-c:v", "libx264", "-qp", "1", "-g", "1", str(source)])

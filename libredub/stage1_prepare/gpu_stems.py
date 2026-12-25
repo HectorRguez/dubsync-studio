@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.ffmpeg import SOURCE_CLOCK, run_ffmpeg
 from libredub.gpu.weights import (
     CROWD_STEM_CKPT,
     MUSIC_STEM_CKPT,
@@ -374,8 +374,13 @@ def _run_stems_impl(
     with tempfile.TemporaryDirectory(prefix="libredub_stems_") as tmp:
         work = Path(tmp)
         in_wav = work / "source_audio.wav"
+        # Silence fills the gap when the audio starts a frame or more after the video. No later sample is touched.
+        pad_late_start = "aresample=first_pts=0:min_comp=0.04:min_hard_comp=1000000"
         run_ffmpeg(
-            ["-i", str(source_media), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(in_wav)]
+            [
+                "-i", str(source_media), *SOURCE_CLOCK,
+                "-vn", "-af", pad_late_start, "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(in_wav),
+            ]
         )
         p1_dir = work / "p1"
         p2_dir = work / "p2"
