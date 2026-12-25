@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, escape_filter_value, run_ffmpeg
+from libredub.common.speech import base_lang
 
 ISO639_1_TO_2: dict[str, str] = {
     "en": "eng",
@@ -29,7 +30,7 @@ ISO639_1_TO_2: dict[str, str] = {
 
 def normalize_iso639_2(lang_code: str) -> str:
     """Convert ISO-639-1 language codes (e.g. 'es') to MP4-compliant ISO-639-2 codes ('spa')."""
-    cleaned = lang_code.strip().lower().split("-")[0].split("_")[0]
+    cleaned = base_lang(lang_code)
     if cleaned in ISO639_1_TO_2:
         return ISO639_1_TO_2[cleaned]
     if len(cleaned) == 3 and cleaned.isalpha():

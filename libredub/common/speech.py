@@ -39,19 +39,19 @@ def strip_vocal_tags(text: str) -> str:
     return cleaned.strip()
 
 
-def _base_lang(target_lang: str) -> str:
+def base_lang(lang_code: str) -> str:
     """Drop the region: "en-GB" and "en_gb" are spoken like "en"."""
-    return re.split("[-_]", (target_lang or "").strip().lower())[0]
+    return re.split("[-_]", (lang_code or "").strip().lower())[0]
 
 
 def get_speech_pace(target_lang: str) -> float:
-    return _UNITS_PER_S.get(_base_lang(target_lang), _UNITS_PER_S_DEFAULT)
+    return _UNITS_PER_S.get(base_lang(target_lang), _UNITS_PER_S_DEFAULT)
 
 
 def estimate_speech_units(text: str, target_lang: str) -> float:
     """Estimate spoken syllables/morae/characters (plus internal pauses) for `text`, leaving out vocal tags."""
     rate = get_speech_pace(target_lang)
-    lang = _base_lang(target_lang)
+    lang = base_lang(target_lang)
 
     plain = strip_vocal_tags(text or "")
     if not plain:
