@@ -10,7 +10,8 @@ from libredub.common.pcm import active_rms_db
 from libredub.types import SpeechSegment
 
 _STRAINED_STYLE_RE = re.compile(
-    r"\b(?:shout\w*|scream\w*|yell\w*|roar\w*|radio|walkie|phone|whisper\w*|laugh\w*|chuckl\w*|cry\w*|sob\w*|cheer\w*|hype\w*)\b",
+    r"\b(?:shout\w*|scream\w*|roar\w*|radio|walkie|phone|whisper\w*|laugh\w*|chuckl\w*|hype\w*"
+    r"|(?:yell|cheer)(?:s|ed|ing)?|cry|cries|cried|crying|sob|sobs|sobbed|sobbing)\b",
     re.IGNORECASE,
 )
 _EDGE_TRIM_S = 0.05

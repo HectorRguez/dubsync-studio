@@ -79,13 +79,11 @@ def test_build_speaker_reference_windows_excludes_overlaps() -> None:
         SpeechSegment(index=1, start=4.0, end=8.0, text="b", speaker_id="SPEAKER_01", speaker_slot="right"),
         SpeechSegment(index=2, start=9.0, end=14.0, text="c", speaker_id="SPEAKER_00", speaker_slot="left"),
     ]
-    refs = build_speaker_reference_windows(segs, max_total_s=20.0)
-    assert "SPEAKER_00" in refs and "SPEAKER_01" in refs
-    # Overlap [4.0, 5.0] must be excluded from both speakers
-    for a, b in refs["SPEAKER_00"]:
-        assert b <= 4.05 or a >= 4.95
-    for a, b in refs["SPEAKER_01"]:
-        assert a >= 4.95
+    # Overlap [4.0, 5.0] is excluded from both speakers, and every piece loses 0.05 s at each end
+    assert build_speaker_reference_windows(segs, max_total_s=20.0) == {
+        "SPEAKER_00": [[0.05, 3.95], [9.05, 13.95]],
+        "SPEAKER_01": [[5.05, 7.95]],
+    }
 
 
 def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -> None:
@@ -104,6 +102,27 @@ def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -
     refs_fb = build_speaker_reference_windows(only_shout, max_total_s=8.0)
     assert len(refs_fb["SPEAKER_00"]) == 1
     assert refs_fb["SPEAKER_00"][0][1] - refs_fb["SPEAKER_00"][0][0] <= 8.01
+
+
+@pytest.mark.parametrize(
+    ("style", "line_db", "calm"),
+    [
+        ("Sober, measured narration", -25.0, True),
+        ("Cheerful, warm", -25.0, True),
+        ("Cheering with the crowd", -25.0, False),
+        ("Crystal-clear, calm", -25.0, True),
+        ("She cries softly", -25.0, False),
+        ("Sobbing", -25.0, False),
+    ],
+)
+def test_build_speaker_reference_windows_judges_a_line_by_style_and_loudness(style, line_db, calm) -> None:
+    segs = [
+        SpeechSegment(index=0, start=0.0, end=3.0, text="a", speaker_id="SPEAKER_00"),
+        SpeechSegment(index=1, start=4.0, end=8.0, text="b", speaker_id="SPEAKER_00", delivery_style=style),
+    ]
+    rms_10hz_db = [-25.0] * 30 + [-70.0] * 10 + [line_db] * 40
+    refs = build_speaker_reference_windows(segs, source_vocal_rms_10hz_db=rms_10hz_db)
+    assert refs["SPEAKER_00"] == [[0.05, 2.95]] + [[4.05, 7.95]] * calm
 
 
 def test_ocsort_tracks_two_distinct_faces_across_frames() -> None:
