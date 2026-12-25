@@ -21,7 +21,7 @@ from libredub.common.nle_bundle import (
     export_nle_bundle,
     probe_video_stream_info,
 )
-from libredub.common.script_vtt import parse_dub_script_vtt
+from libredub.common.script_vtt import DubScriptPlan, parse_dub_script_vtt
 from libredub.common.subtitles import build_subtitle_cues
 from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
 from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
@@ -194,6 +194,67 @@ def test_captions_stay_in_time_order_when_a_long_one_is_split_beside_another_spe
     ]
     starts = [c.start_s for c in build_subtitle_cues(segments, use_translated=False)]
     assert len(starts) == 3 and starts == sorted(starts)
+
+
+def _parse_script(tmp_path: Path, script: str) -> DubScriptPlan:
+    vtt = tmp_path / "dub_script.vtt"
+    vtt.write_text(script, encoding="utf-8")
+    return parse_dub_script_vtt(vtt)
+
+
+_COMPACT_SCRIPT = """WEBVTT
+
+NOTE libredub: v1 | source_lang=en | target_lang=fr | accent=France
+
+NOTE source: One
+style: calm
+
+1
+00:00:01.000 --> 00:00:02.000
+<v A0>Un.</v>
+
+NOTE source: Two
+style: angry
+
+2
+00:00:03.000 --> 00:00:04.000
+<v B0>Deux.</v>
+"""
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("", ""),
+        ("angry\n\n2", "angry\n2"),
+        ("angry\n\n2\n", "angry\n\n[B0] scene 2\n"),
+        ("\n\n", "\n \t\n"),
+        ("\n\n", "\n"),
+        ("<v B0>", " \n<v B0>\n \n"),
+        ("WEBVTT\n\n", "WEBVTT\n"),
+        ("WEBVTT\n\n", "```vtt\nWEBVTT\nKind: captions\nTranslated by Ana\n"),
+        ("NOTE source: Two", "NOTE old takes:\n<v B0>Two.</v>\n- 00:03.500 -> 00:04.100\n1:00 → 1:05 tightened\n\nNOTE source: Two"),
+    ],
+    ids=[
+        "as_documented", "note_touches_cue", "named_cue_id", "blank_line_with_spaces", "no_blank_lines",
+        "line_of_spaces_inside_cue", "header_touches_webvtt", "header_in_code_fence",
+        "comment_with_old_cues",
+    ],
+)
+def test_script_layout_variants_parse_the_same(tmp_path: Path, old: str, new: str) -> None:
+    plan = _parse_script(tmp_path, _COMPACT_SCRIPT.replace(old, new))
+    assert (plan.source_lang, plan.target_lang, plan.accent) == ("en", "fr", "France")
+    assert [(s.start, s.end, s.speaker_id, s.text, s.delivery_style, s.translated_text) for s in plan.segments] == [
+        (1.0, 2.0, "A0", "One", "calm", "Un."),
+        (3.0, 4.0, "B0", "Two", "angry", "Deux."),
+    ]
+
+
+@pytest.mark.parametrize("gap", ["", " \n"], ids=["no_gap", "line_of_spaces"])
+def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap: str) -> None:
+    script = f"00:01.000 --> 00:02.000\nUn.\n{gap}NOTE source: Two\nstyle: angry\n{gap}2\n00:03.000 --> 00:04.000\nDeux.\n"
+    segments = _parse_script(tmp_path, script).segments
+    assert [(s.translated_text, s.text, s.delivery_style) for s in segments] == [("Un.", "Un.", ""), ("Deux.", "Two", "angry")]
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:

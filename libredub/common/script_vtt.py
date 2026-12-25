@@ -21,8 +21,21 @@ from pathlib import Path
 from libredub.common.speech import strip_vocal_tags
 from libredub.types import SpeechSegment
 
-_TIMESTAMP_LINE_RE = re.compile(
-    r"^(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3})\s*-->\s*(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3})(?:\s+.*)?$"
+_TIMESTAMP = r"(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3}"
+_TIMESTAMP_LINE_RE = re.compile(rf"^(?P<start>{_TIMESTAMP})\s*-->\s*(?P<end>{_TIMESTAMP})(?:\s+.*)?$")
+_TIMING = rf"[ \t]*{_TIMESTAMP}[ \t]*-->"
+_NOTE_KEY = r"(?i:source|style|energy|vocal)\s*[:=]"
+_NUMERIC_ID = r"(?:[ \t]*\d+[ \t]*\n)?"
+_HEADER_RE = re.compile(rf"\A(?:(?:```.*)?\s*(?i:WEBVTT).*(?:\n(?!NOTE\b|{_TIMING}).+)*)?")
+_BLOCK_BREAK_RE = re.compile(
+    rf"""
+    \n(?:[ \t]*\n)+(?!NOTE\b|.*</?v\b).+\n(?={_TIMING})                     # blank line and cue id
+    | \n{_NUMERIC_ID}(?={_TIMING})                                          # no blank line above a cue
+    | \n(?=NOTE\b.*\n(?:(?:NOTE\b|{_NOTE_KEY}).*\n)*{_NUMERIC_ID}{_TIMING}) # or above its note
+    | \n(?:[ \t]+\n)+(?=NOTE\b)                                             # line of spaces above a note
+    | \n{{2,}}
+    """,
+    re.VERBOSE,
 )
 _VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.S)
 _RANGE_RE = re.compile(
@@ -86,7 +99,8 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
     """Parse a standard WebVTT dubbing script (with or without LibreDub `NOTE` blocks)."""
     raw = vtt_path.read_text(encoding="utf-8-sig")
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
-    blocks = [b.strip() for b in re.split(r"\n{2,}", raw) if b.strip()]
+    raw = _HEADER_RE.sub("\n\n", raw)
+    blocks = [b.strip() for b in _BLOCK_BREAK_RE.split(raw) if b.strip()]
 
     plan = DubScriptPlan()
     pending_cue_meta: dict[str, str] = {}
@@ -94,8 +108,6 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
 
     for block in blocks:
         first_line = block.splitlines()[0].strip()
-        if first_line.upper().startswith("WEBVTT"):
-            continue
         if first_line.startswith("STYLE") or first_line.startswith("REGION"):
             continue
 
@@ -129,16 +141,8 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             continue
 
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-        ts_idx = -1
-        ts_match = None
-        for i, ln in enumerate(b_lines):
-            m = _TIMESTAMP_LINE_RE.match(ln)
-            if m:
-                ts_idx = i
-                ts_match = m
-                break
+        ts_match = _TIMESTAMP_LINE_RE.match(b_lines[0])
         if ts_match is None:
-            pending_cue_meta.clear()
             continue
 
         start_s = round(parse_vtt_timestamp(ts_match.group("start")), 3)
@@ -149,11 +153,19 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         # Tolerate agent-authored `NOTE ...` lines accidentally placed inside a cue body
         # (below the timestamp) so metadata is parsed instead of spoken aloud by TTS.
         body_lines: list[str] = []
-        for ln in b_lines[ts_idx + 1 :]:
+        trailing_meta: dict[str, str] = {}
+        for ln in b_lines[1:]:
             if ln.startswith("NOTE ") or ln == "NOTE":
-                pending_cue_meta.update(_parse_pipe_kv(ln[4:]))
+                note_meta = trailing_meta if body_lines else pending_cue_meta
+                note_meta.update(_parse_pipe_kv(ln[4:]))
                 continue
             body_lines.append(ln)
+        # A note below the dialogue is for the next cue when this cue already has one like it
+        next_cue_meta: dict[str, str] = {}
+        if trailing_meta.keys() & pending_cue_meta.keys():
+            next_cue_meta = trailing_meta
+        else:
+            pending_cue_meta.update(trailing_meta)
 
         payload_raw = " ".join(body_lines).strip()
         speaker_id = "SPEAKER_00"
@@ -171,7 +183,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
 
         cue_text = re.sub(r"</v>\s*$", "", cue_text).strip()
         if not cue_text:
-            pending_cue_meta.clear()
+            pending_cue_meta = next_cue_meta
             continue
 
         # Preserve inline vocal tags ONLY if the human did not alter the clean caption text.
@@ -206,7 +218,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             )
         )
         seg_idx += 1
-        pending_cue_meta.clear()
+        pending_cue_meta = next_cue_meta
 
     return plan
 
