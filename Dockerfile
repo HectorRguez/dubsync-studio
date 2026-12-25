@@ -63,7 +63,6 @@ RUN pip install \
     "ftfy>=6.2.0" \
     "regex>=2024.11.6" \
     "tqdm>=4.66.0" \
-    "ninja" \
     "packaging" \
     "scipy>=1.14.0" \
     "soundfile>=0.12.1" \
@@ -76,7 +75,7 @@ RUN pip install \
 # TBDub V1.1 upstream (Apache 2.0)
 RUN git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub \
     && rm -rf /opt/TBDub/.git \
-    && pip install --no-deps -e /opt/TBDub || true
+    && { pip install --no-deps -e /opt/TBDub || true; }
 
 # SageAttention 2++ compiled for target CUDA architectures (TORCH_CUDA_ARCH_LIST)
 RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
