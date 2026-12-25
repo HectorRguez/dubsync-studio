@@ -9,12 +9,7 @@ import pytest
 
 import libredub.gpu.worker as worker_mod
 import libredub.stage4_lipsync.gpu_fast_dit as fast_dit_mod
-from libredub.gpu.profile import (
-    build_gpu_profile,
-    select_dit_attention_backend,
-    select_dit_linear_precision,
-    select_drama3_moe_cpu_expert_layers,
-)
+from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.worker import LibreDubWorker
 from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine
 
@@ -26,13 +21,11 @@ def test_rtx5090_32gb_sm120_profile_preserves_full_blackwell_speed() -> None:
     assert p.drama3_moe_cpu_expert_layers == 0
     assert p.drama3_context_length == 4096
     assert p.drama3_codec_window_frames == 0
-    assert p.drama3_perf_mode == "cuda_perf"
     assert p.openvoice_cpu_when_drama3_hot is False
     assert p.dit_linear_precision == "fp8_rowwise"
     assert p.dit_attention_backend == "sage2pp_fp8_sm120"
     assert p.vae_chunk_t == 4
     assert p.composite_batch_size == 64
-    assert p.offload_dit_for_vae is False
     assert p.offload_vae_for_dit is False
     assert p.dit_sequential_cfg is False
     assert p.stagger_tbdub_load is False
@@ -43,7 +36,6 @@ def test_rtx4090_24gb_sm89_profile_auto_config() -> None:
     p = build_gpu_profile(name="NVIDIA GeForce RTX 4090", total_vram_gib=23.64, cc_major=8, cc_minor=9)
     assert p.is_low_vram
     assert p.arch_tag == "sm89"
-    assert p.supports_fp8 is True
     assert p.drama3_moe_cpu_expert_layers == 10
     assert p.drama3_context_length == 2048
     assert p.drama3_codec_window_frames == 32
@@ -54,7 +46,6 @@ def test_rtx4090_24gb_sm89_profile_auto_config() -> None:
     assert p.composite_batch_size == 32
     assert p.empty_cache_before_vae is True
     assert p.stagger_tbdub_load is True
-    assert p.offload_dit_for_vae is False
     assert p.offload_vae_for_dit is False
     assert p.dit_sequential_cfg is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm89_pt211"
@@ -74,13 +65,10 @@ def test_rtx3090_24gb_sm86_profile_uses_ampere_int8_and_triton_sage() -> None:
     p = build_gpu_profile(name="NVIDIA GeForce RTX 3090", total_vram_gib=23.68, cc_major=8, cc_minor=6)
     assert p.is_low_vram
     assert p.arch_tag == "sm86"
-    assert p.supports_fp8 is False
-    assert p.supports_int8_tc is True
     assert p.drama3_moe_cpu_expert_layers == 10
     assert p.dit_linear_precision == "int8_rowwise"
     assert p.dit_attention_backend == "sage2_fp16_triton"
     assert p.vae_chunk_t == 2
-    assert p.offload_dit_for_vae is False
     assert p.inductor_cache_subdir("2.11.0+cu128") == "inductor_cache_sm86_pt211"
 
 
@@ -100,15 +88,35 @@ def test_high_vram_and_legacy_cc_profiles() -> None:
     turing = build_gpu_profile(name="NVIDIA RTX Titan", total_vram_gib=24.0, cc_major=7, cc_minor=5)
     assert turing.dit_linear_precision == "bf16"
     assert turing.dit_attention_backend == "sdpa"
-    assert turing.offload_dit_for_vae is True
 
 
 def test_gpu_profile_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LIBREDUB_DRAMA3_MOE_CPU_LAYERS", "10")
+    monkeypatch.setenv("LIBREDUB_DRAMA3_MOE_CPU_LAYERS", "14")
     monkeypatch.setenv("LIBREDUB_DRAMA3_CONTEXT_LENGTH", "3072")
     p = build_gpu_profile(name="RTX 4090", total_vram_gib=24.0, cc_major=8, cc_minor=9)
-    assert p.drama3_moe_cpu_expert_layers == 10
+    assert p.drama3_moe_cpu_expert_layers == 14
     assert p.drama3_context_length == 3072
+
+
+@pytest.mark.parametrize(
+    ("vram", "linear_backend", "setting", "expected"),
+    [
+        (31.84, "bf16", "", False),
+        (23.64, "fp8_rowwise", "", False),
+        (23.64, "int8_rowwise", "", False),
+        (23.64, "bf16", "", True),
+        (15.92, "fp8_rowwise", "", True),
+        (23.64, "bf16", "0", False),
+        (15.92, "fp8_rowwise", "0", False),
+        (31.84, "fp8_rowwise", "1", True),
+    ],
+)
+def test_dit_offload_follows_vram_and_kernel_unless_set(
+    monkeypatch: pytest.MonkeyPatch, vram: float, linear_backend: str, setting: str, expected: bool
+) -> None:
+    monkeypatch.setenv("LIBREDUB_OFFLOAD_DIT_FOR_VAE", setting)
+    p = build_gpu_profile(name="GPU", total_vram_gib=vram, cc_major=8, cc_minor=9)
+    assert p.offload_dit_for_vae(linear_backend) is expected
 
 
 def test_drama3_engine_config_24gb_vs_32gb() -> None:
@@ -186,7 +194,7 @@ def test_worker_24gb_runs_openvoice_on_cpu_when_drama3_is_hot(
     unloaded: list[bool] = []
 
     class _FakeDrama3:
-        def unload(self, _rec: Any) -> None:
+        def unload(self) -> None:
             unloaded.append(True)
 
     class _Converter:
@@ -254,7 +262,6 @@ def test_16gb_and_12gb_lossless_profiles() -> None:
     assert rtx4080.dit_attention_backend == "sage2pp_fp8_sm89"
     assert rtx4080.vae_chunk_t == 1
     assert rtx4080.composite_batch_size == 16
-    assert rtx4080.offload_dit_for_vae is True
     assert rtx4080.offload_vae_for_dit is True
     assert rtx4080.dit_sequential_cfg is True
     assert rtx4080.stagger_tbdub_load is True
@@ -267,7 +274,6 @@ def test_16gb_and_12gb_lossless_profiles() -> None:
     assert rtx5080.dit_attention_backend == "sage2pp_fp8_sm120"
     assert rtx5080.dit_sequential_cfg is True
     assert rtx5080.offload_vae_for_dit is True
-    assert rtx5080.offload_dit_for_vae is True
 
     # 12 GB class (RTX 4070 / 3060 12 GB): ~11.7 GiB usable
     rtx4070 = build_gpu_profile(name="NVIDIA GeForce RTX 4070", total_vram_gib=11.72, cc_major=8, cc_minor=9)
@@ -275,17 +281,3 @@ def test_16gb_and_12gb_lossless_profiles() -> None:
     assert rtx4070.drama3_moe_cpu_expert_layers == 32
     assert rtx4070.vae_chunk_t == 1
     assert rtx4070.dit_sequential_cfg is True
-
-
-def test_helper_tables_sanity() -> None:
-    assert select_drama3_moe_cpu_expert_layers(32.0) == 0
-    assert select_drama3_moe_cpu_expert_layers(24.0) == 10
-    assert select_drama3_moe_cpu_expert_layers(22.2) == 12
-    assert select_drama3_moe_cpu_expert_layers(16.0) == 26
-    assert select_drama3_moe_cpu_expert_layers(12.0) == 32
-    assert select_dit_linear_precision(12, 0) == "fp8_rowwise"
-    assert select_dit_linear_precision(8, 9) == "fp8_rowwise"
-    assert select_dit_linear_precision(8, 6) == "int8_rowwise"
-    assert select_dit_attention_backend(12, 0) == "sage2pp_fp8_sm120"
-    assert select_dit_attention_backend(8, 9) == "sage2pp_fp8_sm89"
-    assert select_dit_attention_backend(8, 6) == "sage2_fp16_triton"

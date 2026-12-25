@@ -10,6 +10,13 @@ from pathlib import Path
 
 from libredub.config import FPS
 
+# FFmpeg counts MPEG-TS and VOB times from the earliest track it reads. This extra output that writes nothing makes it
+# read all the playable ones, so that every output of the same source has the same time 0.
+SOURCE_CLOCK = ("-map", "0:u", "-sn", "-dn", "-c", "copy", "-f", "null", "-")
+# DV, DVD and broadcast video can have non-square pixels, whose shape the raw frames of Stage 4 cannot carry.
+_SQUARE_PIXEL_FILTER = "scale='round(iw*max(1,sar))':'round(ih/min(1,sar))'"
+# H.264 yuv420p needs even dimensions, so an odd size loses its last column or row.
+FRAME_SIZE_FILTER = f"{_SQUARE_PIXEL_FILTER},crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"
 # Convert to BT.709 limited range and tag it. `setparams` tags the frames themselves: newer FFmpeg (seen on 8.0)
 # writes those tags and ignores the output flags, which older versions (6.x) still use.
 BT709_FILTER = (
@@ -19,12 +26,17 @@ BT709_FILTER = (
 BT709_FLAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
 
-def run_ffmpeg(args: list[str], ffmpeg_bin: str = "ffmpeg") -> subprocess.CompletedProcess[str]:
+def run_ffmpeg(args: list[str], ffmpeg_bin: str = "ffmpeg") -> None:
     cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *args]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"FFmpeg failed ({result.returncode}): {result.stderr.strip()}")
-    return result
+
+
+def escape_filter_value(text: str) -> str:
+    """Escape `text` for a single-quoted FFmpeg filter value: once for the value, then once for the quotes."""
+    escaped = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return escaped.replace("'", r"'\''")  # nothing escapes a quote inside quotes: close, add it, reopen
 
 
 def probe_media_duration(media_path: Path, ffprobe_bin: str = "ffprobe") -> float:
@@ -60,8 +72,32 @@ def encode_wav_to_flac_bytes(wav_path: Path, *, ffmpeg_bin: str = "ffmpeg") -> b
         return out_flac.read_bytes()
 
 
+def _first_working_encode(
+    commands: list[list[str]], out_mp4: Path, *, failure: str, ffmpeg_bin: str = "ffmpeg"
+) -> None:
+    """Try each encode in order until one works. A partial file keeps `out_mp4` from ever being half-written."""
+    tmp = out_mp4.with_name(f"{out_mp4.stem}.partial.mp4")
+    error = ""
+    try:
+        for command in commands:
+            try:
+                run_ffmpeg([*command, str(tmp)], ffmpeg_bin=ffmpeg_bin)
+            except RuntimeError as exc:
+                error = str(exc)
+                codec = command[command.index("-c:v") + 1]
+                print(f"[libredub] {codec} failed for {out_mp4.name}: {error}", flush=True)
+                continue
+            if tmp.exists() and tmp.stat().st_size >= 1000:
+                tmp.replace(out_mp4)
+                return
+            error = "FFmpeg wrote no usable output"
+    finally:
+        tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"{failure}: {error}")
+
+
 def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
-    """Re-encode the video track to 25 fps BT.709 H.264 and return the seconds it took.
+    """Re-encode the video track to 25 fps BT.709 H.264 with square pixels and return the seconds it took.
 
     Uses hardware `h264_nvenc` (2.67x faster on RTX 5090) with automatic `libx264` fallback.
     """
@@ -72,26 +108,25 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
         ["-c:v", "libx264", "-crf", "17", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
          "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0"],
     )
-    tmp = out_mp4.with_name(f"{out_mp4.stem}.partial.mp4")
-    error = ""
-    for codec in plans:
-        try:
-            run_ffmpeg(
-                ["-i", str(source), "-an", "-vf", f"fps={FPS},{BT709_FILTER}", *codec, *BT709_FLAGS, str(tmp)]
-            )
-        except RuntimeError as exc:
-            error = str(exc)
-            continue
-        if tmp.stat().st_size >= 1000:
-            tmp.replace(out_mp4)
-            return time.monotonic() - t0
-    raise RuntimeError(f"25 fps normalization failed for {source}: {error}")
+    _first_working_encode(
+        [
+            [
+                "-i", str(source), *SOURCE_CLOCK,
+                "-an", "-vf", f"fps={FPS},{FRAME_SIZE_FILTER},{BT709_FILTER}", *codec, *BT709_FLAGS,
+            ]
+            for codec in plans
+        ],
+        out_mp4,
+        failure=f"25 fps normalization failed for {source}",
+    )
+    return time.monotonic() - t0
 
 
-def _longest_edge_scale_filter(max_dim: int) -> str:
-    """Clamp the longest edge (`max(iw, ih)`) to `max_dim` while keeping both dimensions even."""
-    d = max(160, int(max_dim))
-    return f"scale='if(gte(iw,ih),min({d},iw),-2)':'if(gte(iw,ih),-2,min({d},ih))'"
+# Shrink the longest edge to at most 640 px, keeping the aspect ratio and even dimensions.
+_PROXY_SCALE_FILTER = (
+    f"{_SQUARE_PIXEL_FILTER},"
+    "scale='if(gte(iw,ih),trunc(min(640,iw)/2)*2,-2)':'if(gte(iw,ih),-2,trunc(min(640,ih)/2)*2)'"
+)
 
 
 def transcode_director_proxy(
@@ -109,23 +144,13 @@ def transcode_director_proxy(
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-pix_fmt", "yuv420p"],
         ["-c:v", "libx264", "-crf", "26", "-preset", "fast", "-pix_fmt", "yuv420p"],
     )
-    tmp = proxy_mp4.with_name(f"{proxy_mp4.stem}.partial.mp4")
-    error = ""
-    try:
-        for codec in plans:
-            try:
-                run_ffmpeg(
-                    ["-i", str(source_video), "-vf", _longest_edge_scale_filter(640), *codec,
-                     "-c:a", "aac", "-b:a", "96k", str(tmp)],
-                    ffmpeg_bin=ffmpeg_bin,
-                )
-            except RuntimeError as exc:
-                error = str(exc)
-                continue
-            if tmp.exists() and tmp.stat().st_size > 0:
-                tmp.replace(proxy_mp4)
-                return proxy_mp4
-            error = "FFmpeg wrote no output"
-    finally:
-        tmp.unlink(missing_ok=True)
-    raise RuntimeError(f"Proxy transcode failed for {source_video}: {error}")
+    _first_working_encode(
+        [
+            ["-i", str(source_video), *SOURCE_CLOCK, "-vf", _PROXY_SCALE_FILTER, *codec, "-c:a", "aac", "-b:a", "96k"]
+            for codec in plans
+        ],
+        proxy_mp4,
+        failure=f"Proxy transcode failed for {source_video}",
+        ffmpeg_bin=ffmpeg_bin,
+    )
+    return proxy_mp4

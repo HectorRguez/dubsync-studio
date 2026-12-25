@@ -1,6 +1,6 @@
 # LibreDub — Local Single-GPU Image (16 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5060 Ti / 5090 sm_120)
 #
-# Start the GPU worker (used by coding agents via `libredub prepare|voice|render`):
+# Start the GPU worker (see AGENTS.md):
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" \
 #     ghcr.io/hectorrguez/libredub:latest
 #
@@ -12,7 +12,9 @@ FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04
 ARG CUDA_ARCH="86;89;120"
 ARG TORCH_CUDA_ARCH_LIST="8.6;8.9;12.0"
 
+# The NVIDIA toolkit mounts the NVENC library only when `video` is listed.
 ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     VIRTUAL_ENV=/opt/venv \
@@ -21,14 +23,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
     LIBREDUB_MODELS_DIR=/models \
     LIBREDUB_WORKER_PORT=8080 \
-    AUDIOCPP_SERVER_BIN=/usr/local/bin/audiocpp_server \
     TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
     TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.12 python3.12-venv python3.12-dev python3-pip \
-    git git-lfs ffmpeg libsndfile1 libsox-dev libgl1 libglib2.0-0 \
+    python3.12 python3.12-venv python3.12-dev \
+    git ffmpeg libsndfile1 libgl1 libglib2.0-0 \
     build-essential cmake ninja-build curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
@@ -40,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch==2.11.0 torchvision torchaudio
 
-# Python runtime dependencies for Stages 1, 3, and 5 (including audio-separator, OpenVoice v2, and TBDub/DiffSynth)
+# Python runtime dependencies for Stages 1, 3, and 4 (including audio-separator, OpenVoice v2, and TBDub/DiffSynth)
 RUN pip install \
     "audio-separator[gpu]>=0.30.0" \
     "onnxruntime-gpu" \
@@ -64,7 +65,6 @@ RUN pip install \
     "ftfy>=6.2.0" \
     "regex>=2024.11.6" \
     "tqdm>=4.66.0" \
-    "ninja" \
     "packaging" \
     "scipy>=1.14.0" \
     "soundfile>=0.12.1" \
@@ -77,7 +77,7 @@ RUN pip install \
 # TBDub V1.1 upstream (Apache 2.0)
 RUN git clone --depth 1 https://github.com/TaoLiveAIGC/TBDub.git /opt/TBDub \
     && rm -rf /opt/TBDub/.git \
-    && pip install --no-deps -e /opt/TBDub || true
+    && { pip install --no-deps -e /opt/TBDub || true; }
 
 # SageAttention 2++ compiled for target CUDA architectures (TORCH_CUDA_ARCH_LIST)
 RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /tmp/SageAttention \
@@ -111,11 +111,12 @@ RUN mkdir -p /tmp/audio.cpp \
         -DAUDIOCPP_BUILD_SERVER=ON \
     && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
     && install -m 0755 /tmp/audio.cpp/build/bin/audiocpp_server /usr/local/bin/audiocpp_server \
-    && ! objdump -d \
+    && objdump -d \
         /tmp/audio.cpp/build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.c.o \
         /tmp/audio.cpp/build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/arch/x86/quants.c.o \
         /tmp/audio.cpp/build/CMakeFiles/audiocpp_server.dir/app/server/main.cpp.o \
-        | grep -qE '\bzmm[0-9]|vpdpbusd' \
+        > /tmp/audio.cpp/cpu.asm \
+    && ! grep -qE '\bzmm[0-9]|vpdpbusd' /tmp/audio.cpp/cpu.asm \
     && rm -rf /tmp/audio.cpp
 
 WORKDIR /app

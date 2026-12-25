@@ -1,8 +1,7 @@
 """Stage 4 (GPU) — Multi-architecture FastDiT engine (Blackwell sm_120, Hopper sm_90, Ada sm_89, Ampere sm_86/80).
 
-Auto-detects GPU compute capability and VRAM via `GPUProfile` and runtime-probes the fastest supported
-linear and self-attention kernels so 24 GB cards (RTX 4090 / RTX 3090 / L4) work out of the box while
-32 GB+ Blackwell cards (RTX 5090 sm_120) keep their exact full-speed configuration:
+Probes at runtime for the fastest linear and self-attention kernels the GPU supports,
+starting from the `GPUProfile` choice:
   - sm_120 / sm_90 / sm_89: Native cuBLASLt FP8 rowwise dynamic quantization (`torch._scaled_mm`) + SageAttention 2++ FP8
   - sm_86 / sm_80 (RTX 3090 / A100): Native Ampere INT8 W8A8 (`torch._int_mm`, ~6.3 GiB weights) + SageAttention 2 FP16
   - Universal fallback: BF16 `F.linear` + PyTorch SDPA (automatically offloads DiT before Wan2.2_VAE decode on <=26 GB GPUs)
@@ -13,11 +12,10 @@ linear and self-attention kernels so 24 GB cards (RTX 4090 / RTX 3090 / L4) work
 from __future__ import annotations
 
 import os
-import sys
 import time
 from typing import Any
 
-from libredub.gpu.profile import GPUProfile, detect_gpu_profile
+from libredub.gpu.profile import GPUProfile
 
 _REGISTERED_SAGE_OPS: dict[str, Any] = {}
 
@@ -27,53 +25,24 @@ def build_tbdub_rope_tables(freqs_0, freqs_1, freqs_2, *, f: int = 20, h: int = 
 
     Reference tokens share temporal positions `[0..f-1]` with target tokens while occupying shifted
     spatial positions `[h..2h-1, w..2w-1]` so every target frame attends 1:1 to its reference face.
-    Supports both PyTorch tensors and NumPy arrays.
     """
-    if not hasattr(freqs_0, "is_cuda"):
-        import numpy as np
+    import numpy as np
 
-        f0 = np.broadcast_to(freqs_0[:f].reshape(f, 1, 1, -1), (f, h, w, freqs_0.shape[-1]))
-        f1_ref = np.broadcast_to(freqs_1[h : 2 * h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1]))
-        f2_ref = np.broadcast_to(freqs_2[w : 2 * w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1]))
-        f1_tgt = np.broadcast_to(freqs_1[:h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1]))
-        f2_tgt = np.broadcast_to(freqs_2[:w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1]))
-        ref_freqs = np.concatenate([f0, f1_ref, f2_ref], axis=-1)
-        tgt_freqs = np.concatenate([f0, f1_tgt, f2_tgt], axis=-1)
-        freqs_c = np.concatenate([ref_freqs, tgt_freqs], axis=0).reshape(1, 2 * f * h * w, 1, -1)
-        return np.ascontiguousarray(freqs_c.real, dtype=np.float32), np.ascontiguousarray(freqs_c.imag, dtype=np.float32)
-
-    import torch
-
-    ref_freqs = torch.cat(
-        [
-            freqs_0[:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs_1[h : 2 * h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs_2[w : 2 * w].view(1, 1, w, -1).expand(f, h, w, -1),
-        ],
-        dim=-1,
-    )
-    tgt_freqs = torch.cat(
-        [
-            freqs_0[:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs_1[:h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs_2[:w].view(1, 1, w, -1).expand(f, h, w, -1),
-        ],
-        dim=-1,
-    )
-    freqs_c = torch.cat([ref_freqs, tgt_freqs], dim=0).reshape(1, 2 * f * h * w, 1, -1)
-    return freqs_c.real.float().contiguous(), freqs_c.imag.float().contiguous()
+    f0 = np.broadcast_to(freqs_0[:f].reshape(f, 1, 1, -1), (f, h, w, freqs_0.shape[-1]))
+    f1_ref = np.broadcast_to(freqs_1[h : 2 * h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1]))
+    f2_ref = np.broadcast_to(freqs_2[w : 2 * w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1]))
+    f1_tgt = np.broadcast_to(freqs_1[:h].reshape(1, h, 1, -1), (f, h, w, freqs_1.shape[-1]))
+    f2_tgt = np.broadcast_to(freqs_2[:w].reshape(1, 1, w, -1), (f, h, w, freqs_2.shape[-1]))
+    ref_freqs = np.concatenate([f0, f1_ref, f2_ref], axis=-1)
+    tgt_freqs = np.concatenate([f0, f1_tgt, f2_tgt], axis=-1)
+    freqs_c = np.concatenate([ref_freqs, tgt_freqs], axis=0).reshape(1, 2 * f * h * w, 1, -1)
+    return np.ascontiguousarray(freqs_c.real, dtype=np.float32), np.ascontiguousarray(freqs_c.imag, dtype=np.float32)
 
 
 def linear_candidate_chain(preferred: str) -> tuple[str, ...]:
     """Ordered fallback chain for DiT linear kernels starting at `preferred`."""
-    p = str(preferred or "bf16").strip().lower()
-    if p == "fp8_rowwise":
-        return ("fp8_rowwise", "fp8_rowwise_unfused_bias", "int8_rowwise", "bf16")
-    if p == "fp8_rowwise_unfused_bias":
-        return ("fp8_rowwise_unfused_bias", "int8_rowwise", "bf16")
-    if p == "int8_rowwise":
-        return ("int8_rowwise", "bf16")
-    return ("bf16",)
+    order = ("fp8_rowwise", "fp8_rowwise_unfused_bias", "int8_rowwise", "bf16")
+    return order[order.index(preferred) :] if preferred in order else ("bf16",)
 
 
 def attention_candidate_chain(preferred: str) -> tuple[str, ...]:
@@ -151,25 +120,8 @@ def _fp8_rowwise_linear(x, w_fp8_t, w_scale, bias):
 
 def _fp8_rowwise_linear_unfused_bias(x, w_fp8_t, w_scale, bias):
     """Dynamic per-token rowwise FP8 linear applying bias outside `_scaled_mm` (for sm_89 drivers without fused bias)."""
-    import torch
-
-    orig_shape = x.shape[:-1]
-    x2d = x.reshape(-1, x.shape[-1])
-    x_scale = (x2d.abs().amax(dim=1, keepdim=True).float() * (1.0 / 448.0)).clamp(min=1e-12)
-    inv_scale = (1.0 / x_scale).to(x2d.dtype)
-    x_fp8 = (x2d * inv_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    out = torch._scaled_mm(
-        x_fp8,
-        w_fp8_t,
-        scale_a=x_scale,
-        scale_b=w_scale,
-        bias=None,
-        out_dtype=torch.bfloat16,
-        use_fast_accum=True,
-    )
-    if bias is not None:
-        out = out + bias
-    return out.view(*orig_shape, -1)
+    out = _fp8_rowwise_linear(x, w_fp8_t, w_scale, None)
+    return out if bias is None else out + bias
 
 
 def _int8_rowwise_linear(x, w_i8_t, w_scale, bias):
@@ -230,15 +182,21 @@ def resolve_linear_backend(profile: GPUProfile, device) -> str:
     """Resolve the fastest verified linear kernel for `profile` on `device`."""
     override = (os.environ.get("LIBREDUB_DIT_LINEAR") or "").strip().lower()
     preferred = override or profile.dit_linear_precision
-    for cand in linear_candidate_chain(preferred):
-        if _probe_linear_backend(cand, device):
-            return cand
-    return "bf16"
+    return next(c for c in linear_candidate_chain(preferred) if _probe_linear_backend(c, device))
 
 
 # ---------------------------------------------------------------------------
 # Self-attention kernels (compiled-graph-safe custom ops + SDPA fallback)
 # ---------------------------------------------------------------------------
+_SAGE_KERNELS: dict[str, tuple[str, dict[str, str]]] = {
+    "sage2pp_fp8_sm120": ("sageattn_qk_int8_pv_fp8_cuda", {"pv_accum_dtype": "fp32+fp16"}),
+    "sage2pp_fp8_sm90": ("sageattn_qk_int8_pv_fp8_cuda_sm90", {"pv_accum_dtype": "fp32+fp32"}),
+    "sage2pp_fp8_sm89": ("sageattn_qk_int8_pv_fp8_cuda", {"pv_accum_dtype": "fp32+fp16"}),
+    "sage2_fp16_sm80": ("sageattn_qk_int8_pv_fp16_cuda", {"pv_accum_dtype": "fp32"}),
+    "sage2_fp16_triton": ("sageattn_qk_int8_pv_fp16_triton", {}),
+}
+
+
 def _get_attention_op(backend: str):
     """Return a `torch.compile(fullgraph=True)`-safe NHD self-attention callable `(q, k, v) -> out`."""
     import torch
@@ -255,102 +213,26 @@ def _get_attention_op(backend: str):
     if backend in _REGISTERED_SAGE_OPS:
         return _REGISTERED_SAGE_OPS[backend]
 
-    if backend in ("sage2pp_fp8_sm120", "sage2pp_fp8_sm89"):
-        from sageattention import sageattn_qk_int8_pv_fp8_cuda
+    if backend not in _SAGE_KERNELS:
+        raise ValueError(f"Unknown attention backend: {backend!r}")
 
-        op_name = f"libredub::{backend}_nhd"
+    import sageattention
 
-        @torch.library.custom_op(op_name, mutates_args=(), schema="(Tensor q, Tensor k, Tensor v) -> Tensor")
-        def _op(q, k, v):
-            return sageattn_qk_int8_pv_fp8_cuda(
-                q,
-                k,
-                v,
-                tensor_layout="NHD",
-                is_causal=False,
-                pv_accum_dtype="fp32+fp16",
-                smooth_k=True,
-            )
+    kernel_name, kernel_kwargs = _SAGE_KERNELS[backend]
+    kernel = getattr(sageattention, kernel_name)
 
-        @_op.register_fake
-        def _fake(q, k, v):
-            return torch.empty_like(q)
+    @torch.library.custom_op(
+        f"libredub::{backend}_nhd", mutates_args=(), schema="(Tensor q, Tensor k, Tensor v) -> Tensor"
+    )
+    def _op(q, k, v):
+        return kernel(q, k, v, tensor_layout="NHD", is_causal=False, smooth_k=True, **kernel_kwargs)
 
-        _REGISTERED_SAGE_OPS[backend] = _op
-        return _op
+    @_op.register_fake
+    def _fake(q, k, v):
+        return torch.empty_like(q)
 
-    if backend == "sage2pp_fp8_sm90":
-        from sageattention import sageattn_qk_int8_pv_fp8_cuda_sm90
-
-        op_name = "libredub::sage2pp_fp8_sm90_nhd"
-
-        @torch.library.custom_op(op_name, mutates_args=(), schema="(Tensor q, Tensor k, Tensor v) -> Tensor")
-        def _op(q, k, v):
-            return sageattn_qk_int8_pv_fp8_cuda_sm90(
-                q,
-                k,
-                v,
-                tensor_layout="NHD",
-                is_causal=False,
-                pv_accum_dtype="fp32+fp32",
-                smooth_k=True,
-            )
-
-        @_op.register_fake
-        def _fake(q, k, v):
-            return torch.empty_like(q)
-
-        _REGISTERED_SAGE_OPS[backend] = _op
-        return _op
-
-    if backend == "sage2_fp16_sm80":
-        from sageattention import sageattn_qk_int8_pv_fp16_cuda
-
-        op_name = "libredub::sage2_fp16_sm80_nhd"
-
-        @torch.library.custom_op(op_name, mutates_args=(), schema="(Tensor q, Tensor k, Tensor v) -> Tensor")
-        def _op(q, k, v):
-            return sageattn_qk_int8_pv_fp16_cuda(
-                q,
-                k,
-                v,
-                tensor_layout="NHD",
-                is_causal=False,
-                pv_accum_dtype="fp32",
-                smooth_k=True,
-            )
-
-        @_op.register_fake
-        def _fake(q, k, v):
-            return torch.empty_like(q)
-
-        _REGISTERED_SAGE_OPS[backend] = _op
-        return _op
-
-    if backend == "sage2_fp16_triton":
-        from sageattention import sageattn_qk_int8_pv_fp16_triton
-
-        op_name = "libredub::sage2_fp16_triton_nhd"
-
-        @torch.library.custom_op(op_name, mutates_args=(), schema="(Tensor q, Tensor k, Tensor v) -> Tensor")
-        def _op(q, k, v):
-            return sageattn_qk_int8_pv_fp16_triton(
-                q,
-                k,
-                v,
-                tensor_layout="NHD",
-                is_causal=False,
-                smooth_k=True,
-            )
-
-        @_op.register_fake
-        def _fake(q, k, v):
-            return torch.empty_like(q)
-
-        _REGISTERED_SAGE_OPS[backend] = _op
-        return _op
-
-    raise ValueError(f"Unknown attention backend: {backend!r}")
+    _REGISTERED_SAGE_OPS[backend] = _op
+    return _op
 
 
 def _probe_attention_backend(backend: str, device) -> bool:
@@ -376,10 +258,7 @@ def resolve_attention_backend(profile: GPUProfile, device) -> str:
     """Resolve the fastest verified attention backend for `profile` on `device`."""
     override = (os.environ.get("LIBREDUB_DIT_ATTENTION") or "").strip().lower()
     preferred = override or profile.dit_attention_backend
-    for cand in attention_candidate_chain(preferred):
-        if _probe_attention_backend(cand, device):
-            return cand
-    return "sdpa"
+    return next(c for c in attention_candidate_chain(preferred) if _probe_attention_backend(c, device))
 
 
 def _rms_norm_bf16(x, weight, eps: float = 1e-6):
@@ -389,13 +268,13 @@ def _rms_norm_bf16(x, weight, eps: float = 1e-6):
     return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * weight
 
 
-def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None = None):
+def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile):
     """Build compiled multi-architecture FastDiT engine for TBDub V1.1 Teacher."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
 
-    profile = gpu_profile or detect_gpu_profile()
+    profile = gpu_profile
     dit = pipeline.dit
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
@@ -409,35 +288,22 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
     # directly into compact FP8/INT8 on GPU (~6.3 GiB peak) before moving `vae` (2.8 GiB) onto GPU!
     stagger = bool(profile.stagger_tbdub_load)
     if stagger:
-        dit.eval()
         dit.text_embedding.to(device=device, dtype=dtype)
-    else:
-        dit.to(device=device, dtype=dtype).eval()
     text_emb = dit.text_embedding(text_emb.to(device=device, dtype=dtype))
 
     # Precompute FP32 3D RoPE cos/sin for fixed TBDub shape (f=20, h=16, w=16 -> 10,240 tokens)
     # to preserve exact high-frequency phase precision on fine lip/teeth articulation.
     f, hh, ww = 20, 16, 16
-    freqs_cos_f32, freqs_sin_f32 = build_tbdub_rope_tables(
-        dit.freqs[0], dit.freqs[1], dit.freqs[2], f=f, h=hh, w=ww
+    freqs_cos, freqs_sin = (
+        torch.from_numpy(table).to(device)
+        for table in build_tbdub_rope_tables(*(axis.cpu().numpy() for axis in dit.freqs[:3]), f=f, h=hh, w=ww)
     )
-    freqs_cos = freqs_cos_f32.to(device=device, dtype=torch.float32).contiguous()
-    freqs_sin = freqs_sin_f32.to(device=device, dtype=torch.float32).contiguous()
 
-    # Precompute split mask cache for mask-based modulation (zero torch.cat copies!)
     s_tot = 2 * f * hh * ww  # 10240
     half_tokens = f * hh * ww  # 5120
     num_heads = int(dit.blocks[0].self_attn.num_heads)
     head_dim = int(dit.blocks[0].self_attn.head_dim)
     dim = int(dit.dim)
-    mask_cache: dict[int, torch.Tensor] = {}
-
-    def _get_split_mask(split_idx: int) -> torch.Tensor:
-        m = mask_cache.get(split_idx)
-        if m is None:
-            m = (torch.arange(s_tot, device=device) < split_idx).view(1, s_tot, 1)
-            mask_cache[split_idx] = m
-        return m
 
     # Pack all 30 blocks into pre-quantized (or BF16) weight tuples + fused QKV + cached text KV
     t_pack0 = time.monotonic()
@@ -455,15 +321,8 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
             if has_qkv_bias:
                 qkv_lin.bias.copy_(torch.cat([q_mod.bias, k_mod.bias, v_mod.bias], dim=0))
 
-            qkv_w, qkv_s, qkv_b = pack_weight_fn(qkv_lin)
+            qkv = pack_weight_fn(qkv_lin)
             del qkv_lin
-            o_w, o_s, o_b = pack_weight_fn(blk.self_attn.o)
-            cq_w, cq_s, cq_b = pack_weight_fn(blk.cross_attn.q)
-            co_w, co_s, co_b = pack_weight_fn(blk.cross_attn.o)
-            aq_w, aq_s, aq_b = pack_weight_fn(blk.audio_attn.q)
-            ao_w, ao_s, ao_b = pack_weight_fn(blk.audio_attn.o)
-            ff0_w, ff0_s, ff0_b = pack_weight_fn(blk.ffn[0])
-            ff2_w, ff2_s, ff2_b = pack_weight_fn(blk.ffn[2])
 
             k_ctx = (
                 blk.cross_attn.norm_k(blk.cross_attn.k(text_emb))
@@ -480,41 +339,25 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
 
             packed_blocks.append(
                 (
-                    blk.modulation.detach().to(device=device, dtype=dtype).contiguous(),
-                    qkv_w,
-                    qkv_s,
-                    qkv_b,
-                    blk.self_attn.norm_q.weight.detach().to(device=device, dtype=dtype).contiguous(),
-                    blk.self_attn.norm_k.weight.detach().to(device=device, dtype=dtype).contiguous(),
-                    o_w,
-                    o_s,
-                    o_b,
-                    blk.norm3.weight.detach().to(device=device, dtype=dtype).contiguous(),
-                    blk.norm3.bias.detach().to(device=device, dtype=dtype).contiguous(),
-                    cq_w,
-                    cq_s,
-                    cq_b,
-                    blk.cross_attn.norm_q.weight.detach().to(device=device, dtype=dtype).contiguous(),
+                    blk.modulation.detach(),
+                    *qkv,
+                    blk.self_attn.norm_q.weight.detach(),
+                    blk.self_attn.norm_k.weight.detach(),
+                    *pack_weight_fn(blk.self_attn.o),
+                    blk.norm3.weight.detach(),
+                    blk.norm3.bias.detach(),
+                    *pack_weight_fn(blk.cross_attn.q),
+                    blk.cross_attn.norm_q.weight.detach(),
                     k_ctx,
                     v_ctx,
-                    co_w,
-                    co_s,
-                    co_b,
-                    blk.norm4.weight.detach().to(device=device, dtype=dtype).contiguous(),
-                    blk.norm4.bias.detach().to(device=device, dtype=dtype).contiguous(),
-                    aq_w,
-                    aq_s,
-                    aq_b,
-                    blk.audio_attn.norm_q.weight.detach().to(device=device, dtype=dtype).contiguous(),
-                    ao_w,
-                    ao_s,
-                    ao_b,
-                    ff0_w,
-                    ff0_s,
-                    ff0_b,
-                    ff2_w,
-                    ff2_s,
-                    ff2_b,
+                    *pack_weight_fn(blk.cross_attn.o),
+                    blk.norm4.weight.detach(),
+                    blk.norm4.bias.detach(),
+                    *pack_weight_fn(blk.audio_attn.q),
+                    blk.audio_attn.norm_q.weight.detach(),
+                    *pack_weight_fn(blk.audio_attn.o),
+                    *pack_weight_fn(blk.ffn[0]),
+                    *pack_weight_fn(blk.ffn[2]),
                 )
             )
             # Keep only audio_attn K/V layers (tiny per-clip precomputation) and release original block weights!
@@ -661,7 +504,6 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         flush=True,
     )
 
-    sys.path.insert(0, "/opt/TBDub")
     from diffsynth.models.tbdub_dit import sinusoidal_embedding_1d
 
     _is_offloaded = [False]
@@ -674,14 +516,11 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
             for item in blk_tuple:
                 if item is None:
                     moved.append(None)
-                elif item.device != dev:
+                elif item.ndim == 2 and not item.is_contiguous() and item.t().is_contiguous():
                     # Preserve column-major transpose layout (`w.t()`) across CPU <-> GPU transfers!
-                    if item.ndim == 2 and not item.is_contiguous() and item.t().is_contiguous():
-                        moved.append(item.t().to(device=dev, non_blocking=non_blocking).t())
-                    else:
-                        moved.append(item.to(device=dev, non_blocking=non_blocking))
+                    moved.append(item.t().to(device=dev, non_blocking=non_blocking).t())
                 else:
-                    moved.append(item)
+                    moved.append(item.to(device=dev, non_blocking=non_blocking))
             packed_blocks[idx] = tuple(moved)
 
     def offload_to_cpu() -> None:
@@ -707,64 +546,44 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         """Precompute `audio_embeds` and per-block `audio_attn` K/V ONCE per clip.
 
         Returns `{0: (uncond_B1), 1: (cond_B1)}` when `sequential_cfg=True` (zero B=3/B=2 cache bloat),
-        or `{0, 1, 2, 3}` for batched CFG.
+        or `{1, 2, 3}` for batched CFG.
         """
         aud_pair = torch.cat([torch.zeros_like(audio_feats), audio_feats], dim=0)  # [2, f, s_a, C_a]
         ae2 = dit_model.audio_embedding(aud_pair)  # [2, 20, 8, 3072]
         f_lat, s_a = int(ae2.shape[1]), int(ae2.shape[2])
         ae_flat = ae2.reshape(2 * f_lat, s_a, dim)
 
-        ka_0, va_0 = [], []
-        ka_1, va_1 = [], []
-        ka_2, va_2 = [], []
-        ka_3, va_3 = [], []
+        # Rows of `[uncond, cond]` in each batch; slices alias `ka`/`va` instead of copying them.
+        rows_by_key = (
+            {0: slice(0, 1), 1: slice(1, 2)}
+            if sequential_cfg
+            else {1: slice(1, 2), 2: slice(0, 2), 3: [0, 0, 1]}
+        )
+        cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] = {key: ([], []) for key in rows_by_key}
         for k_l, nk_l, v_l in aud_kv_layers:
             ka = nk_l(k_l(ae_flat)).view(2, f_lat, s_a, num_heads, head_dim).transpose(2, 3).contiguous()
             va = v_l(ae_flat).view(2, f_lat, s_a, num_heads, head_dim).transpose(2, 3).contiguous()
-            ka_0.append(ka[0].contiguous())
-            va_0.append(va[0].contiguous())
-            ka_1.append(ka[1].contiguous())
-            va_1.append(va[1].contiguous())
-            if not sequential_cfg:
-                ka_3.append(ka[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
-                va_3.append(va[[0, 0, 1]].reshape(3 * f_lat, num_heads, s_a, head_dim).contiguous())
-                ka_2.append(ka.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
-                va_2.append(va.reshape(2 * f_lat, num_heads, s_a, head_dim).contiguous())
-        if sequential_cfg:
-            return {0: (ka_0, va_0), 1: (ka_1, va_1)}
-        return {3: (ka_3, va_3), 2: (ka_2, va_2), 1: (ka_1, va_1), 0: (ka_0, va_0)}
+            for key, rows in rows_by_key.items():
+                cache[key][0].append(ka[rows].flatten(0, 1))
+                cache[key][1].append(va[rows].flatten(0, 1))
+        return cache
 
     def fast_model_fn(
         dit_model,
         latents: torch.Tensor,
         timestep: torch.Tensor,
         ref_latents: torch.Tensor,
-        audio_feats: torch.Tensor,
-        use_motion_latents: bool = True,
+        audio_kv_cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]],
         motion_latents_num_frames: int = 2,
-        audio_kv_cache: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] | None = None,
         audio_kv_key: int | None = None,
-        **_kwargs,
     ) -> torch.Tensor:
-        if _is_offloaded[0]:
-            onload_to_gpu()
         t_val = timestep.to(dtype=latents.dtype, device=latents.device).reshape(1)
         t_pair = torch.cat([torch.zeros_like(t_val), t_val], dim=0)
         t_emb_2 = dit_model.time_embedding(sinusoidal_embedding_1d(dit_model.freq_dim, t_pair).to(latents.dtype))
         t_mod_2 = dit_model.time_projection(t_emb_2).unflatten(1, (6, dim))
 
         B_sz = int(ref_latents.shape[0])
-        cache_key = B_sz if audio_kv_key is None else int(audio_kv_key)
-        if audio_kv_cache is not None and cache_key in audio_kv_cache:
-            ka_list, va_list = audio_kv_cache[cache_key]
-        else:
-            ae = dit_model.audio_embedding(audio_feats)
-            f_lat, s_a = int(ae.shape[1]), int(ae.shape[2])
-            ae_flat = ae.reshape(B_sz * f_lat, s_a, dim)
-            ka_list, va_list = [], []
-            for k_l, nk_l, v_l in aud_kv_layers:
-                ka_list.append(nk_l(k_l(ae_flat)).view(B_sz * f_lat, s_a, num_heads, head_dim).transpose(1, 2).contiguous())
-                va_list.append(v_l(ae_flat).view(B_sz * f_lat, s_a, num_heads, head_dim).transpose(1, 2).contiguous())
+        ka_list, va_list = audio_kv_cache[B_sz if audio_kv_key is None else audio_kv_key]
 
         if latents.shape[0] != B_sz:
             latents = latents.expand(B_sz, -1, -1, -1, -1)
@@ -773,8 +592,8 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         f_tot, cur_h, cur_w = x.shape[2:]
         f_half = f_tot // 2
         cur_half = f_half * cur_h * cur_w
-        split_idx = cur_half + (motion_latents_num_frames * cur_h * cur_w if use_motion_latents else 0)
-        mask_ref = _get_split_mask(split_idx)
+        split_idx = cur_half + motion_latents_num_frames * cur_h * cur_w
+        mask_ref = (torch.arange(s_tot, device=device) < split_idx).view(1, s_tot, 1)
         x = x.permute(0, 2, 3, 4, 1).reshape(B_sz, f_tot * cur_h * cur_w, dim).contiguous()
 
         for i in range(len(packed_blocks)):
@@ -796,19 +615,14 @@ def build_fast_dit_engine(pipeline, text_emb, *, gpu_profile: GPUProfile | None 
         hmod = head.modulation.to(dtype=t_emb_2.dtype)
         s0_shift, s0_scale = hmod[0, 0] + t_emb_2[0], hmod[0, 1] + t_emb_2[0]
         s1_shift, s1_scale = hmod[0, 0] + t_emb_2[1], hmod[0, 1] + t_emb_2[1]
-        if m_tokens > 0:
-            xh = torch.cat(
-                [xn[:, :m_tokens] * (1.0 + s0_scale) + s0_shift, xn[:, m_tokens:] * (1.0 + s1_scale) + s1_shift],
-                dim=1,
-            )
-        else:
-            xh = xn * (1.0 + s1_scale) + s1_shift
+        xh = torch.cat(
+            [xn[:, :m_tokens] * (1.0 + s0_scale) + s0_shift, xn[:, m_tokens:] * (1.0 + s1_scale) + s1_shift],
+            dim=1,
+        )
         return dit_model.unpatchify(head.head(xh), (f_half, cur_h, cur_w))
 
     fast_model_fn.prepare_clip_audio_kv = prepare_clip_audio_kv  # type: ignore[attr-defined]
     fast_model_fn.offload_to_cpu = offload_to_cpu  # type: ignore[attr-defined]
     fast_model_fn.onload_to_gpu = onload_to_gpu  # type: ignore[attr-defined]
-    fast_model_fn.linear_backend = linear_backend  # type: ignore[attr-defined]
-    fast_model_fn.attention_backend = attention_backend  # type: ignore[attr-defined]
-    fast_model_fn.offload_dit_for_vae = bool(profile.offload_dit_for_vae or (profile.is_low_vram and linear_backend == "bf16"))  # type: ignore[attr-defined]
+    fast_model_fn.offload_dit_for_vae = profile.offload_dit_for_vae(linear_backend)  # type: ignore[attr-defined]
     return fast_model_fn

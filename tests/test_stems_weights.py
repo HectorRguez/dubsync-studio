@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import threading
 import types
@@ -11,20 +12,18 @@ import numpy as np
 import pytest
 from scipy.io import wavfile
 
+from libredub.common.ffmpeg import run_ffmpeg
 from libredub.gpu import weights
 from libredub.stage1_prepare import gpu_stems
 from libredub.stage1_prepare.windows import extract_vocal_windows_from_envelope
+from libredub.stage3_voice.anchors import ANCHORS_DIR
 
 SR = 44100
 
 
-# ----------------------------------------------------------------------
-# Helpers
-# ----------------------------------------------------------------------
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     monkeypatch.delenv("LIBREDUB_CROWD_SEP", raising=False)
-    monkeypatch.delenv("LIBREDUB_RESEMBLE_DENOISER_URL", raising=False)
 
 
 @pytest.fixture
@@ -36,11 +35,9 @@ def sf_formats(monkeypatch) -> list[str]:
     except ImportError:
         sf = types.ModuleType("soundfile")
 
-        def _read(path, dtype="float32", always_2d=False):
+        def _read(path, dtype, always_2d):
             rate, pcm = wavfile.read(path)
-            if always_2d and pcm.ndim == 1:
-                pcm = pcm[:, None]
-            return (pcm if dtype == "int16" else pcm.astype(np.float32) / 32768.0), rate
+            return pcm.astype(np.float32) / 32768.0, rate
 
         def _write(path, data, rate, subtype=None, format=None):
             assert subtype == "PCM_16"
@@ -91,6 +88,7 @@ class _FakeSeparator:
     def __init__(self, stems: dict[str, np.ndarray]) -> None:
         self.stems = stems
         self.output_dir = ""
+        self.model_instance = types.SimpleNamespace(output_dir="")
         self.calls = 0
 
     def separate(self, path: str) -> list[str]:
@@ -99,7 +97,7 @@ class _FakeSeparator:
         for tag, wav in self.stems.items():
             name = f"{Path(path).stem}_({tag})_fake.wav"
             pcm = np.round(np.clip(wav, -1, 1) * 32767).astype(np.int16)
-            wavfile.write(Path(self.output_dir) / name, SR, pcm)
+            wavfile.write(Path(self.model_instance.output_dir) / name, SR, pcm)
             names.append(name)
         return names
 
@@ -111,7 +109,7 @@ class _FakeDenoiser:
         self.room = room
         self.seen: np.ndarray | None = None
 
-    def denoise_stereo(self, wav, sr=SR):
+    def denoise_stereo(self, wav):
         self.seen = wav
         room = np.zeros_like(wav) if self.room is None else self.room
         return wav - room, room
@@ -133,9 +131,6 @@ def _source(tmp_path: Path, wav: np.ndarray) -> Path:
     return path
 
 
-# ----------------------------------------------------------------------
-# 1. Vocal envelope
-# ----------------------------------------------------------------------
 def test_rms_envelope_db_levels_frame_count_and_floor() -> None:
     wav = _stereo(np.concatenate([_tone(1.0, -20.0, hz=200.0), np.zeros(SR), _tone(1.0, -45.0, hz=200.0)]))
     env = gpu_stems._rms_envelope_db(wav, SR)
@@ -150,11 +145,10 @@ def test_crowd_never_leaks_into_vocal_envelope(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-25.0)
     _, stats = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser()),
+        (sep1, lambda: sep2, _FakeDenoiser()),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
     assert sep2.calls == 1
-    assert stats["music_rms_db"] < -34.0  # the branch that keeps only 70% of the crowd in the background
     env = np.array(stats["vocal_env_25hz_db"])
     assert np.allclose(env[5:25], -20.0, atol=0.2)
     # 30% of a -25 dB crowd would sit near -35 dB in the pauses.
@@ -169,72 +163,104 @@ def test_soft_chuckle_stays_inside_vocal_window() -> None:
     assert windows == [(0.0, 2.6)]
 
 
-# ----------------------------------------------------------------------
-# 2. Crowd gate
-# ----------------------------------------------------------------------
 def test_crowd_gate_skips_clean_studio_speech() -> None:
     wav = _stereo(_speech(8.0) + _noise(8.0, -65.0))
-    run, stats = gpu_stems._should_run_crowd_pass(wav, SR)
-    assert run is False
-    assert stats["crowd_sep_mode"] == "auto"
-    assert stats["crowd_pass_skipped"] is True
-    assert stats["bs_vox_p20_db"] == pytest.approx(-65.0, abs=0.5)
+    assert gpu_stems._should_run_crowd_pass(wav, SR) is False
+
+
+def _laughter(dur_s: float, rms_db: float) -> np.ndarray:
+    """20 people going "ha ha" at their own pitch and pace."""
+    rng = np.random.default_rng(0)
+    t = np.arange(int(dur_s * SR)) / SR
+    x = np.zeros(len(t))
+    for hz, bursts_per_s, phase in rng.uniform((130, 4, 0), (380, 6, 1), (20, 3)):
+        pulses = np.cumsum(hz * (1 + 0.15 * np.sin(2 * np.pi * (t + phase)))) / SR % 1 < 0.1
+        x += (pulses - 0.1) * np.maximum(np.sin(2 * np.pi * (bursts_per_s * t + phase)), 0)
+    return x / np.sqrt(np.mean(x**2)) * _db(rms_db)
+
+
+@pytest.mark.parametrize(
+    ("crowd", "at_s", "level_db"),
+    [(_noise, 13.2, -22.0), (_noise, 17.0, -22.0), (_noise, 13.2, -38.0), (_laughter, 20.0, -22.0)],
+)
+def test_crowd_gate_runs_for_brief_applause_or_laughter_in_a_clean_clip(crowd, at_s, level_db) -> None:
+    clip = np.concatenate([_speech(20.0), np.zeros(4 * SR)]) + _noise(24.0, -70.0)
+    at = int(at_s * SR)
+    clip[at : at + 3 * SR] += crowd(3.0, level_db)
+    assert gpu_stems._should_run_crowd_pass(_stereo(clip), SR) is True
+
+
+def test_crowd_gate_does_not_take_hoarse_voices_for_a_crowd(tmp_path) -> None:
+    parts = []
+    for name in ("en-US_m", "ca-ES_m", "pl-PL_f"):  # bundled voices with an unclear pitch
+        run_ffmpeg(["-i", str(ANCHORS_DIR / f"{name}.flac"), "-ar", str(SR), str(tmp_path / f"{name}.wav")])
+        parts += [wavfile.read(tmp_path / f"{name}.wav")[1] / 32768.0, np.zeros(2 * SR)]
+    assert gpu_stems._should_run_crowd_pass(_stereo(np.concatenate(parts)), SR) is False
 
 
 @pytest.mark.parametrize("bed_db", [-30.0, -40.0, -48.0])
 def test_crowd_gate_runs_over_continuous_bed(bed_db) -> None:
-    run, stats = gpu_stems._should_run_crowd_pass(_stereo(_speech(8.0) + _noise(8.0, bed_db)), SR)
-    assert run is True
-    assert stats["crowd_pass_skipped"] is False
+    assert gpu_stems._should_run_crowd_pass(_stereo(_speech(8.0) + _noise(8.0, bed_db)), SR) is True
 
 
 def test_crowd_gate_runs_when_pauses_are_not_far_below_speech() -> None:
     # Quiet floor (-60 dB) but only 20 dB under equally quiet speech.
-    run, _ = gpu_stems._should_run_crowd_pass(_stereo(_speech(8.0, rms_db=-40.0) + _noise(8.0, -60.0)), SR)
-    assert run is True
+    wav = _stereo(_speech(8.0, rms_db=-40.0) + _noise(8.0, -60.0))
+    assert gpu_stems._should_run_crowd_pass(wav, SR) is True
 
 
 def test_crowd_gate_is_not_fooled_by_silent_padding() -> None:
     crowd_clip = _speech(8.0) + _noise(8.0, -35.0)
     padded = np.concatenate([np.zeros(4 * SR), crowd_clip, np.zeros(4 * SR)])
-    assert gpu_stems._should_run_crowd_pass(_stereo(padded), SR)[0] is True
+    assert gpu_stems._should_run_crowd_pass(_stereo(padded), SR) is True
 
 
 def test_crowd_gate_sees_out_of_phase_stereo_crowd() -> None:
     crowd = _noise(8.0, -35.0)
     wav = _stereo(_speech(8.0)) + np.stack([crowd, -crowd], axis=1)
-    assert gpu_stems._should_run_crowd_pass(wav, SR)[0] is True
+    assert gpu_stems._should_run_crowd_pass(wav, SR) is True
 
 
 def test_crowd_gate_runs_on_short_or_empty_clips() -> None:
-    assert gpu_stems._should_run_crowd_pass(_stereo(_speech(2.0)), SR)[0] is True
-    assert gpu_stems._should_run_crowd_pass(np.zeros((0, 2), np.float32), SR)[0] is True
-    assert gpu_stems._should_run_crowd_pass(np.zeros((5 * SR, 2), np.float32), SR)[0] is True
+    assert gpu_stems._should_run_crowd_pass(_stereo(_speech(2.8)), SR) is True
+    assert gpu_stems._should_run_crowd_pass(np.zeros((0, 2), np.float32), SR) is True
+    assert gpu_stems._should_run_crowd_pass(np.zeros((5 * SR, 2), np.float32), SR) is True
 
 
 def test_crowd_gate_env_overrides(monkeypatch) -> None:
     clean = _stereo(_speech(8.0))
     noisy = _stereo(_speech(8.0) + _noise(8.0, -30.0))
     monkeypatch.setenv("LIBREDUB_CROWD_SEP", " ON ")
-    run, stats = gpu_stems._should_run_crowd_pass(clean, SR)
-    assert (run, stats["crowd_sep_mode"], stats["crowd_pass_skipped"]) == (True, "on", False)
+    assert gpu_stems._should_run_crowd_pass(clean, SR) is True
     monkeypatch.setenv("LIBREDUB_CROWD_SEP", "off")
-    run, stats = gpu_stems._should_run_crowd_pass(noisy, SR)
-    assert (run, stats["crowd_sep_mode"], stats["crowd_pass_skipped"]) == (False, "off", True)
+    assert gpu_stems._should_run_crowd_pass(noisy, SR) is False
     monkeypatch.setenv("LIBREDUB_CROWD_SEP", "bogus")
-    assert gpu_stems._should_run_crowd_pass(noisy, SR)[1]["crowd_sep_mode"] == "auto"
+    assert weights.crowd_sep_mode() == "auto"
 
 
-# ----------------------------------------------------------------------
-# 3. 16 kHz mono resampling
-# ----------------------------------------------------------------------
-@pytest.mark.parametrize("sr", [44100, 48000])  # in memory, and the ffmpeg fallback
-def test_write_mono_16k_wav(tmp_path, sf_formats, sr) -> None:
+def test_denoiser_does_not_repeat_a_tail_the_previous_chunk_already_covers() -> None:
+    torch = pytest.importorskip("torch")
+    denoiser = object.__new__(gpu_stems._ResembleDenoiser)
+    denoiser.device, denoiser.window = "cpu", torch.hann_window(1680)
+
+    def _net(x):
+        # Keeps everything (mask 1, unchanged phase) in a long chunk, and removes everything in a fragment under 2 s
+        mask, imag = torch.full_like(x[:, 0], 20.0 if x.shape[-1] > 210 else -20.0), torch.zeros_like(x[:, 0])
+        return torch.stack([mask, imag, torch.full_like(imag, 20.0)], dim=1)
+
+    denoiser.net = _net
+    wav = _stereo(_tone(9.6, -20.0))
+    dry, noise = denoiser.denoise_stereo(wav)
+    body = slice(0, -1680)  # the last STFT window is never exact
+    assert np.allclose(dry[body], wav[body], atol=1e-3) and np.allclose(noise[body], 0.0, atol=1e-3)
+
+
+def test_write_mono_16k_wav(tmp_path, sf_formats) -> None:
     dur_s = 2.5
-    t = np.arange(int(dur_s * sr)) / sr
+    t = np.arange(int(dur_s * SR)) / SR
     left = 0.5 * np.sin(2 * np.pi * 440.0 * t)
     out = tmp_path / "nested" / "out.wav"
-    gpu_stems._write_mono_16k_wav(np.stack([left, np.zeros_like(left)], axis=1).astype(np.float32), sr, out)
+    gpu_stems._write_mono_16k_wav(np.stack([left, np.zeros_like(left)], axis=1).astype(np.float32), out)
 
     rate, pcm = wavfile.read(out)
     assert rate == 16000
@@ -246,16 +272,13 @@ def test_write_mono_16k_wav(tmp_path, sf_formats, sr) -> None:
     assert peak_hz == pytest.approx(440.0, abs=1.0)
 
 
-# ----------------------------------------------------------------------
-# 4. _run_stems_impl
-# ----------------------------------------------------------------------
 def test_bg_wav_out_path_writes_wav_and_skips_flac(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-30.0)
     room = _stereo(_noise(6.0, -60.0, seed=7))
     bg_path = tmp_path / "out" / "bg_stem.wav"
-    bg_bytes, stats = gpu_stems._run_stems_impl(
+    bg_bytes, _ = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser(room)),
+        (sep1, lambda: sep2, _FakeDenoiser(room)),
         clean_vocals_44k_path=tmp_path / "clean_44k.wav",
         clean_vocals_16k_path=tmp_path / "clean_16k.wav",
         asr_vocals_16k_path=tmp_path / "asr_16k.wav",
@@ -266,22 +289,27 @@ def test_bg_wav_out_path_writes_wav_and_skips_flac(tmp_path, sf_formats) -> None
     rate, bg = wavfile.read(bg_path)
     assert rate == 44100 and bg.dtype == np.int16 and bg.shape == speech.shape
     assert np.allclose(bg / 32768.0, music + 0.70 * crowd + room, atol=3e-4)
-    assert stats["bg_kb"] == pytest.approx(bg_path.stat().st_size / 1024.0, abs=0.1)
-    for name in ("clean_16k.wav", "asr_16k.wav"):
+    _, clean = wavfile.read(tmp_path / "clean_44k.wav")
+    assert np.allclose(clean / 32768.0, speech - room, atol=3e-4)
+    # White noise loses 10*log10(16/44.1) = 4.4 dB at 16 kHz: the -60 dB room tone, and the -30 dB crowd for ASR.
+    for name, pause_db in (("clean_16k.wav", -64.4), ("asr_16k.wav", -34.4)):
         rate_16k, pcm = wavfile.read(tmp_path / name)
         assert rate_16k == 16000 and len(pcm) == 6 * 16000
+        for start_s, end_s, level_db in ((0.1, 1.1, -20.0), (1.3, 1.9, pause_db)):
+            part = pcm[int(start_s * 16000) : int(end_s * 16000)] / 32768.0
+            assert 20.0 * np.log10(np.sqrt(np.mean(part**2)) + 1e-12) == pytest.approx(level_db, abs=0.5)
 
 
 def test_default_output_is_still_flac_bytes(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-30.0)
-    bg_bytes, stats = gpu_stems._run_stems_impl(
+    bg_bytes, _ = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser()),
+        (sep1, lambda: sep2, _FakeDenoiser()),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
     assert sf_formats.count("FLAC") == 1
-    assert len(bg_bytes) > 1000
-    assert stats["bg_kb"] == round(len(bg_bytes) / 1024.0, 1)
+    bg, _ = sys.modules["soundfile"].read(io.BytesIO(bg_bytes), dtype="float32", always_2d=True)
+    assert np.allclose(bg, music + 0.70 * crowd, atol=3e-4)
 
 
 def test_clean_clip_never_loads_lazy_crowd_model(tmp_path, sf_formats) -> None:
@@ -291,46 +319,44 @@ def test_clean_clip_never_loads_lazy_crowd_model(tmp_path, sf_formats) -> None:
     def _loader():
         raise AssertionError("crowd model must not load for a clean clip")
 
-    _, stats = gpu_stems._run_stems_impl(
+    gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music),
         (sep1, _loader, denoiser),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
-    assert stats["crowd_pass_skipped"] is True
-    assert stats["pass2_s"] == 0.0
     assert np.allclose(denoiser.seen, speech, atol=1e-4)  # Pass 3 receives the Pass-1 vocals
 
 
 def test_noisy_clip_loads_lazy_crowd_model(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-30.0)
-    _, stats = gpu_stems._run_stems_impl(
+    gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
         (sep1, lambda: sep2, _FakeDenoiser()),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
     assert sep2.calls == 1
-    assert stats["crowd_pass_skipped"] is False
-
-
-def test_missing_crowd_model_skips_pass_2(tmp_path, sf_formats) -> None:
-    speech, music, crowd, sep1, _ = _scene(crowd_db=-30.0)
-    _, stats = gpu_stems._run_stems_impl(
-        _source(tmp_path, speech + music + crowd),
-        (sep1, None, _FakeDenoiser()),
-        clean_vocals_44k_path=tmp_path / "clean.wav",
-    )
-    assert (stats["crowd_sep_mode"], stats["crowd_pass_skipped"]) == ("off", True)
 
 
 @pytest.mark.parametrize(
-    ("mode", "loaded_up_front"),
-    [
-        ("off", [weights.MUSIC_STEM_CKPT]),
-        ("auto", [weights.MUSIC_STEM_CKPT]),
-        ("on", [weights.CROWD_STEM_CKPT, weights.MUSIC_STEM_CKPT]),
-    ],
+    ("container", "gap_s", "beep_s"),
+    [("mp4", 0.5, 0.5), ("ts", 0.5, 0.5), ("mkv", 0.03, 0.0)],  # a gap below one video frame leaves the audio as it is
 )
-def test_build_separators_loads_crowd_model_by_mode(monkeypatch, tmp_path, mode, loaded_up_front) -> None:
+def test_audio_that_starts_after_the_video_keeps_its_time(tmp_path, sf_formats, container, gap_s, beep_s) -> None:
+    source = tmp_path / f"source.{container}"
+    run_ffmpeg([
+        "-f", "lavfi", "-i", "color=s=64x64:r=25:d=1", "-itsoffset", str(gap_s), "-f", "lavfi", "-i", "sine=d=0.3",
+        "-map", "0", "-map", "1", "-map", "1", "-bsf:a:1", "noise=drop=1",  # recordings can declare a track and leave it empty
+        "-c:v", "libx264", "-c:a", "mp2", str(source),
+    ])
+    speech, _, _, sep1, _ = _scene(crowd_db=None)
+    heard = []
+    separate = sep1.separate
+    sep1.separate = lambda path: heard.append(wavfile.read(path)[1][:, 0]) or separate(path)
+    gpu_stems._run_stems_impl(source, (sep1, None, _FakeDenoiser()), clean_vocals_44k_path=tmp_path / "clean.wav")
+    assert np.argmax(np.abs(heard[0]) > 1000) / SR == pytest.approx(beep_s, abs=0.015)
+
+
+def test_build_separators_defers_crowd_model(monkeypatch, tmp_path) -> None:
     loaded: list[str] = []
 
     class _Separator:
@@ -340,30 +366,18 @@ def test_build_separators_loads_crowd_model_by_mode(monkeypatch, tmp_path, mode,
         def load_model(self, model_filename):
             loaded.append(model_filename)
 
-        def separate(self, _path):
-            return []
-
     _install_fake_separator(monkeypatch, _Separator)
     monkeypatch.setenv("LIBREDUB_MODELS_DIR", str(tmp_path))
-    monkeypatch.setenv("LIBREDUB_CROWD_SEP", mode)
     monkeypatch.setattr(gpu_stems, "ensure_vision_asd_weights", lambda: (None, None, tmp_path / "den.pt"))
     monkeypatch.setattr(gpu_stems, "_ResembleDenoiser", lambda *_a, **_k: "denoiser")
 
-    _, crowd, denoiser = gpu_stems._build_stems_separators()
+    _, load_crowd, denoiser = gpu_stems._build_stems_separators()
     assert denoiser == "denoiser"
-    assert sorted(loaded) == sorted(loaded_up_front)
-    if mode == "off":
-        assert crowd is None
-    elif mode == "on":
-        assert isinstance(crowd, _Separator)
-    else:
-        assert crowd() is crowd()  # reused across jobs on a warm worker
-        assert loaded.count(weights.CROWD_STEM_CKPT) == 1
+    assert loaded == [weights.MUSIC_STEM_CKPT]
+    assert isinstance(load_crowd(), _Separator)
+    assert loaded == [weights.MUSIC_STEM_CKPT, weights.CROWD_STEM_CKPT]
 
 
-# ----------------------------------------------------------------------
-# 5. Weight downloads
-# ----------------------------------------------------------------------
 def _install_fake_separator(monkeypatch, cls) -> None:
     pkg = types.ModuleType("audio_separator")
     mod = types.ModuleType("audio_separator.separator")
@@ -424,7 +438,7 @@ def _install_fake_hf(monkeypatch, download) -> None:
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
 
-def test_vision_weights_download_in_parallel_with_denoiser_url(monkeypatch, tmp_path) -> None:
+def test_vision_weights_download_in_parallel(monkeypatch, tmp_path) -> None:
     barrier = threading.Barrier(3)
     urls: list[str] = []
 
@@ -434,30 +448,22 @@ def test_vision_weights_download_in_parallel_with_denoiser_url(monkeypatch, tmp_
         _sparse(dst, 60_000_000)
 
     monkeypatch.setenv("LIBREDUB_MODELS_DIR", str(tmp_path))
-    monkeypatch.setenv("LIBREDUB_RESEMBLE_DENOISER_URL", "https://example.test/den.pt")
     monkeypatch.setattr(weights.urllib.request, "urlretrieve", _retrieve)
+    monkeypatch.setattr(weights, "_fetch_resemble_denoiser", lambda dst: _retrieve("denoiser", dst))
     paths = weights.ensure_vision_asd_weights()
     assert [p.name for p in paths] == ["retinaface_r34.pth", "light_asd_talkset.model", "resemble_denoiser.pt"]
     assert all(p.exists() for p in paths)
-    assert sorted(urls) == sorted(
-        [weights.RETINAFACE_R34_URL, weights.LIGHT_ASD_URL, "https://example.test/den.pt"]
-    )
+    assert sorted(urls) == sorted([weights.RETINAFACE_R34_URL, weights.LIGHT_ASD_URL, "denoiser"])
     weights.ensure_vision_asd_weights()
     assert len(urls) == 3
 
 
-@pytest.mark.parametrize("url_result", ["unset", "error", "truncated"])
-def test_denoiser_falls_back_to_hugging_face(monkeypatch, tmp_path, url_result) -> None:
+def test_denoiser_is_sliced_from_hugging_face_checkpoint(monkeypatch, tmp_path) -> None:
     saved: list[dict] = []
 
     class _Tensor:
         def cpu(self):
             return self
-
-    def _retrieve(_url, dst):
-        if url_result == "error":
-            raise OSError("offline")
-        _sparse(dst, 100)
 
     def _save(state_dict, dst):
         saved.append(state_dict)
@@ -468,9 +474,6 @@ def test_denoiser_falls_back_to_hugging_face(monkeypatch, tmp_path, url_result) 
     torch.save = _save
     monkeypatch.setitem(sys.modules, "torch", torch)
     _install_fake_hf(monkeypatch, lambda **_k: "raw.pt")
-    monkeypatch.setattr(weights.urllib.request, "urlretrieve", _retrieve)
-    if url_result != "unset":
-        monkeypatch.setenv("LIBREDUB_RESEMBLE_DENOISER_URL", "https://example.test/den.pt")
 
     den_path = tmp_path / "resemble_denoiser.pt"
     weights._fetch_resemble_denoiser(den_path)

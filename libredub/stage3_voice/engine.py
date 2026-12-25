@@ -1,8 +1,8 @@
 """Stage 3b/3c — GPU voice work (OpenVoice v2 timbre, Drama 3 lines) behind an on-disk cache.
 
 Two caches in `<out>/voice/` make `--script` resumes cheap and keep unedited lines identical:
-  - `anchor_cache/`: each speaker's cloned anchor. Editing lines or cue times reuses it; changing the
-    casting, accent, language, reference windows, or source video rebuilds it.
+  - `anchor_cache/`: each speaker's cloned anchor. Changing the casting, gender, accent, language, reference
+    windows, or source video rebuilds it. Without a `ref:` note, the windows come from the cues, so editing one can too.
   - `drama3_cache/`: each synthesized line, keyed by its text, style, speaker, and anchor.
 """
 
@@ -11,15 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from libredub.common.script_vtt import hash_voice_job
-from libredub.config import Settings
+from libredub.config import BUNDLED_ANCHOR_MODEL
 from libredub.gpu.client import GPUClient
 from libredub.stage3_voice.batching import TTSBatch
+from libredub.stage3_voice.gpu_openvoice import OPENVOICE_TAU
 from libredub.types import DubOptions
-
-OPENVOICE_TAU = 0.3
 
 Anchor = tuple[bytes, str]  # (wav bytes, spoken text)
 
@@ -43,7 +42,6 @@ class VoiceEngine:
         ref_windows: dict[str, list[list[float]]],
         speaker_casting: dict[str, str],
         options: DubOptions,
-        settings: Settings,
         log: Callable[[str], None],
     ) -> None:
         self._gpu = gpu
@@ -56,14 +54,13 @@ class VoiceEngine:
             hashlib.sha256(video_bytes).hexdigest(),
             options.target_lang,
             options.accent,
-            options.accent_style_prompt,
-            settings.active_anchor_model,
+            "",  # slot of a removed option: keeps existing anchor caches valid
+            BUNDLED_ANCHOR_MODEL,
             OPENVOICE_TAU,
         ]
         self._anchor_cache = voice_dir / "anchor_cache"
         self._line_cache = voice_dir / "drama3_cache"
 
-    # -- Anchors -----------------------------------------------------------
     def _anchor_path(self, speaker_id: str) -> Path:
         # Text goes through the WebVTT script on resumes, which collapses whitespace and swaps "|" for "/".
         recipe = [
@@ -74,13 +71,14 @@ class VoiceEngine:
         digest = hashlib.sha256(json.dumps([recipe, windows]).encode("utf-8")).hexdigest()[:20]
         return self._anchor_cache / f"{digest}.wav"
 
-    def cached_anchors(self, speaker_ids: Iterable[str]) -> dict[str, Anchor]:
-        """Return the cloned anchors that earlier runs already built for these speakers."""
+    def cached_anchors(self, native_anchors: dict[str, tuple[Path, str]]) -> dict[str, Anchor]:
+        """Return the cloned anchors that earlier runs already built from these native anchors."""
         found: dict[str, Anchor] = {}
-        for spk in speaker_ids:
+        for spk, (_path, text) in native_anchors.items():
             wav, txt = self._anchor_path(spk), self._anchor_path(spk).with_suffix(".txt")
-            if wav.exists() and txt.exists():
-                found[spk] = (wav.read_bytes(), txt.read_text(encoding="utf-8"))
+            # Every bundled recording speaks its own text, so the text tells which one a cached voice came from.
+            if wav.exists() and txt.exists() and txt.read_text(encoding="utf-8") == text:
+                found[spk] = (wav.read_bytes(), text)
         if found:
             self._log(f"Stage 3: reusing cached voice(s) for {', '.join(sorted(found))}.")
         return found
@@ -95,7 +93,6 @@ class VoiceEngine:
             {spk: [(f"anchor_{spk}", wav)] for spk, (wav, _text) in native.items()},
             stage_job_id=self._job_id,
             fallback_video_bytes=self._video_bytes,
-            tau=OPENVOICE_TAU,
         )
         anchors: dict[str, Anchor] = {}
         for spk, (wav, text) in native.items():
@@ -105,33 +102,35 @@ class VoiceEngine:
                 _write_atomic(path, cloned)
                 _write_atomic(path.with_suffix(".txt"), text.encode("utf-8"))
             else:
-                self._log(f"Warning: [{spk}] has no usable reference audio; dubbing with an uncloned native voice.")
+                reason = stats.get("speakers_skipped", {}).get(spk)
+                self._log(
+                    f"Warning: [{spk}] has no usable reference audio ({reason}); dubbing with an uncloned native voice."
+                )
             anchors[spk] = (cloned or wav, text)
         return anchors, stats
 
-    # -- Lines -------------------------------------------------------------
     def synthesize_batches(
-        self, anchors: dict[str, Anchor], batches: list[TTSBatch], pass_tag: str
+        self, anchors: dict[str, Anchor], batches: list[TTSBatch]
     ) -> tuple[dict[int, Path], dict[str, Any]]:
         """Return `{batch index: wav}`, sending only uncached lines to Drama 3. Failed lines are absent."""
         anchor_hash = {spk: hashlib.sha256(wav).hexdigest()[:16] for spk, (wav, _text) in anchors.items()}
         path_by_idx = {
             b.index: self._line_cache
-            / f"{hash_voice_job(b.speaker_id, b.text, b.delivery_style, anchor_hash.get(b.speaker_id, ''))}.wav"
+            / f"{hash_voice_job(b.speaker_id, b.text, b.delivery_style, anchor_hash[b.speaker_id])}.wav"
             for b in batches
         }
         misses = [b for b in batches if not path_by_idx[b.index].exists()]
         hits = len(batches) - len(misses)
         stats: dict[str, Any] = {"usd": 0.0}
         if hits:
-            self._log(f"Stage 3 (pass {pass_tag or 'v1'}): reusing {hits}/{len(batches)} cached line(s).")
+            self._log(f"Stage 3 (lines): reusing {hits}/{len(batches)} cached line(s).")
         if misses:
             speakers = {b.speaker_id for b in misses}
             wavs, stats = self._gpu.synthesize_drama3(
                 {spk: {"wav_bytes": wav, "text": text} for spk, (wav, text) in anchors.items() if spk in speakers},
                 [
                     {
-                        "key": f"{pass_tag}_{b.index}",
+                        "key": str(b.index),
                         "speaker_id": b.speaker_id,
                         "text": b.text,
                         "delivery_style": b.delivery_style,
@@ -140,8 +139,8 @@ class VoiceEngine:
                 ],
             )
             for b in misses:
-                wav = wavs.get(f"{pass_tag}_{b.index}")
+                wav = wavs.get(str(b.index))
                 if wav:
                     _write_atomic(path_by_idx[b.index], wav)
         ready = {idx: path for idx, path in path_by_idx.items() if path.exists()}
-        return ready, {**stats, "cache_hits": hits, "cache_misses": len(misses)}
+        return ready, stats

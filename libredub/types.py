@@ -1,10 +1,10 @@
-"""Core data types shared across Stages 1–5."""
+"""Core data types shared across Stages 1–4."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 FaceSlot = Literal["auto", "left", "right"]
 
@@ -30,12 +30,6 @@ class SpeechSegment:
     def duration(self) -> float:
         return max(0.0, float(self.end) - float(self.start))
 
-    def model_dump(self) -> dict[str, Any]:
-        return asdict(self)
-
-    def model_copy(self, *, update: dict[str, Any] | None = None) -> "SpeechSegment":
-        return replace(self, **(update or {}))
-
 
 @dataclass(frozen=True)
 class AlignedClip:
@@ -45,7 +39,6 @@ class AlignedClip:
     start_s: float
     end_s: float
     audio_path: Path
-    applied_atempo: float = 1.0
     speaker_id: str = ""
 
 
@@ -56,10 +49,3 @@ class DubOptions:
     source_lang: str = "en"
     target_lang: str = "es"
     accent: str = "Spain (Castilian Madrid)"
-    accent_style_prompt: str = ""
-    multi_speaker: bool = True
-    mix_room_tone: bool = True
-    enable_subtitles: bool = True
-    burn_subtitles: bool = False
-    script_vtt: Path | None = None
-    nle_bundle: bool = False

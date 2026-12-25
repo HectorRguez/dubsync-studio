@@ -13,36 +13,27 @@ def _merge_scene_cuts(
     all_frame_faces: list[list[tuple]],
     n_frames: int,
     full_w: int,
-    *,
-    frame_stride: int = 1,
-    min_cut_gap: int = 8,
 ) -> list[int]:
     """Merge pixel L1 scene cuts with face-scale/position jump cuts (catches dark-studio zoom cuts)."""
     merged = list(raw_cuts)
-    diff_by_f: dict[int, float] = {int(f): float(d) for f, d in cand_diffs}
+    diff_by_f = dict(cand_diffs)
 
     prev_f: int | None = None
     prev_face: tuple | None = None
     for f_idx, faces in enumerate(all_frame_faces):
-        hi_faces = [fc for fc in faces if float(fc[6]) >= 0.55] if faces else []
+        hi_faces = [fc for fc in faces if float(fc[6]) >= 0.55]
         if not hi_faces:
             continue
         if len(hi_faces) == 1:
             cur_face = hi_faces[0]
-            if prev_f is not None and prev_face is not None and 1 <= (f_idx - prev_f) <= max(3, frame_stride + 2):
+            if prev_f is not None and f_idx - prev_f <= 3:
                 w_prev = max(1.0, float(prev_face[4]) - float(prev_face[2]))
                 w_cur = max(1.0, float(cur_face[4]) - float(cur_face[2]))
                 scale_ratio = max(w_prev, w_cur) / min(w_prev, w_cur)
                 cx_shift = abs(float(cur_face[0]) - float(prev_face[0])) / max(1.0, float(full_w))
                 if scale_ratio >= 1.22 or cx_shift >= 0.14:
-                    best_f = None
-                    best_d = 0.0
-                    for cf in range(prev_f + 1, f_idx + 1):
-                        dv = diff_by_f.get(cf, 0.0)
-                        if dv > best_d:
-                            best_d = dv
-                            best_f = cf
-                    if best_f is not None and best_d >= 8.5:
+                    best_f = max(range(prev_f + 1, f_idx + 1), key=lambda f: diff_by_f.get(f, 0.0))
+                    if diff_by_f.get(best_f, 0.0) >= 8.5:
                         merged.append(best_f)
                     elif scale_ratio >= 1.32:
                         merged.append(f_idx)
@@ -50,11 +41,10 @@ def _merge_scene_cuts(
             prev_face = cur_face
         else:
             prev_f = None
-            prev_face = None
 
     cuts = [0]
     for c in sorted(merged):
-        if 0 < c < n_frames and c - cuts[-1] >= min_cut_gap:
+        if 0 < c < n_frames and c - cuts[-1] >= 8:  # minimum shot length in frames
             cuts.append(c)
     return cuts
 
@@ -62,7 +52,7 @@ def _merge_scene_cuts(
 class _KalmanBoxTracker:
     """Standard 7-state constant-velocity Kalman tracker `[u, v, s, r, du, dv, ds]` for OC-SORT (MIT)."""
 
-    def __init__(self, xyxy: tuple[float, float, float, float], rel_idx: int) -> None:
+    def __init__(self, xyxy: tuple[float, float, float, float]) -> None:
         import numpy as np
 
         self.x = np.zeros((7, 1), dtype=np.float64)
@@ -80,12 +70,9 @@ class _KalmanBoxTracker:
         self.R[2:, 2:] *= 10.0
 
         self.time_since_update = 0
-        self.last_obs_xyxy = tuple(float(v) for v in xyxy)
-        self.last_obs_rel = int(rel_idx)
-        self.prev_obs_xyxy: tuple[float, float, float, float] | None = None
+        self.last_obs_xyxy = xyxy
         self.velocity: tuple[float, float] | None = None  # unit direction vector (vy, vx)
         self.obs: dict[int, tuple] = {}
-        self.cx_sum = 0.0
 
     @staticmethod
     def _xyxy_to_z(xyxy: tuple[float, float, float, float]):
@@ -115,7 +102,7 @@ class _KalmanBoxTracker:
     def update(self, fc: tuple, rel_idx: int) -> None:
         import numpy as np
 
-        xyxy = (float(fc[2]), float(fc[3]), float(fc[4]), float(fc[5]))
+        xyxy = fc[2:6]
         # Observation-centric velocity direction (OC-SORT)
         pcx = 0.5 * (self.last_obs_xyxy[0] + self.last_obs_xyxy[2])
         pcy = 0.5 * (self.last_obs_xyxy[1] + self.last_obs_xyxy[3])
@@ -123,9 +110,7 @@ class _KalmanBoxTracker:
         ccy = 0.5 * (xyxy[1] + xyxy[3])
         norm = math.hypot(ccx - pcx, ccy - pcy) + 1e-6
         self.velocity = ((ccy - pcy) / norm, (ccx - pcx) / norm)
-        self.prev_obs_xyxy = self.last_obs_xyxy
         self.last_obs_xyxy = xyxy
-        self.last_obs_rel = int(rel_idx)
 
         z = self._xyxy_to_z(xyxy).reshape(4, 1)
         y = z - (self.H @ self.x)
@@ -135,14 +120,11 @@ class _KalmanBoxTracker:
         self.P = (np.eye(7) - K @ self.H) @ self.P
         self.time_since_update = 0
         self.obs[int(rel_idx)] = fc
-        self.cx_sum += float(fc[0])
 
 
 def _iou_matrix_xyxy(boxes_a, boxes_b):
     import numpy as np
 
-    if len(boxes_a) == 0 or len(boxes_b) == 0:
-        return np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float32)
     a = np.asarray(boxes_a, dtype=np.float32)
     b = np.asarray(boxes_b, dtype=np.float32)
     lt = np.maximum(a[:, None, :2], b[None, :, :2])
@@ -152,13 +134,6 @@ def _iou_matrix_xyxy(boxes_a, boxes_b):
     area_a = np.maximum(1.0, (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1]))
     area_b = np.maximum(1.0, (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1]))
     return inter / np.maximum(1.0, area_a[:, None] + area_b[None, :] - inter)
-
-
-def _can_spawn_track(fc: tuple) -> bool:
-    """A detection may start a track unless its landmarks are impossible (legacy 7-tuples always may)."""
-    if len(fc) < 8 or fc[7] is None:
-        return True
-    return _landmarks_plausible(fc[2:6], fc[7])
 
 
 def _drop_spurious_tracks(tracks: list[dict], slen: int, full_w: int, full_h: int) -> list[dict]:
@@ -172,13 +147,13 @@ def _drop_spurious_tracks(tracks: list[dict], slen: int, full_w: int, full_h: in
     edge_px = 8.0
 
     def _stats(tr: dict) -> tuple[float, float, bool]:
-        boxes = [tuple(float(v) for v in fc[2:6]) for fc in tr["obs"].values()]
+        boxes = [fc[2:6] for fc in tr["obs"].values()]
         area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in boxes) / float(len(boxes))
         touches_edge = any(
             x1 <= edge_px or y1 <= edge_px or x2 >= full_w - edge_px or y2 >= full_h - edge_px
             for x1, y1, x2, y2 in boxes
         )
-        return area, len(boxes) / float(max(1, slen)), touches_edge
+        return area, len(boxes) / slen, touches_edge
 
     stats = [_stats(tr) for tr in tracks]
     max_area = max(area for area, _, _ in stats)
@@ -200,7 +175,7 @@ def _track_shot_ocsort(
     s0: int,
     s1: int,
     full_w: int,
-    full_h: int | None = None,
+    full_h: int,
     *,
     high_thresh: float = 0.70,
     iou_thresh: float = 0.25,
@@ -213,21 +188,18 @@ def _track_shot_ocsort(
       2. Unmatched active tracks match low-conf detections (`0.25..high_thresh`, e.g. 90-deg side profiles) via IoU (BYTE).
       3. Remaining unmatched high-conf detections recover recently occluded tracks via last-observed IoU (OC-SORT).
 
-    Only high-conf detections with plausible landmarks spawn tracks. When `full_h` is given, spurious edge and
+    Only high-conf detections with plausible landmarks spawn tracks. Spurious edge and
     flicker tracks are dropped at the end (see `_drop_spurious_tracks`).
     """
     import numpy as np
     from scipy.optimize import linear_sum_assignment
 
-    slen = max(0, int(s1) - int(s0))
-    if slen == 0:
-        return []
+    slen = s1 - s0
 
     trackers: list[_KalmanBoxTracker] = []
     finished: list[_KalmanBoxTracker] = []
 
-    for rel_i, f_idx in enumerate(range(s0, s1)):
-        faces = all_frame_faces[f_idx] if 0 <= f_idx < len(all_frame_faces) else []
+    for rel_i, faces in enumerate(all_frame_faces[s0:s1]):
         hi_dets = [fc for fc in faces if float(fc[6]) >= high_thresh]
         lo_dets = [fc for fc in faces if float(fc[6]) < high_thresh]
 
@@ -237,7 +209,7 @@ def _track_shot_ocsort(
 
         # Stage 1: High-confidence detections <-> Kalman predicted boxes (+ OC-SORT direction bonus)
         if trackers and hi_dets:
-            det_boxes = [(float(d[2]), float(d[3]), float(d[4]), float(d[5])) for d in hi_dets]
+            det_boxes = [d[2:6] for d in hi_dets]
             iou_mat = _iou_matrix_xyxy(pred_boxes, det_boxes)
             dir_bonus = np.zeros_like(iou_mat)
             for ti, tr in enumerate(trackers):
@@ -266,7 +238,7 @@ def _track_shot_ocsort(
         unm_active = [ti for ti in range(len(trackers)) if ti not in matched_tr and trackers[ti].time_since_update <= 3]
         if unm_active and lo_dets:
             sub_preds = [pred_boxes[ti] for ti in unm_active]
-            lo_boxes = [(float(d[2]), float(d[3]), float(d[4]), float(d[5])) for d in lo_dets]
+            lo_boxes = [d[2:6] for d in lo_dets]
             iou_lo = _iou_matrix_xyxy(sub_preds, lo_boxes)
             row_ind, col_ind = linear_sum_assignment(-iou_lo)
             for r_i, c_i in zip(row_ind.tolist(), col_ind.tolist()):
@@ -280,7 +252,7 @@ def _track_shot_ocsort(
         unm_hi = [di for di in range(len(hi_dets)) if di not in matched_hi]
         if unm_tr and unm_hi:
             last_boxes = [trackers[ti].last_obs_xyxy for ti in unm_tr]
-            rem_boxes = [(float(hi_dets[di][2]), float(hi_dets[di][3]), float(hi_dets[di][4]), float(hi_dets[di][5])) for di in unm_hi]
+            rem_boxes = [hi_dets[di][2:6] for di in unm_hi]
             iou_rec = _iou_matrix_xyxy(last_boxes, rem_boxes)
             row_ind, col_ind = linear_sum_assignment(-iou_rec)
             for r_i, c_i in zip(row_ind.tolist(), col_ind.tolist()):
@@ -288,35 +260,26 @@ def _track_shot_ocsort(
                     ti = unm_tr[r_i]
                     di = unm_hi[c_i]
                     trackers[ti].update(hi_dets[di], rel_i)
-                    matched_tr.add(ti)
                     matched_hi.add(di)
 
         # Spawn new tracks only from unmatched high-confidence detections that look like a face
         for di, fc in enumerate(hi_dets):
-            if di in matched_hi or not _can_spawn_track(fc):
+            if di in matched_hi or not _landmarks_plausible(fc[2:6], fc[7]):
                 continue
-            tr = _KalmanBoxTracker((float(fc[2]), float(fc[3]), float(fc[4]), float(fc[5])), rel_i)
+            tr = _KalmanBoxTracker(fc[2:6])
             tr.obs[rel_i] = fc
-            tr.cx_sum = float(fc[0])
             trackers.append(tr)
 
-        # Retire stale tracks cleanly
-        alive: list[_KalmanBoxTracker] = []
-        for tr in trackers:
-            if tr.time_since_update > max_age:
-                finished.append(tr)
-            else:
-                alive.append(tr)
-        trackers = alive
+        finished += [tr for tr in trackers if tr.time_since_update > max_age]
+        trackers = [tr for tr in trackers if tr.time_since_update <= max_age]
 
     all_trs = finished + trackers
     min_obs = max(5, min(15, int(0.12 * slen))) if slen >= 6 else 4
     valid: list[dict] = []
     for tr in all_trs:
         if len(tr.obs) >= min_obs:
-            valid.append({"obs": tr.obs, "cx": tr.cx_sum / float(len(tr.obs))})
-    if full_h is not None:
-        valid = _drop_spurious_tracks(valid, slen, full_w, int(full_h))
+            valid.append({"obs": tr.obs, "cx": sum(fc[0] for fc in tr.obs.values()) / len(tr.obs)})
+    valid = _drop_spurious_tracks(valid, slen, full_w, full_h)
     valid.sort(key=lambda d: d["cx"])
     return valid
 
@@ -327,54 +290,30 @@ def _interpolate_track_landmarks(
 ) -> list[list[list[float]]] | None:
     """Interpolate and lightly smooth per-frame 5-point facial landmarks across `[0, n_frames)`.
 
-    Accepts OC-SORT `obs` dicts whose values may be legacy 7-tuples `(cx, cy, x1, y1, x2, y2, sc)`
-    or 8-tuples with 5-point landmarks `(..., landmarks)` where `landmarks` is shape `(5, 2)` or
-    flat length 10. Returns `None` when no observed frame has valid landmarks (backward compatible).
+    Returns `None` when no observed frame lies inside that range.
     """
     import numpy as np
     from scipy.signal import savgol_filter
 
     n = int(n_frames)
-    if n <= 0 or not obs:
+    frames = sorted(k for k in obs if k < n)
+    if not frames:
         return None
 
-    lm_indices: list[int] = []
-    lm_rows: list[np.ndarray] = []
-    for k in sorted(obs.keys()):
-        if not (0 <= int(k) < n):
-            continue
-        fc = obs[k]
-        if len(fc) < 8 or fc[7] is None:
-            continue
-        arr = np.asarray(fc[7], dtype=np.float32).reshape(-1)
-        if arr.size != 10 or not np.all(np.isfinite(arr)):
-            continue
-        lm_indices.append(int(k))
-        lm_rows.append(arr)
-
-    if not lm_indices:
-        return None
-
-    obs_idx = np.asarray(lm_indices, dtype=np.int32)
-    lm_obs = np.stack(lm_rows, axis=0)  # [M, 10]
+    lm_obs = np.asarray([obs[k][7] for k in frames], dtype=np.float32).reshape(-1, 10)  # [M, 10]
     xs = np.arange(n, dtype=np.float32)
     interp = np.empty((n, 10), dtype=np.float32)
     for c in range(10):
-        interp[:, c] = np.interp(xs, obs_idx, lm_obs[:, c])
+        interp[:, c] = np.interp(xs, frames, lm_obs[:, c])
 
     # Light zero-lag quadratic Savitzky-Golay filter suppresses single-frame jitter without lagging head turns
     if n >= 5:
         wl = min(7, n if n % 2 == 1 else n - 1)
-        if wl >= 5:
-            interp = savgol_filter(interp, window_length=wl, polyorder=2, axis=0, mode="mirror").astype(np.float32)
+        interp = savgol_filter(interp, window_length=wl, polyorder=2, axis=0, mode="mirror").astype(np.float32)
     elif n >= 3:
         pad = 1
         padded = np.pad(interp, ((pad, pad), (0, 0)), mode="edge")
         interp = ((padded[:-2] + padded[1:-1] + padded[2:]) / 3.0).astype(np.float32)
 
-    pts = interp.reshape(n, 5, 2)
-    return [
-        [[round(float(pts[i, p, 0]), 1), round(float(pts[i, p, 1]), 1)] for p in range(5)]
-        for i in range(n)
-    ]
+    return np.round(interp.reshape(n, 5, 2).astype(np.float64), 1).tolist()
 

@@ -1,1 +1,1 @@
-"""Stage 1 — Audio separation, denoising, SNR gating, face detection, tracking & active speaker scoring."""
+"""Stage 1 — Audio separation, denoising, face detection, tracking & active speaker scoring."""

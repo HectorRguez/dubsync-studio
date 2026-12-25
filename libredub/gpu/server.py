@@ -1,8 +1,9 @@
-"""Local HTTP RPC server for the single-GPU RTX 5090 worker.
+"""LibreDub GPU worker HTTP server (`/v1/jobs/*` and the CLI's `/rpc`).
 
 Security design:
   - JSON-only transport (zero `pickle`): thumbnail bytes inside `raw_tracks` are base64-encoded in JSON.
-  - Binds `127.0.0.1` by default; refuses non-loopback binds (`0.0.0.0`) without `LIBREDUB_WORKER_TOKEN`.
+  - Binds `127.0.0.1` without `LIBREDUB_WORKER_TOKEN`, `0.0.0.0` with it. `--host` sets another address, but a
+    non-loopback one without a token is refused unless `--allow-insecure-no-auth` is given.
   - No arbitrary local filesystem `video_path` inputs accepted over RPC.
 """
 
@@ -12,18 +13,24 @@ import argparse
 import json
 import os
 import re
-import threading
+import shutil
+import tempfile
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
+from libredub.config import _load_dotenv
+from libredub.gpu.client import shut_down_on_signals
 from libredub.gpu.jobs import (
     JobError,
     JobStore,
     guess_content_type,
     parse_bool_flag,
     parse_multipart_form,
+    sanitize_filename,
+    validate_job_id,
 )
 from libredub.gpu.weights import ensure_all_weights
 from libredub.gpu.wire import _b64d, _b64e, _to_json_safe
@@ -34,31 +41,12 @@ _JOB_RENDER_RE = re.compile(r"^/v1/jobs/([^/]+)/render$")
 _JOB_FILES_RE = re.compile(r"^/v1/jobs/([^/]+)/files/(.+)$")
 _JOB_ITEM_RE = re.compile(r"^/v1/jobs/([^/]+)$")
 
-_SINGLETON_LOCK = threading.Lock()
-_SINGLETON_WORKER: LibreDubWorker | None = None
 
-
-def get_worker() -> LibreDubWorker:
-    global _SINGLETON_WORKER
-    if _SINGLETON_WORKER is not None:
-        return _SINGLETON_WORKER
-    with _SINGLETON_LOCK:
-        if _SINGLETON_WORKER is None:
-            w = LibreDubWorker()
-            w.startup()
-            _SINGLETON_WORKER = w
-        return _SINGLETON_WORKER
-
-
-def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | None = None) -> dict[str, Any]:
-    """Dispatch a single JSON RPC action to the local RTX 5090 worker."""
+def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker) -> dict[str, Any]:
+    """Dispatch a single JSON RPC action to the GPU worker."""
     act = str(action or "").strip().lower()
-    if act == "health":
-        return {"ok": True, "status": "ready"}
-    if act == "ensure_weights":
-        return {"ok": True, "result": ensure_all_weights()}
-
-    w = worker or get_worker()
+    if "stage_job_id" in payload:
+        payload = {**payload, "stage_job_id": validate_job_id(payload["stage_job_id"])}
 
     if act == "prepare":
         video_bytes = _b64d(payload.get("video_b64"))
@@ -68,7 +56,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
         if payload.get("transcribe"):
             kwargs["transcribe"] = True
             kwargs["source_lang"] = str(payload.get("source_lang") or "")
-        bg_flac, stems_stats, raw_tracks = w.prepare_media_and_stems(video_bytes, **kwargs)
+        bg_flac, stems_stats, raw_tracks = worker.prepare_media_and_stems(video_bytes, **kwargs)
         return {
             "ok": True,
             "bg_flac_b64": _b64e(bg_flac),
@@ -83,12 +71,11 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
             for spk, pairs in raw_clips.items()
         }
         fb_bytes = _b64d(payload.get("fallback_video_b64"))
-        converted, stats = w.convert_voices_batch(
+        converted, stats = worker.convert_voices_batch(
             payload.get("speaker_ref_windows") or {},
             clips_by_spk,
             stage_job_id=str(payload["stage_job_id"]),
             fallback_video_bytes=fb_bytes,
-            tau=float(payload.get("tau", 0.3)),
         )
         return {
             "ok": True,
@@ -103,7 +90,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
                 "wav_bytes": _b64d(info.get("wav_b64")),
                 "text": str(info.get("text") or ""),
             }
-        wavs_out, stats = w.synthesize_drama3_batch(refs_in, payload.get("jobs") or [])
+        wavs_out, stats = worker.synthesize_drama3_batch(refs_in, payload.get("jobs") or [])
         return {
             "ok": True,
             "wavs_b64": {k: _b64e(v) for k, v in wavs_out.items()},
@@ -113,7 +100,7 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
     if act == "render":
         video_bytes = _b64d(payload.get("video_b64"))
         audio_map = {str(k): _b64d(v) for k, v in (payload.get("audio_bytes_map_b64") or {}).items()}
-        mp4_bytes, stats = w.run_lipsync_slice(
+        mp4_bytes, stats = worker.run_lipsync_slice(
             video_bytes,
             payload.get("render_jobs") or [],
             audio_map,
@@ -127,18 +114,11 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
             "stats": _to_json_safe(stats),
         }
 
-    if act == "reset_timeline":
-        w.reset_timeline()
-        return {"ok": True}
-
-    if act == "get_timeline":
-        return {"ok": True, "events": _to_json_safe(w.get_timeline())}
-
     if act == "preload":
-        return {"ok": True, "scheduled": w.preload_engine(str(payload.get("target") or ""))}
+        return {"ok": True, "scheduled": worker.preload_engine(str(payload.get("target") or ""))}
 
     if act == "cleanup":
-        return {"ok": True, "removed": w.cleanup_job(str(payload.get("stage_job_id") or ""))}
+        return {"ok": True, "removed": worker.cleanup_job(str(payload.get("stage_job_id") or ""))}
 
     raise ValueError(f"Unknown RPC action: {action!r}")
 
@@ -151,7 +131,7 @@ def create_http_server(
     token: str = "",
     job_store: JobStore | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and legacy `POST /rpc`)."""
+    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and `POST /rpc`)."""
     store = job_store or JobStore()
 
     class _Handler(BaseHTTPRequestHandler):
@@ -165,6 +145,15 @@ def create_http_server(
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_exception(self, exc: Exception) -> None:
+            if isinstance(exc, JobError):
+                self._send_json(exc.status, {"ok": False, "error": exc.message})
+            elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+            else:
+                traceback.print_exception(exc)
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
         def _check_auth(self) -> bool:
             if token and self.headers.get("Authorization", "") != f"Bearer {token}":
@@ -184,27 +173,17 @@ def create_http_server(
                 raise JobError(400, f"Negative Content-Length: {n}")
             return n
 
-        def _read_body_bytes(self) -> bytes:
-            length = self._content_length()
-            if length <= 0:
-                return b""
-            return self.rfile.read(length)
+        def _iter_body(self) -> Iterator[bytes]:
+            length = remaining = self._content_length()
+            while remaining > 0:
+                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise JobError(400, f"Incomplete upload: received {length - remaining} of {length} bytes")
+                remaining -= len(chunk)
+                yield chunk
 
-        def _stream_body_to_file(self, dst_path: Path) -> int:
-            length = self._content_length()
-            if length <= 0:
-                raise JobError(400, "Empty upload body")
-            remaining = length
-            written = 0
-            with dst_path.open("wb") as fh:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    written += len(chunk)
-                    remaining -= len(chunk)
-            return written
+        def _read_body_bytes(self) -> bytes:
+            return b"".join(self._iter_body())
 
         def _parse_url(self) -> tuple[str, dict[str, str]]:
             parsed = urllib.parse.urlsplit(self.path)
@@ -225,21 +204,16 @@ def create_http_server(
                     job_id = urllib.parse.unquote(m_file.group(1))
                     relpath = urllib.parse.unquote(m_file.group(2))
                     artifact = store.resolve_artifact(job_id, relpath)
-                    size = artifact.stat().st_size
+                    fh = artifact.open("rb")
+                except Exception as exc:
+                    self._send_exception(exc)
+                    return
+                with fh:
                     self.send_response(200)
                     self.send_header("Content-Type", guess_content_type(artifact))
-                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
                     self.end_headers()
-                    with artifact.open("rb") as fh:
-                        while True:
-                            chunk = fh.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                except JobError as exc:
-                    self._send_json(exc.status, {"ok": False, "error": exc.message})
-                except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -253,16 +227,23 @@ def create_http_server(
                 return
             try:
                 job_id = urllib.parse.unquote(m_del.group(1))
-                self._send_json(200, store.delete_job(job_id))
-            except JobError as exc:
-                self._send_json(exc.status, {"ok": False, "error": exc.message})
-            except json.JSONDecodeError as exc:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                with store.exclusive(job_id):
+                    out = store.delete_job(worker, job_id)
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_exception(exc)
+                return
+            self._send_json(200, out)
 
         def do_POST(self) -> None:
             if not self._check_auth():
+                return
+            # Without a token, any web page open in the user's browser could POST here. Browsers send
+            # Sec-Fetch-Site only to https and localhost addresses; elsewhere Origin has to match Host.
+            origin = self.headers.get("Origin")
+            cross_origin = origin and origin.partition("://")[2] != self.headers.get("Host")
+            site = self.headers.get("Sec-Fetch-Site", "cross-site" if cross_origin else "same-origin")
+            if not token and site in ("cross-site", "same-site"):
+                self._send_json(403, {"ok": False, "error": "cross-site browser requests need LIBREDUB_WORKER_TOKEN"})
                 return
             path, qs = self._parse_url()
             clean = path.rstrip("/")
@@ -272,57 +253,51 @@ def create_http_server(
                     src_lang = qs.get("src", "")
                     with_whisper = parse_bool_flag(qs.get("with_whisper"), False)
                     filename = qs.get("filename") or self.headers.get("X-Filename") or "input.mp4"
-                    if "multipart/form-data" in ctype.lower():
-                        fields, files = parse_multipart_form(ctype, self._read_body_bytes())
-                        if not files:
-                            raise JobError(400, "Missing uploaded video file in multipart form (use -F file=@video.mp4)")
-                        up_name, up_bytes = files.get("file") or files.get("video") or next(iter(files.values()))
-                        src_lang = fields.get("src", src_lang)
-                        with_whisper = parse_bool_flag(fields.get("with_whisper"), with_whisper)
-                        job_id, jdir, src_path, work_dir = store.allocate_job(up_name or filename)
-                        src_path.write_bytes(up_bytes)
-                    else:
-                        job_id, jdir, src_path, work_dir = store.allocate_job(filename)
-                        try:
-                            self._stream_body_to_file(src_path)
-                        except Exception:
-                            store.delete_job(job_id)
-                            raise
-                    out = store.run_prepare(
-                        worker,
-                        job_id=job_id,
-                        job_dir=jdir,
-                        source_video=src_path,
-                        work_dir=work_dir,
-                        source_lang=src_lang,
-                        with_whisper=with_whisper,
-                    )
-                    self._send_json(200, out)
-                    return
-
-                m_voice = _JOB_VOICE_RE.match(clean)
-                if m_voice:
-                    job_id = urllib.parse.unquote(m_voice.group(1))
-                    raw = self._read_body_bytes()
-                    if "multipart/form-data" in ctype.lower():
-                        fields, files = parse_multipart_form(ctype, raw)
-                        if files:
-                            _, script_bytes = files.get("script") or files.get("file") or next(iter(files.values()))
-                        elif "script_vtt" in fields or "script" in fields:
-                            script_bytes = (fields.get("script_vtt") or fields.get("script") or "").encode("utf-8")
+                    job_id, jdir, src_path, work_dir = store.allocate_job(filename)
+                    try:
+                        if "multipart/form-data" in ctype.lower():
+                            with tempfile.TemporaryDirectory(dir=jdir) as tmp:
+                                fields, files = parse_multipart_form(ctype, self._iter_body(), Path(tmp))
+                                if not files:
+                                    raise JobError(
+                                        400, "Missing uploaded video file in multipart form (use -F file=@video.mp4)"
+                                    )
+                                up_name, up_path = files.get("file") or files.get("video") or next(iter(files.values()))
+                                src_path = up_path.rename(src_path.with_name(sanitize_filename(up_name or filename)))
+                            src_lang = fields.get("src", src_lang)
+                            with_whisper = parse_bool_flag(fields.get("with_whisper"), with_whisper)
                         else:
-                            raise JobError(400, "Missing dub_script.vtt in multipart form (use -F script=@dub_script.vtt)")
-                    elif "application/json" in ctype.lower():
-                        body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-                        script_bytes = str(body.get("script_vtt") or body.get("script") or "").encode("utf-8")
-                    else:
-                        script_bytes = raw
-                    out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
-                    self._send_json(200, out)
-                    return
+                            with src_path.open("wb") as fh:
+                                fh.writelines(self._iter_body())
+                        out = store.run_prepare(
+                            worker,
+                            job_id=job_id,
+                            job_dir=jdir,
+                            source_video=src_path,
+                            work_dir=work_dir,
+                            source_lang=src_lang,
+                            with_whisper=with_whisper,
+                        )
+                    except Exception:
+                        # The error reply carries no job_id, so the client could never delete this job.
+                        store.delete_job(worker, job_id)
+                        raise
 
-                m_render = _JOB_RENDER_RE.match(clean)
-                if m_render:
+                elif m_voice := _JOB_VOICE_RE.match(clean):
+                    job_id = urllib.parse.unquote(m_voice.group(1))
+                    if "multipart/form-data" in ctype.lower():
+                        with tempfile.TemporaryDirectory() as tmp:
+                            _, files = parse_multipart_form(ctype, self._iter_body(), Path(tmp))
+                            if not files:
+                                raise JobError(400, "Missing dub_script.vtt in multipart form (use -F script=@dub_script.vtt)")
+                            _, script_path = files.get("script") or files.get("file") or next(iter(files.values()))
+                            script_bytes = script_path.read_bytes()
+                    else:
+                        script_bytes = self._read_body_bytes()
+                    with store.exclusive(job_id):
+                        out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
+
+                elif m_render := _JOB_RENDER_RE.match(clean):
                     job_id = urllib.parse.unquote(m_render.group(1))
                     nle_bundle = parse_bool_flag(qs.get("nle_bundle"), False)
                     burn_subtitles = parse_bool_flag(qs.get("burn_subtitles"), False)
@@ -330,55 +305,39 @@ def create_http_server(
                     face_overrides_obj: dict[str, Any] | list[Any] | None = None
                     raw = self._read_body_bytes()
                     if raw.strip():
-                        if "multipart/form-data" in ctype.lower():
-                            fields, files = parse_multipart_form(ctype, raw)
-                            nle_bundle = parse_bool_flag(fields.get("nle_bundle"), nle_bundle)
-                            burn_subtitles = parse_bool_flag(fields.get("burn_subtitles"), burn_subtitles)
-                            no_subtitles = parse_bool_flag(fields.get("no_subtitles"), no_subtitles)
-                            if files:
-                                _, ov_bytes = files.get("face_overrides") or files.get("file") or next(iter(files.values()))
-                                face_overrides_obj = json.loads(ov_bytes.decode("utf-8"))
-                            elif fields.get("face_overrides"):
-                                face_overrides_obj = json.loads(fields["face_overrides"])
-                        else:
-                            body = json.loads(raw.decode("utf-8"))
-                            if isinstance(body, dict) and (
-                                "nle_bundle" in body
-                                or "burn_subtitles" in body
-                                or "no_subtitles" in body
-                                or "face_overrides" in body
-                            ):
-                                nle_bundle = parse_bool_flag(body.get("nle_bundle"), nle_bundle)
-                                burn_subtitles = parse_bool_flag(body.get("burn_subtitles"), burn_subtitles)
-                                no_subtitles = parse_bool_flag(body.get("no_subtitles"), no_subtitles)
-                                if body.get("face_overrides") is not None:
-                                    face_overrides_obj = body["face_overrides"]
-                            else:
+                        body = json.loads(raw)
+                        # An empty object holds no options: it clears the stored overrides, as an empty list does.
+                        if isinstance(body, dict) and body:
+                            nle_bundle = parse_bool_flag(body.pop("nle_bundle", None), nle_bundle)
+                            burn_subtitles = parse_bool_flag(body.pop("burn_subtitles", None), burn_subtitles)
+                            no_subtitles = parse_bool_flag(body.pop("no_subtitles", None), no_subtitles)
+                            face_overrides_obj = body.pop("face_overrides", None)
+                            if "assignments" in body:
                                 face_overrides_obj = body
-                    out = store.run_render(
-                        worker,
-                        job_id=job_id,
-                        face_overrides_obj=face_overrides_obj,
-                        nle_bundle=nle_bundle,
-                        enable_subtitles=not no_subtitles,
-                        burn_subtitles=burn_subtitles,
-                    )
-                    self._send_json(200, out)
-                    return
+                            elif body:
+                                raise JobError(400, f"Unknown keys in the render body: {', '.join(body)}")
+                        else:
+                            face_overrides_obj = body
+                    with store.exclusive(job_id):
+                        out = store.run_render(
+                            worker,
+                            job_id=job_id,
+                            face_overrides_obj=face_overrides_obj,
+                            nle_bundle=nle_bundle,
+                            enable_subtitles=not no_subtitles,
+                            burn_subtitles=burn_subtitles,
+                        )
 
-                if clean == "/rpc":
-                    body = json.loads(self._read_body_bytes().decode("utf-8"))
+                elif clean == "/rpc":
+                    body = json.loads(self._read_body_bytes())
                     out = handle_rpc(str(body.get("action") or ""), dict(body.get("payload") or {}), worker=worker)
-                    self._send_json(200, out)
-                    return
 
-                self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
-            except JobError as exc:
-                self._send_json(exc.status, {"ok": False, "error": exc.message})
-            except json.JSONDecodeError as exc:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                else:
+                    raise JobError(404, f"Unknown endpoint: {path}")
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_exception(exc)
+                return
+            self._send_json(200, out)
 
     return ThreadingHTTPServer((host, port), _Handler)
 
@@ -387,16 +346,24 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
     """Serve the LibreDub GPU worker over HTTP (`GET /health`, `/v1/jobs/*`, `POST /rpc`)."""
     token = (os.environ.get("LIBREDUB_WORKER_TOKEN") or os.environ.get("DUBSYNC_WORKER_TOKEN") or "").strip()
     bind_host = host or ("0.0.0.0" if token else "127.0.0.1")
-    if bind_host not in ("127.0.0.1", "localhost", "::1") and not token and not allow_insecure_no_auth:
+    if token:
+        auth = "token"
+    elif bind_host in ("127.0.0.1", "localhost", "::1"):
+        auth = "loopback-only"
+    elif allow_insecure_no_auth:
+        auth = "NONE, anyone who can reach this port can use the worker; set LIBREDUB_WORKER_TOKEN to prevent that"
+    else:
         raise RuntimeError(
             "Refusing to bind non-loopback address without LIBREDUB_WORKER_TOKEN. "
             "Set LIBREDUB_WORKER_TOKEN or bind 127.0.0.1."
         )
-    worker = get_worker()
+    worker = LibreDubWorker()
+    shut_down_on_signals(worker)
+    worker.startup()
     httpd = create_http_server(bind_host, port, worker=worker, token=token)
     print(
         f"[LibreDubWorker] HTTP server listening on http://{bind_host}:{port} "
-        f"(/v1/jobs/*, /rpc; auth={'token' if token else 'loopback'})",
+        f"(/v1/jobs/*, /rpc; auth={auth})",
         flush=True,
     )
     try:
@@ -407,15 +374,16 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="LibreDub local RTX 5090 GPU worker server")
+    _load_dotenv(Path.cwd() / ".env")
+    parser = argparse.ArgumentParser(description="LibreDub GPU worker HTTP server")
     parser.add_argument(
         "--host",
-        default=os.environ.get("LIBREDUB_WORKER_HOST") or os.environ.get("DUBSYNC_WORKER_HOST") or "",
+        default=os.environ.get("LIBREDUB_WORKER_HOST", ""),
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("LIBREDUB_WORKER_PORT") or os.environ.get("DUBSYNC_WORKER_PORT") or "8080"),
+        default=int(os.environ.get("LIBREDUB_WORKER_PORT") or "8080"),
     )
     parser.add_argument("--allow-insecure-no-auth", action="store_true")
     parser.add_argument("--ensure-weights", action="store_true", help="Download all ungated weights and exit.")

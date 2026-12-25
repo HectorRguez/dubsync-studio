@@ -1,26 +1,25 @@
-"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & 1.26x bbox smoothing."""
+"""Stage 4 behavioral tests — 17-NFE CFG schedule, 5-frame pre-roll, Active-RMS HuBERT & bbox smoothing."""
 
 from __future__ import annotations
 
 import json
 import math
 import subprocess
+import threading
+import time
 
 import numpy as np
 import pytest
 
-from libredub.common.ffmpeg import normalize_video_to_25fps_bt709
+from libredub.common.ffmpeg import normalize_video_to_25fps_bt709, run_ffmpeg
 from libredub.stage4_lipsync.gpu_composite import (
     _build_lower_face_prior_np,
-    _build_straight_alpha_frame,
-    _crop_virtual_padded,
     _paste_virtual_padded,
     _smooth_track_bboxes,
 )
 from libredub.stage4_lipsync.gpu_fast_dit import build_tbdub_rope_tables
 from libredub.stage4_lipsync.gpu_tbdub import (
     TBDUB_NUM_STEPS,
-    TBDUB_SIGMA_SHIFT,
     _compute_span_preroll,
     _normalize_audio_active_rms,
     _scheduled_cfg_branch,
@@ -28,20 +27,17 @@ from libredub.stage4_lipsync.gpu_tbdub import (
 
 
 def test_tbdub_fast_17nfe_cfg_schedule() -> None:
-    assert TBDUB_NUM_STEPS == 8
-    assert TBDUB_SIGMA_SHIFT == 5.0
     branches = [_scheduled_cfg_branch(s) for s in range(TBDUB_NUM_STEPS)]
     assert branches == [3, 3, 3, 2, 2, 2, 1, 1]
-    assert sum(branches) == 17
 
 
 def test_compute_span_preroll_at_cut_vs_start() -> None:
     # At frame 0, no preceding audio exists -> preroll=0
-    pre0, st0, dur0 = _compute_span_preroll(0, 50, max_preroll=5, fps=25.0)
+    pre0, st0, dur0 = _compute_span_preroll(0, 50)
     assert pre0 == 0 and st0 == 0.0 and dur0 == 2.0
 
     # At mid-video cut (f0=100 = 4.0s), grabs 5 preceding frames (200 ms) of real audio context
-    pre1, st1, dur1 = _compute_span_preroll(100, 150, max_preroll=5, fps=25.0)
+    pre1, st1, dur1 = _compute_span_preroll(100, 150)
     assert pre1 == 5
     assert abs(st1 - 3.8) < 1e-6
     assert abs(dur1 - 2.2) < 1e-6
@@ -54,25 +50,26 @@ def test_normalize_audio_active_rms_ignores_long_trailing_silence() -> None:
     short_pad = np.concatenate([speech, np.zeros(sr, dtype=np.float32)])
     long_pad = np.concatenate([speech, np.zeros(sr * 10, dtype=np.float32)])
 
-    n_short = _normalize_audio_active_rms(speech, short_pad, sample_rate=sr)
-    n_long = _normalize_audio_active_rms(speech, long_pad, sample_rate=sr)
-    # Active speech amplitude must be identical regardless of how much trailing silence is appended
-    rms_s = float(np.sqrt(np.mean(n_short[:sr] ** 2)))
-    rms_l = float(np.sqrt(np.mean(n_long[:sr] ** 2)))
-    assert abs(rms_s - rms_l) < 1e-3
+    # Active speech must reach unit RMS regardless of how much trailing silence is appended
+    for padded in (short_pad, long_pad):
+        normalized = _normalize_audio_active_rms(padded, padded, sample_rate=sr)
+        assert float(np.sqrt(np.mean(normalized[:sr] ** 2))) == pytest.approx(1.0, abs=0.01)
 
 
-def test_smooth_track_bboxes_and_virtual_crop() -> None:
-    raw = np.array([[400 + (i % 3), 120, 600 + (i % 3), 340] for i in range(30)], dtype=np.float32)
-    smooth = _smooth_track_bboxes(raw, slot_width=1280, height=720, x_offset=0)
+@pytest.mark.parametrize(("face_w", "side"), [(200, 308), (280, 354)])  # 1.40x height; 1.26x width for wide boxes
+def test_smooth_track_bboxes_are_square_and_contain_the_face(face_w, side) -> None:
+    raw = np.array([[400 + (i % 3), 120, 400 + face_w + (i % 3), 340] for i in range(30)], dtype=np.float32)
+    smooth = _smooth_track_bboxes(raw)
     assert len(smooth) == 30
-    # 1.26x mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
+    # Mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
     for sbox, rbox in zip(smooth, raw):
         w = sbox[2] - sbox[0]
         h = sbox[3] - sbox[1]
-        assert w == h and w % 2 == 0 and w >= 250
+        assert w == h and w % 2 == 0 and w == side
+        assert (sbox[1] + sbox[3]) / 2 == pytest.approx(230 + 0.06 * 220, abs=1)  # shifted down to the mouth
         assert sbox[0] <= rbox[0] and sbox[2] >= rbox[2]
         assert sbox[1] <= rbox[1] and sbox[3] >= rbox[3]
+    assert len({sbox[0] for sbox in smooth[3:-3]}) == 1  # the 0-2 px jitter is smoothed away
 
 
 def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
@@ -91,12 +88,15 @@ def test_tbdub_rope_tables_align_ref_and_target_temporally() -> None:
     # Temporal slice [0:c_t] must match 1:1 between ref tokens and target tokens for every frame
     assert np.allclose(cos[0, :half, 0, :c_t], cos[0, half:, 0, :c_t])
     assert np.allclose(sin[0, :half, 0, :c_t], sin[0, half:, 0, :c_t])
-    # Spatial slices [c_t:] must be shifted ([h..2h-1, w..2w-1] vs [0..h-1, 0..w-1]) so ref != tgt spatially
-    assert not np.allclose(cos[0, :half, 0, c_t:], cos[0, half:, 0, c_t:])
+    # Reference tokens sit at spatial [h..2h-1, w..2w-1], target tokens at [0..h-1, 0..w-1]: check the last of each
+    last_ref = np.concatenate([f0[f - 1], f1[2 * h - 1], f2[2 * w - 1]])
+    last_tgt = np.concatenate([f0[f - 1], f1[h - 1], f2[w - 1]])
+    assert np.allclose(cos[0, half - 1, 0] + 1j * sin[0, half - 1, 0], last_ref)
+    assert np.allclose(cos[0, -1, 0] + 1j * sin[0, -1, 0], last_tgt)
 
 
 def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
-    """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` (full + frame_range) roundtrip cleanly."""
+    """Verify `_StreamingVideoEncoder` and `_decode_video_frames_rgb` roundtrip cleanly."""
     from libredub.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder, _decode_video_frames_rgb
 
     h, w, n_frames = 64, 96, 20
@@ -112,14 +112,13 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     enc = _StreamingVideoEncoder(out_mp4, w, h, fps=25, crf=12)
     for fr in frames:
         enc.write(fr)
-    enc_name, exposed_s = enc.finish()
-    assert enc_name in ("h264_nvenc", "libx264")
-    assert exposed_s >= 0.0
-    assert out_mp4.exists() and out_mp4.stat().st_size > 1000
+    enc.finish()
 
     # Every encoder must tag BT.709 in the file itself, whatever the FFmpeg version
     normalized = tmp_path / "normalized.mp4"
-    normalize_video_to_25fps_bt709(out_mp4, normalized)
+    untagged = tmp_path / "untagged.mp4"
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=96x64:r=30:d=1", str(untagged)])
+    normalize_video_to_25fps_bt709(untagged, normalized)
     for video in (out_mp4, normalized):
         probe = subprocess.check_output(
             [
@@ -138,10 +137,102 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     for i in (0, 10, 19):
         assert abs(float(decoded_all[i][:, :, 0].mean()) - float(frames[i][:, :, 0].mean())) < 8.0
 
-    decoded_slice = _decode_video_frames_rgb(out_mp4, frame_range=(5, 13))
-    assert len(decoded_slice) == 8
-    assert np.array_equal(decoded_slice[0], decoded_all[5])
-    assert np.array_equal(decoded_slice[-1], decoded_all[12])
+
+def test_sources_larger_than_nvenc_can_encode_render_on_the_cpu(monkeypatch, tmp_path) -> None:
+    from libredub.stage4_lipsync.gpu_tbdub import _StreamingVideoEncoder
+
+    w, h = 5120, 1440
+
+    def _nvenc_up_to_4096px(cmd, **_kwargs):
+        size = next(arg for arg in cmd if arg.startswith("color=")).split("s=")[1].split(":")[0]
+        return subprocess.CompletedProcess(cmd, returncode=int(max(map(int, size.split("x"))) > 4096))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", _nvenc_up_to_4096px)
+        enc = _StreamingVideoEncoder(tmp_path / "wide.mp4", w, h)
+    enc.write(np.zeros((h, w, 3), dtype=np.uint8))
+    assert enc.finish()[0] == "libx264"
+    level = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=level", "-of", "csv=p=0", str(enc.out_path)]
+    )
+    assert int(level) == 51  # 4.1, which NVENC refuses above 1080p, would be 41
+
+
+def _start_stub_encoder(monkeypatch, tmp_path, script: str):
+    from libredub.stage4_lipsync import gpu_tbdub
+
+    monkeypatch.setattr(gpu_tbdub, "_build_h264_encode_cmd", lambda *_a: ["sh", "-c", script])
+    return gpu_tbdub._StreamingVideoEncoder(tmp_path / "out.mp4", 256, 256)
+
+
+def _call_in_thread(fn) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+@pytest.mark.parametrize("blocked_in", ["write", "finish"])
+def test_streaming_encoder_never_blocks_on_full_queue_when_ffmpeg_dies(monkeypatch, tmp_path, blocked_in) -> None:
+    ready = tmp_path / "ready"
+    enc = _start_stub_encoder(
+        monkeypatch, tmp_path, f"echo 'No space left on device' >&2; touch '{ready}'; exec sleep 60"
+    )
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)  # Larger than the pipe: the first frame blocks the writer
+
+    def _write_forever() -> None:
+        while True:
+            enc.write(frame)
+
+    if blocked_in == "write":
+        producer, errors = _call_in_thread(_write_forever)
+    else:
+        for _ in range(65):
+            enc.write(frame)
+        producer, errors = _call_in_thread(enc.finish)
+    deadline = time.monotonic() + 10.0
+    while not (ready.exists() and enc._q.full()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    enc._proc.kill()
+    producer.join(timeout=10.0)
+    assert not producer.is_alive()
+
+    assert "No space left on device" in str(errors[0])
+    if blocked_in == "write":
+        # Later spans keep flushing after the first failure
+        with pytest.raises(RuntimeError, match="No space left on device"):
+            _write_forever()
+        enc.abort()
+    enc._thread.join(timeout=10.0)
+    assert not enc._thread.is_alive()
+
+
+def test_streaming_encoder_abort_stops_writer_on_full_queue(monkeypatch, tmp_path) -> None:
+    enc = _start_stub_encoder(monkeypatch, tmp_path, "exec sleep 60")
+    for _ in range(65):
+        enc.write(np.zeros((256, 256, 3), dtype=np.uint8))
+    enc.abort()
+    enc._thread.join(timeout=10.0)
+    assert not enc._thread.is_alive()
+
+
+def test_streaming_encoder_survives_more_stderr_than_the_pipe_holds(monkeypatch, tmp_path) -> None:
+    enc = _start_stub_encoder(
+        monkeypatch, tmp_path, "echo 'bad frame' >&2; head -c 200000 /dev/zero >&2; cat >/dev/null; exit 1"
+    )
+    enc.write(np.zeros((256, 256, 3), dtype=np.uint8))
+    producer, errors = _call_in_thread(enc.finish)
+    producer.join(timeout=10.0)
+    enc._proc.kill()
+    assert not producer.is_alive()
+    assert "rc=1" in str(errors[0]) and "bad frame" in str(errors[0])
 
 
 def _frontal_crop_landmarks(bbox: list[int]) -> list[list[float]]:
@@ -164,7 +255,7 @@ def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() ->
     lm_front = _frontal_crop_landmarks(bbox)
     p_front = _build_lower_face_prior_np([bbox], [lm_front], size=s)[0, 0]
     front_area = float((p_front > 0.02).mean())
-    assert 0.12 <= front_area <= 0.25  # < 25% of crop vs 58% old horizontal y > 0.42 gate
+    assert 0.12 <= front_area <= 0.25
     assert p_front[int(0.69 * s), int(0.50 * s)] >= 0.99  # mouth center
     assert p_front[int(0.69 * s), int(0.39 * s)] >= 0.99  # mouth corner
     assert p_front[int(0.63 * s), int(0.37 * s)] >= 0.95  # nasolabial fold
@@ -190,7 +281,6 @@ def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() ->
     lm_tilt = [_rot(0.37, 0.37), _rot(0.63, 0.37), _rot(0.50, 0.55), _rot(0.39, 0.69), _rot(0.61, 0.69)]
     p_tilt = _build_lower_face_prior_np([bbox], [lm_tilt], size=s)[0, 0]
     r_eye_x, r_eye_y = int(round(lm_tilt[1][0] - 200.0)), int(round(lm_tilt[1][1] - 100.0))
-    assert r_eye_y > int(0.44 * s)  # confirms right eye dropped past the old static y=0.42 cutoff
     assert p_tilt[r_eye_y, r_eye_x] == 0.0
     m_tilt = _rot(0.50, 0.69)
     chin_tilt = _rot(0.50, 0.87)
@@ -198,6 +288,8 @@ def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() ->
     assert p_tilt[int(round(m_tilt[1] - 100.0)), int(round(m_tilt[0] - 200.0))] >= 0.99
     assert p_tilt[int(round(chin_tilt[1] - 100.0)), int(round(chin_tilt[0] - 200.0))] >= 0.99
     assert p_tilt[int(round(jaw_tilt[1] - 100.0)), int(round(jaw_tilt[0] - 200.0))] >= 0.95
+    low_cheek = _rot(0.70, 0.60)  # inside the landmark-blind default prior, outside the tilted one
+    assert p_tilt[int(round(low_cheek[1] - 100.0)), int(round(low_cheek[0] - 200.0))] == 0.0
 
     # 3. 90-degree right side profile: covers protruding lips + back jaw, excludes back ear & eyes
     lm_profile = [
@@ -211,7 +303,7 @@ def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() ->
     assert p_prof[int(0.69 * s), int(0.68 * s)] >= 0.95  # protruding lips
     assert p_prof[int(0.72 * s), int(0.42 * s)] >= 0.95  # back cheek / jaw
     assert p_prof[int(0.86 * s), int(0.60 * s)] >= 0.95  # chin
-    assert p_prof[int(0.56 * s), int(0.24 * s)] == 0.0   # back ear
+    assert p_prof[int(0.72 * s), int(0.25 * s)] == 0.0   # behind the jaw, inside the landmark-blind default prior
     assert p_prof[int(0.37 * s), int(0.56 * s)] == 0.0   # eyes
 
     # 4. Backward-compatible fallback when landmarks are missing or corrupted/degenerate
@@ -229,14 +321,11 @@ def test_lower_face_prior_pose_geometry_frontal_tilted_profile_and_fallback() ->
 
 def test_gpu_seamless_composite_tighter_footprint_and_occlusion_safety() -> None:
     torch = pytest.importorskip("torch")
-    import torch.nn.functional as F
 
     from libredub.stage4_lipsync.gpu_composite import (
         _build_edge_tapers_gpu,
         _build_lower_face_prior_gpu,
-        _gauss_blur_gpu,
         _gpu_seamless_composite_batch,
-        _srgb_to_oklab_gpu,
     )
 
     s = 256
@@ -272,35 +361,11 @@ def test_gpu_seamless_composite_tighter_footprint_and_occlusion_safety() -> None
     gen_t = torch.from_numpy(gen).clamp(0.0, 1.0)
     edge_t = _build_edge_tapers_gpu([bbox], 1280, 720, size=s, device="cpu")
 
-    # Compute legacy (pre-landmark) mask for direct footprint comparison
-    gen_lab = _srgb_to_oklab_gpu(gen_t)
-    ref_lab = _srgb_to_oklab_gpu(ref_t)
-    sigma_lp = s / 96.0
-    d_old = _gauss_blur_gpu(gen_lab, sigma_lp) - _gauss_blur_gpu(ref_lab, sigma_lp)
-    ch_old = torch.sqrt(d_old[:, 0:1] ** 2 + (1.5 * d_old[:, 1:2]) ** 2 + (1.5 * d_old[:, 2:3]) ** 2 + 1e-8)
-    raw_old = ((ch_old - 0.020) / (0.044 - 0.020)).clamp(0.0, 1.0)
-    raw_old = raw_old * raw_old * (3.0 - 2.0 * raw_old)
-    yn = torch.linspace(0.0, 1.0, s, dtype=torch.float32).view(1, 1, s, 1)
-    yr = ((yn - 0.42) / 0.10).clamp(0.0, 1.0)
-    raw_old = raw_old * (yr * yr * (3.0 - 2.0 * yr))
-    ds = max(32, s // 4)
-    g_old = F.interpolate(raw_old, size=(ds, ds), mode="bilinear", align_corners=False)
-    g_old = ((_gauss_blur_gpu(g_old, sigma=max(0.7, ds / 140.0)) - 0.12) / 0.88).clamp(0.0, 1.0)
-    dil_old = max(3, int(round(ds * 0.068)))
-    g_old = F.max_pool2d(g_old, kernel_size=2 * dil_old + 1, stride=1, padding=dil_old)
-    yp = ((yn - 0.40) / 0.10).clamp(0.0, 1.0)
-    yp = yp * yp * (3.0 - 2.0 * yp)
-    m_old_lo = F.interpolate((_gauss_blur_gpu(g_old, sigma=max(2.8, ds * 0.052)) * 1.20).clamp(0.0, 1.0), size=(s, s), mode="bilinear", align_corners=False) * edge_t * yp
-    m_old_hi = F.interpolate((_gauss_blur_gpu(g_old, sigma=max(1.4, ds * 0.024)) * 1.35).clamp(0.0, 1.0), size=(s, s), mode="bilinear", align_corners=False) * edge_t * yp
-    mask_old = (torch.maximum(m_old_lo, m_old_hi)[:, 0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)[0].numpy()
-
-    blended_new, mask_new_t = _gpu_seamless_composite_batch(gen_t, ref_t, edge_t, lower_face_prior=p_gpu)
+    _, mask_new_t = _gpu_seamless_composite_batch(gen_t, ref_t, edge_t, lower_face_prior=p_gpu)
     mask_new = mask_new_t[0].numpy()
 
-    # Substantial mask footprint reduction (>50% fewer non-zero alpha pixels)
-    old_nz = float((mask_old > 0).mean())
-    new_nz = float((mask_new > 0).mean())
-    assert new_nz < old_nz * 0.50
+    # The mask can never leave the lower-face prior, which covers ~18.5% of the crop
+    assert float((mask_new > 0).mean()) <= 0.20
 
     # Mouth & chin stay solidly active while eyes, ears, and lower neck remain 0
     assert int(mask_new[int(0.70 * s), int(0.50 * s)]) >= 240
@@ -315,12 +380,24 @@ def test_gpu_seamless_composite_tighter_footprint_and_occlusion_safety() -> None
     ref_u8 = (ref_t[0].permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
     assert np.array_equal(blended_same[0].numpy(), ref_u8)
 
-    # Simultaneous multi-speaker & straight-alpha safety
+
+def test_paste_changes_only_masked_pixels_next_to_another_speaker() -> None:
     frame = np.full((512, 768, 3), 120, dtype=np.uint8)
-    box_l = [60, 100, 60 + s, 100 + s]
-    box_r = [220, 100, 220 + s, 100 + s]  # overlapping virtual squares!
-    _paste_virtual_padded(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
-    # Right speaker's mouth region (x = 220 + 0.5*s = 348, y = 100 + 0.7*s = 279) is untouched by left paste
-    assert tuple(int(v) for v in frame[100 + int(0.70 * s), 220 + int(0.50 * s)]) == (120, 120, 120)
-    rgba = _build_straight_alpha_frame(frame, blended_new[0].numpy(), box_l, alpha=1.0, mask_u8=mask_new)
-    assert float((rgba[:, :, 3] > 0).mean()) < 0.05  # compact overlay within full 768x512 frame
+    patch = np.full((256, 256, 3), 200, dtype=np.uint8)
+    mask = np.zeros((256, 256), dtype=np.uint8)
+    mask[150:230, 70:160] = 255
+    expected = frame.copy()
+    expected[250:330, 130:220] = 200  # the box also covers x = 220..316 of the right speaker's box: untouched
+    _paste_virtual_padded(frame, patch, [60, 100, 316, 356], alpha=1.0, mask_u8=mask)
+    assert np.array_equal(frame, expected)
+
+
+def test_paste_rounds_semi_transparent_pixels_to_the_nearest_level() -> None:
+    level, mask = np.mgrid[0:256, 0:256].astype(np.uint8)  # every pixel level under every mask value
+    original = np.repeat(level[:, :, None], 3, axis=2)
+    for patch in (original, 255 - original):
+        frame = original.copy()
+        _paste_virtual_padded(frame, patch, [0, 0, 256, 256], alpha=1.0, mask_u8=mask)
+        weight = mask[:, :, None] / 255.0
+        exact = original * (1.0 - weight) + patch * weight
+        assert np.abs(frame - exact).max() < 0.501

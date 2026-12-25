@@ -24,8 +24,6 @@ def _to_json_safe(obj: Any) -> Any:
         return [_to_json_safe(v) for v in obj]
     if hasattr(obj, "tolist"):
         return obj.tolist()
-    if hasattr(obj, "item"):
-        return obj.item()
     return obj
 
 

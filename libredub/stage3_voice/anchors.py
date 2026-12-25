@@ -11,13 +11,8 @@ from __future__ import annotations
 import functools
 import json
 import re
-import wave
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping
-
-from libredub.config import Settings
-from libredub.stage3_voice.batching import TTSBatch
+from typing import Callable, Iterable, Mapping
 
 ANCHORS_DIR = Path(__file__).resolve().parents[1] / "assets" / "anchors"
 
@@ -44,12 +39,27 @@ _BASE_LANG_DEFAULTS: dict[str, str] = {
     "zh": "zh-CN",
 }
 
-_ES_SPAIN_HINTS = ("spain", "españa", "espana", "castilian", "castellano", "madrid", "iberian", "peninsular", "es-es", "es_es")
-_ES_LATAM_HINTS = (
-    "latam", "latin", "mexic", "méxic", "colomb", "argentin", "chile", "peru", "perú",
-    "venezuel", "ecuador", "uruguay", "paraguay", "boliv", "guatemal", "cuba", "carib", "419", "mx",
+# Hints match from the start of a word, so "Mexican" counts as "mexic" but "Siberian" is not "iberian".
+# "Castellano" is no hint: it is also what Argentinians call their Spanish.
+_ES_SPAIN_RE = re.compile(
+    r"\b(spain|españa|espana|castilian|madrid|iberian|peninsular|es-es)",
+    re.IGNORECASE,
 )
-_EN_GB_HINTS = ("uk", "gb", "british", "britain", "england", "english", "london", "rp", "scottish", "irish", "welsh", "austral", "en-gb", "en_gb")
+_ES_LATAM_RE = re.compile(
+    r"\b(latam|latin|\w*am[eé]ric|mexic|méxic|colomb|argentin|chile|peru|perú|venezuel|venezol|ecuador|ecuatorian|uruguay"
+    r"|paraguay|boliv|guatemal|hondur|nicarag|salvador|panam|costa ric|costarric|dominican|puerto ric|puertorri"
+    r"|rioplatense|porteñ|(afro)?(cuba|carib)|(419|(cd)?mx|es-(?!es)[a-z]{2})\b)",
+    re.IGNORECASE,
+)
+# The first region named wins. "English" alone is no hint: with tgt=en it only names the language.
+_EN_REGION_RE = re.compile(
+    r"\b(?:(?P<us>america|united states|new england|(?:u\.?s|usa)\b)"
+    r"|british|britain|united kingdom|england|london|received pronunciation|(?:queen|king)['’]?s english|scottish|scotland|irish"
+    r"|ireland|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp|bbc|au|nz|ie)\b)",
+    re.IGNORECASE,
+)
+# "not a British accent", "sin acento latino", "non-British"; a contrast after "but" or "sino" is wanted again
+_NEGATED_RE = re.compile(r"\b(?:non[- ]\w+|(?:not|no|sin)\s(?:(?!\b(?:but|sino)\b)[^,;.()])*)", re.IGNORECASE)
 
 _FEMALE_RE = re.compile(
     r"\b(female|woman|women|girl|lady|alto|mezzo|soprano|mother|mom|daughter|sister|actress|feminine|mujer|chica|femenin[ao])\b",
@@ -61,33 +71,20 @@ _MALE_RE = re.compile(
 )
 
 
-@dataclass
-class NativeAnchors:
-    """One native-accent anchor audio file and its verbatim spoken text per speaker."""
-
-    by_speaker: dict[str, tuple[Path, str]] = field(default_factory=dict)
-
-
 @functools.lru_cache(maxsize=1)
 def load_anchor_manifest() -> dict[str, dict[str, dict[str, str]]]:
     manifest_path = ANCHORS_DIR / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Bundled anchor manifest missing: {manifest_path}")
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
-def supported_anchor_locales() -> list[str]:
-    return sorted(load_anchor_manifest().keys())
-
-
 def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
-    """Resolve `(target_lang, accent)` to an exact bundled locale key, or raise `ValueError`."""
+    """Return the bundled locale closest to `(target_lang, accent)`, or raise `ValueError` for an unknown language."""
     manifest = load_anchor_manifest()
     by_lower = {k.lower(): k for k in manifest}
 
     raw_lang = (target_lang or "").strip()
     norm = raw_lang.replace("_", "-").lower()
-    acc = (accent or "").strip().lower()
+    acc = _NEGATED_RE.sub("", (accent or "").replace("_", "-"))
 
     # 1. Exact locale match on target_lang (e.g. "es-ES", "es_419", "en-GB", "pt-BR")
     if norm in by_lower:
@@ -97,20 +94,21 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
     # 2. Regional accent routing for languages with multiple bundled locales
     if base == "es":
-        if any(h in acc for h in _ES_SPAIN_HINTS):
+        if _ES_SPAIN_RE.search(acc):
             return "es-ES"
-        if any(h in acc for h in _ES_LATAM_HINTS):
+        if _ES_LATAM_RE.search(acc) or "-" in norm:  # a region other than ES, such as es-AR
             return "es-419"
         return _BASE_LANG_DEFAULTS["es"]
 
     if base == "en":
-        if any(h in acc for h in _EN_GB_HINTS):
+        region = _EN_REGION_RE.search(f"{acc} {norm}")
+        if region and not region["us"]:
             return "en-GB"
         return _BASE_LANG_DEFAULTS["en"]
 
     # 3. Direct base-language mapping
     mapped = _BASE_LANG_DEFAULTS.get(base)
-    if mapped and mapped in manifest:
+    if mapped:
         return mapped
 
     supported = ", ".join(sorted(manifest.keys()))
@@ -122,9 +120,7 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
 def infer_speaker_gender(casting: str = "", visual: str = "") -> str:
     """Return `'f'` or `'m'` from speaker casting/visual descriptions (defaults to `'m'`)."""
-    blob = f"{casting or ''} {visual or ''}".strip()
-    if not blob:
-        return "m"
+    blob = f"{casting} {visual}"
     f_hits = len(_FEMALE_RE.findall(blob))
     m_hits = len(_MALE_RE.findall(blob))
     if f_hits > m_hits:
@@ -148,34 +144,24 @@ def load_native_anchor(
     manifest = load_anchor_manifest()
     locale = resolve_anchor_locale(target_lang, accent)
     gender = infer_speaker_gender(casting, visual)
-    entry = manifest[locale].get(gender) or next(iter(manifest[locale].values()))
+    entry = manifest[locale][gender]
     audio_path = ANCHORS_DIR / entry["file"]
-    if not audio_path.exists():
-        raise FileNotFoundError(f"Bundled anchor audio missing: {audio_path}")
     return audio_path, entry["text"], locale, gender
 
 
 def build_native_anchors(
-    batches_by_speaker: dict[str, list[TTSBatch]],
-    out_dir: Path,
+    speaker_ids: Iterable[str],
     *,
     speaker_casting: Mapping[str, str],
     speaker_visuals: Mapping[str, str] | None = None,
-    source_lang: str = "",
     target_lang: str,
     accent: str = "",
-    accent_style_prompt: str = "",
-    settings: Settings | None = None,
     log: Callable[[str], None] = lambda _m: None,
-) -> NativeAnchors:
+) -> dict[str, tuple[Path, str]]:
     """Select one bundled, natural-pace native anchor per speaker (no GPU, no fallback)."""
-    del out_dir, source_lang, accent_style_prompt, settings
-    if not batches_by_speaker:
-        return NativeAnchors()
-
     visuals = speaker_visuals or {}
     by_speaker: dict[str, tuple[Path, str]] = {}
-    for spk in sorted(batches_by_speaker):
+    for spk in sorted(speaker_ids):
         audio_path, text, locale, gender = load_native_anchor(
             target_lang,
             accent,
@@ -184,24 +170,4 @@ def build_native_anchors(
         )
         log(f"[{spk}] Selected bundled native anchor {locale}_{gender} ({audio_path.name}).")
         by_speaker[spk] = (audio_path, text)
-    return NativeAnchors(by_speaker=by_speaker)
-
-
-def write_wav_bytes(audio_bytes: bytes, output_wav: Path) -> Path:
-    """Write WAV or raw 24 kHz mono PCM16 bytes to a valid PCM16 WAV file."""
-    output_wav.parent.mkdir(parents=True, exist_ok=True)
-    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        output_wav.write_bytes(audio_bytes)
-        return output_wav
-
-    with wave.open(str(output_wav), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(24000)
-        wf.writeframes(audio_bytes)
-    return output_wav
-
-
-def safe_speaker_key(speaker_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (speaker_id or "SPEAKER_00").strip()).strip("_")
-    return cleaned or "SPEAKER_00"
+    return by_speaker

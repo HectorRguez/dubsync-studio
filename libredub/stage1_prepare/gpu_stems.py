@@ -1,16 +1,15 @@
-"""Stage 1 (GPU) — 3-pass RoFormer + BF16 Resemble-Enhance stems."""
+"""Stage 1 (GPU) — stems in three passes: RoFormer music, RoFormer crowd, BF16 Resemble-Enhance denoise."""
 
 from __future__ import annotations
 
 import math
 import os
-import subprocess
 import tempfile
 import time
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from libredub.common.ffmpeg import SOURCE_CLOCK, run_ffmpeg
 from libredub.gpu.weights import (
     CROWD_STEM_CKPT,
     MUSIC_STEM_CKPT,
@@ -22,11 +21,19 @@ from libredub.gpu.weights import (
 if TYPE_CHECKING:
     import numpy as np
 
-# Pass 2 is skipped only when the vocal stem's pauses are both near-silent and far below its speech.
+# Pass 2 is skipped only when the vocal stem's pauses are both near-silent and far below its speech, and
+# it holds no brief applause or group laughter.
 _CROWD_GATE_MAX_P20_DB = -52.0
 _CROWD_GATE_MIN_SPREAD_DB = 28.0
 _CROWD_GATE_MIN_CLIP_S = 3.0
 _CROWD_GATE_EDGE_SILENCE_DB = -70.0
+# (80 ms frames, highest mean periodicity) of a crowd stretch. The short one finds applause, even in a 0.8 s pause.
+# Group laughter needs the long one, because a single voice looks just as unpitched for 0.6 s. The 38 bundled voices
+# measure from 0.28 and 0.36 (one of them below 0.38), dense applause up to 0.14, synthetic laughter of 10 people
+# up to 0.38 and of 20 up to 0.30.
+_CROWD_STRETCHES = ((8, 0.22), (18, 0.38))
+_CROWD_MIN_AUDIBLE_SHARE = 0.8
+_CROWD_MAX_BELOW_SPEECH_DB = 20.0
 
 
 def _rms_envelope_db(wav_stereo: "np.ndarray", sr: int, fps: float = 25.0) -> list[float]:
@@ -35,48 +42,60 @@ def _rms_envelope_db(wav_stereo: "np.ndarray", sr: int, fps: float = 25.0) -> li
 
     win = max(1, int(round(sr / float(fps))))
     n_wins = len(wav_stereo) // win
-    if n_wins <= 0:
-        return []
     mono = wav_stereo[: n_wins * win].mean(axis=1, dtype=np.float32).reshape(n_wins, win)
     rms = np.sqrt(np.mean(mono * mono, axis=1, dtype=np.float64))
     return (20.0 * np.log10(np.maximum(rms, 1e-6))).tolist()
 
 
-def _write_mono_16k_wav(wav_stereo: "np.ndarray", sr: int, out_path: Path) -> None:
-    """Downmix a float `[samples, channels]` signal to a 16 kHz mono PCM16 WAV."""
+def _write_mono_16k_wav(wav_stereo: "np.ndarray", out_path: Path) -> None:
+    """Downmix a 44.1 kHz float `[samples, channels]` signal to a 16 kHz mono PCM16 WAV."""
     import numpy as np
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    mono = wav_stereo.mean(axis=1, dtype=np.float32)
-    if sr != 44100:
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "f32le", "-ar", str(sr), "-ac", "1", "-i", "pipe:0",
-                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                str(out_path),
-            ],
-            input=mono.astype("<f4").tobytes(),
-            check=True,
-        )
-        return
-
     import soundfile as sf
     from scipy.signal import resample_poly
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mono = wav_stereo.mean(axis=1, dtype=np.float32)
     mono_16k = resample_poly(mono, 160, 441) if len(mono) else mono
     sf.write(str(out_path), np.clip(mono_16k, -1.0, 1.0), 16000, subtype="PCM_16")
 
 
-def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> tuple[bool, dict]:
+def _has_brief_crowd(wav: "np.ndarray", sr: int, min_db: float) -> bool:
+    """True when a mono signal holds a stretch above `min_db` without one clear pitch.
+
+    A voice repeats itself at its pitch period, so its autocorrelation peaks near 1. Claps do not repeat, and the
+    pitches of many people laughing blur each other.
+    """
+    import numpy as np
+
+    sr_low = sr // 4
+    win = sr_low * 2 // 25
+    frames = wav[: len(wav) // (4 * win) * (4 * win)].reshape(-1, win, 4)
+    audible = 10.0 * np.log10(np.maximum(np.mean(frames**2, axis=(1, 2)), 1e-12)) > min_db
+    acf = np.fft.irfft(np.abs(np.fft.rfft(frames.mean(axis=2), 1024)) ** 2)
+    lo, hi = sr_low // 400, sr_low // 80 + 1  # pitch periods of 80-400 Hz
+    periodicity = (acf[:, lo:hi] / (1.0 - np.arange(lo, hi) / win)).max(axis=1) / np.maximum(acf[:, 0], 1e-12)
+
+    for n_frames, max_periodicity in _CROWD_STRETCHES:
+        span = np.ones(n_frames) / n_frames
+        lasting = np.convolve(audible, span, "valid") >= _CROWD_MIN_AUDIBLE_SHARE
+        if np.any(lasting & (np.convolve(periodicity, span, "valid") < max_periodicity)):
+            return True
+    return False
+
+
+def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> bool:
     """Decide whether the Pass-1 vocal stem needs Pass-2 crowd separation (`LIBREDUB_CROWD_SEP=auto|on|off`).
 
-    `auto` skips Pass 2 only for recordings whose pauses drop to near-silence, judged on 200 ms RMS frames.
+    `auto` skips Pass 2 only for recordings whose pauses drop to near-silence, judged on 200 ms RMS frames, and that
+    hold no brief applause or group laughter. Laughter of fewer than about 10 people, or shorter than 1.2 s, is not
+    recognised; `on` separates it.
     Silent lead-in and lead-out are ignored, so padding around a noisy clip cannot pass for clean pauses.
     """
     import numpy as np
 
     mode = crowd_sep_mode()
+    if mode != "auto":
+        return mode == "on"
     # Louder channel per frame, since a wide stereo crowd partly cancels in a mono downmix.
     env = np.max([_rms_envelope_db(bs_vox_wav[:, c : c + 1], sr, fps=5.0) for c in range(bs_vox_wav.shape[1])], axis=0)
     audible = np.flatnonzero(env > _CROWD_GATE_EDGE_SILENCE_DB)
@@ -84,21 +103,14 @@ def _should_run_crowd_pass(bs_vox_wav: "np.ndarray", sr: int) -> tuple[bool, dic
         env = env[audible[0] : audible[-1] + 1]
     p20, p90 = (float(v) for v in np.percentile(env, (20, 90))) if len(env) else (-120.0, -120.0)
 
-    if mode == "auto":
-        clean = (
-            len(env) / 5.0 >= _CROWD_GATE_MIN_CLIP_S
-            and p20 < _CROWD_GATE_MAX_P20_DB
-            and p90 - p20 >= _CROWD_GATE_MIN_SPREAD_DB
-        )
-        run = not clean
-    else:
-        run = mode == "on"
-    return run, {
-        "crowd_sep_mode": mode,
-        "crowd_pass_skipped": not run,
-        "bs_vox_p20_db": round(p20, 1),
-        "bs_vox_p90_db": round(p90, 1),
-    }
+    clean = (
+        len(env) / 5.0 >= _CROWD_GATE_MIN_CLIP_S
+        and p20 < _CROWD_GATE_MAX_P20_DB
+        and p90 - p20 >= _CROWD_GATE_MIN_SPREAD_DB
+    )
+    return not clean or any(
+        _has_brief_crowd(bs_vox_wav[:, c], sr, p90 - _CROWD_MAX_BELOW_SPEECH_DB) for c in range(bs_vox_wav.shape[1])
+    )
 
 
 class _ResembleDenoiser:
@@ -191,7 +203,7 @@ class _ResembleDenoiser:
         self.net.load_state_dict(sd, strict=True)
         self.window = torch.hann_window(420 * 4, device=self.device)
 
-    def denoise_stereo(self, wav_stereo: "np.ndarray", sr: int = 44100) -> tuple["np.ndarray", "np.ndarray"]:
+    def denoise_stereo(self, wav_stereo: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
         """Separate 44.1 kHz stereo vocal stem `[T, 2]` -> `(dry_speech [T, 2], room_noise [T, 2])`."""
         import numpy as np
         import torch
@@ -203,35 +215,21 @@ class _ResembleDenoiser:
 
         hop_length = 420
         n_fft = hop_length * 4
-        win_length = hop_length * 4
-        chunk_len = sr * 10
-        overlap = sr * 1
+        chunk_len = 44100 * 10
+        overlap = 44100
         step = chunk_len - overlap
 
         dry_acc = np.zeros_like(wav_stereo, dtype=np.float32)
         noise_acc = np.zeros_like(wav_stereo, dtype=np.float32)
-        w_acc = np.zeros((n_samp, 1), dtype=np.float32)
 
-        starts = list(range(0, n_samp, step)) or [0]
-        full_indices: list[tuple[int, int, int]] = []
-        tail_indices: list[tuple[int, int, int]] = []
-        for ci, st_i in enumerate(starts):
-            ed_i = min(n_samp, st_i + chunk_len)
-            L = ed_i - st_i
-            if L < n_fft:
-                dry_acc[st_i:ed_i] += wav_stereo[st_i:ed_i]
-                w_acc[st_i:ed_i] += 1.0
-            elif L == chunk_len:
-                full_indices.append((ci, st_i, ed_i))
-            else:
-                tail_indices.append((ci, st_i, ed_i))
+        # A later start would only repeat the previous chunk's overlap.
+        starts = list(range(0, max(1, n_samp - overlap), step))
+        ramp = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
 
-        def _run_chunk_batch(batch_items: list[tuple[int, int, int]]) -> None:
-            if not batch_items:
-                return
-            L = batch_items[0][2] - batch_items[0][1]
+        def _run_chunk_batch(batch: list[int]) -> None:
+            L = min(chunk_len, n_samp - batch[0])
             # Stack stereo chunks -> [2 * B_chunks, L]
-            segs = [np.ascontiguousarray(wav_stereo[st_i:ed_i].T) for _, st_i, ed_i in batch_items]
+            segs = [np.ascontiguousarray(wav_stereo[st_i : st_i + L].T) for st_i in batch]
             batch_np = np.concatenate(segs, axis=0)
             t_in = torch.from_numpy(batch_np).to(self.device, dtype=torch.float32, non_blocking=True)
             abs_max = t_in.abs().max(dim=-1, keepdim=True).values.clamp(min=1e-7)
@@ -241,7 +239,6 @@ class _ResembleDenoiser:
                 t_norm,
                 n_fft=n_fft,
                 hop_length=hop_length,
-                win_length=win_length,
                 window=self.window,
                 return_complex=True,
             )[..., :-1]
@@ -262,47 +259,41 @@ class _ResembleDenoiser:
             sin_res = real_r / rmag
             cos_res = imag_r / rmag
 
-            sep_mag = F.relu(mag * mag_mask)
             sep_cos = cos * cos_res - sin * sin_res
             sep_sin = sin * cos_res + cos * sin_res
 
-            s_dry = F.pad(torch.complex(sep_mag * sep_cos, sep_mag * sep_sin), (0, 1), "replicate")
-            dry_c = torch.istft(s_dry, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
-            dry_c = F.pad(dry_c, (0, max(0, L - dry_c.shape[-1])))[:, :L] * abs_max
+            def _to_wav(m, c, s):
+                spec = F.pad(torch.complex(m * c, m * s), (0, 1), "replicate")
+                wav = torch.istft(spec, n_fft=n_fft, hop_length=hop_length, window=self.window)
+                return wav[:, :L] * abs_max
 
-            noise_mag = F.relu(mag * (1.0 - mag_mask))
-            s_noi = F.pad(torch.complex(noise_mag * cos, noise_mag * sin), (0, 1), "replicate")
-            noi_c = torch.istft(s_noi, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=self.window)
-            noi_c = F.pad(noi_c, (0, max(0, L - noi_c.shape[-1])))[:, :L] * abs_max
+            dry_c = _to_wav(mag * mag_mask, sep_cos, sep_sin)
+            noi_c = _to_wav(mag * (1.0 - mag_mask), cos, sin)
 
             dry_cpu = dry_c.cpu().numpy()
             noi_cpu = noi_c.cpu().numpy()
-            for bi, (ci, st_i, ed_i) in enumerate(batch_items):
+            for bi, st_i in enumerate(batch):
                 win_w = np.ones((L, 1), dtype=np.float32)
-                if ci > 0 and L > overlap:
-                    win_w[:overlap, 0] = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
-                if ed_i < n_samp and L > overlap:
-                    win_w[-overlap:, 0] = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
-                dry_acc[st_i:ed_i] += dry_cpu[2 * bi : 2 * bi + 2].T * win_w
-                noise_acc[st_i:ed_i] += noi_cpu[2 * bi : 2 * bi + 2].T * win_w
-                w_acc[st_i:ed_i] += win_w
+                if st_i > 0:
+                    win_w[:overlap, 0] = ramp
+                if st_i + L < n_samp:
+                    win_w[-overlap:, 0] = ramp[::-1]
+                dry_acc[st_i : st_i + L] += dry_cpu[2 * bi : 2 * bi + 2].T * win_w
+                noise_acc[st_i : st_i + L] += noi_cpu[2 * bi : 2 * bi + 2].T * win_w
 
         batch_chunks = 4 if str(self.device).startswith("cuda") else 1
         with torch.inference_mode():
-            for b0 in range(0, len(full_indices), batch_chunks):
-                _run_chunk_batch(full_indices[b0 : b0 + batch_chunks])
-            for item in tail_indices:
-                _run_chunk_batch([item])
+            for b0 in range(0, len(starts) - 1, batch_chunks):
+                _run_chunk_batch(starts[:-1][b0 : b0 + batch_chunks])
+            _run_chunk_batch(starts[-1:])  # alone, since it may be shorter
 
-        w_acc = np.maximum(w_acc, 1e-6)
-        return (dry_acc / w_acc).astype(np.float32), (noise_acc / w_acc).astype(np.float32)
+        return dry_acc, noise_acc
 
 
 def _build_stems_separators() -> tuple:
     """Load BS-RoFormer Music + Mel-Band RoFormer Crowd + MIT Resemble-Enhance 44.1 kHz Denoiser onto GPU.
 
-    The crowd entry depends on `LIBREDUB_CROWD_SEP`: a loaded separator (`on`), `None` (`off`), or a cached
-    zero-argument loader (`auto`) so clean clips never download or load that checkpoint.
+    The crowd entry is a zero-argument loader, so clips that skip Pass 2 never download or load that checkpoint.
     """
     from audio_separator.separator import Separator
 
@@ -325,14 +316,11 @@ def _build_stems_separators() -> tuple:
         return sep
 
     _, _, denoiser_ckpt = ensure_vision_asd_weights()
-    mode = crowd_sep_mode()
-    if mode == "off":
-        crowd = None
-    elif mode == "on":
-        crowd = _load(CROWD_STEM_CKPT)
-    else:
-        crowd = lru_cache(maxsize=1)(lambda: _load(CROWD_STEM_CKPT))
-    return _load(MUSIC_STEM_CKPT), crowd, _ResembleDenoiser(denoiser_ckpt, device="cuda:0")
+    return (
+        _load(MUSIC_STEM_CKPT),
+        lambda: _load(CROWD_STEM_CKPT),
+        _ResembleDenoiser(denoiser_ckpt, device="cuda:0"),
+    )
 
 
 def _run_stems_impl(
@@ -344,14 +332,14 @@ def _run_stems_impl(
     asr_vocals_16k_path: Path | None = None,
     bg_wav_out_path: Path | None = None,
 ) -> tuple[bytes, dict]:
-    """3-Pass Surgical Audio Separation (BS-RoFormer Music -> RoFormer Crowd -> RoFormer Denoise) on GPU.
+    """3-Pass Surgical Audio Separation (BS-RoFormer music -> Mel-Band RoFormer crowd -> Resemble-Enhance denoise) on GPU.
 
-    Pass 3 separates continuous room/mic/cabin noise from foreground speech (`SDR 27.99 dB`),
+    Pass 3 separates continuous room/mic/cabin noise from foreground speech,
     folding the real room ambience into `bg_stem` (eliminating pause noise-gate dropouts!) while
     preserving studio-clean dry vocals for Light-ASD (16 kHz) and zero-hiss voice cloning (44.1 kHz).
 
-    `separators` is `(music, crowd, denoiser)`, where `crowd` may be a separator, a zero-argument loader,
-    or `None`. Pass 2 is skipped when `_should_run_crowd_pass` finds no crowd bed in the vocal stem.
+    `separators` is `(music, crowd loader, denoiser)`. The crowd model is loaded and run only when
+    `_should_run_crowd_pass` says so.
 
     Returns `(bg_stem_flac, stats)`; `stats` carries the two loudness envelopes later stages need.
     With `bg_wav_out_path`, the background goes straight to that PCM16 WAV and the returned bytes are empty.
@@ -360,12 +348,10 @@ def _run_stems_impl(
     import soundfile as sf
 
     t0 = time.monotonic()
-    sep1, sep2, denoiser = separators
+    sep1, load_crowd, denoiser = separators
 
     def _read_stereo_44k(path: Path) -> tuple[np.ndarray, int]:
         audio, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        if audio.shape[1] == 1:
-            audio = np.repeat(audio, 2, axis=1)
         return audio, int(sr)
 
     def _rms_db(wav: np.ndarray) -> float:
@@ -374,7 +360,7 @@ def _run_stems_impl(
         return float(20.0 * math.log10(rms))
 
     def _find_stem(files: list[str], work_dir: Path, tags: tuple[str, ...]) -> Path | None:
-        paths = [Path(f) if Path(f).is_absolute() else work_dir / f for f in files]
+        paths = [work_dir / f for f in files]
         for tag in tags:
             for p in paths:
                 if tag in p.name.lower():
@@ -383,21 +369,18 @@ def _run_stems_impl(
 
     def _set_sep_out_dir(sep, target_dir: Path) -> None:
         sep.output_dir = str(target_dir)
-        mi = getattr(sep, "model_instance", None)
-        if mi is not None and hasattr(mi, "output_dir"):
-            mi.output_dir = str(target_dir)
+        sep.model_instance.output_dir = str(target_dir)
 
     with tempfile.TemporaryDirectory(prefix="libredub_stems_") as tmp:
         work = Path(tmp)
         in_wav = work / "source_audio.wav"
-        subprocess.run(
+        # Silence fills the gap when the audio starts a frame or more after the video. No later sample is touched.
+        pad_late_start = "aresample=first_pts=0:min_comp=0.04:min_hard_comp=1000000"
+        run_ffmpeg(
             [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(source_media), "-vn",
-                "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-                str(in_wav),
-            ],
-            check=True,
+                "-i", str(source_media), *SOURCE_CLOCK,
+                "-vn", "-af", pad_late_start, "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(in_wav),
+            ]
         )
         p1_dir = work / "p1"
         p2_dir = work / "p2"
@@ -406,42 +389,22 @@ def _run_stems_impl(
 
         _set_sep_out_dir(sep1, p1_dir)
 
-        t1 = time.monotonic()
         p1_files = sep1.separate(str(in_wav))
-        t_p1 = time.monotonic() - t1
 
         bs_vox = _find_stem(p1_files, p1_dir, ("(vocals)",))
         bs_bg = _find_stem(p1_files, p1_dir, ("(instrumental)", "(no_vocals)"))
-        if bs_vox is None or bs_bg is None:
-            for f in p1_files:
-                p = Path(f) if Path(f).is_absolute() else p1_dir / f
-                low = p.name.lower()
-                if "vocal" in low and "instrumental" not in low and "no_vocals" not in low:
-                    bs_vox = p
-                else:
-                    bs_bg = p
         assert bs_vox is not None and bs_bg is not None
         bs_vox_wav, vox_sr = _read_stereo_44k(bs_vox)
         if asr_vocals_16k_path is not None:
-            _write_mono_16k_wav(bs_vox_wav, vox_sr, asr_vocals_16k_path)
+            _write_mono_16k_wav(bs_vox_wav, asr_vocals_16k_path)
 
-        run_crowd, crowd_stats = _should_run_crowd_pass(bs_vox_wav, vox_sr)
-        if sep2 is None and run_crowd:
-            # Built with LIBREDUB_CROWD_SEP=off: there is no crowd model to run.
-            run_crowd = False
-            crowd_stats.update(crowd_sep_mode="off", crowd_pass_skipped=True)
-
-        t_p2 = 0.0
-        if run_crowd:
-            if not hasattr(sep2, "separate"):
-                sep2 = sep2()
+        if _should_run_crowd_pass(bs_vox_wav, vox_sr):
+            sep2 = load_crowd()
             _set_sep_out_dir(sep2, p2_dir)
-            t2 = time.monotonic()
             # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.
             p2_in = work / "pass2_in.wav"
             os.link(bs_vox, p2_in)
             p2_files = sep2.separate(str(p2_in))
-            t_p2 = time.monotonic() - t2
 
             crowd_p = _find_stem(p2_files, p2_dir, ("(crowd)",))
             fg_vox_noisy_p = _find_stem(p2_files, p2_dir, ("(other)", "(no crowd)"))
@@ -452,12 +415,9 @@ def _run_stems_impl(
             crowd_wav = np.zeros_like(bs_vox_wav)
             noisy_vox_wav = bs_vox_wav
 
-        # Pass 3: MIT Resemble-Enhance 44.1 kHz pure-PyTorch Speech Denoiser ->
-        # complementary STFT mask cleanly separates studio dry speech from real cabin/room/fan noise!
-        t3 = time.monotonic()
+        # Pass 3: split dry speech from room noise.
         music_wav, sr = _read_stereo_44k(bs_bg)
-        dry_vox_wav, room_noise_wav = denoiser.denoise_stereo(noisy_vox_wav, sr=sr)
-        t_p3 = time.monotonic() - t3
+        dry_vox_wav, room_noise_wav = denoiser.denoise_stereo(noisy_vox_wav)
 
         n = min(len(music_wav), len(crowd_wav), len(room_noise_wav), len(dry_vox_wav))
         music_wav = music_wav[:n]
@@ -466,9 +426,6 @@ def _run_stems_impl(
         dry_vox_wav = dry_vox_wav[:n]
 
         music_db = _rms_db(music_wav)
-        crowd_db = _rms_db(crowd_wav)
-        room_noise_db = _rms_db(room_noise_wav)
-        clean_vox_db = _rms_db(dry_vox_wav)
 
         # Keep natural recorded level (no dynamic AGC pumping); fold real extracted room/mic ambience
         # straight into `combined_bg` so speech pauses preserve real background ambience cleanly!
@@ -477,22 +434,11 @@ def _run_stems_impl(
 
         # 10 Hz (100 ms) RMS envelope in dBFS over Pass-3 denoised dry vocals
         # so Stage 3 preserves true speaker loudness dynamics even over loud cinema scores.
-        hop_10hz = max(1, int(round(sr * 0.1)))
-        n_full_10 = len(dry_vox_wav) // hop_10hz
+        hop_10hz = int(round(sr * 0.1))
         vocals_rms_10hz_db: list[float] = []
-        if n_full_10 > 0:
-            r_mat = dry_vox_wav[: n_full_10 * hop_10hz].reshape(n_full_10, -1)
-            r_rms = np.sqrt(np.mean(r_mat * r_mat, axis=1, dtype=np.float64)) + 1e-12
-            vocals_rms_10hz_db.extend(
-                [round(v, 1) for v in np.maximum(-80.0, 20.0 * np.log10(r_rms)).tolist()]
-            )
-        rem_start = n_full_10 * hop_10hz
-        if rem_start < len(dry_vox_wav):
-            seg_b = dry_vox_wav[rem_start:]
-            b_rms = float(np.sqrt(np.mean(seg_b.astype(np.float64) ** 2)) + 1e-12)
-            vocals_rms_10hz_db.append(round(max(-80.0, float(20.0 * math.log10(b_rms))), 1))
-        if not vocals_rms_10hz_db:
-            vocals_rms_10hz_db = [-80.0]
+        for i in range(0, len(dry_vox_wav), hop_10hz):
+            rms = float(np.sqrt(np.mean(dry_vox_wav[i : i + hop_10hz] ** 2, dtype=np.float64))) + 1e-12
+            vocals_rms_10hz_db.append(round(max(-80.0, 20.0 * math.log10(rms)), 1))
 
         # Dry vocals alone, not `source - bg`: `combined_bg` may hold an attenuated crowd, whose remainder
         # would otherwise count as speech.
@@ -502,30 +448,19 @@ def _run_stems_impl(
         clean_vox_out = np.clip(dry_vox_wav, -0.99, 0.99)
         sf.write(str(clean_vocals_44k_path), clean_vox_out, sr, subtype="PCM_16")
         if clean_vocals_16k_path is not None:
-            _write_mono_16k_wav(clean_vox_out, sr, clean_vocals_16k_path)
+            _write_mono_16k_wav(clean_vox_out, clean_vocals_16k_path)
 
         if bg_wav_out_path is not None:
             bg_wav_out_path.parent.mkdir(parents=True, exist_ok=True)
             sf.write(str(bg_wav_out_path), combined_bg, sr, format="WAV", subtype="PCM_16")
             bg_bytes = b""
-            bg_size = bg_wav_out_path.stat().st_size
         else:
             bg_out = work / "bg_stem.flac"
             sf.write(str(bg_out), combined_bg, sr, format="FLAC", subtype="PCM_16")
             bg_bytes = bg_out.read_bytes()
-            bg_size = len(bg_bytes)
 
     return bg_bytes, {
-        "bg_kb": round(bg_size / 1024.0, 1),
-        **crowd_stats,
-        "pass1_s": round(t_p1, 2),
-        "pass2_s": round(t_p2, 2),
-        "pass3_denoise_s": round(t_p3, 2),
         "total_s": round(time.monotonic() - t0, 2),
-        "music_rms_db": round(music_db, 2),
-        "crowd_rms_db": round(crowd_db, 2),
-        "room_noise_rms_db": round(room_noise_db, 2),
-        "clean_vocals_rms_db": round(clean_vox_db, 2),
         "vocals_rms_10hz_db": vocals_rms_10hz_db,
         "vocal_env_25hz_db": vocal_env_25hz_db,
     }

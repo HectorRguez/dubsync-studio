@@ -1,9 +1,7 @@
 """GPU hardware detection and automatic VRAM / compute-capability tuning.
 
-Auto-detects the active CUDA GPU's VRAM and SM compute capability so 24 GB cards
-(RTX 4090 sm_89, RTX 3090 sm_86, NVIDIA L4 sm_89) work out of the box with zero
-manual flags, while 32 GB+ Blackwell cards (RTX 5090 sm_120) retain their exact
-full-speed configuration (`moe_cpu_expert_layers=0`, native FP8 + SageAttention 2++).
+Picks memory offload, context size and kernels from the card's VRAM and compute capability,
+from 12 GB cards up to 32 GB+ cards that run everything on the GPU.
 """
 
 from __future__ import annotations
@@ -29,7 +27,6 @@ class GPUProfile:
     drama3_moe_cpu_expert_layers: int
     drama3_context_length: int
     drama3_codec_window_frames: int
-    drama3_perf_mode: str
     openvoice_cpu_when_drama3_hot: bool
 
     # Stage 4 (TBDub V1.1 DiT + Wan2.2_VAE)
@@ -37,20 +34,13 @@ class GPUProfile:
     dit_attention_backend: str  # "sage2pp_fp8_sm120" | "sage2pp_fp8_sm90" | "sage2pp_fp8_sm89" | "sage2_fp16_sm80" | "sage2_fp16_triton" | "sdpa"
     vae_chunk_t: int
     composite_batch_size: int
-    offload_dit_for_vae: bool
     offload_vae_for_dit: bool
     dit_sequential_cfg: bool
     empty_cache_before_vae: bool
     stagger_tbdub_load: bool
 
     @property
-    def cc(self) -> tuple[int, int]:
-        return (self.cc_major, self.cc_minor)
-
-    @property
     def arch_tag(self) -> str:
-        if self.cc_major <= 0:
-            return "cpu"
         return f"sm{self.cc_major}{self.cc_minor}"
 
     @property
@@ -61,13 +51,15 @@ class GPUProfile:
     def is_ultra_low_vram(self) -> bool:
         return self.total_vram_gib <= ULTRA_LOW_VRAM_THRESHOLD_GIB
 
-    @property
-    def supports_fp8(self) -> bool:
-        return self.cc >= (8, 9)
-
-    @property
-    def supports_int8_tc(self) -> bool:
-        return self.cc >= (8, 0)
+    def offload_dit_for_vae(self, linear_backend: str) -> bool:
+        """Whether the DiT moves to the CPU while the VAE decodes, given the linear kernel it runs with."""
+        env_offload = (os.environ.get("LIBREDUB_OFFLOAD_DIT_FOR_VAE") or "").strip().lower()
+        if env_offload in ("1", "true", "yes"):
+            return True
+        if env_offload in ("0", "false", "no"):
+            return False
+        # 24 GB cards only need it for unquantized BF16 weights (~12.6 GiB).
+        return self.is_ultra_low_vram or (self.is_low_vram and linear_backend == "bf16")
 
     def inductor_cache_subdir(self, torch_version: str = "") -> str:
         """Architecture- and PyTorch-version-scoped TorchInductor cache folder name.
@@ -84,9 +76,8 @@ class GPUProfile:
             except Exception:
                 ver = "2.11"
         parts = ver.split("+")[0].split(".")
-        pt_tag = f"pt{parts[0]}{parts[1]}" if len(parts) >= 2 else "pt211"
-        arch = self.arch_tag if self.cc_major > 0 else "sm120"
-        return f"inductor_cache_{arch}_{pt_tag}"
+        pt_tag = f"pt{parts[0]}{parts[1]}"
+        return f"inductor_cache_{self.arch_tag}_{pt_tag}"
 
 
 def select_dit_linear_precision(cc_major: int, cc_minor: int) -> str:
@@ -192,8 +183,6 @@ def build_gpu_profile(
 
     # On <=18 GiB (16 GB / 12 GB cards), swap Wan2.2_VAE <-> DiT on CPU and run mathematically identical
     # B=1 sequential CFG to keep Stage 4 peak VRAM around ~9–11 GiB with zero quality loss.
-    # On 24 GB cards, also offload DiT during VAE decode if DiT falls back to unquantized BF16 (~12.6 GiB).
-    offload_dit = ultra_low_vram or (low_vram and dit_linear == "bf16")
     offload_vae = ultra_low_vram
     sequential_cfg = ultra_low_vram
 
@@ -203,12 +192,6 @@ def build_gpu_profile(
     elif env_seq in ("0", "false", "no"):
         sequential_cfg = False
 
-    env_offload = (os.environ.get("LIBREDUB_OFFLOAD_DIT_FOR_VAE") or "").strip().lower()
-    if env_offload in ("1", "true", "yes"):
-        offload_dit = True
-    elif env_offload in ("0", "false", "no"):
-        offload_dit = False
-
     return GPUProfile(
         name=str(name or "Unknown GPU"),
         total_vram_gib=round(vram, 2),
@@ -217,13 +200,11 @@ def build_gpu_profile(
         drama3_moe_cpu_expert_layers=moe_layers,
         drama3_context_length=ctx_len,
         drama3_codec_window_frames=codec_win,
-        drama3_perf_mode="cuda_perf",
         openvoice_cpu_when_drama3_hot=low_vram,
         dit_linear_precision=dit_linear,
         dit_attention_backend=dit_attn,
         vae_chunk_t=vae_chunk_t,
         composite_batch_size=composite_batch,
-        offload_dit_for_vae=offload_dit,
         offload_vae_for_dit=offload_vae,
         dit_sequential_cfg=sequential_cfg,
         empty_cache_before_vae=low_vram,
@@ -232,26 +213,14 @@ def build_gpu_profile(
 
 
 def detect_gpu_profile(device_index: int = 0) -> GPUProfile:
-    """Detect the active CUDA GPU's profile (falls back to a safe 32 GB sm_120 default if CUDA is unavailable)."""
-    try:
-        import torch
+    """Detect the active CUDA GPU's profile (raises torch's own error when no CUDA GPU is usable)."""
+    import torch
 
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(device_index)
-            major, minor = torch.cuda.get_device_capability(device_index)
-            total_gib = float(props.total_memory) / float(1024**3)
-            return build_gpu_profile(
-                name=str(props.name),
-                total_vram_gib=total_gib,
-                cc_major=int(major),
-                cc_minor=int(minor),
-            )
-    except Exception:
-        pass
-    # Fallback when called in CPU-only environments or unit tests without CUDA
+    props = torch.cuda.get_device_properties(device_index)
+    major, minor = torch.cuda.get_device_capability(device_index)
     return build_gpu_profile(
-        name="NVIDIA GeForce RTX 5090",
-        total_vram_gib=32.0,
-        cc_major=12,
-        cc_minor=0,
+        name=str(props.name),
+        total_vram_gib=float(props.total_memory) / float(1024**3),
+        cc_major=int(major),
+        cc_minor=int(minor),
     )

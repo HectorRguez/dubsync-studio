@@ -14,9 +14,11 @@ from typing import Any
 
 import pytest
 
+from libredub.common.pcm import write_pcm16
 from libredub.config import Settings
 from libredub.stage3_voice.engine import VoiceEngine
-from libredub.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
+from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
+from libredub.stage3_voice.synthesize import VoiceResult, plan_takes, run_voice_synthesis
 from libredub.types import DubOptions, SpeechSegment
 
 LONG_LINE = "Esta frase es muchísimo más larga de lo que cabe en una ventana tan corta."
@@ -56,14 +58,14 @@ class _FakeGPU:
         return out, {"usd": 0.002, "clips_failed": sorted(self.fail_texts)}
 
 
-def _script() -> list[SpeechSegment]:
+def _script(first: str = "SPEAKER_00", second: str = "SPEAKER_01") -> list[SpeechSegment]:
     def seg(i: int, start: float, end: float, spk: str, text: str) -> SpeechSegment:
         return SpeechSegment(index=i, start=start, end=end, text="source", speaker_id=spk, translated_text=text)
 
     return [
-        seg(0, 0.2, 2.2, "SPEAKER_00", "Hola, ¿qué tal estás tú hoy?"),
-        seg(1, 3.0, 5.0, "SPEAKER_01", "Muy bien, gracias por preguntar."),
-        seg(2, 6.0, 7.4, "SPEAKER_00", LONG_LINE),
+        seg(0, 0.2, 2.2, first, "Hola, ¿qué tal estás tú hoy?"),
+        seg(1, 3.0, 5.0, second, "Muy bien, gracias por preguntar."),
+        seg(2, 6.0, 7.4, first, LONG_LINE),
     ]
 
 
@@ -73,6 +75,7 @@ def _dub(
     segments: list[SpeechSegment],
     *,
     casting: dict[str, str] | None = None,
+    visuals: dict[str, str] | None = None,
     refs: dict[str, list[list[float]]] | None = None,
 ) -> VoiceResult:
     settings = Settings()
@@ -86,12 +89,13 @@ def _dub(
         ref_windows=refs or {"SPEAKER_00": [[0.2, 2.2]], "SPEAKER_01": [[3.0, 5.0]]},
         speaker_casting=casting,
         options=options,
-        settings=settings,
         log=lambda _m: None,
     )
+    background = out / "bg_stem.wav"
+    write_pcm16(background, bytes(8 * 44100 * 4), channels=2, sample_rate=44100)
     return run_voice_synthesis(
-        segments, None, out, engine=engine, options=options, speaker_casting=casting,
-        total_duration_s=8.0, settings=settings,
+        plan_takes(segments), background, out, engine=engine, options=options, speaker_casting=casting,
+        speaker_visuals=visuals, total_duration_s=8.0, settings=settings,
     )
 
 
@@ -99,15 +103,18 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("first", "second"), [("SPEAKER_00", "SPEAKER_01"), ("Анна", "Борис")])
+def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path, first: str, second: str) -> None:
     gpu = _FakeGPU()
-    res = _dub(gpu, tmp_path, _script())
+    res = _dub(gpu, tmp_path, _script(first, second))
     assert gpu.anchors_created == 2
-    assert res.feedback_stats["flagged_count"] == 1
+    assert res.flagged_count == 1
     report = json.loads((tmp_path / "voice" / "timing_report.json").read_text(encoding="utf-8"))
     assert report["flagged"][0]["batch_index"] == 2
     assert report["flagged"][0]["direction"] == "tighten"
-    assert set(res.speaker_dry_tracks) == {"SPEAKER_00", "SPEAKER_01"}
+    for spk, audible, silent in ((first, slice(4, 18), slice(30, 55)), (second, slice(32, 45), slice(0, 28))):
+        levels = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(res.speaker_dry_tracks[spk]))
+        assert min(levels[audible]) > -40.0 and max(levels[silent]) < -70.0
     assert res.gpu_cost_usd == pytest.approx(0.003)
     assert res.segment_placements[2][1] <= 8.0
 
@@ -133,17 +140,26 @@ def test_resume_speaks_only_the_edited_line_and_keeps_every_voice(tmp_path: Path
 def test_recasting_or_new_clone_reference_rebuilds_only_that_voice(tmp_path: Path) -> None:
     gpu = _FakeGPU()
     _dub(gpu, tmp_path, _script())
+    gpu.lines_spoken.clear()
     _dub(gpu, tmp_path, _script(), casting={"SPEAKER_00": "Warm male", "SPEAKER_01": "Gravelly older female"})
-    assert gpu.anchors_created == 3
+    assert (gpu.anchors_created, gpu.lines_spoken) == (3, ["Muy bien, gracias por preguntar."])
     _dub(gpu, tmp_path, _script(), refs={"SPEAKER_00": [[0.4, 2.0]], "SPEAKER_01": [[3.0, 5.0]]})
     assert gpu.anchors_created == 4
+
+
+def test_correcting_the_gender_in_a_visual_note_rebuilds_the_voice(tmp_path: Path) -> None:
+    gpu = _FakeGPU()
+    casting = {"SPEAKER_00": "Warm, calm", "SPEAKER_01": "Calm female"}
+    for visual, created in (("Woman in red", 2), ("Man in red", 3), ("Man in blue", 3)):
+        _dub(gpu, tmp_path, _script(), casting=casting, visuals={"SPEAKER_00": visual})
+        assert gpu.anchors_created == created
 
 
 def test_failed_line_in_pass_1_is_reported_and_retried_alone(tmp_path: Path) -> None:
     gpu = _FakeGPU()
     bad = "Muy bien, gracias por preguntar."
     gpu.fail_texts = {bad}
-    with pytest.raises(RuntimeError, match=r"Drama 3 failed on 1/3 line\(s\).*SPEAKER_01"):
+    with pytest.raises(RuntimeError, match=r"Drama 3 failed on 1/3 line\(s\).*SPEAKER_01.*Details: \['Muy bien"):
         _dub(gpu, tmp_path, _script())
 
     gpu.fail_texts = set()
