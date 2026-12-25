@@ -360,26 +360,30 @@ def _layout_track_labels(
 
 
 def _render_keyframe_jpg(bgr: "np.ndarray", keyframe_boxes: list[list[float]], full_w: int, full_h: int) -> bytes:
-    """Render a frame with `T0..Tn` face boxes as a JPEG sized by `_keyframe_dims`."""
+    """Render a frame with `T0..Tn` face boxes as a JPEG sized by `_keyframe_dims`, with dark bars unless it is 16:9."""
     import io
 
     import cv2
     from PIL import Image, ImageDraw, ImageFont
 
     img_w, img_h = _keyframe_dims(len(keyframe_boxes))
-    interp = cv2.INTER_AREA if bgr.shape[1] >= img_w else cv2.INTER_CUBIC
-    pil_img = Image.fromarray(cv2.cvtColor(cv2.resize(bgr, (img_w, img_h), interpolation=interp), cv2.COLOR_BGR2RGB))
+    scale = min(img_w / full_w, img_h / full_h)
+    fit_w, fit_h = round(full_w * scale), round(full_h * scale)
+    off_x, off_y = (img_w - fit_w) // 2, (img_h - fit_h) // 2
+    interp = cv2.INTER_AREA if bgr.shape[1] >= fit_w else cv2.INTER_CUBIC
+    fitted = cv2.cvtColor(cv2.resize(bgr, (fit_w, fit_h), interpolation=interp), cv2.COLOR_BGR2RGB)
+    pil_img = Image.new("RGB", (img_w, img_h), (10, 12, 16))
+    pil_img.paste(Image.fromarray(fitted), (off_x, off_y))
     draw = ImageDraw.Draw(pil_img)
     font = ImageFont.load_default(size=16 if img_w >= 640 else 14)
 
-    sx, sy = img_w / full_w, img_h / full_h
     face_boxes: list[tuple[int, int, int, int]] = []
     label_sizes: list[tuple[int, int]] = []
     for tid, (bx1, by1, bx2, by2) in enumerate(keyframe_boxes):
-        x1 = max(1, min(img_w - 6, int(round(bx1 * sx))))
-        y1 = max(1, min(img_h - 6, int(round(by1 * sy))))
-        x2 = max(x1 + 4, min(img_w - 2, int(round(bx2 * sx))))
-        y2 = max(y1 + 4, min(img_h - 2, int(round(by2 * sy))))
+        x1 = max(1, min(img_w - 6, int(round(off_x + bx1 * scale))))
+        y1 = max(1, min(img_h - 6, int(round(off_y + by1 * scale))))
+        x2 = max(x1 + 4, min(img_w - 2, int(round(off_x + bx2 * scale))))
+        y2 = max(y1 + 4, min(img_h - 2, int(round(off_y + by2 * scale))))
         face_boxes.append((x1, y1, x2, y2))
         _, _, tw, th = draw.textbbox((0, 0), f"T{tid}", font=font)
         label_sizes.append((int(math.ceil(tw)) + 6, int(math.ceil(th)) + 4))

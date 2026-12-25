@@ -485,6 +485,24 @@ def test_render_keyframe_jpg_is_native_size(n_faces: int, dims: tuple[int, int])
     assert img.format == "JPEG" and img.size == dims
 
 
+@pytest.mark.parametrize(("full_w", "full_h"), [(720, 1280), (960, 720), (1280, 720), (2560, 1080)])
+def test_render_keyframe_jpg_keeps_face_proportions(full_w: int, full_h: int) -> None:
+    pytest.importorskip("cv2")
+    image = pytest.importorskip("PIL.Image")
+    import io
+
+    from libredub.stage1_prepare.gpu_active_speaker import _render_keyframe_jpg
+
+    frame = np.full((full_h, full_w, 3), 90, dtype=np.uint8)
+    frame[200:600, 200:600] = 255  # a white square that the face box outlines
+    jpg = _render_keyframe_jpg(frame, [[200.0, 200.0, 600.0, 600.0]], full_w, full_h)
+    rgb = np.asarray(image.open(io.BytesIO(jpg)).convert("RGB")).astype(int)
+    ys, xs = np.nonzero(rgb.min(axis=2) > 200)
+    side = 400 * min(512 / full_w, 288 / full_h)
+    # The box outline covers 2 px of the square on each side
+    assert np.allclose([np.ptp(xs), np.ptp(ys)], side - 4, atol=2.5)
+
+
 def test_extract_reads_video_once_and_streams_long_videos(tmp_path, monkeypatch) -> None:
     cv2 = pytest.importorskip("cv2")
     image = pytest.importorskip("PIL.Image")
