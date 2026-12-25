@@ -27,11 +27,12 @@ class TTSBatch:
 
 
 _TAG_STRIP_RE = re.compile(r"<[^<>]{1,32}>")
+# Latin, Chinese/Japanese, Arabic/Urdu and Hindi sentence marks, then any closing quotes (“ and « in German) or brackets
+_SENTENCE_END_RE = re.compile(r"[.!?…。！？｡؟۔।][\s\"'”’“‘)\]」』）】»«]*$")
 
 
 def _ends_sentence(text: str) -> bool:
-    plain = _TAG_STRIP_RE.sub("", text or "").rstrip(" \"'”’)]")
-    return plain.endswith((".", "!", "?", "…"))
+    return bool(_SENTENCE_END_RE.search(_TAG_STRIP_RE.sub("", text)))
 
 
 _NO_COMMA_AFTER_WORDS: frozenset[str] = frozenset({
@@ -59,7 +60,8 @@ def _join_batch_texts(segs: Sequence[SpeechSegment]) -> str:
             elif (
                 gap >= 0.28
                 and prev_plain
-                and prev_plain[-1] not in ",.;:!?—-"
+                and not _ends_sentence(prev_txt)
+                and prev_plain[-1] not in ",;:—-、，；：،؛"
                 and last_word not in _NO_COMMA_AFTER_WORDS
             ):
                 pieces[-1] = f"{prev_txt},"

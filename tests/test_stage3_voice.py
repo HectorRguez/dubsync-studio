@@ -98,6 +98,34 @@ def test_coalesce_tts_batches_and_drama3_tag_mapping() -> None:
     assert clean_text_for_drama3("Eres una estrella. <chuckle>", delivery_style="warm") == "[warm] Eres una estrella. [chuckle]"
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Hello.", "Then left."),
+        ("你好。", "我们开始吧。"),
+        ("「準備はいい？」", "始めましょう。"),
+        ("क्या हाल है।", "चलो।"),
+        ("كيف حالك؟", "هيا بنا."),
+        ("« Bonjour !\u00a0»", "On y va."),
+        ("„Sie rief: ‚Hallo!‘“", "Dann ging er."),
+        ("»Hallo.«", "Dann ging er."),
+        ("Bueno… <sigh>", "vamos."),
+    ],
+)
+def test_finished_sentences_join_without_added_pause_and_split_at_real_gaps(first: str, second: str) -> None:
+    def spoken(gap_s: float) -> list[str]:
+        return [
+            b.text
+            for b in coalesce_tts_batches([
+                SpeechSegment(index=0, start=0.0, end=2.0, text=first),
+                SpeechSegment(index=1, start=2.0 + gap_s, end=4.0 + gap_s, text=second),
+            ])
+        ]
+
+    assert spoken(0.3) == [f"{first} {second}"]
+    assert spoken(0.4) == spoken(0.9) == [first, second]
+
+
 def test_trim_silence_atempo_bounds_and_anchor_pause_compression(tmp_path: Path) -> None:
     from libredub.config import AUDIO_ATEMPO_MIN
 
