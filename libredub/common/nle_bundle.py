@@ -59,7 +59,7 @@ class AlphaOverlaySpan:
 
 
 def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -> VideoStreamInfo:
-    """Probe native width, height, exact rational frame rate, and duration via ffprobe."""
+    """Probe displayed width and height, exact rational frame rate, and duration via ffprobe."""
     cmd = [
         ffprobe_bin,
         "-v",
@@ -67,7 +67,7 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate,duration:format=duration",
+        "stream=width,height,avg_frame_rate,duration:stream_side_data=rotation:format=duration",
         "-of",
         "json",
         str(video_path),
@@ -79,6 +79,8 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
     st = data["streams"][0]
     w = int(st["width"])
     h = int(st["height"])
+    if any(sd.get("rotation", 0) % 180 == 90 for sd in st.get("side_data_list", [])):
+        w, h = h, w  # phones store portrait video as rotated landscape frames
     num, den = map(int, st["avg_frame_rate"].split("/"))
     if num <= 0 or den <= 0 or (num / den) > 240.0:
         num, den = 25, 1

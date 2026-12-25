@@ -287,6 +287,14 @@ def test_fcp7_clips_sit_at_their_time_at_the_declared_rate(fps: tuple[int, int])
     assert int(seq.findtext("media/audio/track/clipitem/start")) / rate == pytest.approx(500.0, abs=0.02)
 
 
+def test_probe_reports_a_rotated_phone_video_as_displayed(tmp_path: Path) -> None:
+    stored = _make_test_mp4(tmp_path / "stored.mp4", w=320, h=180, dur_s=0.2)
+    phone = tmp_path / "phone.mp4"
+    run_ffmpeg(["-display_rotation", "90", "-i", str(stored), "-c", "copy", str(phone)])
+    info = probe_video_stream_info(phone)
+    assert (info.width, info.height) == (180, 320)
+
+
 def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
     vert_src = _make_test_mp4(tmp_path / "vert.mp4", w=720, h=1280, fps="30/1", dur_s=0.4)
     proxy = transcode_director_proxy(vert_src, tmp_path / "vert_proxy.mp4")
