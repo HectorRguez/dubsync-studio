@@ -44,10 +44,12 @@ def _make_sine_wav(path: Path, dur_s: float = 1.0, sr: int = 44100) -> Path:
     return path
 
 
-def _make_test_mp4(path: Path, *, w: int = 320, h: int = 180, fps: str = "24000/1001", dur_s: float = 1.2) -> Path:
+def _make_test_mp4(
+    path: Path, *, w: int = 320, h: int = 180, fps: str = "24000/1001", dur_s: float = 1.2, sar: str = "1/1"
+) -> Path:
     run_ffmpeg(
         [
-            "-f", "lavfi", "-i", f"testsrc=s={w}x{h}:r={fps}:d={dur_s}",
+            "-f", "lavfi", "-i", f"testsrc=s={w}x{h}:r={fps}:d={dur_s},setsar={sar}",
             "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={dur_s}",
             "-c:v", "libx264", "-pix_fmt", "yuv444p", "-c:a", "aac", "-shortest",  # yuv420p cannot hold odd sizes
             str(path),
@@ -455,24 +457,26 @@ def test_fcp7_clips_sit_at_their_time_at_the_declared_rate(fps: tuple[int, int])
     clip = AlignedClip(index=0, start_s=500.0, end_s=502.0, audio_path=Path("line.wav"), speaker_id="SPEAKER_00")
     xml = build_fcp7_xml(
         timeline_name="t",
-        vinfo=VideoStreamInfo(320, 180, *fps, duration_s=600.0),
+        vinfo=VideoStreamInfo(240, 180, *fps, duration_s=600.0, pixel_aspect=4 / 3),
         source_rel_url="clip.mp4",
         bg_stem_rel_url=None,
         alpha_spans=[],
         speaker_clips={"SPEAKER_00": [(clip, "line.wav")]},
     )
     seq = ET.fromstring(xml).find("sequence")
+    assert [el.text for el in seq.iter("width")] == ["320", "320"]
     rate = int(seq.findtext("rate/timebase")) * (1000 / 1001 if seq.findtext("rate/ntsc") == "TRUE" else 1)
     assert int(seq.findtext("duration")) / rate == pytest.approx(600.0, abs=0.02)
     assert int(seq.findtext("media/audio/track/clipitem/start")) / rate == pytest.approx(500.0, abs=0.02)
 
 
 def test_probe_reports_a_rotated_phone_video_as_displayed(tmp_path: Path) -> None:
-    stored = _make_test_mp4(tmp_path / "stored.mp4", w=320, h=180, dur_s=0.2)
+    stored = _make_test_mp4(tmp_path / "stored.mp4", w=240, h=180, dur_s=0.2, sar="4/3")
     phone = tmp_path / "phone.mp4"
     run_ffmpeg(["-display_rotation", "90", "-i", str(stored), "-c", "copy", str(phone)])
     info = probe_video_stream_info(phone)
-    assert (info.width, info.height) == (180, 320)
+    assert (info.width, info.height) == (180, 240)
+    assert info.frame_size == (180, 320)
 
 
 def test_probe_uses_the_stream_rate_when_there_is_no_average(tmp_path: Path) -> None:
@@ -483,29 +487,32 @@ def test_probe_uses_the_stream_rate_when_there_is_no_average(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_proxy", "expected_normalized"),
+    ("source", "sar", "expected_proxy", "expected_normalized"),
     [
-        ((360, 720), (320, 640), (360, 720)),
-        ((720, 360), (640, 320), (720, 360)),
-        ((161, 91), (160, 90), (160, 90)),
-        ((91, 161), (90, 160), (90, 160)),
+        ((360, 720), "1/1", (320, 640), (360, 720)),
+        ((720, 360), "1/1", (640, 320), (720, 360)),
+        ((161, 91), "1/1", (160, 90), (160, 90)),
+        ((91, 161), "1/1", (90, 160), (90, 160)),
+        ((240, 160), "8/9", (240, 180), (240, 180)),  # the pixel shapes of 4:3 and 16:9 NTSC DV
+        ((240, 160), "32/27", (284, 160), (284, 160)),
     ],
 )
 def test_proxy_and_normalized_video_sizes(
-    tmp_path: Path, source: tuple[int, int], expected_proxy: tuple[int, int], expected_normalized: tuple[int, int]
+    tmp_path: Path, source: tuple[int, int], sar: str, expected_proxy: tuple[int, int], expected_normalized: tuple[int, int]
 ) -> None:
-    src = _make_test_mp4(tmp_path / "src.mp4", w=source[0], h=source[1], fps="30/1", dur_s=0.2)
+    src = _make_test_mp4(tmp_path / "src.mp4", w=source[0], h=source[1], fps="30/1", dur_s=0.2, sar=sar)
     normalized = tmp_path / "normalized.mp4"
     normalize_video_to_25fps_bt709(src, normalized)
     proxy = transcode_director_proxy(src, tmp_path / "proxy.mp4")
     sizes = [(info.width, info.height) for info in map(probe_video_stream_info, (proxy, normalized))]
     assert sizes == [expected_proxy, expected_normalized]
+    assert probe_video_stream_info(src).frame_size == expected_normalized
 
 
 @pytest.mark.parametrize("burn_subtitles", [False, True])
 def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: bool) -> None:
     source = tmp_path / "screen.webm"
-    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=161x91:r=25:d=0.4", "-c:v", "libvpx", str(source)])
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=161x91:r=25:d=0.4,setsar=4/3", "-c:v", "libvpx", str(source)])
     srt = tmp_path / "o'brien [a,b]:c" / "subtitles.srt"
     srt.parent.mkdir()
     srt.write_text("1\n00:00:00,000 --> 00:00:00,400\nHola\n", encoding="utf-8")
@@ -518,9 +525,9 @@ def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: 
         subtitle_lang="es",
     )
     streams = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(final)], text=True
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", str(final)], text=True
     )
-    assert streams.split() == (["h264", "aac"] if burn_subtitles else ["h264", "aac", "mov_text"])
+    assert streams.split() == ["h264,214,90", "aac", *([] if burn_subtitles else ["mov_text,N/A,N/A"])]
 
 
 def test_final_mp4_is_not_recompressed_when_the_disk_is_full(tmp_path: Path) -> None:

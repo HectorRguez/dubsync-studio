@@ -38,6 +38,14 @@ class VideoStreamInfo:
     fps_num: int
     fps_den: int
     duration_s: float
+    pixel_aspect: float = 1.0
+
+    @property
+    def frame_size(self) -> tuple[int, int]:
+        """Even, square-pixel size that `FRAME_SIZE_FILTER` gives the lip-synced video and its overlays."""
+        width = int(self.width * max(1, self.pixel_aspect) + 0.5)
+        height = int(self.height / min(1, self.pixel_aspect) + 0.5)
+        return width // 2 * 2, height // 2 * 2
 
     @property
     def fps(self) -> float:
@@ -60,7 +68,7 @@ class AlphaOverlaySpan:
 
 
 def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -> VideoStreamInfo:
-    """Probe displayed width and height, exact rational frame rate, and duration via ffprobe."""
+    """Probe decoded width and height, pixel shape, exact rational frame rate, and duration via ffprobe."""
     cmd = [
         ffprobe_bin,
         "-v",
@@ -68,7 +76,8 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:format=duration",
+        "stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration"
+        ":stream_side_data=rotation:format=duration",
         "-of",
         "json",
         str(video_path),
@@ -80,8 +89,9 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
     st = data["streams"][0]
     w = int(st["width"])
     h = int(st["height"])
+    sar_w, sar_h = map(int, st.get("sample_aspect_ratio", "1:1").split(":"))
     if any(sd.get("rotation", 0) % 180 == 90 for sd in st.get("side_data_list", [])):
-        w, h = h, w  # phones store portrait video as rotated landscape frames
+        w, h, sar_w, sar_h = h, w, sar_h, sar_w  # phones store portrait video as rotated landscape frames
     for key in ("avg_frame_rate", "r_frame_rate"):
         num, den = map(int, st[key].split("/"))
         if num > 0 and den > 0 and num / den <= 240.0:
@@ -90,7 +100,9 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
         num, den = 25, 1
 
     dur_raw = data.get("format", {}).get("duration") or st.get("duration") or 0.0
-    return VideoStreamInfo(width=w, height=h, fps_num=num, fps_den=den, duration_s=max(0.0, float(dur_raw)))
+    return VideoStreamInfo(
+        width=w, height=h, fps_num=num, fps_den=den, duration_s=max(0.0, float(dur_raw)), pixel_aspect=sar_w / sar_h
+    )
 
 
 def convert_wav_48k_24bit(src_wav: Path, dst_wav: Path, *, ffmpeg_bin: str = "ffmpeg") -> Path:
@@ -295,6 +307,7 @@ def build_fcp7_xml(
     # Editors place clips at the declared rate, which only approximates the average rate of a variable-rate source
     rate = tb * 1000 / 1001 if vinfo.is_ntsc else tb
     total_frames = max(1, int(round(vinfo.duration_s * rate)))
+    width, height = vinfo.frame_size
 
     xmeml = ET.Element("xmeml", version="5")
     seq = ET.SubElement(xmeml, "sequence")
@@ -312,8 +325,8 @@ def build_fcp7_xml(
     vfmt = ET.SubElement(video, "format")
     sc = ET.SubElement(vfmt, "samplecharacteristics")
     _add_rate(sc)
-    ET.SubElement(sc, "width").text = str(vinfo.width)
-    ET.SubElement(sc, "height").text = str(vinfo.height)
+    ET.SubElement(sc, "width").text = str(width)
+    ET.SubElement(sc, "height").text = str(height)
     ET.SubElement(sc, "pixelaspectratio").text = "square"
 
     file_counter = 0
@@ -347,8 +360,8 @@ def build_fcp7_xml(
         if is_video:
             fv = ET.SubElement(fm, "video")
             fsc = ET.SubElement(fv, "samplecharacteristics")
-            ET.SubElement(fsc, "width").text = str(vinfo.width)
-            ET.SubElement(fsc, "height").text = str(vinfo.height)
+            ET.SubElement(fsc, "width").text = str(width)
+            ET.SubElement(fsc, "height").text = str(height)
         else:
             fa = ET.SubElement(fm, "audio")
             ET.SubElement(fa, "channelcount").text = "2"

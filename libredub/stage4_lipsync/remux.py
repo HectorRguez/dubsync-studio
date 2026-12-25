@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from libredub.common.ffmpeg import EVEN_SIZE_FILTER, run_ffmpeg
+from libredub.common.ffmpeg import FRAME_SIZE_FILTER, run_ffmpeg
 
 ISO639_1_TO_2: dict[str, str] = {
     "en": "eng",
@@ -81,7 +81,7 @@ def remux_high_quality_audio(
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
             "BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=24"
         )
-        video = ["-vf", f"{EVEN_SIZE_FILTER},subtitles='{escaped_srt}':force_style='{force_style}'", *h264]
+        video = ["-vf", f"{FRAME_SIZE_FILTER},subtitles='{escaped_srt}':force_style='{force_style}'", *h264]
     else:
         video = ["-c:v", "copy"]
         try:  # does MP4 accept this codec? One frame is enough to know, and nothing is written
@@ -90,7 +90,7 @@ def remux_high_quality_audio(
                 ffmpeg_bin=ffmpeg_bin,
             )
         except RuntimeError:
-            video = ["-vf", EVEN_SIZE_FILTER, *h264]
+            video = ["-vf", FRAME_SIZE_FILTER, *h264]
         if has_subtitles:
             inputs += ["-i", str(subtitle_srt)]
             maps += ["-map", "2:0"]
