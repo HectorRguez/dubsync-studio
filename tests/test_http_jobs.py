@@ -236,8 +236,22 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         r_ambig = client.get(voice["files"]["ambiguous_shots_jpg"], headers=auth)
         assert r_ambig.status_code == 200 and r_ambig.content[:2] == b"\xff\xd8"
 
-        # 4. Render with face_overrides.json + nle_bundle=true
-        overrides = {"assignments": [{"shot_id": 0, "speaker_id": "SPEAKER_00", "track_id": 1}]}
+        # 4. Overrides that match nothing in this job are refused before any GPU work
+        override = {"shot_id": 0, "speaker_id": "SPEAKER_00", "track_id": 1}
+        for bad, reason in (
+            ({**override, "shot_id": 9}, "Shots of 'SPEAKER_00': [0]"),
+            ({**override, "speaker_id": "SPEAKER_0"}, "Speakers in shot 0: ['SPEAKER_00']"),
+            ({**override, "track_id": 7}, "[0, 1]"),
+            ({**override, "track_id": "left"}, "integer or null track_id"),
+            ({"shot_id": 0, "speaker_id": "SPEAKER_00", "track": 1}, "integer or null track_id"),
+        ):
+            r_bad = client.post(f"/v1/jobs/{job_id}/render", headers=auth, json={"assignments": [bad]})
+            assert r_bad.status_code == 400 and reason in r_bad.json()["error"]
+        assert client.post(f"/v1/jobs/{job_id}/render", headers=auth, json={"overrides": [override]}).status_code == 400
+        assert worker.rendered_jobs == []
+
+        # 5. Render with face_overrides.json + nle_bundle=true
+        overrides = {"assignments": [override]}
         r_render = client.post(
             f"/v1/jobs/{job_id}/render?nle_bundle=true",
             headers={**auth, "Content-Type": "application/json"},
@@ -255,8 +269,8 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
 
         # Malformed overrides are refused without replacing the stored ones
         for bad, error in (
-            ({"assignments": [{"shot_id": "one", "speaker_id": "S"}]}, "Invalid face_overrides"),
-            ({"assignments": [{"shot_id": None, "speaker_id": "S"}]}, "Invalid face_overrides"),
+            ({"assignments": [{"shot_id": "one", "speaker_id": "S"}]}, "Face override"),
+            ({"assignments": [{"shot_id": None, "speaker_id": "S"}]}, "Face override"),
             ({"nle_bundle": True, "enable_subtitles": False}, "enable_subtitles"),
         ):
             r_bad = client.post(f"/v1/jobs/{job_id}/render", headers=auth, json=bad)
@@ -294,7 +308,7 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         r_otioz = client.get(ren["files"]["timeline_otioz"], headers=auth)
         assert r_otioz.status_code == 200 and r_otioz.content[:2] == b"PK"
 
-        # 5. Raw binary upload for prepare (curl --data-binary style)
+        # 6. Raw binary upload for prepare (curl --data-binary style)
         r_prep2 = client.post(
             "/v1/jobs/prepare?src=en&filename=raw_clip.mp4",
             headers=auth,
@@ -304,7 +318,7 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         assert worker.prepare_calls[-1]["transcribe"] is False
         job_id_2 = r_prep2.json()["job_id"]
 
-        # 6. Delete jobs & verify 404 afterwards
+        # 7. Delete jobs & verify 404 afterwards
         assert client.delete(f"/v1/jobs/{job_id}", headers=auth).status_code == 200
         assert client.get(ren["files"]["final_dubbed_mp4"], headers=auth).status_code == 404
         assert client.delete(f"/v1/jobs/{job_id_2}", headers=auth).status_code == 200
@@ -478,6 +492,40 @@ def test_ambiguous_shots_beyond_one_sheet_get_another(http_job_env, monkeypatch:
             assert client.post(f"/v1/jobs/{job_id}/render", json=overrides).status_code == 200
             voice = client.post(f"/v1/jobs/{job_id}/voice", content=SAMPLE_VTT.encode("utf-8")).json()
             assert voice["ambiguous_shots_count"] == listed
+
+
+def test_face_overrides_must_match_the_script_and_survive_its_edits(http_job_env) -> None:
+    base_url, token, worker, _store, tmp_path = http_job_env
+    worker.raw_tracks = _two_face_tracks(worker.kf_jpg, n_shots=3, shot_frames=25)
+    mp4_bytes = _make_mp4(tmp_path / "clip.mp4").read_bytes()
+    line_a = "WEBVTT\n\nNOTE libredub: v1 | src=en | tgt=es\n\n00:00.200 --> 00:00.900\n<v A>Hola.</v>\n"
+    line_b = "\n00:02.200 --> 00:02.900\n<v B>Hola.</v>\n"
+
+    def _entry(shot_id: int, speaker_id: str, track_id: int = 0) -> dict[str, Any]:
+        return {"shot_id": shot_id, "speaker_id": speaker_id, "track_id": track_id}
+
+    with httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {token}"}, timeout=60.0) as client:
+        job_id = client.post("/v1/jobs/prepare", content=mp4_bytes).json()["job_id"]
+        voice_url, render_url = f"/v1/jobs/{job_id}/voice", f"/v1/jobs/{job_id}/render"
+        assert client.post(voice_url, content=(line_a + line_b).encode()).json()["ambiguous_shots_count"] == 2
+
+        # Shot 1 exists and so does A, but A does not speak in it
+        r_bad = client.post(render_url, json=[_entry(1, "A"), _entry(2, "B")])
+        assert r_bad.status_code == 400 and "Shots of 'A': [0]" in r_bad.json()["error"]
+        assert client.post(render_url, json=[_entry(0, "A"), _entry(2, "B")]).status_code == 200
+
+        # Refused overrides do not replace the saved ones
+        assert client.post(render_url, json=[_entry(0, "A", 7)]).status_code == 400
+        # A saved entry for a line that left the script blocks nothing
+        assert client.post(voice_url, content=line_a.encode()).json()["ambiguous_shots_count"] == 0
+        assert client.post(render_url).status_code == 200
+        assert [j["shot_id"] for j in worker.rendered_jobs] == [0]
+
+        # It is an error while a shot is still open: here B was renamed
+        renamed = (line_a + line_b).replace("<v B>", "<v C>")
+        assert client.post(voice_url, content=renamed.encode()).json()["ambiguous_shots_count"] == 2
+        r_open = client.post(render_url)
+        assert r_open.status_code == 400 and "Speakers in shot 2: ['C']" in r_open.json()["error"]
 
 
 def test_contact_sheet_accepts_any_speaker_name(tmp_path: Path) -> None:

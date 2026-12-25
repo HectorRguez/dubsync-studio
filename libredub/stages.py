@@ -80,22 +80,60 @@ def _build_overview_contact_sheet(raw_tracks: dict[str, Any], out_jpg: Path, *, 
     return out_jpg
 
 
+class FaceOverridesError(ValueError):
+    """A face override that cannot apply to this video and script."""
+
+
 def parse_face_overrides(path: Path) -> dict[tuple[int, str], int | None]:
     """Load agent-supplied face overrides (`{"assignments": [{"shot_id", "speaker_id", "track_id"}]}`)."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise FaceOverridesError(f"{path.name} is not valid JSON: {exc}") from exc
+    entries = raw["assignments"] if isinstance(raw, dict) and "assignments" in raw else raw
+    if entries and not isinstance(entries, list):
+        raise FaceOverridesError('Face overrides must look like {"assignments": [...]}')
     out: dict[tuple[int, str], int | None] = {}
-    entries = raw.get("assignments") if isinstance(raw, dict) else (raw if isinstance(raw, list) else None)
-    if isinstance(entries, list):
-        for item in entries:
-            if not isinstance(item, dict) or "shot_id" not in item:
-                continue
-            sid = int(item["shot_id"])
-            spk = str(item.get("speaker_id") or "").strip()
-            if not spk:
-                continue
-            tid = item.get("track_id")
+    for item in entries or []:
+        try:
+            sid, spk, tid = int(item["shot_id"]), str(item["speaker_id"]).strip(), item["track_id"]
             out[(sid, spk)] = None if tid is None else int(tid)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FaceOverridesError(
+                f"Face override {item} needs an integer shot_id, a speaker_id and an integer or null track_id"
+            ) from exc
     return out
+
+
+def _load_face_overrides(
+    path: Path, candidates: list[dict[str, Any]]
+) -> tuple[dict[tuple[int, str], int | None], list[str]]:
+    """Return the face overrides for lines spoken in these shots, and a message for each entry without such a line."""
+    tracks = {
+        (int(c["shot_id"]), str(sp["speaker_id"])): [int(tr["track_id"]) for tr in c["tracks"]]
+        for c in candidates
+        for sp in c["active_speakers"]
+    }
+    overrides: dict[tuple[int, str], int | None] = {}
+    unmatched: list[str] = []
+    for (sid, spk), tid in parse_face_overrides(path).items():
+        if (sid, spk) not in tracks:
+            unmatched.append(
+                f"{path.name}: shot_id {sid} has no face to lip-sync for speaker_id {spk!r}. "
+                f"Speakers in shot {sid}: {[s for i, s in tracks if i == sid]}. "
+                f"Shots of {spk!r}: {[i for i, s in tracks if s == spk]}."
+            )
+        elif tid is not None and tid not in tracks[sid, spk]:
+            raise FaceOverridesError(
+                f"{path.name}: track_id {tid} for shot {sid}, {spk!r} is not one of {tracks[sid, spk]}"
+            )
+        else:
+            overrides[(sid, spk)] = tid
+    return overrides, unmatched
+
+
+def _all_settled(ambiguous: list[dict[str, Any]], overrides: dict[tuple[int, str], int | None]) -> bool:
+    return all((int(c["shot_id"]), str(sp["speaker_id"])) in overrides for c in ambiguous for sp in c["active_speakers"])
 
 
 def _preload_next_engine(gpu: GPUClient, target: str, *, caller_owns_gpu: bool) -> None:
@@ -228,14 +266,15 @@ def _load_prepare_state(work_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]
 
 def _classify_faces(
     raw_tracks: dict[str, Any], segments: list[SpeechSegment]
-) -> tuple[dict[tuple[int, str], int | None], list[dict], dict]:
+) -> tuple[list[dict], dict[tuple[int, str], int | None], list[dict], dict]:
     """Light-ASD face routing. Voice flags ambiguous shots with it, and render must reach the same result."""
     turns = build_speaker_render_turns(
         segments,
         total_frames=int(raw_tracks.get("total_frames") or 0),
         cut_indices=raw_tracks.get("cut_indices") or [],
     )
-    return classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns))
+    candidates = build_shot_routing_candidates(raw_tracks, turns)
+    return candidates, *classify_shots_by_asd(candidates)
 
 
 def run_voice_stage(
@@ -317,15 +356,15 @@ def run_voice_stage(
     # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
     # Re-runs report 0 once face_overrides.json settles every shot. Until then list them all, settled ones too:
     # the agent's next face_overrides.json replaces this one.
-    _clear, unclear, _asd_stats = _classify_faces(raw_tracks, placed_segments)
+    candidates, _clear, unclear, _asd_stats = _classify_faces(raw_tracks, placed_segments)
     existing_overrides_path = work_dir / "face_overrides.json"
     if unclear and existing_overrides_path.exists():
         try:
-            existing_ov = parse_face_overrides(existing_overrides_path)
-            if all((int(c["shot_id"]), str(sp["speaker_id"])) in existing_ov for c in unclear for sp in c["active_speakers"]):
+            existing_ov, _unmatched = _load_face_overrides(existing_overrides_path, candidates)
+            if _all_settled(unclear, existing_ov):
                 unclear = []
-        except (ValueError, TypeError) as exc:
-            log(f"Warning: ignoring unreadable {existing_overrides_path.name} ({exc}).")
+        except FaceOverridesError as exc:
+            log(f"Warning: ignoring {existing_overrides_path.name} ({exc}).")
     ambig_jpg = work_dir / "ambiguous_shots.jpg"
     ambig_json = work_dir / "ambiguous_shots.json"
     for stale in (ambig_json, *work_dir.glob("ambiguous_shots*.jpg")):
@@ -442,11 +481,14 @@ def run_render_stage(
     target_lang = str(vstate["target_lang"])
 
     # Resolve faces: Light-ASD clear + agent face_overrides.json
-    clear, _unclear, asd_stats = _classify_faces(raw_tracks, segments)
+    candidates, clear, unclear, asd_stats = _classify_faces(raw_tracks, segments)
     overrides: dict[tuple[int, str], int | None] = {}
     ov_path = face_overrides_path or (work_dir / "face_overrides.json")
     if ov_path.exists():
-        overrides = parse_face_overrides(ov_path)
+        overrides, unmatched = _load_face_overrides(ov_path, candidates)
+        # A saved file may hold entries for lines the script no longer has: harmless unless a shot is still open.
+        if unmatched and (face_overrides_path or not _all_settled(unclear, overrides)):
+            raise FaceOverridesError(unmatched[0])
         log(f"Loaded {len(overrides)} face override(s) from {ov_path.name}.")
 
     faces = {**clear, **overrides}

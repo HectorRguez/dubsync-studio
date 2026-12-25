@@ -20,7 +20,7 @@ from typing import Any, Iterator
 
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
-from libredub.stages import parse_face_overrides, run_prepare_stage, run_render_stage, run_voice_stage
+from libredub.stages import FaceOverridesError, run_prepare_stage, run_render_stage, run_voice_stage
 
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -271,17 +271,10 @@ class JobStore:
         jdir = self._job_dir(job_id)
         src_video = self._load_source_video(jdir)
         work_dir = jdir / "work"
-        ov_path: Path | None = None
+        ov_path = work_dir / "face_overrides.json"
+        saved_overrides = ov_path.read_bytes() if ov_path.exists() else None
         if face_overrides_obj is not None:
-            ov_path = work_dir / "face_overrides.json"
-            # Later voice and render calls read this file, so replace it only with one that parses.
-            draft = ov_path.with_suffix(".tmp")
-            draft.write_text(json.dumps(face_overrides_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-            try:
-                parse_face_overrides(draft)
-            except (TypeError, ValueError) as exc:
-                raise JobError(400, f"Invalid face_overrides: {exc}") from exc
-            draft.replace(ov_path)
+            ov_path.write_text(json.dumps(face_overrides_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
         cfg = Settings.from_env()
         gpu = GPUClient(_worker=worker, backend_name="local_gpu")
@@ -290,13 +283,17 @@ class JobStore:
                 src_video,
                 work_dir,
                 cfg,
-                face_overrides_path=ov_path,
+                face_overrides_path=ov_path if face_overrides_obj is not None else None,
                 nle_bundle=nle_bundle,
                 enable_subtitles=enable_subtitles,
                 burn_subtitles=burn_subtitles,
                 gpu_client=gpu,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, FaceOverridesError) as exc:
+            # Later voice and render calls use this file, so refused overrides must not replace good ones.
+            ov_path.unlink(missing_ok=True)
+            if saved_overrides is not None:
+                ov_path.write_bytes(saved_overrides)
             raise JobError(400, str(exc)) from exc
 
         paths = {
