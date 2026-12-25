@@ -339,7 +339,7 @@ def _pick_keyframe_rel(tracks_obs: list[dict[int, tuple]], obs_ranges: list[list
 
     def _visible(k: int) -> tuple[int, float]:
         faces = [obs[k] for obs in tracks_obs if k in obs]
-        valid = sum(1 for fc in faces if len(fc) < 8 or fc[7] is None or _landmarks_plausible(fc[2:6], fc[7]))
+        valid = sum(1 for fc in faces if _landmarks_plausible(fc[2:6], fc[7]))
         area = sum((float(fc[4]) - float(fc[2])) * (float(fc[5]) - float(fc[3])) for fc in faces)
         return valid, area
 
@@ -558,7 +558,7 @@ def _extract_tracks_and_asd_gpu(
     n_frames = len(all_frame_faces)
     t_det = time.monotonic() - t_det0
 
-    cuts = _merge_scene_cuts(raw_cuts, cand_diffs, all_frame_faces, n_frames, full_w, frame_stride=1, min_cut_gap=8)
+    cuts = _merge_scene_cuts(raw_cuts, cand_diffs, all_frame_faces, n_frames, full_w)
     shot_bounds = [(cuts[i], cuts[i + 1] if i + 1 < len(cuts) else n_frames) for i in range(len(cuts))]
 
     # Pass 2: Standard 25 fps OC-SORT tracking inside each shot

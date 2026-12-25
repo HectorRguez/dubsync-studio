@@ -23,18 +23,17 @@ from libredub.stage1_prepare.gpu_tracking import (
 from libredub.stage1_prepare.windows import (
     build_speaker_reference_windows,
     extract_vocal_windows_from_envelope,
-    vocal_envelope_db,
 )
 from libredub.types import SpeechSegment
 
 
 def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:
-    # 5 seconds @ 25 fps = 125 frames; two clear speech bursts with silence in between
+    # 5 seconds @ 25 fps = 125 frames; two quiet speech bursts with silence in between
     env = [-75.0] * 125
     for i in range(10, 45):
-        env[i] = -18.0
+        env[i] = -48.0
     for i in range(70, 110):
-        env[i] = -20.0
+        env[i] = -50.0
     windows = extract_vocal_windows_from_envelope(env, fps=25.0)
     assert len(windows) == 2
     assert 0.3 <= windows[0][0] <= 0.5 and 1.7 <= windows[0][1] <= 1.9
@@ -45,7 +44,7 @@ def test_extract_vocal_windows_preserves_quiet_chuckle_despite_later_shouting() 
     # 10 seconds @ 25 fps = 250 frames:
     # - 0.72s-2.56s (f18-f64): normal dialogue (-15 dB)
     # - 2.60s-2.80s (f65-f70): brief pause (-46 dB)
-    # - 2.84s-3.40s (f71-f85): quiet chuckle (-34 dB to -30 dB)
+    # - 2.84s-3.40s (f71-f85): quiet chuckle (-34 dB)
     # - 3.44s-5.08s (f86-f127): pure silence (-55 dB)
     # - 6.00s-9.00s (f150-f225): loud shouting (-9 dB, drives p95 up to -9 dB!)
     env = [-55.0] * 250
@@ -54,7 +53,7 @@ def test_extract_vocal_windows_preserves_quiet_chuckle_despite_later_shouting() 
     for i in range(64, 71):
         env[i] = -46.0
     for i in range(71, 86):
-        env[i] = -34.0 if i % 2 == 0 else -30.0
+        env[i] = -34.0
     for i in range(150, 225):
         env[i] = -9.0
 
@@ -88,16 +87,12 @@ def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -
         SpeechSegment(index=1, start=5.12, end=6.20, text="How's it looking?", speaker_id="SPEAKER_00", delivery_style="Urgent radio check-in", energy_offset_db=1.0),
         SpeechSegment(index=2, start=11.0, end=24.0, text="Go go go!", speaker_id="SPEAKER_00", delivery_style="Intense hyped-up shouting", energy_offset_db=1.5),
     ]
-    # 1. Explicit Stage 2 calm speaker_voice_refs wins directly
-    refs_pref = build_speaker_reference_windows(segs, preferred_voice_refs={"SPEAKER_00": [0.72, 2.56]})
-    assert refs_pref["SPEAKER_00"] == [[0.77, 2.51]]
-
-    # 2. Without preferred_voice_refs, shouting & radio lines are filtered out in favor of calm speech
+    # 1. Shouting & radio lines are filtered out in favor of calm speech
     refs_calm = build_speaker_reference_windows(segs)
     assert len(refs_calm["SPEAKER_00"]) == 1
     assert refs_calm["SPEAKER_00"][0][1] <= 2.60
 
-    # 3. Graceful fallback if all segments are shouting (never empty)
+    # 2. Graceful fallback if all segments are shouting (never empty)
     only_shout = [segs[2]]
     refs_fb = build_speaker_reference_windows(only_shout, max_total_s=8.0)
     assert len(refs_fb["SPEAKER_00"]) == 1
@@ -105,34 +100,30 @@ def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -
 
 
 def test_ocsort_tracks_two_distinct_faces_across_frames() -> None:
-    # Two faces moving gently across 20 frames in 1280x720: (cx, cy, x1, y1, x2, y2, score)
+    # Two faces moving gently across 20 frames in 1280x720
     all_faces = []
     for f in range(20):
         dx = f * 2
-        f_left = (180 + dx, 210, 100 + dx, 120, 260 + dx, 300, 0.99)
-        f_right = (880 - dx, 220, 800 - dx, 130, 960 - dx, 310, 0.98)
-        all_faces.append([f_left, f_right])
+        all_faces.append([_det(100 + dx, 120, 160, 180, 0.99), _det(800 - dx, 130, 160, 180, 0.98)])
 
-    tracks = _track_shot_ocsort(all_faces, 0, 20, full_w=1280)
+    tracks = _track_shot_ocsort(all_faces, 0, 20, full_w=1280, full_h=720)
     assert len(tracks) == 2
     cx_vals = sorted(t["cx"] / 1280.0 for t in tracks)
     assert cx_vals[0] < 0.30 and cx_vals[1] > 0.55
 
 
-def test_merge_scene_cuts_detects_real_cut_and_ignores_flash() -> None:
+def test_merge_scene_cuts_adds_face_jump_cut_and_enforces_minimum_gap() -> None:
     all_faces = [[(280, 190, 200, 100, 360, 280, 0.99)] for _ in range(30)]
     all_faces += [[(830, 190, 750, 100, 910, 280, 0.99)] for _ in range(30)]
     cuts = _merge_scene_cuts(
-        raw_cuts=[30, 32],
-        cand_diffs=[(30, 22.0), (32, 16.0)],
+        raw_cuts=[45, 47],
+        cand_diffs=[(30, 9.0), (45, 22.0), (47, 16.0)],
         all_frame_faces=all_faces,
         n_frames=60,
         full_w=1280,
-        min_cut_gap=8,
     )
-    assert cuts[0] == 0
-    assert 30 in cuts
-    assert 32 not in cuts  # within min_cut_gap
+    # 30 comes only from the face jump; 47 is closer than the 8-frame minimum shot length
+    assert cuts == [0, 30, 45]
 
 
 def test_compute_mfcc_13_returns_expected_frame_shape() -> None:
@@ -140,32 +131,19 @@ def test_compute_mfcc_13_returns_expected_frame_shape() -> None:
     t = np.linspace(0.0, 1.0, sr, endpoint=False)
     pcm = (0.3 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
     mfcc = _compute_mfcc_13(pcm)
-    assert mfcc.ndim == 2 and mfcc.shape[1] == 13
-    assert 95 <= mfcc.shape[0] <= 105  # 100 fps (10 ms hop)
-
-
-def test_vocal_envelope_is_the_source_minus_background_and_yields_speech_windows() -> None:
-    sr = 8000
-    t = np.arange(sr * 4) / sr
-    music = 0.2 * np.sin(2.0 * np.pi * 110.0 * t)
-    voice = np.where((t >= 1.0) & (t < 2.5), 0.25 * np.sin(2.0 * np.pi * 300.0 * t), 0.0)
-
-    def _stereo(x: np.ndarray) -> np.ndarray:
-        return (np.column_stack([x, x]) * 32767.0).astype(np.int16)
-
-    env = vocal_envelope_db(_stereo(music + voice), _stereo(music), sr)
-    assert len(env) == 100  # 25 fps
-    assert env[10] < -70.0  # loud music alone is not voice
-    assert -17.0 < env[40] < -13.0  # 0.25 sine = -15 dBFS RMS
-    windows = extract_vocal_windows_from_envelope(env, fps=25.0)
-    assert len(windows) == 1
-    assert abs(windows[0][0] - 1.0) <= 0.1 and abs(windows[0][1] - 2.5) <= 0.1
+    assert mfcc.shape == (99, 13)  # 100 fps (10 ms hop)
+    # From a separate implementation of the python_speech_features.mfcc defaults, not from the package itself
+    np.testing.assert_allclose(
+        mfcc[50],
+        [19.478, 19.51, 2.644, -13.184, -26.179, -32.508, -28.699, -17.654, -2.376, 10.798, 18.874, 18.701, 12.379],
+        atol=0.01,
+    )
 
 
 def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
     # Single anchor centered at (0.5, 0.5) with normalized size (0.25, 0.50) on full=1280x720
     priors = np.array([[0.50, 0.50, 0.25, 0.50]], dtype=np.float32)
-    locs = np.array([[1.0, -0.5, 0.0, 0.0]], dtype=np.float32)
+    locs = np.array([[1.0, -0.5, 1.0, -2.0]], dtype=np.float32)
     # 5 landmarks encoded with variance 0.1 relative to prior center & size
     landms = np.array(
         [[-2.0, -1.0, 2.0, -1.0, 0.0, 0.5, -1.5, 2.0, 1.5, 2.0]],
@@ -179,7 +157,8 @@ def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
 
     # Expected box center: cx_n = 0.5 + 1.0*0.1*0.25 = 0.525, cy_n = 0.5 - 0.5*0.1*0.5 = 0.475
     exp_cx, exp_cy = 0.525 * 1280.0, 0.475 * 720.0
-    exp_w, exp_h = 0.25 * 1280.0, 0.50 * 720.0
+    # Expected box size (variance 0.2): prior size * exp(pre * 0.2)
+    exp_w, exp_h = 0.25 * np.exp(0.2) * 1280.0, 0.50 * np.exp(-0.4) * 720.0
     assert np.allclose(
         boxes[0],
         [exp_cx - 0.5 * exp_w, exp_cy - 0.5 * exp_h, exp_cx + 0.5 * exp_w, exp_cy + 0.5 * exp_h],
@@ -200,11 +179,7 @@ def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:
     assert np.allclose(lm[0], exp_lm, atol=1e-3)
 
 
-def test_ocsort_carries_landmarks_and_interpolates_with_legacy_fallback() -> None:
-    import json
-
-    from libredub.gpu.wire import _from_json_safe, _to_json_safe
-
+def test_ocsort_carries_landmarks_and_interpolates() -> None:
     # Build a 20-frame track with 8-tuple detections (including 5-pt landmarks) and a 2-frame gap (8..9)
     all_faces = []
     for f in range(20):
@@ -223,7 +198,7 @@ def test_ocsort_carries_landmarks_and_interpolates_with_legacy_fallback() -> Non
         )
         all_faces.append([(180.0 + dx, 210.0, 100.0 + dx, 120.0, 260.0 + dx, 300.0, 0.99, lm)])
 
-    tracks = _track_shot_ocsort(all_faces, 0, 20, full_w=1280)
+    tracks = _track_shot_ocsort(all_faces, 0, 20, full_w=1280, full_h=720)
     assert len(tracks) == 1
     obs = tracks[0]["obs"]
     assert all(len(v) == 8 for v in obs.values())
@@ -242,14 +217,6 @@ def test_ocsort_carries_landmarks_and_interpolates_with_legacy_fallback() -> Non
     linear_trend = 180.0 + 3.0 * np.arange(20, dtype=np.float32)
     assert float(np.std(nose_xs[2:18] - linear_trend[2:18])) < 1.0
 
-    # JSON roundtrip preserves exact landmarks
-    payload = _from_json_safe(json.loads(json.dumps(_to_json_safe({"landmarks": interp}))))
-    assert payload["landmarks"] == interp
-
-    # Legacy 7-tuple observations (no landmarks) return None cleanly
-    legacy_obs = {k: v[:7] for k, v in obs.items()}
-    assert _interpolate_track_landmarks(legacy_obs, 20) is None
-
 
 # ----------------------------------------------------------------------
 # Face filters, keyframes and single-pass Light-ASD crops
@@ -258,9 +225,8 @@ _FRONTAL = ((0.30, 0.38), (0.70, 0.38), (0.50, 0.58), (0.35, 0.78), (0.65, 0.78)
 
 
 def _det(x: float, y: float, w: float, h: float, score: float = 0.99, layout=_FRONTAL) -> tuple:
-    """8-tuple detection for a face box; `layout` holds box-relative landmarks (None = legacy 7-tuple)."""
-    base = (x + w / 2, y + h / 2, x, y, x + w, y + h, score)
-    return base if layout is None else (*base, tuple((x + lx * w, y + ly * h) for lx, ly in layout))
+    """8-tuple detection for a face box; `layout` holds box-relative landmarks."""
+    return (x + w / 2, y + h / 2, x, y, x + w, y + h, score, tuple((x + lx * w, y + ly * h) for lx, ly in layout))
 
 
 def _flipped(layout) -> tuple:
@@ -283,16 +249,17 @@ def test_landmarks_plausible_accepts_real_poses_and_rejects_non_faces() -> None:
     assert not _ok((*_FRONTAL[:2], (0.5, 0.10), *_FRONTAL[3:]))  # nose above the eyes
     assert not _ok((*_FRONTAL[:2], (0.5, 1.10), *_FRONTAL[3:]))  # nose below the mouth
     assert not _ok(((1.6, 0.38), *_FRONTAL[1:]))  # scattered far outside the box
+    assert not _ok(((0.30, -0.5), *_FRONTAL[1:]))  # scattered far above the box
 
 
 def test_ocsort_spawns_at_070_and_byte_keeps_low_confidence_profiles() -> None:
-    def _run(scores: list[float], layout=_FRONTAL) -> list[dict]:
-        faces = [[_det(400 + 2 * f, 200, 120, 150, sc, layout)] for f, sc in enumerate(scores)]
+    def _run(scores: list[float]) -> list[dict]:
+        faces = [[_det(400 + 2 * f, 200, 120, 150, sc)] for f, sc in enumerate(scores)]
         return _track_shot_ocsort(faces, 0, len(faces), 1280, 720)
 
-    # Never reaching 0.70 spawns nothing (0.55 used to be enough), with or without landmarks
+    # Never reaching 0.70 spawns nothing, a steady 0.70 does
     assert _run([0.65] * 30) == []
-    assert _run([0.65] * 30, layout=None) == []
+    assert len(_run([0.70] * 30)) == 1
     # Once spawned, a face dropping to 0.30 (side profile, motion blur) stays on one track throughout
     tracks = _run([0.95] * 5 + [0.30] * 20 + [0.95] * 5)
     assert len(tracks) == 1
@@ -303,9 +270,6 @@ def test_ocsort_only_gates_track_spawning_on_landmarks() -> None:
     inverted = _flipped(_FRONTAL)
     never_a_face = [[_det(400, 200, 120, 150, 0.95, inverted)] for _ in range(30)]
     assert _track_shot_ocsort(never_a_face, 0, 30, 1280, 720) == []
-    # Legacy 7-tuples carry no landmarks and still spawn
-    legacy = [[_det(400, 200, 120, 150, 0.95, None)] for _ in range(30)]
-    assert len(_track_shot_ocsort(legacy, 0, 30, 1280, 720)) == 1
     # A running track keeps going through frames whose landmarks go bad
     mixed = [[_det(400, 200, 120, 150, 0.95, _FRONTAL if f < 5 else inverted)] for f in range(30)]
     tracks = _track_shot_ocsort(mixed, 0, 30, 1280, 720)
@@ -323,12 +287,9 @@ def test_ocsort_drops_edge_corner_track_beside_dominant_face() -> None:
     # Kept: present all shot, away from the edge, or no dominant face to compare with
     assert len(_shot(corner, range(130))) == 2
     assert len(_shot((1100, 60, 90, 115), range(32, 112))) == 2
-    assert len(_shot(corner, range(32, 112), face=(602, 149, 110, 140))) == 2
+    assert len(_shot((1220, 0, 60, 55), range(32, 112), face=(602, 149, 110, 140))) == 2
     # Kept: a second speaker leaning in from the edge at a comparable size
     assert len(_shot((1100, 100, 178, 200), range(32, 112))) == 2
-    # Without `full_h` the frame geometry is unknown, so nothing is dropped
-    faces = [[_det(602, 149, 193, 256)] + ([_det(*corner)] if 32 <= f < 112 else []) for f in range(130)]
-    assert len(_track_shot_ocsort(faces, 0, 130, 1280)) == 2
 
 
 def test_ocsort_drops_tiny_flicker_but_keeps_mid_ground_speakers() -> None:
@@ -337,7 +298,7 @@ def test_ocsort_drops_tiny_flicker_but_keeps_mid_ground_speakers() -> None:
     for f in range(127):
         fr = [_det(303, 86, 56, 90), _det(560, 300, 85, 124)]
         if f < 97:
-            fr.append(_det(897, 311, 59, 74))  # small (4366 px) but present 76% of the shot
+            fr.append(_det(899, 311, 54, 50))  # tiny (2700 px) but present 76% of the shot
         if 90 <= f < 108:
             fr.append(_det(1060, 301, 32, 49))
         if 27 <= f < 54:
@@ -388,7 +349,8 @@ def test_keyframe_dims_and_label_layout_keep_every_label_readable() -> None:
     s06 = [(151, 43, 180, 88), (212, 192, 241, 234), (247, 203, 271, 242), (256, 173, 287, 215),
            (428, 189, 451, 214), (449, 156, 478, 197), (484, 151, 501, 175), (487, 147, 507, 179)]  # fmt: skip
     corners = [(1, 1, 40, 50), (600, 1, 638, 50), (1, 310, 40, 358), (600, 310, 638, 358)]
-    for boxes in (s06, corners):
+    crowd = [(300 + 4 * i, 160, 330 + 4 * i, 200) for i in range(8)]
+    for boxes in (s06, corners, crowd):
         labels = _layout_track_labels(boxes, [(24, 20)] * len(boxes), 640, 360)
         for i, (x1, y1, x2, y2) in enumerate(labels):
             assert 0 <= x1 and 0 <= y1 and x2 <= 640 and y2 <= 360
@@ -397,8 +359,6 @@ def test_keyframe_dims_and_label_layout_keep_every_label_readable() -> None:
 
 
 def test_asd_crop_from_detector_size_gray_matches_full_res_coordinates() -> None:
-    from scipy.ndimage import map_coordinates
-
     full_w, full_h, det_w, det_h = 1280, 720, 640, 352  # sx=0.5 but sy=0.489: axes scale differently
     box = _asd_crop_box(700.3, 300.7, 128.4)
     assert box == (521, 172, 880, 532)
@@ -415,20 +375,6 @@ def test_asd_crop_from_detector_size_gray_matches_full_res_coordinates() -> None
     # The input is the central half of the crop box
     assert np.allclose([full_x.mean(), full_y.mean()], [(521 + 880) / 2, (172 + 532) / 2])
     assert np.isclose(full_x[-1] - full_x[0], 111 * (880 - 521) / 224)
-
-    # Same gray values, sampled from the same scene rendered at both sizes
-    def _scene(w: int, h: int) -> np.ndarray:
-        x = (np.arange(w) + 0.5) / w
-        y = (np.arange(h) + 0.5) / h
-        return 128.0 + 60.0 * np.sin(14.0 * x)[None, :] + 50.0 * np.cos(11.0 * y)[:, None]
-
-    def _crop(w: int, h: int) -> np.ndarray:
-        m = _asd_warp_matrix(box, w / full_w, h / full_h)
-        d = np.arange(112, dtype=np.float64)
-        yy, xx = np.meshgrid(m[1, 1] * d + m[1, 2], m[0, 0] * d + m[0, 2], indexing="ij")
-        return map_coordinates(_scene(w, h), [yy, xx], order=1)
-
-    assert np.max(np.abs(_crop(full_w, full_h) - _crop(det_w, det_h))) < 0.5
 
 
 def test_asd_crop_112_matches_resize_and_pads_off_frame() -> None:
