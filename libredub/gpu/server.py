@@ -24,6 +24,7 @@ from libredub.gpu.jobs import (
     guess_content_type,
     parse_bool_flag,
     parse_multipart_form,
+    validate_job_id,
 )
 from libredub.gpu.weights import ensure_all_weights
 from libredub.gpu.wire import _b64d, _b64e, _to_json_safe
@@ -57,6 +58,9 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | No
         return {"ok": True, "status": "ready"}
     if act == "ensure_weights":
         return {"ok": True, "result": ensure_all_weights()}
+
+    if "stage_job_id" in payload:
+        payload = {**payload, "stage_job_id": validate_job_id(payload["stage_job_id"])}
 
     w = worker or get_worker()
 
@@ -263,6 +267,10 @@ def create_http_server(
 
         def do_POST(self) -> None:
             if not self._check_auth():
+                return
+            # Without a token, any web page open in the user's browser could POST here.
+            if not token and self.headers.get("Sec-Fetch-Site") == "cross-site":
+                self._send_json(403, {"ok": False, "error": "cross-site browser requests need LIBREDUB_WORKER_TOKEN"})
                 return
             path, qs = self._parse_url()
             clean = path.rstrip("/")

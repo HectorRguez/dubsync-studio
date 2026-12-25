@@ -22,7 +22,7 @@ from libredub.config import Settings
 from libredub.gpu.client import GPUClient
 from libredub.stages import run_prepare_stage, run_render_stage, run_voice_stage
 
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _EXTRA_MIME: dict[str, str] = {
@@ -50,6 +50,14 @@ class JobError(Exception):
         super().__init__(message)
         self.status = int(status)
         self.message = str(message)
+
+
+def validate_job_id(job_id: Any) -> str:
+    """Job ids name a directory on the worker, so only plain names are allowed."""
+    jid = str(job_id or "").strip()
+    if not _JOB_ID_RE.match(jid):
+        raise JobError(400, f"Invalid job_id: {job_id!r}")
+    return jid
 
 
 def parse_bool_flag(val: Any, default: bool = False) -> bool:
@@ -109,14 +117,8 @@ class JobStore:
         self.root_dir = (root_dir or default_root).resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
-    def _validate_job_id(self, job_id: str) -> str:
-        jid = str(job_id or "").strip()
-        if not _JOB_ID_RE.match(jid):
-            raise JobError(400, f"Invalid job_id: {job_id!r}")
-        return jid
-
     def _job_dir(self, job_id: str, *, must_exist: bool = True) -> Path:
-        jid = self._validate_job_id(job_id)
+        jid = validate_job_id(job_id)
         jdir = (self.root_dir / jid).resolve()
         if not jdir.is_relative_to(self.root_dir) or jdir == self.root_dir:
             raise JobError(400, f"Invalid job_id: {job_id!r}")

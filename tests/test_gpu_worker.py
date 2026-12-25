@@ -6,9 +6,12 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
+import httpx
 import pytest
 
 import libredub.gpu.worker as worker_mod
+from libredub.gpu.jobs import JobStore
+from libredub.gpu.server import create_http_server
 from libredub.gpu.worker import LibreDubWorker
 
 
@@ -105,3 +108,49 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
 
     assert worker.cleanup_job("j1") is True
     assert not (worker._local_jobs_dir / "j1").exists()
+
+
+@pytest.fixture
+def http(worker: LibreDubWorker, tmp_path: Path) -> Iterator[httpx.Client]:
+    """The documented local setup: a worker reachable over HTTP without a token."""
+    httpd = create_http_server("127.0.0.1", 0, worker=worker, job_store=JobStore(tmp_path / "jobs"))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    with httpx.Client(base_url=f"http://127.0.0.1:{httpd.server_address[1]}", timeout=30.0) as client:
+        yield client
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_rpc_job_ids_cannot_reach_outside_the_job_folder(
+    worker: LibreDubWorker, http: httpx.Client, tmp_path: Path
+) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    inside = worker._local_jobs_dir / "libredub_0123456789"
+    inside.mkdir()
+
+    def _post(action: str, job_id: str) -> httpx.Response:
+        payload = {"stage_job_id": job_id, "video_b64": "QUJD", "fallback_video_b64": "QUJD"}
+        return http.post("/rpc", json={"action": action, "payload": payload})
+
+    for action in ("cleanup", "render", "convert_voices", "prepare"):
+        for job_id in (str(models), "../staged_jobs", "..", ".", ""):
+            r = _post(action, job_id)
+            assert r.status_code == 400 and "Invalid job_id" in r.json()["error"], (action, job_id, r.text)
+    assert models.is_dir() and not list(models.iterdir())
+    assert list(worker._local_jobs_dir.iterdir()) == [inside] and not list(inside.iterdir())
+
+    assert _post("render", inside.name).status_code == 200
+    assert _post("cleanup", inside.name).json() == {"ok": True, "removed": True}
+    assert not inside.exists()
+
+
+def test_web_pages_cannot_post_to_a_worker_without_a_token(worker: LibreDubWorker, http: httpx.Client) -> None:
+    staged = worker._local_jobs_dir / "j1"
+    staged.mkdir()
+    body = '{"action": "cleanup", "payload": {"stage_job_id": "j1"}}'
+    # What a browser sends for `fetch(url, {method: "POST", mode: "no-cors", body})` from another site.
+    headers = {"Content-Type": "text/plain;charset=UTF-8", "Origin": "https://evil.example"}
+    assert http.post("/rpc", content=body, headers={**headers, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert staged.is_dir()
+    assert http.post("/rpc", content=body).json() == {"ok": True, "removed": True}
