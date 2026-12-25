@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from libredub.common.speech import base_lang
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
 
 WHISPER_MODEL_ID = "openai/whisper-large-v3-turbo"
@@ -76,7 +77,7 @@ def transcribe_whisper_turbo(
         device=run_device,
     )
     gen_kwargs: dict[str, Any] = {"task": "transcribe"}
-    lang_clean = (source_lang or "").strip().lower()
+    lang_clean = base_lang(source_lang)  # Whisper rejects regional codes
     if lang_clean and lang_clean != "auto":
         gen_kwargs["language"] = lang_clean
 

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -24,11 +27,38 @@ from libredub.stage1_prepare.gpu_tracking import (
     _merge_scene_cuts,
     _track_shot_ocsort,
 )
+from libredub.stage1_prepare.gpu_whisper import transcribe_whisper_turbo
 from libredub.stage1_prepare.windows import (
     build_speaker_reference_windows,
     extract_vocal_windows_from_envelope,
 )
 from libredub.types import SpeechSegment
+
+
+@pytest.mark.parametrize(
+    ("source_lang", "asked"),
+    [("en-US", "en"), ("zh_CN", "zh"), ("English", "english"), ("auto", None), ("", None)],
+)
+def test_whisper_gets_the_source_language_without_its_region(
+    monkeypatch: pytest.MonkeyPatch, source_lang: str, asked: str | None
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _pipe(_audio: dict[str, Any], *, generate_kwargs: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        seen.append(generate_kwargs)
+        return {"text": "Hi", "chunks": [{"text": "Hi", "timestamp": (0.0, 0.4)}]}
+
+    model = SimpleNamespace(from_pretrained=lambda *_a, **_k: SimpleNamespace(to=lambda _d: None))
+    processor = SimpleNamespace(from_pretrained=lambda _id: SimpleNamespace(tokenizer=None, feature_extractor=None))
+    transformers = SimpleNamespace(
+        AutoModelForSpeechSeq2Seq=model, AutoProcessor=processor, pipeline=lambda *_a, **_k: _pipe
+    )
+    torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False), float32=None)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "soundfile", SimpleNamespace(read=lambda *_a, **_k: ([0.0], 16000)))
+    transcribe_whisper_turbo(Path("vocals.wav"), source_lang=source_lang)
+    assert seen[0].get("language") == asked
 
 
 def test_extract_vocal_windows_from_envelope_adaptive_threshold() -> None:
