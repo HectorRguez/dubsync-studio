@@ -181,7 +181,7 @@ def assemble_timeline_and_mix(
     3. One gain (`[-12, +12] dB`) and limiter masters the mix; the dry vocals get the same gain.
     """
     duration = max(0.5, total_duration_s)
-    has_bg = bool(bg_stem_wav and bg_stem_wav.exists())
+    has_bg = bg_stem_wav is not None
     raw_vocals = output_wav.with_name(f"{output_wav.stem}_raw_timeline.wav")
     premaster = output_wav.with_name(f"{output_wav.stem}_premaster.wav")
     pcm_out = ["-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]

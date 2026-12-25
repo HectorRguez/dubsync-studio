@@ -23,7 +23,7 @@ from libredub.config import Settings
 from libredub.gpu.client import GPUClient
 from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.worker import LibreDubWorker
-from libredub.stages import run_prepare_stage, run_voice_stage
+from libredub.stages import run_prepare_stage, run_render_stage, run_voice_stage
 
 WAIT_S = 30.0
 
@@ -100,6 +100,9 @@ class _StubWorker:
     def preload_engine(self, target: str) -> bool:
         self.preloads.append(target)
         return True
+
+    def cleanup_job(self, _stage_job_id: str) -> None:
+        pass
 
 
 class _LocalWavStubWorker(_StubWorker):
@@ -246,6 +249,29 @@ def _run_voice(
     script = work_dir / "dub_script.vtt"
     script.write_text(SCRIPT_VTT, encoding="utf-8")
     return worker, run_voice_stage(clip, script, work_dir, Settings(), gpu_client=_client(worker))
+
+
+def test_voice_finds_the_background_of_a_moved_work_folder_or_stops(
+    fake_proxy: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes
+) -> None:
+    worker, _res = _run_voice(monkeypatch, tmp_path, clip, bg_flac, flagged=1)
+    moved = (tmp_path / "work").rename(tmp_path / "moved")
+    backgrounds: list[Path] = []
+    synthesis = stages_mod.run_voice_synthesis
+    monkeypatch.setattr(
+        stages_mod, "run_voice_synthesis", lambda segs, bg, *a, **k: backgrounds.append(bg) or synthesis(segs, bg, *a, **k)
+    )
+    run_voice_stage(clip, moved / "dub_script.vtt", moved, Settings(), gpu_client=_client(worker))
+    assert backgrounds == [moved / "bg_stem.wav"]
+
+    backgrounds[0].unlink()
+    with pytest.raises(FileNotFoundError, match="bg_stem.wav.*Run `libredub prepare"):
+        run_voice_stage(clip, moved / "dub_script.vtt", moved, Settings(), gpu_client=_client(worker))
+    with pytest.raises(FileNotFoundError, match="bg_stem.wav.*Run `libredub prepare"):
+        run_render_stage(clip, moved, Settings(), nle_bundle=True, gpu_client=_client(worker))
+    _write_silent_wav(tmp_path / "out.wav")
+    res = run_render_stage(clip, moved, Settings(), gpu_client=_client(worker))  # the mix already has the background
+    assert Path(res["final_dubbed_mp4"]).exists()
 
 
 def test_voice_preloads_tbdub_once_timing_is_clean(

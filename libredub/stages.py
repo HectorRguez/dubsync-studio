@@ -222,7 +222,6 @@ def run_prepare_stage(
     state = {
         "job_id": job_id,
         "duration_s": round(duration_s, 3),
-        "bg_wav": str(bg_wav),
         "vocal_rms_10hz_db": stats.get("vocals_rms_10hz_db"),
         "speech_windows": [[round(a, 2), round(b, 2)] for a, b in speech_windows],
         "shot_boundaries": shot_boundaries,
@@ -251,14 +250,15 @@ def run_prepare_stage(
     return summary
 
 
-def _load_prepare_state(work_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _load_prepare_state(work_dir: Path, *, needs_background: bool) -> tuple[dict[str, Any], dict[str, Any]]:
     prep_dir = work_dir / "prepare"
     state_p = prep_dir / "state.json"
     tracks_p = prep_dir / "raw_tracks.json"
-    if not state_p.exists() or not tracks_p.exists():
-        raise FileNotFoundError(
-            f"Prepared Stage 1 state not found in {prep_dir}. Run `libredub prepare <video> --out {work_dir}` first."
-        )
+    for p in (state_p, tracks_p, *([work_dir / "bg_stem.wav"] if needs_background else [])):
+        if not p.exists():
+            raise FileNotFoundError(
+                f"Prepared Stage 1 file not found: {p}. Run `libredub prepare <video> --out {work_dir}` first."
+            )
     state = json.loads(state_p.read_text(encoding="utf-8"))
     raw_tracks = _from_json_safe(json.loads(tracks_p.read_text(encoding="utf-8")))
     return state, raw_tracks
@@ -299,7 +299,7 @@ def run_voice_stage(
     gpu = gpu_client or create_gpu_client(settings)
     if not (work_dir / "prepare" / "state.json").exists():
         run_prepare_stage(source_video, work_dir, settings, gpu_client=gpu)
-    prep_state, raw_tracks = _load_prepare_state(work_dir)
+    prep_state, raw_tracks = _load_prepare_state(work_dir, needs_background=True)
 
     options = DubOptions(
         source_lang=parsed.source_lang or "en",
@@ -312,7 +312,6 @@ def run_voice_stage(
 
     video_bytes = source_video.read_bytes()
     job_id = str(prep_state["job_id"])
-    bg_wav = Path(prep_state["bg_wav"])
     duration_s = float(prep_state["duration_s"])
 
     engine = VoiceEngine(
@@ -327,7 +326,7 @@ def run_voice_stage(
     )
     voice = run_voice_synthesis(
         parsed.segments,
-        bg_wav,
+        work_dir / "bg_stem.wav",
         work_dir,
         engine=engine,
         options=options,
@@ -458,7 +457,7 @@ def run_render_stage(
     """Run Stage 4 TBDub lip-sync, audio remux, subtitles, and optional NLE bundle from cached Stages 1 & 3."""
     t0 = time.monotonic()
 
-    prep_state, raw_tracks = _load_prepare_state(work_dir)
+    prep_state, raw_tracks = _load_prepare_state(work_dir, needs_background=nle_bundle)
     voice_state_p = work_dir / "voice" / "voice_state.json"
     if not voice_state_p.exists():
         raise FileNotFoundError(
@@ -475,7 +474,6 @@ def run_render_stage(
     dubbed_audio_wav = Path(vstate["dubbed_audio_wav"])
     dubbed_vocals_dry_wav = Path(vstate["dubbed_vocals_dry_wav"])
     speaker_dry_tracks = {k: Path(v) for k, v in vstate["speaker_dry_tracks"].items()}
-    bg_wav = Path(prep_state["bg_wav"])
     job_id = str(prep_state["job_id"])
     duration_s = float(prep_state["duration_s"])
     target_lang = str(vstate["target_lang"])
@@ -560,7 +558,7 @@ def run_render_stage(
                 work_dir / "nle_bundle",
                 source_video=source_video,
                 target_lang=target_lang,
-                bg_stem_wav=bg_wav,
+                bg_stem_wav=work_dir / "bg_stem.wav",
                 speaker_dry_tracks=speaker_dry_tracks,
                 aligned_clips=aligned_clips,
                 alpha_overlays=overlays,
