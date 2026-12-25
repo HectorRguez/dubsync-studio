@@ -110,7 +110,7 @@ class VoiceEngine:
 
     # -- Lines -------------------------------------------------------------
     def synthesize_batches(
-        self, anchors: dict[str, Anchor], batches: list[TTSBatch], pass_tag: str
+        self, anchors: dict[str, Anchor], batches: list[TTSBatch]
     ) -> tuple[dict[int, Path], dict[str, Any]]:
         """Return `{batch index: wav}`, sending only uncached lines to Drama 3. Failed lines are absent."""
         anchor_hash = {spk: hashlib.sha256(wav).hexdigest()[:16] for spk, (wav, _text) in anchors.items()}
@@ -123,14 +123,14 @@ class VoiceEngine:
         hits = len(batches) - len(misses)
         stats: dict[str, Any] = {"usd": 0.0}
         if hits:
-            self._log(f"Stage 3 (pass {pass_tag or 'v1'}): reusing {hits}/{len(batches)} cached line(s).")
+            self._log(f"Stage 3 (lines): reusing {hits}/{len(batches)} cached line(s).")
         if misses:
             speakers = {b.speaker_id for b in misses}
             wavs, stats = self._gpu.synthesize_drama3(
                 {spk: {"wav_bytes": wav, "text": text} for spk, (wav, text) in anchors.items() if spk in speakers},
                 [
                     {
-                        "key": f"{pass_tag}_{b.index}",
+                        "key": str(b.index),
                         "speaker_id": b.speaker_id,
                         "text": b.text,
                         "delivery_style": b.delivery_style,
@@ -139,7 +139,7 @@ class VoiceEngine:
                 ],
             )
             for b in misses:
-                wav = wavs.get(f"{pass_tag}_{b.index}")
+                wav = wavs.get(str(b.index))
                 if wav:
                     _write_atomic(path_by_idx[b.index], wav)
         ready = {idx: path for idx, path in path_by_idx.items() if path.exists()}

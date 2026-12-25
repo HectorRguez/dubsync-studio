@@ -102,7 +102,7 @@ def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path) -> No
     gpu = _FakeGPU()
     res = _dub(gpu, tmp_path, _script())
     assert gpu.anchors_created == 2
-    assert res.feedback_stats["flagged_count"] == 1
+    assert res.flagged_count == 1
     report = json.loads((tmp_path / "voice" / "timing_report.json").read_text(encoding="utf-8"))
     assert report["flagged"][0]["batch_index"] == 2
     assert report["flagged"][0]["direction"] == "tighten"

@@ -1,4 +1,4 @@
-"""Stage 3 — Pause-preserving clause coalescing and Drama 3 text/tag preparation."""
+"""Stage 3 — Pause-preserving clause coalescing."""
 
 from __future__ import annotations
 
@@ -47,8 +47,6 @@ def _join_batch_texts(segs: Sequence[SpeechSegment]) -> str:
     pieces: list[str] = []
     for i, seg in enumerate(segs):
         txt = (seg.translated_text or seg.text).strip()
-        if not txt:
-            continue
         if pieces:
             prev_seg = segs[i - 1]
             gap = seg.start - prev_seg.end
@@ -86,8 +84,6 @@ def coalesce_tts_batches(
     large energy jumps, or comfortable duration ceilings.
     """
     ordered = sorted(segments, key=lambda s: (s.start, s.end, s.index))
-    if not ordered:
-        return []
 
     by_speaker: dict[str, list[SpeechSegment]] = {}
     for seg in ordered:
@@ -161,129 +157,3 @@ def coalesce_tts_batches(
         )
     batches.sort(key=lambda b: (b.start, b.end, b.index))
     return batches
-
-
-def _split_rewritten_text_across_segments(
-    new_text: str,
-    segs: Sequence[SpeechSegment],
-) -> dict[int, str]:
-    """Map a rewritten batch's `translated_text` cleanly back onto its constituent SpeechSegments."""
-    cleaned = new_text.strip()
-    if not segs or not cleaned:
-        return {}
-    if len(segs) == 1:
-        return {segs[0].index: cleaned}
-    words = cleaned.split()
-    if len(words) <= len(segs):
-        out: dict[int, str] = {}
-        for i, seg in enumerate(segs):
-            out[seg.index] = words[i] if i < len(words) else ""
-        return {k: v for k, v in out.items() if v}
-
-    weights = [max(0.1, float(s.duration)) for s in segs]
-    total_w = sum(weights)
-    out = {}
-    cursor = 0
-    for i, seg in enumerate(segs):
-        if i == len(segs) - 1:
-            chunk = words[cursor:]
-        else:
-            rem_segs = len(segs) - 1 - i
-            rem_words = len(words) - cursor
-            want = max(1, int(round(len(words) * (weights[i] / total_w))))
-            take = min(want, max(1, rem_words - rem_segs))
-            chunk = words[cursor : cursor + take]
-            cursor += take
-        out[seg.index] = " ".join(chunk).strip()
-    return {k: v for k, v in out.items() if v}
-
-
-
-def _clean_text_for_drama3(text: str) -> str:
-    """Strip inline tags and brackets into clean verbatim speech text for anchor selection."""
-    t = re.sub(r"\[[^\]]*\]", " ", text)
-    t = re.sub(r"\s*<short pause>\s*", ", ", t, flags=re.IGNORECASE)
-    t = re.sub(r"\s*<breath>\s*", ", ", t, flags=re.IGNORECASE)
-    t = re.sub(r"<[^>]+>", " ", t)
-    t = re.sub(r",\s*,+", ",", t)
-    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
-    t = re.sub(r"([¡¿])\s+", r"\1", t)
-    t = re.sub(r"^[,.;:\s]+", "", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
-
-
-_TARGET_LANG_ANCHOR_PAD: dict[str, str] = {
-    "es": "Hoy vamos a repasar cada detalle paso a paso con total claridad y naturalidad.",
-    "en": "Today we are going to walk through every detail clearly and naturally step by step.",
-    "fr": "Aujourd'hui, nous allons passer en revue chaque détail avec clarté et naturel.",
-    "de": "Heute gehen wir jedes Detail Schritt für Schritt klar und natürlich durch.",
-    "pt": "Hoje vamos analisar cada detalhe passo a passo com toda a clareza e naturalidade.",
-    "it": "Oggi vedremo ogni dettaglio passo dopo passo con grande chiarezza e naturalezza.",
-    "zh": "今天我们将清晰自然地一步步了解每一个重要细节。",
-    "ja": "今日はすべての重要なポイントをわかりやすく自然な口調で順番にご紹介します。",
-    "ko": "오늘은 모든 중요한 내용을 자연스럽고 또렷하게 하나씩 살펴보겠습니다.",
-}
-
-
-def select_speaker_anchor_text(spk_batches: Sequence[TTSBatch], target_lang: str) -> str:
-    """Pick a clean, complete-sentence ~5-8s target-language anchor text for Setup B cloning.
-
-    Avoids mid-word/mid-sentence slicing (which causes onset stutters) and ensures speakers with
-    only short exclamations still get a rich >=55-char anchor for high-fidelity Fish Drama 3 cloning.
-    """
-    lang_key = (target_lang or "en").strip().lower().split("-")[0].split("_")[0]
-    min_chars = 22 if lang_key in {"zh", "ja", "ko"} else 55
-    ideal_chars = 48 if lang_key in {"zh", "ja", "ko"} else 125
-    max_chars = 95 if lang_key in {"zh", "ja", "ko"} else 230
-
-    cleaned: list[str] = []
-    for b in spk_batches:
-        txt = _clean_text_for_drama3(b.text)
-        if txt:
-            cleaned.append(txt)
-
-    # 1. Prefer a single COMPLETE sentence/batch already in the sweet spot [min_chars, max_chars]
-    #    (avoiding trailing mid-sentence fragments like "... where I'd say, well" which trigger slow hesitant pacing)
-    in_band = [t for t in cleaned if min_chars <= len(t) <= max_chars]
-    if in_band:
-        complete_in_band = [t for t in in_band if _ends_sentence(t)]
-        pool = complete_in_band if complete_in_band else in_band
-        return min(pool, key=lambda t: abs(len(t) - ideal_chars))
-
-    # 2. If a single batch is longer than max_chars, cleanly take its first 1-2 complete sentences
-    long_ones = [t for t in cleaned if len(t) > max_chars]
-    if long_ones:
-        best = long_ones[0]
-        parts = re.split(r"(?<=[.!?。！？])\s+", best)
-        acc = ""
-        for p in parts:
-            cand = f"{acc} {p}".strip() if acc else p.strip()
-            if len(cand) <= max_chars:
-                acc = cand
-                if len(acc) >= min_chars:
-                    return acc
-            elif not acc:
-                # Single very long clause: trim at comma/space boundary cleanly
-                cut = p[:max_chars]
-                comma = max(cut.rfind(","), cut.rfind("，"), cut.rfind(" "))
-                return (cut[:comma] if comma >= min_chars else cut).strip().rstrip(",") + "."
-        if acc:
-            return acc
-
-    # 3. Combine short batches up to max_chars on clean sentence boundaries
-    combined = ""
-    for t in cleaned:
-        t_term = t if t[-1] in ".!?。！？" else f"{t}."
-        cand = f"{combined} {t_term}".strip() if combined else t_term
-        if len(cand) <= max_chars:
-            combined = cand
-        if len(combined) >= min_chars:
-            return combined
-
-    # 4. Speaker only has tiny lines (<min_chars): append a neutral native anchor sentence
-    pad_sent = _TARGET_LANG_ANCHOR_PAD.get(lang_key, _TARGET_LANG_ANCHOR_PAD["en"])
-    if combined:
-        return f"{combined} {pad_sent}".strip()
-    return pad_sent
-

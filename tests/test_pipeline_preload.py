@@ -218,7 +218,7 @@ def _run_voice(
     out = tmp_path / "out.wav"
     voice = SimpleNamespace(
         segment_placements={0: (0.2, 2.6)}, dubbed_audio_wav=out, dubbed_vocals_dry_wav=out, speaker_dry_tracks={},
-        aligned_clips=[], gpu_cost_usd=0.0, feedback_stats={"flagged_count": flagged},
+        aligned_clips=[], gpu_cost_usd=0.0, flagged_count=flagged,
     )
     monkeypatch.setattr(stages_mod, "run_voice_synthesis", lambda *_a, **_k: voice)
     worker = _StubWorker(bg_flac)

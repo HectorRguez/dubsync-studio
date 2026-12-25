@@ -43,9 +43,6 @@ class Settings:
     worker_token: str = ""
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
-    audio_target_lufs: float = AUDIO_TARGET_LUFS
-    audio_atempo_min: float = AUDIO_ATEMPO_MIN
-    audio_atempo_max: float = AUDIO_ATEMPO_MAX
 
     @classmethod
     def from_env(cls) -> "Settings":

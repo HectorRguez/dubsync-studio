@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import math
 import re
 from typing import TYPE_CHECKING, Mapping, Sequence
 
+from libredub.common.pcm import active_rms_db
 from libredub.types import SpeechSegment
 
 if TYPE_CHECKING:
@@ -75,20 +75,6 @@ def _is_strained_reference_segment(seg: SpeechSegment) -> bool:
     if any(tag in txt for tag in ("<laugh>", "<chuckle>", "<gasp>", "<whisper>")):
         return True
     return False
-
-
-def _segment_active_rms_db(
-    seg: SpeechSegment,
-    env_10hz_db: Sequence[float] | None,
-) -> float | None:
-    if not env_10hz_db:
-        return None
-    i0 = max(0, min(len(env_10hz_db) - 1, int(math.floor(float(seg.start) * 10.0))))
-    i1 = max(i0 + 1, min(len(env_10hz_db), int(math.ceil(float(seg.end) * 10.0))))
-    active = sorted(float(v) for v in env_10hz_db[i0:i1] if float(v) > -48.0)
-    if not active:
-        return None
-    return active[int(round((len(active) - 1) * 0.75))]
 
 
 def _subtract_overlaps(
@@ -169,7 +155,7 @@ def build_speaker_reference_windows(
         seg_rms: dict[int, float] = {}
         if source_vocal_rms_10hz_db:
             for seg in spk_segs:
-                val = _segment_active_rms_db(seg, source_vocal_rms_10hz_db)
+                val = active_rms_db(source_vocal_rms_10hz_db, seg.start, seg.end)
                 if val is not None:
                     seg_rms[seg.index] = val
         rms_vals = sorted(seg_rms.values())

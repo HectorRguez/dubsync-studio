@@ -1,4 +1,4 @@
-"""PCM16 WAV I/O and windowed RMS shared by Stage 3 timing and mixing (stdlib only)."""
+"""PCM16 WAV I/O and loudness helpers shared by Stage 1 and Stage 3 (stdlib only)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import math
 import warnings
 import wave
 from pathlib import Path
+from typing import Sequence
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", DeprecationWarning)
@@ -36,6 +37,15 @@ def write_pcm16(wav_path: Path, raw: bytes | bytearray, *, channels: int, sample
         wf.writeframes(raw)
 
 
+def fade_out(samples: array.array, channels: int, frames: int) -> None:
+    """Fade the last `frames` frames of interleaved PCM16 `samples` linearly to silence, in place."""
+    start = len(samples) - frames * channels
+    for i in range(frames):
+        gain = (frames - 1 - i) / frames
+        for p in range(start + i * channels, start + (i + 1) * channels):
+            samples[p] = int(round(samples[p] * gain))
+
+
 def window_rms(raw: bytes, win_bytes: int) -> list[float]:
     """RMS (0.0-1.0 full scale) of each consecutive `win_bytes` window, including a shorter last one."""
     if audioop is not None:
@@ -48,6 +58,16 @@ def window_rms(raw: bytes, win_bytes: int) -> list[float]:
         chunk = samples[off : off + step]
         out.append(math.sqrt(sum((v / 32768.0) ** 2 for v in chunk) / len(chunk)))
     return out
+
+
+def active_rms_db(
+    bins_db: Sequence[float], start_s: float, end_s: float, *, floor_db: float = -48.0
+) -> float | None:
+    """75th percentile of the 10 Hz dBFS bins between `start_s` and `end_s` that are above `floor_db`."""
+    i0 = max(0, min(len(bins_db) - 1, int(math.floor(start_s * 10.0))))
+    i1 = max(i0 + 1, min(len(bins_db), int(math.ceil(end_s * 10.0))))
+    active = sorted(float(v) for v in bins_db[i0:i1] if float(v) > floor_db)
+    return active[round((len(active) - 1) * 0.75)] if active else None
 
 
 def loud_windows(raw: bytes, win_bytes: int, threshold_db: float) -> list[bool]:

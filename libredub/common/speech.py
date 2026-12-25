@@ -3,29 +3,13 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 
-
-@dataclass(frozen=True)
-class SpeechPace:
-    """Typical spoken units per second for a language."""
-
-    unit: str
-    units_per_s: float
-
-
-_SPEECH_PACE: dict[str, SpeechPace] = {
-    "es": SpeechPace("syllables", 6.9),
-    "en": SpeechPace("syllables", 5.2),
-    "fr": SpeechPace("syllables", 6.5),
-    "de": SpeechPace("syllables", 6.0),
-    "it": SpeechPace("syllables", 6.9),
-    "pt": SpeechPace("syllables", 5.9),
-    "ja": SpeechPace("morae", 7.9),
-    "ko": SpeechPace("syllable blocks", 6.6),
-    "zh": SpeechPace("characters", 5.7),
+# Typical spoken units per second: syllables, except morae (ja), syllable blocks (ko) and characters (zh)
+_UNITS_PER_S: dict[str, float] = {
+    "es": 6.9, "en": 5.2, "fr": 6.5, "de": 6.0, "it": 6.9, "pt": 5.9,
+    "ja": 7.9, "ko": 6.6, "zh": 5.7,
 }
-_SPEECH_PACE_DEFAULT = SpeechPace("syllables", 6.3)
+_UNITS_PER_S_DEFAULT = 6.3
 _COMMA_PAUSE_S = 0.15
 _SENTENCE_PAUSE_S = 0.30
 
@@ -45,15 +29,13 @@ def strip_vocal_tags(text: str) -> str:
     return cleaned.strip()
 
 
-def get_speech_pace(target_lang: str) -> SpeechPace:
-    """Return the calibrated Stage 3 speech pace entry for `target_lang`."""
-    return _SPEECH_PACE.get((target_lang or "").lower(), _SPEECH_PACE_DEFAULT)
+def get_speech_pace(target_lang: str) -> float:
+    return _UNITS_PER_S.get((target_lang or "").lower(), _UNITS_PER_S_DEFAULT)
 
 
 def estimate_speech_units(text: str, target_lang: str) -> float:
     """Estimate spoken syllables/morae/characters (plus internal pauses and vocal tags) for `text`."""
-    pace = get_speech_pace(target_lang)
-    rate = pace.units_per_s
+    rate = get_speech_pace(target_lang)
     lang = (target_lang or "").lower()
 
     tag_units = 0.0

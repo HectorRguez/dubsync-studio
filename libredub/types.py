@@ -39,7 +39,6 @@ class AlignedClip:
     start_s: float
     end_s: float
     audio_path: Path
-    applied_atempo: float = 1.0
     speaker_id: str = ""
 
 
@@ -50,4 +49,3 @@ class DubOptions:
     source_lang: str = "en"
     target_lang: str = "es"
     accent: str = "Spain (Castilian Madrid)"
-    mix_room_tone: bool = True

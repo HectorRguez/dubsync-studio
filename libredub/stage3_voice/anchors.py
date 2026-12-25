@@ -14,10 +14,7 @@ import re
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping
-
-from libredub.config import Settings
-from libredub.stage3_voice.batching import TTSBatch
+from typing import Callable, Iterable, Mapping
 
 ANCHORS_DIR = Path(__file__).resolve().parents[1] / "assets" / "anchors"
 
@@ -168,25 +165,18 @@ def load_native_anchor(
 
 
 def build_native_anchors(
-    batches_by_speaker: dict[str, list[TTSBatch]],
-    out_dir: Path,
+    speaker_ids: Iterable[str],
     *,
     speaker_casting: Mapping[str, str],
     speaker_visuals: Mapping[str, str] | None = None,
-    source_lang: str = "",
     target_lang: str,
     accent: str = "",
-    settings: Settings | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> NativeAnchors:
     """Select one bundled, natural-pace native anchor per speaker (no GPU, no fallback)."""
-    del out_dir, source_lang, settings
-    if not batches_by_speaker:
-        return NativeAnchors()
-
     visuals = speaker_visuals or {}
     by_speaker: dict[str, tuple[Path, str]] = {}
-    for spk in sorted(batches_by_speaker):
+    for spk in sorted(speaker_ids):
         audio_path, text, locale, gender = load_native_anchor(
             target_lang,
             accent,

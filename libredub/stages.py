@@ -395,7 +395,7 @@ def run_voice_stage(
         "anchor_model": BUNDLED_ANCHOR_MODEL,
         "gpu_cost_usd": voice.gpu_cost_usd,
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
-        "flagged_timing_count": int(voice.feedback_stats.get("flagged_count") or 0),
+        "flagged_timing_count": voice.flagged_count,
         "timing_report_json": str(timing_report) if timing_report.exists() else None,
         "ambiguous_shots_count": len(unclear),
         "ambiguous_shots_jpg": ambig_jpg_out,
@@ -435,7 +435,10 @@ def run_render_stage(
     vstate = json.loads(voice_state_p.read_text(encoding="utf-8"))
 
     segments = [SpeechSegment(**s) for s in vstate["segments"]]
-    aligned_clips = [AlignedClip(**{**c, "audio_path": Path(c["audio_path"])}) for c in vstate["aligned_clips"]]
+    aligned_clips = [
+        AlignedClip(c["index"], c["start_s"], c["end_s"], Path(c["audio_path"]), c["speaker_id"])
+        for c in vstate["aligned_clips"]
+    ]
     placements = {int(k): (float(v[0]), float(v[1])) for k, v in vstate["segment_placements"].items()}
     dubbed_audio_wav = Path(vstate["dubbed_audio_wav"])
     dubbed_vocals_dry_wav = Path(vstate["dubbed_vocals_dry_wav"])
