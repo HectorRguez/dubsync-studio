@@ -86,6 +86,10 @@ class GPUClient:
             detail = exc.read().decode("utf-8", errors="replace")[:4000]
             raise RuntimeError(f"GPU worker HTTP {exc.code} on '{action}': {detail}") from exc
         except (OSError, http.client.HTTPException) as exc:
+            # The worker refuses a wrong token without reading the body, which cuts a large upload off before
+            # the 401 can be read. A tiny request that starts nothing gets that answer.
+            if isinstance(getattr(exc, "reason", exc), (BrokenPipeError, ConnectionResetError)) and action != "preload":
+                self._rpc("preload", {"target": ""})
             raise RuntimeError(f"Connection to the GPU worker at {self.worker_url} failed during '{action}': {exc}") from exc
         finally:
             done_evt.set()

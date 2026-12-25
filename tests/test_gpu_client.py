@@ -64,8 +64,9 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry(tmp_path: Path) -> None:
     th.start()
     try:
         bad_client = GPUClient(worker_url=f"http://127.0.0.1:{port}", worker_token="wrong")
-        with pytest.raises(RuntimeError, match="HTTP 401"):
-            bad_client.prepare(b"VID", stage_job_id="j1")
+        for video in (b"VID", bytes(30_000_000)):
+            with pytest.raises(RuntimeError, match="HTTP 401"):
+                bad_client.prepare(video, stage_job_id="j1")
 
         client = GPUClient(worker_url=f"http://127.0.0.1:{port}", worker_token=token)
         bg, stats, tracks = client.prepare(b"VIDEO123", stage_job_id="j1")
