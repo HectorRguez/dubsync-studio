@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import resource
 import subprocess
 import wave
@@ -233,11 +234,13 @@ style: angry
         ("<v B0>", " \n<v B0>\n \n"),
         ("WEBVTT\n\n", "WEBVTT\n"),
         ("WEBVTT\n\n", "```vtt\nWEBVTT\nKind: captions\nTranslated by Ana\n"),
+        ("00:00:03.000 --> 00:00:04.000", "00:00:03,000 --> 00:00:04,000"),
+        ("00:00:03.000 --> 00:00:04.000", "00:00:03 --> 00:00:04"),
         ("NOTE source: Two", "NOTE old takes:\n<v B0>Two.</v>\n- 00:03.500 -> 00:04.100\n1:00 → 1:05 tightened\n\nNOTE source: Two"),
     ],
     ids=[
         "as_documented", "note_touches_cue", "named_cue_id", "blank_line_with_spaces", "no_blank_lines",
-        "line_of_spaces_inside_cue", "header_touches_webvtt", "header_in_code_fence",
+        "line_of_spaces_inside_cue", "header_touches_webvtt", "header_in_code_fence", "srt_commas", "whole_seconds",
         "comment_with_old_cues",
     ],
 )
@@ -255,6 +258,32 @@ def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap:
     script = f"00:01.000 --> 00:02.000\nUn.\n{gap}NOTE source: Two\nstyle: angry\n{gap}2\n00:03.000 --> 00:04.000\nDeux.\n"
     segments = _parse_script(tmp_path, script).segments
     assert [(s.translated_text, s.text, s.delivery_style) for s in segments] == [("Un.", "Un.", ""), ("Deux.", "Two", "angry")]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "quoted"),
+    [
+        ("00:00:03.000 -->", "00:00:03;000 -->", "00:00:03;000 --> 00:00:04.000"),
+        ("00:00:03.000 -->", "[00:00:03.000 -->", "[00:00:03.000 --> 00:00:04.000"),
+        ("--> 00:00:04.000\n<v B0>", "-> 00:00:04.000\n", r"00:00:03.000 -> 00:00:04.000\nDeux."),
+        ("angry\n\n2\n00:00:03.000 -->", "angry\n2\n00:00:03.000 ->", "00:00:03.000 -> 00:00:04.000"),
+        ("angry\n\n2\n00:00:03.000 --> 00:00:04.000", "angry", "<v B0>Deux."),
+        ("\n\nNOTE source: Two\nstyle: angry\n\n2\n00:00:03.000 -->", "\n2\n[00:00:03.000 -->", "'[00:00:03.000 -->"),
+        ("\n\nNOTE source: Two\nstyle: angry\n\n2\n00:00:03.000 -->", "\n2\n00:00:03.000 →", "'00:00:03.000 → 00:00:04.000"),
+        ("Un.</v>", "Un.\n\nEncore.</v>", "Encore."),
+        ("Un.</v>", "Un.</v>\n\n3... 2... 1...", "3... 2... 1..."),
+        ("00:00:04.000\n", "00:00:04.000\n\n", "<v B0>Deux."),
+        ("00:00:04.000", "00:00:02.000", "00:00:03.000 --> 00:00:02.000"),
+    ],
+    ids=[
+        "bad_timestamp", "bracketed_timing", "short_arrow_untagged", "short_arrow_touches_note", "no_timing_under_note",
+        "bad_timing_touches_cue", "unicode_arrow_touches_cue", "second_paragraph", "countdown_without_timing", "blank_line_below_timing",
+        "ends_before_start",
+    ],
+)
+def test_script_cue_that_cannot_be_dubbed_as_written_is_reported(tmp_path: Path, old: str, new: str, quoted: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(quoted)):
+        _parse_script(tmp_path, _COMPACT_SCRIPT.replace(old, new))
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:

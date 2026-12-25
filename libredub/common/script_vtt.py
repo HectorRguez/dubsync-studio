@@ -21,12 +21,15 @@ from pathlib import Path
 from libredub.common.speech import strip_vocal_tags
 from libredub.types import SpeechSegment
 
-_TIMESTAMP = r"(?:\d{1,2}:)?\d{1,2}:\d{1,2}\.\d{1,3}"
+_TIMESTAMP = r"(?:\d{1,2}:)?\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?"
 _TIMESTAMP_LINE_RE = re.compile(rf"^(?P<start>{_TIMESTAMP})\s*-->\s*(?P<end>{_TIMESTAMP})(?:\s+.*)?$")
 _TIMING = rf"[ \t]*{_TIMESTAMP}[ \t]*-->"
+# Loose on purpose: also matches a timing line with a mistyped time or arrow, so that it can be reported
+_TIMING_LIKE = r"[^\w\s]?\d\S*[ \t]*(?:-->|(?:[-=–—]+[ \t]*>|→)[ \t]*\d+:)"
+_CUE_LINE = rf"[ \t]*(?:<v[.\s]|{_TIMING_LIKE})"
 _NOTE_KEY = r"(?i:source|style|energy|vocal)\s*[:=]"
 _NUMERIC_ID = r"(?:[ \t]*\d+[ \t]*\n)?"
-_HEADER_RE = re.compile(rf"\A(?:(?:```.*)?\s*(?i:WEBVTT).*(?:\n(?!NOTE\b|{_TIMING}).+)*)?")
+_HEADER_RE = re.compile(rf"\A(?:(?:```.*)?\s*(?i:WEBVTT).*(?:\n(?!NOTE\b|{_CUE_LINE}).+)*)?")
 _BLOCK_BREAK_RE = re.compile(
     rf"""
     \n(?:[ \t]*\n)+(?!NOTE\b|.*</?v\b).+\n(?={_TIMING})                     # blank line and cue id
@@ -37,7 +40,12 @@ _BLOCK_BREAK_RE = re.compile(
     """,
     re.VERBOSE,
 )
+_TIMING_LIKE_RE = re.compile(_TIMING_LIKE)
+_CUE_INSIDE_NOTE_RE = re.compile(rf"^(?:NOTE\s+)?{_NOTE_KEY}(?:.*\n)+?{_CUE_LINE}", re.MULTILINE)
 _VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.S)
+_NO_TIMING_ERROR = (
+    "Script text needs a timing line like 00:00:01.200 --> 00:00:03.480 directly above it (keep a comment in a NOTE block of its own)"
+)
 _RANGE_RE = re.compile(
     r"((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)\s*[-–]\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?|\d+(?:\.\d+)?)"
 )
@@ -57,10 +65,10 @@ class DubScriptPlan:
 
 
 def parse_vtt_timestamp(ts: str) -> float:
-    """Parse ``HH:MM:SS.mmm``, ``MM:SS.mmm``, or raw float seconds into seconds."""
+    """Parse ``HH:MM:SS.mmm`` (or SRT's ``,mmm``), ``MM:SS.mmm``, or raw float seconds into seconds."""
     seconds = 0.0
     for part in ts.split(":"):
-        seconds = seconds * 60.0 + float(part)
+        seconds = seconds * 60.0 + float(part.replace(",", "."))
     return seconds
 
 
@@ -112,6 +120,8 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             continue
 
         if first_line.startswith("NOTE"):
+            if _CUE_INSIDE_NOTE_RE.search(block):
+                raise ValueError(f"{_NO_TIMING_ERROR}: {block!r}")
             note_lines = block.splitlines()
             for nline in note_lines:
                 nl = nline.strip()
@@ -143,18 +153,22 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
         ts_match = _TIMESTAMP_LINE_RE.match(b_lines[0])
         if ts_match is None:
+            if re.search(r"\w", block) and not block.isdecimal():
+                raise ValueError(f"{_NO_TIMING_ERROR}: {block!r}")
             continue
 
         start_s = round(parse_vtt_timestamp(ts_match.group("start")), 3)
         end_s = round(parse_vtt_timestamp(ts_match.group("end")), 3)
         if end_s <= start_s:
-            end_s = round(start_s + 0.05, 3)
+            raise ValueError(f"Script cue must end after it starts: {b_lines[0]!r}")
 
         # Tolerate agent-authored `NOTE ...` lines accidentally placed inside a cue body
         # (below the timestamp) so metadata is parsed instead of spoken aloud by TTS.
         body_lines: list[str] = []
         trailing_meta: dict[str, str] = {}
         for ln in b_lines[1:]:
+            if _TIMING_LIKE_RE.match(ln):
+                raise ValueError(f"{_NO_TIMING_ERROR}: {ln!r}")
             if ln.startswith("NOTE ") or ln == "NOTE":
                 note_meta = trailing_meta if body_lines else pending_cue_meta
                 note_meta.update(_parse_pipe_kv(ln[4:]))
