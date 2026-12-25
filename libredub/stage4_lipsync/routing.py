@@ -21,6 +21,10 @@ DRY_MASTER_KEY = "dubbed_vocals_dry.wav"
 # Flash/tail shots below this length (<0.36s at 25 fps) are too short for Light-ASD or a human-readable tiebreak.
 MIN_ESCALATION_FRAMES = 9
 
+# A line touching fewer frames than this past a cut (an overrun of up to about 0.2s at 25 fps, as partly covered
+# frames count) is a cue timing error, not speech in that shot.
+MIN_CUT_CROSSING_FRAMES = 6
+
 
 def build_render_jobs(
     raw_tracks: dict,
@@ -145,7 +149,8 @@ def build_shot_routing_candidates(
     """Pair each tracked shot with the `build_speaker_render_turns` entries that overlap it.
 
     A speaker joins a shot only if they really spoke in it (`>= 2` source frames of `src_turns`).
-    Padding, bridging or dub timing that merely spills over a cut would score Light-ASD on someone else's lips.
+    Padding, bridging, dub timing or the short end of a line (under `MIN_CUT_CROSSING_FRAMES`) that merely spills
+    over a cut would score Light-ASD on someone else's lips.
     """
     shots = raw_tracks.get("shots") or []
 
@@ -167,7 +172,9 @@ def build_shot_routing_candidates(
                 for st in sj["src_turns"]:
                     sa = max(s0, int(st[0]))
                     sb = min(s1, int(st[1]))
-                    if sb - sa >= 2:
+                    n = sb - sa
+                    spills_over_cut = n < min(MIN_CUT_CROSSING_FRAMES, s1 - s0) and 2 * n < int(st[1]) - int(st[0])
+                    if n >= 2 and not spills_over_cut:
                         src_ivs.append((sa, sb))
                 if not src_ivs:
                     continue

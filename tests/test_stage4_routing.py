@@ -199,6 +199,24 @@ def test_dub_overrunning_a_cut_does_not_admit_a_speaker_who_was_silent_there() -
     assert _speakers_by_shot(cands) == {0: {"SPEAKER_00"}, 1: {"SPEAKER_01"}}
 
 
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        ([("A", 0.4, 2.12)], {0: {"A"}}),  # ends 3 frames after the cut
+        ([("A", 0.4, 2.12), ("B", 2.3, 3.6)], {0: {"A"}, 1: {"B"}}),
+        ([("A", 0.4, 1.6), ("B", 1.88, 3.6)], {0: {"A"}, 1: {"B"}}),  # starts 3 frames before the cut
+        ([("A", 0.4, 2.24)], {0: {"A"}, 1: {"A"}}),  # 6 frames are speech, not a timing error
+        ([("A", 1.9, 2.12)], {0: {"A"}, 1: {"A"}}),  # most of this short line is in the second shot
+    ],
+)
+def test_cue_slightly_overrunning_a_cut_stays_in_its_shot(lines: list, expected: dict) -> None:
+    raw = _clip([(0, 50), (50, 100)], [[2.0], [2.0]])
+    segs = [_seg(i, *line) for i, line in enumerate(lines)]
+    cands = build_shot_routing_candidates(raw, build_speaker_render_turns(segs, total_frames=100, cut_indices=[0, 50]))
+    assert _speakers_by_shot(cands) == expected
+    assert classify_shots_by_asd(cands)[1] == []
+
+
 def test_source_spans_never_fall_back_to_padded_turns() -> None:
     raw = _clip([(0, 50)], [[2.0]])
     turn = {"speaker_id": "A", "turns": [[0, 40]]}
