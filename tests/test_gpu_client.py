@@ -230,6 +230,7 @@ def test_worker_process_stops_its_voice_server_when_it_ends(
     code = f"""
 import signal, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 import libredub.cli as cli
 import libredub.gpu.client as client_mod
@@ -254,7 +255,7 @@ def voice(worker):
             time.sleep(0.01)
 
     threading.Thread(target=request, daemon=True).start()
-    while not engine.is_awake:
+    while not (engine.is_awake and Path(engine.server_bin + ".pids").exists()):
         time.sleep(0.01)
     print(worker._base_tmp, file=sys.__stdout__, flush=True)
     {ending}

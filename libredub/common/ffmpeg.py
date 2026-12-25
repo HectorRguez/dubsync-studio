@@ -12,7 +12,7 @@ from libredub.config import FPS
 
 # FFmpeg counts MPEG-TS and VOB times from the earliest track it reads. This extra output that writes nothing makes it
 # read all the playable ones, so that every output of the same source has the same time 0.
-SOURCE_CLOCK = ("-map", "0:v:u?", "-map", "0:a:u?", "-c", "copy", "-f", "null", "-")
+SOURCE_CLOCK = ("-map", "0:u", "-sn", "-dn", "-c", "copy", "-f", "null", "-")
 # DV, DVD and broadcast video can have non-square pixels, whose shape the raw frames of Stage 4 cannot carry.
 _SQUARE_PIXEL_FILTER = "scale='round(iw*max(1,sar))':'round(ih/min(1,sar))'"
 # H.264 yuv420p needs even dimensions, so an odd size loses its last column or row.
