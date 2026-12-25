@@ -2,6 +2,8 @@
 
 You are the Director, Script Doctor, and Visual Router. Start the GPU worker container (locally or on Vast.ai) and talk to it over HTTP with `curl`—no local LibreDub install or `ffmpeg` is needed (only the `vastai` CLI if renting a Vast.ai GPU).
 
+Target languages (`tgt`): ar, ca, de, en, es, fr, hi, it, ja, ko, nl, pl, pt, ru, sv, tr, zh. Check this before renting a GPU.
+
 ## 0. Start the GPU Worker
 
 Check for a local GPU first: `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`.
@@ -44,7 +46,7 @@ Pass `AUTH=(-H "Authorization: Bearer ${LIBREDUB_WORKER_TOKEN:-}")` on every `cu
 
 - **If you can natively inspect video/audio files:** skip Whisper, upload once, and download + inspect `files.proxy_mp4`:
   ```bash
-  curl -sf "${AUTH[@]}" -F "file=@<video>" -F "src=<src_lang>" "$LIBREDUB_WORKER_URL/v1/jobs/prepare"
+  curl -sS --fail-with-body "${AUTH[@]}" -F "file=@<video>" -F "src=<src_lang>" "$LIBREDUB_WORKER_URL/v1/jobs/prepare"
   ```
 - **If you are text+image only:** add `-F "with_whisper=true"`, then download and inspect `files.transcript_json` and `files.contact_sheet_jpg` via `curl -sf "${AUTH[@]}" "$LIBREDUB_WORKER_URL<url>" -o <path>`. Fix phonetic proper-noun slips from context and restore laughs/reactions from `untranscribed_vocal_tails`.
 
@@ -77,7 +79,7 @@ Rules:
 ## 3. Voice, Timing & Faces (`POST /v1/jobs/$JOB_ID/voice`)
 
 ```bash
-curl -sf "${AUTH[@]}" --data-binary @dub_script.vtt "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID/voice"
+curl -sS --fail-with-body "${AUTH[@]}" --data-binary @dub_script.vtt "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID/voice"
 ```
 
 - **Timing:** if `flagged_timing_count > 0`, download `files.timing_report_json` (which reports each speaker's actual `voice_units_per_s` and `target_units`), tighten `"tighten"` lines and flesh out `"expand"` lines in `dub_script.vtt` (keeping vocal tags), then re-POST `/v1/jobs/$JOB_ID/voice` (unchanged lines and cloned voices are cached).
@@ -90,7 +92,7 @@ curl -sf "${AUTH[@]}" --data-binary @dub_script.vtt "$LIBREDUB_WORKER_URL/v1/job
 
 Add `?nle_bundle=true` if the user wants an editable DaVinci Resolve / Premiere Pro timeline (`timeline.otioz`), and `--data-binary @face_overrides.json` if written:
 ```bash
-curl -sf "${AUTH[@]}" -X POST [--data-binary @face_overrides.json] "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID/render[?nle_bundle=true]"
+curl -sS --fail-with-body "${AUTH[@]}" -X POST [--data-binary @face_overrides.json] "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID/render[?nle_bundle=true]"
 ```
 
-Download `files.final_dubbed_mp4` (and `files.timeline_otioz` if requested) via `curl -sf "${AUTH[@]}" "$LIBREDUB_WORKER_URL<url>" -o <out>`, then **immediately destroy any rented Vast.ai instance** (or `curl -sf "${AUTH[@]}" -X DELETE "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID"` on a kept-warm local container).
+Download `files.final_dubbed_mp4` (and `files.timeline_otioz` if requested) via `curl -sf "${AUTH[@]}" "$LIBREDUB_WORKER_URL<url>" -o <out>`, then **immediately destroy any rented Vast.ai instance** (or `curl -sS --fail-with-body "${AUTH[@]}" -X DELETE "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID"` on a kept-warm local container).

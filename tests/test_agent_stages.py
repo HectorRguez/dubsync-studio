@@ -9,7 +9,7 @@ import pytest
 from libredub.cli import main as cli_main
 from libredub.guide import AGENT_GUIDE
 from libredub.stage1_prepare.windows import find_untranscribed_vocal_tails
-from libredub.stage3_voice.anchors import infer_speaker_gender, load_native_anchor, resolve_anchor_locale
+from libredub.stage3_voice.anchors import infer_speaker_gender, load_anchor_manifest, load_native_anchor, resolve_anchor_locale
 
 
 def test_find_untranscribed_vocal_tails_catches_tears_of_steel_chuckle() -> None:
@@ -77,3 +77,5 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
     assert capsys.readouterr().out == AGENT_GUIDE
     assert "vastai destroy instance <CONTRACT_ID> --yes" in agents_md
     assert "--direct " not in agents_md
+    languages = sorted({locale.split("-")[0] for locale in load_anchor_manifest()})
+    assert f"Target languages (`tgt`): {', '.join(languages)}." in agents_md
