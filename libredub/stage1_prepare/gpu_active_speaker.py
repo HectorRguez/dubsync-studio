@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+import queue
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from libredub.stage4_lipsync.gpu_composite import _smooth_track_bboxes
 
@@ -438,6 +441,25 @@ def _plan_shot(shot: dict) -> dict:
     }
 
 
+@contextmanager
+def _joined_reader(thread: threading.Thread, out_q: queue.Queue, stop: threading.Event) -> Iterator[Iterator]:
+    """Run `thread`, which fills the bounded `out_q` and ends it with None, and give the body the queued items.
+
+    If the body fails, `stop` tells the thread to finish, and the queue is drained so that it cannot block on a full one.
+    """
+    items = iter(out_q.get, None)
+    thread.start()
+    try:
+        yield items
+    except BaseException:
+        stop.set()
+        for _ in items:
+            pass
+        raise
+    finally:
+        thread.join()
+
+
 def _extract_tracks_and_asd_gpu(
     video_25fps_path: str,
     retinaface: _RetinaFaceGPU,
@@ -451,8 +473,6 @@ def _extract_tracks_and_asd_gpu(
     Up to `max_ram_gray_frames` frames, the detection pass keeps detector-size grayscale frames in RAM, so Light-ASD
     needs no second decode and only one keyframe per shot is read back. Longer videos are streamed a second time.
     """
-    import queue
-    import threading
     import wave
     import cv2
     import numpy as np
@@ -471,6 +491,7 @@ def _extract_tracks_and_asd_gpu(
     all_frame_faces: list[list[tuple]] = []
     frame_q: queue.Queue = queue.Queue(maxsize=4)
     reader_err: list[BaseException] = []
+    stop = threading.Event()
     det_w, det_h = retinaface.detect_dims(full_w, full_h)
     need_resize = (det_w != full_w or det_h != full_h)
 
@@ -483,7 +504,7 @@ def _extract_tracks_and_asd_gpu(
         buf: list[np.ndarray] = []
         f_idx = 0
         try:
-            while True:
+            while not stop.is_set():
                 ok, bgr = cap.read()
                 if not ok or bgr is None:
                     break
@@ -514,13 +535,9 @@ def _extract_tracks_and_asd_gpu(
             frame_q.put(None)
 
     dec_thread = threading.Thread(target=_decode_worker, daemon=True)
-    dec_thread.start()
-    while True:
-        chunk = frame_q.get()
-        if chunk is None:
-            break
-        all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h))
-    dec_thread.join()
+    with _joined_reader(dec_thread, frame_q, stop) as chunks:
+        for chunk in chunks:
+            all_frame_faces.extend(retinaface.detect_batch(chunk, full_w=full_w, full_h=full_h))
     if reader_err:
         raise reader_err[0]
     n_frames = len(all_frame_faces)
@@ -558,6 +575,8 @@ def _extract_tracks_and_asd_gpu(
         cur_f = 0
         try:
             for sh in shot_tracks_raw:
+                if stop.is_set():
+                    break
                 if not sh["tracks"]:
                     shot_q.put((sh, None, [], None))
                     continue
@@ -577,7 +596,7 @@ def _extract_tracks_and_asd_gpu(
                 if stream_crops:
                     while cur_f < s0 and cap2.grab():
                         cur_f += 1
-                    while cur_f < s1:
+                    while cur_f < s1 and not stop.is_set():
                         ok, fr = cap2.read()
                         if not ok or fr is None:
                             break
@@ -602,70 +621,63 @@ def _extract_tracks_and_asd_gpu(
             shot_q.put(None)
 
     shot_thread = threading.Thread(target=_shot_pixels_worker, daemon=True)
-    shot_thread.start()
+    with _joined_reader(shot_thread, shot_q, stop) as shots:
+        for sh, plan, crops, kf_bgr in shots:
+            s0, s1 = int(sh["s0"]), int(sh["s1"])
+            slen = s1 - s0
+            trs = sh["tracks"]
+            if not trs:
+                shots_out.append(
+                    {
+                        "shot_id": sh["shot_id"],
+                        "s0": s0,
+                        "s1": s1,
+                        "keyframe_jpg": b"",
+                        "tracks": [],
+                    }
+                )
+                continue
+            # Score every track in this shot with Light-ASD
+            asd_by_track: list[list[float]] = []
+            for tid, (r0, r1) in enumerate(plan["obs_ranges"]):
+                span_n = r1 - r0 + 1
+                mfcc_start = (s0 + r0) * 4
+                aud_slice = full_mfcc[mfcc_start : mfcc_start + span_n * 4]
+                aud_slice = np.pad(aud_slice, ((0, span_n * 4 - len(aud_slice)), (0, 0)))
 
-    while True:
-        item = shot_q.get()
-        if item is None:
-            break
-        sh, plan, crops, kf_bgr = item
-        s0, s1 = int(sh["s0"]), int(sh["s1"])
-        slen = s1 - s0
-        trs = sh["tracks"]
-        if not trs:
+                # Expand to full shot length [0..slen-1] with -4.0 outside observed frames
+                full_sc = [-4.0] * slen
+                full_sc[r0 : r1 + 1] = light_asd.score_track(aud_slice, crops[tid])
+                asd_by_track.append(full_sc)
+
+            out_tracks: list[dict] = []
+            for tid in range(len(trs)):
+                xyxy = plan["xyxys"][tid]
+                sc_list = asd_by_track[tid]
+                r0, r1 = plan["obs_ranges"][tid]
+                track_entry = {
+                    "track_id": tid,
+                    "bboxes": plan["bboxes"][tid],
+                    "keyframe_box": [round(float(v), 1) for v in xyxy[plan["kf_rel"]].tolist()],
+                    "obs_range": [r0, r1],
+                    "asd_scores": sc_list,
+                }
+                if plan["landmarks"][tid] is not None:
+                    track_entry["landmarks"] = plan["landmarks"][tid]
+                out_tracks.append(track_entry)
+
+            kf_jpg = b""
+            if kf_bgr is not None:
+                kf_jpg = _render_keyframe_jpg(kf_bgr, [t["keyframe_box"] for t in out_tracks], full_w, full_h)
             shots_out.append(
                 {
                     "shot_id": sh["shot_id"],
                     "s0": s0,
                     "s1": s1,
-                    "keyframe_jpg": b"",
-                    "tracks": [],
+                    "keyframe_jpg": kf_jpg,
+                    "tracks": out_tracks,
                 }
             )
-            continue
-        # Score every track in this shot with Light-ASD
-        asd_by_track: list[list[float]] = []
-        for tid, (r0, r1) in enumerate(plan["obs_ranges"]):
-            span_n = r1 - r0 + 1
-            mfcc_start = (s0 + r0) * 4
-            aud_slice = full_mfcc[mfcc_start : mfcc_start + span_n * 4]
-            aud_slice = np.pad(aud_slice, ((0, span_n * 4 - len(aud_slice)), (0, 0)))
-
-            # Expand to full shot length [0..slen-1] with -4.0 outside observed frames
-            full_sc = [-4.0] * slen
-            full_sc[r0 : r1 + 1] = light_asd.score_track(aud_slice, crops[tid])
-            asd_by_track.append(full_sc)
-
-        out_tracks: list[dict] = []
-        for tid in range(len(trs)):
-            xyxy = plan["xyxys"][tid]
-            sc_list = asd_by_track[tid]
-            r0, r1 = plan["obs_ranges"][tid]
-            track_entry = {
-                "track_id": tid,
-                "bboxes": plan["bboxes"][tid],
-                "keyframe_box": [round(float(v), 1) for v in xyxy[plan["kf_rel"]].tolist()],
-                "obs_range": [r0, r1],
-                "asd_scores": sc_list,
-            }
-            if plan["landmarks"][tid] is not None:
-                track_entry["landmarks"] = plan["landmarks"][tid]
-            out_tracks.append(track_entry)
-
-        kf_jpg = b""
-        if kf_bgr is not None:
-            kf_jpg = _render_keyframe_jpg(kf_bgr, [t["keyframe_box"] for t in out_tracks], full_w, full_h)
-        shots_out.append(
-            {
-                "shot_id": sh["shot_id"],
-                "s0": s0,
-                "s1": s1,
-                "keyframe_jpg": kf_jpg,
-                "tracks": out_tracks,
-            }
-        )
-
-    shot_thread.join()
     if shot_err:
         raise shot_err[0]
     t_asd = time.monotonic() - t_asd0

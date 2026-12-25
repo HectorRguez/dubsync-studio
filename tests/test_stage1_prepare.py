@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.io import wavfile
 
 from libredub.stage1_prepare.gpu_active_speaker import (
     _asd_crop_box,
@@ -563,3 +564,33 @@ def test_extract_reads_video_once_and_streams_long_videos(tmp_path, monkeypatch)
         img = image.open(io.BytesIO(shot["keyframe_jpg"]))
         assert img.size == (512, 288)
         assert abs(img.convert("L").getpixel((20, 270)) - levels[n // 2]) <= 2.0
+
+
+@pytest.mark.parametrize("failing", ["detector", "scorer"])
+def test_extract_leaves_no_decoder_thread_behind_when_a_model_fails(tmp_path, failing) -> None:
+    cv2 = pytest.importorskip("cv2")
+    import threading
+
+    # More frames than the detector queue holds, and more shots (a cut every 50 frames) than the scorer queue holds
+    video, vocals = tmp_path / "v.mp4", tmp_path / "a.wav"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 96))
+    for f in range(450):
+        writer.write(np.full((96, 160, 3), 40 if f // 50 % 2 else 200, dtype=np.uint8))
+    writer.release()
+    wavfile.write(vocals, 16000, np.zeros(16000 * 18, dtype=np.int16))
+
+    def _out_of_memory(*_args, **_kwargs):
+        raise RuntimeError("CUDA out of memory")
+
+    def _detect(frames, **_kwargs):
+        return [[_det(50, 20, 40, 50)] for _ in frames]
+
+    faces = SimpleNamespace(
+        detect_dims=lambda w, h: (w, h), detect_batch=_out_of_memory if failing == "detector" else _detect
+    )
+    before = threading.active_count()
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        _extract_tracks_and_asd_gpu(
+            str(video), faces, SimpleNamespace(score_track=_out_of_memory), wait_clean_vocals_fn=lambda: vocals
+        )
+    assert threading.active_count() == before
