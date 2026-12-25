@@ -219,6 +219,7 @@ def run_prepare_stage(
         [round(int(s["s0"]) / FPS, 2), round(int(s["s1"]) / FPS, 2)]
         for s in raw_tracks["shots"]
     ]
+    (work_dir / "face_overrides.json").unlink(missing_ok=True)  # its shot and track ids belong to the previous tracks
     _write_json(prep_dir / "raw_tracks.json", _to_json_safe(raw_tracks))
     state = {
         "job_id": job_id,

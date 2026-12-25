@@ -232,6 +232,15 @@ def test_prepare_uses_the_local_wav_without_flac(
         run_prepare_stage(clip, work_dir, Settings(), gpu_client=_client(worker))
 
 
+def test_prepare_forgets_the_face_choices_made_for_the_previous_video(
+    fake_proxy: None, tmp_path: Path, clip: Path, bg_flac: bytes
+) -> None:
+    overrides = tmp_path / "face_overrides.json"
+    overrides.write_text('{"assignments": [{"shot_id": 0, "speaker_id": "SPEAKER_00", "track_id": 1}]}', encoding="utf-8")
+    run_prepare_stage(clip, tmp_path, Settings(), gpu_client=_client(_StubWorker(bg_flac)))
+    assert not overrides.exists()
+
+
 def _run_voice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes, *, flagged: int
 ) -> tuple[_StubWorker, dict[str, Any]]:
