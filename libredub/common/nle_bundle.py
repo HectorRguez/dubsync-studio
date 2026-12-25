@@ -529,8 +529,15 @@ def export_nle_bundle(
         bg_out = stems_dir / "bg_music_sfx.wav"
         convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
 
-    for old_stem in stems_dir.glob("dub_*.wav"):  # numbers and names change with the script's speakers
-        old_stem.unlink()
+    # File names change with the script, so a new export would not replace all the files of the last one
+    overlay_files = {ov.mov_path for ov in alpha_overlays}
+    for old in (
+        *stems_dir.glob("dub_*.wav"),
+        *clips_dir.glob("line_*.wav"),
+        *(mov for mov in lipsync_dir.glob("*_alpha.mov") if mov not in overlay_files),
+        *bundle_dir.glob("subtitles_*"),
+    ):
+        old.unlink()
     for i, (spk_id, spk_wav) in enumerate(sorted(speaker_dry_tracks.items()), start=1):
         safe_spk = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spk_id)
         convert_wav_48k_24bit(spk_wav, stems_dir / f"dub_{i:02d}_{safe_spk}.wav", ffmpeg_bin=ffmpeg_bin)

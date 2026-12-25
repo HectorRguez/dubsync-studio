@@ -359,12 +359,22 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     line0_wav = _make_sine_wav(tmp_path / "line0.wav", dur_s=0.8)
 
     rgba = np.full((180, 320, 4), 128, dtype=np.uint8)
-    alpha_mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
+    alpha_mov = tmp_path / "nle_bundle" / "media" / "lipsync" / "shot_001_SPEAKER_00_alpha.mov"
+    alpha_mov.parent.mkdir()  # the render stage writes the overlays straight into the bundle
     _encode_rgba_frames_prores4444([rgba] * 6, alpha_mov, target_fps_str="24000/1001")
 
-    old_stem = tmp_path / "nle_bundle" / "media" / "stems" / "dub_02_Removed.wav"
-    old_stem.parent.mkdir(parents=True)
-    old_stem.touch()
+    old_files = [
+        tmp_path / "nle_bundle" / name
+        for name in (
+            "media/stems/dub_02_Removed.wav",
+            "media/stems/clips/line_002_Removed.wav",
+            "media/lipsync/shot_002_Removed_alpha.mov",
+            "subtitles_es.srt",
+        )
+    ]
+    for old in old_files:
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.touch()
 
     bundle = export_nle_bundle(
         tmp_path / "nle_bundle",
@@ -380,6 +390,7 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     )
 
     assert (bundle / "media" / "source" / "clip.mp4").read_bytes() == src_mp4.read_bytes()
+    assert not any(old.exists() for old in old_files)
 
     otio = json.loads((bundle / "timeline.otio").read_text(encoding="utf-8"))
     assert otio["OTIO_SCHEMA"] == "Timeline.1"
