@@ -6,7 +6,6 @@ import math
 import os
 import tempfile
 import time
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -186,28 +185,15 @@ class _ResembleDenoiser:
 
         dry_acc = np.zeros_like(wav_stereo, dtype=np.float32)
         noise_acc = np.zeros_like(wav_stereo, dtype=np.float32)
-        w_acc = np.zeros((n_samp, 1), dtype=np.float32)
 
-        starts = list(range(0, n_samp, step)) or [0]
-        full_indices: list[tuple[int, int, int]] = []
-        tail_indices: list[tuple[int, int, int]] = []
-        for ci, st_i in enumerate(starts):
-            ed_i = min(n_samp, st_i + chunk_len)
-            L = ed_i - st_i
-            if L < n_fft:
-                dry_acc[st_i:ed_i] += wav_stereo[st_i:ed_i]
-                w_acc[st_i:ed_i] += 1.0
-            elif L == chunk_len:
-                full_indices.append((ci, st_i, ed_i))
-            else:
-                tail_indices.append((ci, st_i, ed_i))
+        # A later start would only repeat the previous chunk's overlap.
+        starts = list(range(0, max(1, n_samp - overlap), step))
+        ramp = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
 
-        def _run_chunk_batch(batch_items: list[tuple[int, int, int]]) -> None:
-            if not batch_items:
-                return
-            L = batch_items[0][2] - batch_items[0][1]
+        def _run_chunk_batch(batch: list[int]) -> None:
+            L = min(chunk_len, n_samp - batch[0])
             # Stack stereo chunks -> [2 * B_chunks, L]
-            segs = [np.ascontiguousarray(wav_stereo[st_i:ed_i].T) for _, st_i, ed_i in batch_items]
+            segs = [np.ascontiguousarray(wav_stereo[st_i : st_i + L].T) for st_i in batch]
             batch_np = np.concatenate(segs, axis=0)
             t_in = torch.from_numpy(batch_np).to(self.device, dtype=torch.float32, non_blocking=True)
             abs_max = t_in.abs().max(dim=-1, keepdim=True).values.clamp(min=1e-7)
@@ -250,32 +236,28 @@ class _ResembleDenoiser:
 
             dry_cpu = dry_c.cpu().numpy()
             noi_cpu = noi_c.cpu().numpy()
-            for bi, (ci, st_i, ed_i) in enumerate(batch_items):
+            for bi, st_i in enumerate(batch):
                 win_w = np.ones((L, 1), dtype=np.float32)
-                if ci > 0 and L > overlap:
-                    win_w[:overlap, 0] = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
-                if ed_i < n_samp and L > overlap:
-                    win_w[-overlap:, 0] = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
-                dry_acc[st_i:ed_i] += dry_cpu[2 * bi : 2 * bi + 2].T * win_w
-                noise_acc[st_i:ed_i] += noi_cpu[2 * bi : 2 * bi + 2].T * win_w
-                w_acc[st_i:ed_i] += win_w
+                if st_i > 0:
+                    win_w[:overlap, 0] = ramp
+                if st_i + L < n_samp:
+                    win_w[-overlap:, 0] = ramp[::-1]
+                dry_acc[st_i : st_i + L] += dry_cpu[2 * bi : 2 * bi + 2].T * win_w
+                noise_acc[st_i : st_i + L] += noi_cpu[2 * bi : 2 * bi + 2].T * win_w
 
         batch_chunks = 4 if str(self.device).startswith("cuda") else 1
         with torch.inference_mode():
-            for b0 in range(0, len(full_indices), batch_chunks):
-                _run_chunk_batch(full_indices[b0 : b0 + batch_chunks])
-            for item in tail_indices:
-                _run_chunk_batch([item])
+            for b0 in range(0, len(starts) - 1, batch_chunks):
+                _run_chunk_batch(starts[:-1][b0 : b0 + batch_chunks])
+            _run_chunk_batch(starts[-1:])  # alone, since it may be shorter
 
-        w_acc = np.maximum(w_acc, 1e-6)
-        return (dry_acc / w_acc).astype(np.float32), (noise_acc / w_acc).astype(np.float32)
+        return dry_acc, noise_acc
 
 
 def _build_stems_separators() -> tuple:
     """Load BS-RoFormer Music + Mel-Band RoFormer Crowd + MIT Resemble-Enhance 44.1 kHz Denoiser onto GPU.
 
-    The crowd entry depends on `LIBREDUB_CROWD_SEP`: a loaded separator (`on`), `None` (`off`), or a cached
-    zero-argument loader (`auto`) so clean clips never download or load that checkpoint.
+    The crowd entry is a zero-argument loader, so clips that skip Pass 2 never download or load that checkpoint.
     """
     from audio_separator.separator import Separator
 
@@ -298,14 +280,11 @@ def _build_stems_separators() -> tuple:
         return sep
 
     _, _, denoiser_ckpt = ensure_vision_asd_weights()
-    mode = crowd_sep_mode()
-    if mode == "off":
-        crowd = None
-    elif mode == "on":
-        crowd = _load(CROWD_STEM_CKPT)
-    else:
-        crowd = lru_cache(maxsize=1)(lambda: _load(CROWD_STEM_CKPT))
-    return _load(MUSIC_STEM_CKPT), crowd, _ResembleDenoiser(denoiser_ckpt, device="cuda:0")
+    return (
+        _load(MUSIC_STEM_CKPT),
+        lambda: _load(CROWD_STEM_CKPT),
+        _ResembleDenoiser(denoiser_ckpt, device="cuda:0"),
+    )
 
 
 def _run_stems_impl(
@@ -323,8 +302,8 @@ def _run_stems_impl(
     folding the real room ambience into `bg_stem` (eliminating pause noise-gate dropouts!) while
     preserving studio-clean dry vocals for Light-ASD (16 kHz) and zero-hiss voice cloning (44.1 kHz).
 
-    `separators` is `(music, crowd, denoiser)`, where `crowd` may be a separator, a zero-argument loader,
-    or `None`. Pass 2 is skipped when `_should_run_crowd_pass` finds no crowd bed in the vocal stem.
+    `separators` is `(music, crowd loader, denoiser)`. The crowd model is loaded and run only when
+    `_should_run_crowd_pass` says so.
 
     Returns `(bg_stem_flac, stats)`; `stats` carries the two loudness envelopes later stages need.
     With `bg_wav_out_path`, the background goes straight to that PCM16 WAV and the returned bytes are empty.
@@ -333,12 +312,10 @@ def _run_stems_impl(
     import soundfile as sf
 
     t0 = time.monotonic()
-    sep1, sep2, denoiser = separators
+    sep1, load_crowd, denoiser = separators
 
     def _read_stereo_44k(path: Path) -> tuple[np.ndarray, int]:
         audio, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        if audio.shape[1] == 1:
-            audio = np.repeat(audio, 2, axis=1)
         return audio, int(sr)
 
     def _rms_db(wav: np.ndarray) -> float:
@@ -380,10 +357,8 @@ def _run_stems_impl(
         if asr_vocals_16k_path is not None:
             _write_mono_16k_wav(bs_vox_wav, asr_vocals_16k_path)
 
-        run_crowd = sep2 is not None and _should_run_crowd_pass(bs_vox_wav, vox_sr)
-        if run_crowd:
-            if not hasattr(sep2, "separate"):
-                sep2 = sep2()
+        if _should_run_crowd_pass(bs_vox_wav, vox_sr):
+            sep2 = load_crowd()
             _set_sep_out_dir(sep2, p2_dir)
             # Use a clean neutral input filename for Pass 2 so Pass 1 "(Vocals)" tags never leak into Pass 2 filenames.
             p2_in = work / "pass2_in.wav"

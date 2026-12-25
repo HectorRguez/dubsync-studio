@@ -143,7 +143,7 @@ def test_crowd_never_leaks_into_vocal_envelope(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-25.0)
     _, stats = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser()),
+        (sep1, lambda: sep2, _FakeDenoiser()),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
     assert sep2.calls == 1
@@ -229,7 +229,7 @@ def test_bg_wav_out_path_writes_wav_and_skips_flac(tmp_path, sf_formats) -> None
     bg_path = tmp_path / "out" / "bg_stem.wav"
     bg_bytes, _ = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser(room)),
+        (sep1, lambda: sep2, _FakeDenoiser(room)),
         clean_vocals_44k_path=tmp_path / "clean_44k.wav",
         clean_vocals_16k_path=tmp_path / "clean_16k.wav",
         asr_vocals_16k_path=tmp_path / "asr_16k.wav",
@@ -255,7 +255,7 @@ def test_default_output_is_still_flac_bytes(tmp_path, sf_formats) -> None:
     speech, music, crowd, sep1, sep2 = _scene(crowd_db=-30.0)
     bg_bytes, _ = gpu_stems._run_stems_impl(
         _source(tmp_path, speech + music + crowd),
-        (sep1, sep2, _FakeDenoiser()),
+        (sep1, lambda: sep2, _FakeDenoiser()),
         clean_vocals_44k_path=tmp_path / "clean.wav",
     )
     assert sf_formats.count("FLAC") == 1
@@ -288,26 +288,7 @@ def test_noisy_clip_loads_lazy_crowd_model(tmp_path, sf_formats) -> None:
     assert sep2.calls == 1
 
 
-def test_missing_crowd_model_skips_pass_2(tmp_path, sf_formats) -> None:
-    speech, music, crowd, sep1, _ = _scene(crowd_db=-30.0)
-    denoiser = _FakeDenoiser()
-    gpu_stems._run_stems_impl(
-        _source(tmp_path, speech + music + crowd),
-        (sep1, None, denoiser),
-        clean_vocals_44k_path=tmp_path / "clean.wav",
-    )
-    assert np.allclose(denoiser.seen, speech + crowd, atol=1e-4)  # Pass 3 receives the Pass-1 vocals
-
-
-@pytest.mark.parametrize(
-    ("mode", "loaded_up_front"),
-    [
-        ("off", [weights.MUSIC_STEM_CKPT]),
-        ("auto", [weights.MUSIC_STEM_CKPT]),
-        ("on", [weights.CROWD_STEM_CKPT, weights.MUSIC_STEM_CKPT]),
-    ],
-)
-def test_build_separators_loads_crowd_model_by_mode(monkeypatch, tmp_path, mode, loaded_up_front) -> None:
+def test_build_separators_defers_crowd_model(monkeypatch, tmp_path) -> None:
     loaded: list[str] = []
 
     class _Separator:
@@ -319,20 +300,14 @@ def test_build_separators_loads_crowd_model_by_mode(monkeypatch, tmp_path, mode,
 
     _install_fake_separator(monkeypatch, _Separator)
     monkeypatch.setenv("LIBREDUB_MODELS_DIR", str(tmp_path))
-    monkeypatch.setenv("LIBREDUB_CROWD_SEP", mode)
     monkeypatch.setattr(gpu_stems, "ensure_vision_asd_weights", lambda: (None, None, tmp_path / "den.pt"))
     monkeypatch.setattr(gpu_stems, "_ResembleDenoiser", lambda *_a, **_k: "denoiser")
 
-    _, crowd, denoiser = gpu_stems._build_stems_separators()
+    _, load_crowd, denoiser = gpu_stems._build_stems_separators()
     assert denoiser == "denoiser"
-    assert sorted(loaded) == sorted(loaded_up_front)
-    if mode == "off":
-        assert crowd is None
-    elif mode == "on":
-        assert isinstance(crowd, _Separator)
-    else:
-        assert crowd() is crowd()  # reused across jobs on a warm worker
-        assert loaded.count(weights.CROWD_STEM_CKPT) == 1
+    assert loaded == [weights.MUSIC_STEM_CKPT]
+    assert isinstance(load_crowd(), _Separator)
+    assert loaded == [weights.MUSIC_STEM_CKPT, weights.CROWD_STEM_CKPT]
 
 
 def _install_fake_separator(monkeypatch, cls) -> None:

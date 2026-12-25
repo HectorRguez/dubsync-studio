@@ -62,15 +62,8 @@ def _download_url(url: str, dst: Path) -> None:
     tmp.replace(dst)
 
 
-def drama3_gguf_filename() -> str:
-    env_fn = (os.environ.get("LIBREDUB_DRAMA3_GGUF_FILENAME") or "").strip()
-    return env_fn or DRAMA3_GGUF_FILENAME
-
-
 def drama3_gguf_path() -> Path:
-    custom = os.environ.get("LIBREDUB_DRAMA3_GGUF_DIR", "").strip()
-    base = Path(custom) if custom else (models_root() / "jmica_gguf")
-    return base / drama3_gguf_filename()
+    return models_root() / "jmica_gguf" / DRAMA3_GGUF_FILENAME
 
 
 def inductor_cache_dir(profile: "GPUProfile") -> Path:
@@ -148,8 +141,8 @@ def ensure_openvoice_v2_weights() -> tuple[Path, Path, Path]:
     repo_dir = base / "openvoice_repo"
     ov_dir = base / "openvoice_v2"
     ov_dir.mkdir(parents=True, exist_ok=True)
-    cfg_p = ov_dir / "config.json"
-    ckpt_p = ov_dir / "checkpoint.pth"
+    cfg_p = ov_dir / "converter" / "config.json"
+    ckpt_p = ov_dir / "converter" / "checkpoint.pth"
 
     if not (repo_dir / "openvoice" / "models.py").exists():
         tmp_repo = base / f".openvoice_repo_tmp_{os.getpid()}"
@@ -161,14 +154,9 @@ def ensure_openvoice_v2_weights() -> tuple[Path, Path, Path]:
         shutil.rmtree(repo_dir, ignore_errors=True)
         tmp_repo.rename(repo_dir)
 
-    if not cfg_p.exists() or cfg_p.stat().st_size < 100:
-        dl_cfg = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/config.json", local_dir=str(ov_dir)))
-        if dl_cfg.resolve() != cfg_p.resolve():
-            shutil.copy2(dl_cfg, cfg_p)
-    if not ckpt_p.exists() or ckpt_p.stat().st_size < 50_000_000:
-        dl_ckpt = Path(hf_hub_download("myshell-ai/OpenVoiceV2", "converter/checkpoint.pth", local_dir=str(ov_dir)))
-        if dl_ckpt.resolve() != ckpt_p.resolve():
-            shutil.copy2(dl_ckpt, ckpt_p)
+    for path in (cfg_p, ckpt_p):
+        if not path.exists():
+            hf_hub_download("myshell-ai/OpenVoiceV2", f"converter/{path.name}", local_dir=str(ov_dir))
 
     return repo_dir, cfg_p, ckpt_p
 
@@ -182,7 +170,7 @@ def ensure_drama3_weights() -> Path:
     if not gguf_path.exists() or gguf_path.stat().st_size < 10_000_000_000:
         hf_hub_download(
             repo_id=DRAMA3_GGUF_REPO,
-            filename=drama3_gguf_filename(),
+            filename=DRAMA3_GGUF_FILENAME,
             local_dir=str(gguf_path.parent),
         )
     return gguf_path
@@ -193,11 +181,6 @@ def ensure_tbdub_weights() -> tuple[Path, Path]:
     from huggingface_hub import hf_hub_download
 
     tbdub_dir = models_root() / "tbdub"
-    # Backwards compatibility if a volume already populated `tbdub_student/`
-    legacy_dir = models_root() / "tbdub_student"
-    if legacy_dir.exists() and (legacy_dir / TBDUB_TEACHER_CKPT).exists() and not (tbdub_dir / TBDUB_TEACHER_CKPT).exists():
-        tbdub_dir = legacy_dir
-
     hubert_dir = tbdub_dir / "hubert-large-ll60k"
     tbdub_dir.mkdir(parents=True, exist_ok=True)
     hubert_dir.mkdir(parents=True, exist_ok=True)
