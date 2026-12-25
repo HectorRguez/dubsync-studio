@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
 import wave
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -346,15 +348,42 @@ def test_worker_preload_returns_while_the_gpu_is_busy(
     assert gpu_worker._active_engine == "tbdub" and gpu_worker._tbdub_fast_fn == "fast_fn"
 
 
-def test_worker_failed_preload_releases_the_half_loaded_engine(
-    gpu_worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch
+class _Pipeline:
+    pass
+
+
+def test_failed_tbdub_load_releases_the_half_loaded_pipeline(
+    gpu_worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    alive: weakref.WeakSet[_Pipeline] = weakref.WeakSet()
+    alive_at: dict[str, list[int]] = {"load": [], "empty_cache": []}
+
+    def _load(**_k: Any) -> tuple[_Pipeline, str]:
+        alive_at["load"].append(len(alive))
+        pipeline = _Pipeline()
+        alive.add(pipeline)
+        return pipeline, "prompt"
+
     def _fail(*_a: Any, **_k: Any) -> None:
         raise RuntimeError("CUDA out of memory")
 
-    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda **_k: ("pipeline", "prompt"))
+    cuda = SimpleNamespace(
+        is_available=lambda: True, empty_cache=lambda: alive_at["empty_cache"].append(len(alive)), ipc_collect=lambda: None
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", _load)
     monkeypatch.setattr(worker_mod, "build_fast_dit_engine", _fail)
+    monkeypatch.setattr(worker_mod, "_decode_video_frames_rgb", lambda _path: [])
+
     assert gpu_worker.preload_engine("tbdub") is True
     _join_preload("tbdub")
-    assert gpu_worker._tbdub_pipeline is None and gpu_worker._active_engine == "idle"
-    assert not gpu_worker._gpu_lock.locked()
+    assert gpu_worker._active_engine == "idle" and not gpu_worker._gpu_lock.locked()
+    assert alive_at["empty_cache"][-1] == 0
+
+    # Every retried render starts without the pipeline of the failed one.
+    video_25fps = gpu_worker._stage_job("j1", b"V")[1]
+    video_25fps.write_bytes(b"25fps")
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="out of memory"):
+            gpu_worker.run_lipsync_slice(b"", [], {}, stage_job_id="j1")
+    assert alive_at["load"] == [0, 0, 0]

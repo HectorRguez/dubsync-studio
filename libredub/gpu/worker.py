@@ -145,10 +145,12 @@ class LibreDubWorker:
                         self._drama3_engine.ensure_awake()
                     else:
                         self._ensure_tbdub_loaded()
+                    return
                 except Exception as exc:
-                    # Release a half-loaded engine so the stage that needs it retries with free VRAM.
-                    self._prepare_for_engine("idle")
                     print(f"[LibreDubWorker/preload] Background preload '{tgt}' skipped: {exc}", flush=True)
+                # Release a half-loaded engine so the stage that needs it retries with free VRAM. The traceback
+                # references its tensors, so this must wait until the `except` block has ended.
+                self._prepare_for_engine("idle")
 
         threading.Thread(target=_bg_load, name=f"libredub-preload-{tgt}", daemon=True).start()
         return True
@@ -407,6 +409,7 @@ class LibreDubWorker:
     def _ensure_tbdub_loaded(self) -> None:
         if self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
             return
+        self._free_local_torch()  # an earlier load may have failed halfway
         profile = self._get_profile()
         self._tbdub_pipeline, prompt_emb = _load_tbdub_pipeline(profile=profile)
         self._tbdub_fast_fn = build_fast_dit_engine(self._tbdub_pipeline, prompt_emb, gpu_profile=profile)
