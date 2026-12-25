@@ -116,7 +116,10 @@ class LibreDubWorker:
             self._free_local_torch()
         self._active_engine = target
 
-    def _prune_local_jobs(self) -> None:
+    def _track_job(self, stage_job_id: str) -> None:
+        """Keep the staged files of the 3 newest jobs. Call it with the GPU lock held: queued jobs need theirs."""
+        if stage_job_id not in self._recent_job_ids:
+            self._recent_job_ids.append(stage_job_id)
         while len(self._recent_job_ids) > 3:
             old_id = self._recent_job_ids.pop(0)
             shutil.rmtree(self._local_jobs_dir / old_id, ignore_errors=True)
@@ -189,13 +192,10 @@ class LibreDubWorker:
         and the returned bytes are empty.
         """
         t0 = time.monotonic()
-        if stage_job_id not in self._recent_job_ids:
-            self._recent_job_ids.append(stage_job_id)
-        self._prune_local_jobs()
-        source_mp4, video_25fps, clean_vox_44k, clean_vox_16k = self._stage_job(stage_job_id, video_bytes)
-        asr_vox_16k = clean_vox_16k.with_name("asr_vocals_16k.wav") if transcribe else None
-
         with self._gpu_lock:
+            self._track_job(stage_job_id)
+            source_mp4, video_25fps, clean_vox_44k, clean_vox_16k = self._stage_job(stage_job_id, video_bytes)
+            asr_vox_16k = clean_vox_16k.with_name("asr_vocals_16k.wav") if transcribe else None
             self._prepare_for_engine("stems")
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -300,6 +300,7 @@ class LibreDubWorker:
                 keep_drama3_hot = False
                 openvoice_device = "cuda:0"
                 ensure_stems_weights(include_crowd=(crowd_sep_mode() == "on"))
+                self._track_job(stage_job_id)
                 source_mp4, *_ = self._stage_job(stage_job_id, fallback_video_bytes)
                 _run_stems_impl(source_mp4, _build_stems_separators(), clean_vocals_44k_path=clean_44k)
                 self._free_local_torch()
