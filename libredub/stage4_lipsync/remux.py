@@ -30,15 +30,9 @@ def normalize_iso639_2(lang_code: str) -> str:
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape filesystem path characters for FFmpeg libass ``subtitles=...`` filter."""
-    raw = str(path.resolve())
-    return (
-        raw.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
+    """Escape a path for a single-quoted FFmpeg filter value."""
+    escaped = str(path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return escaped.replace("'", r"'\''")  # nothing escapes a quote inside quotes: close, add it, reopen
 
 
 def remux_high_quality_audio(

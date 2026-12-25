@@ -335,7 +335,8 @@ def test_proxy_and_normalized_video_sizes(
 def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: bool) -> None:
     source = tmp_path / "screen.webm"
     run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=161x91:r=25:d=0.4", "-c:v", "libvpx", str(source)])
-    srt = tmp_path / "subtitles.srt"
+    srt = tmp_path / "o'brien [a,b]:c" / "subtitles.srt"
+    srt.parent.mkdir()
     srt.write_text("1\n00:00:00,000 --> 00:00:00,400\nHola\n", encoding="utf-8")
     final = remux_high_quality_audio(
         source,
