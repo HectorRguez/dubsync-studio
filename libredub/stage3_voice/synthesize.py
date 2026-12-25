@@ -110,12 +110,11 @@ def run_voice_synthesis(
     # 3. Timing report for the calling agent
     flagged_count = _write_timing_report(takes, voice_dir, options.target_lang, log)
 
-    # 4. Fit (with a source envelope the mixer sets each line's loudness, so the script's energy is not applied)
+    # 4. Fit
     clips, placements = _fit_takes_to_timeline(
         takes,
         voice_dir / "aligned",
         duration_s=duration_s,
-        apply_energy=not source_vocal_rms_10hz_db,
         settings=settings,
     )
 
@@ -294,7 +293,6 @@ def _fit_takes_to_timeline(
     aligned_dir: Path,
     *,
     duration_s: float,
-    apply_energy: bool,
     settings: Settings,
 ) -> tuple[list[AlignedClip], dict[int, tuple[float, float]]]:
     """Fit every take to its window; return the placed clips and each segment's final `(start, end)`."""
@@ -310,7 +308,6 @@ def _fit_takes_to_timeline(
             min_atempo=AUDIO_ATEMPO_MIN,
             max_atempo=AUDIO_ATEMPO_MAX,
             max_duration_s=cap_s,
-            energy_offset_db=b.energy_offset_db if apply_energy else 0.0,
             ffmpeg_bin=settings.ffmpeg_bin,
         )
         return out, wav_duration(out)

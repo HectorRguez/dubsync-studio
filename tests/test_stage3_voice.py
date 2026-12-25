@@ -314,7 +314,6 @@ def test_vocal_tag_time_is_not_flagged_as_overlong() -> None:
         speaker_id="SPEAKER_01",
         text="<chuckle> Te rindes muy fácil.",
         delivery_style="teasing",
-        energy_offset_db=0.0,
         segments=(SpeechSegment(index=5, start=10.0, end=12.2, text="You give up easily", translated_text="Te rindes muy fácil."),),
     )
     flagged = _flag_mismatched_takes([_Take(chuckle_batch, Path("/tmp/x.wav"), 2.83)], "es")

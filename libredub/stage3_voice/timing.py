@@ -170,10 +170,9 @@ def fit_segment_to_window(
     min_atempo: float,
     max_atempo: float,
     max_duration_s: float,
-    energy_offset_db: float = 0.0,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Align one silence-trimmed clip tightly to its original window, with an optional energy offset.
+    """Align one silence-trimmed clip tightly to its original window.
 
     To respect `max_duration_s` (strict non-overlap slot cap), overlong clauses first
     squeeze long internal pauses, then permit bounded emergency `atempo` up to
@@ -209,8 +208,6 @@ def fit_segment_to_window(
     # Apply subtle 8ms fade-in and smooth 25ms fade-out on every fitted clip so word endings never clip abruptly
     filters = [f"atempo={ratio:.4f}"] if ratio != 1.0 else []
     filters.append("afade=t=in:d=0.008")
-    if abs(energy_offset_db) >= 0.05:
-        filters.append(f"volume={energy_offset_db:+.2f}dB")
 
     if actual_duration_s / ratio > max_duration_s + 0.01:
         fade_d = min(0.035, max_duration_s * 0.25)

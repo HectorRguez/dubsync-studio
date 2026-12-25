@@ -18,7 +18,6 @@ class TTSBatch:
     end: float
     text: str
     delivery_style: str
-    energy_offset_db: float
     segments: tuple[SpeechSegment, ...]
 
     @property
@@ -138,11 +137,6 @@ def coalesce_tts_batches(
             if styled_segs
             else ""
         )
-        total_w = sum(max(0.1, s.duration) for s in grp)
-        weighted_energy = round(
-            sum(s.energy_offset_db * max(0.1, s.duration) for s in grp) / max(0.1, total_w),
-            2,
-        )
         batches.append(
             TTSBatch(
                 index=grp[0].index,
@@ -151,7 +145,6 @@ def coalesce_tts_batches(
                 end=grp[-1].end,
                 text=_join_batch_texts(grp),
                 delivery_style=dominant_style,
-                energy_offset_db=max(-2.0, min(2.0, weighted_energy)),
                 segments=tuple(grp),
             )
         )
