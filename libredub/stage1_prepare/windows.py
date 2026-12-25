@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from itertools import groupby
+from statistics import median
 from typing import Mapping, Sequence
 
 from libredub.common.pcm import active_rms_db
@@ -108,8 +109,7 @@ def build_speaker_reference_windows(
                 val = active_rms_db(source_vocal_rms_10hz_db, seg.start, seg.end)
                 if val is not None:
                     seg_rms[seg.index] = val
-        rms_vals = sorted(seg_rms.values())
-        med_rms_db = rms_vals[len(rms_vals) // 2] if len(rms_vals) >= 2 else None
+        med_rms_db = median(seg_rms.values()) if seg_rms else None
 
         calm_pieces: list[tuple[float, float]] = []
         fallback_pieces: list[tuple[float, float]] = []

@@ -113,6 +113,8 @@ def test_build_speaker_reference_windows_prefers_calm_baseline_over_shouting() -
         ("Crystal-clear, calm", -25.0, True),
         ("She cries softly", -25.0, False),
         ("Sobbing", -25.0, False),
+        ("", -8.0, False),  # shouted, though the script does not say so
+        ("", -20.0, True),
     ],
 )
 def test_build_speaker_reference_windows_judges_a_line_by_style_and_loudness(style, line_db, calm) -> None:
