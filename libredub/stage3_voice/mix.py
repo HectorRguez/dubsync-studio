@@ -42,10 +42,9 @@ def _apply_gain_peak_safe_pcm16(
         return raw
     gain = 10.0 ** (gain_db / 20.0)
     ceiling_int = peak_ceiling * 32767.0
-    if audioop is not None:
-        peak_int = float(audioop.max(raw, 2))
-        if peak_int * gain <= ceiling_int:
-            return audioop.mul(raw, 2, gain)
+    peak_int = float(audioop.max(raw, 2))
+    if peak_int * gain <= ceiling_int:
+        return audioop.mul(raw, 2, gain)
     samps = array.array("h")
     samps.frombytes(raw)
     knee = peak_ceiling * 0.94  # ~-1.5 dBFS soft-knee start
@@ -133,15 +132,7 @@ def _fast_mix_pcm_timeline(
 
         off = start_frame * frame_bytes
         end_off = off + len(seg_bytes)
-        if audioop is not None:
-            buf[off:end_off] = audioop.add(bytes(buf[off:end_off]), seg_bytes, 2)
-        else:
-            existing = array.array("h", bytes(buf[off:end_off]))
-            incoming = array.array("h", seg_bytes)
-            for k in range(len(incoming)):
-                v = existing[k] + incoming[k]
-                existing[k] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
-            buf[off:end_off] = existing.tobytes()
+        buf[off:end_off] = audioop.add(bytes(buf[off:end_off]), seg_bytes, 2)
 
     write_pcm16(output_wav, buf, channels=2, sample_rate=sample_rate)
     return output_wav

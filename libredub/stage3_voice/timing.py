@@ -72,13 +72,7 @@ def _strip_runaway_silence_tail(wav_path: Path) -> None:
         return
 
     cut_frames = int(round((cut_win * 0.05 + 0.06) * sr))  # keep a 60 ms tail
-    trimmed = array.array("h")
-    trimmed.frombytes(raw[: cut_frames * ch * 2])
-    # 15ms linear fade-out at the truncation boundary to prevent clicks
-    fade_frames = min(cut_frames, int(sr * 0.015))
-    fade_out(trimmed, ch, fade_frames)
-
-    write_pcm16(wav_path, trimmed.tobytes(), channels=ch, sample_rate=sr)
+    write_pcm16(wav_path, raw[: cut_frames * ch * 2], channels=ch, sample_rate=sr)
 
 
 def _compress_internal_pauses_wav(wav_path: Path) -> bool:

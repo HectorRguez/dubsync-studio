@@ -9,6 +9,9 @@ description = "Single-GPU (16 GB+) video dubbing and visual lip-sync pipeline"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
+dependencies = [
+    "audioop-lts>=0.2.1; python_version >= '3.13'",
+]
 
 [project.optional-dependencies]
 dev = [
