@@ -180,7 +180,10 @@ def run_prepare_stage(
     proxy_mp4 = prep_dir / "proxy.mp4"
     with ThreadPoolExecutor(max_workers=1) as pool:
         # Compact proxy for native audio/video agents (and lightweight preview), encoded while the GPU works
-        f_proxy = pool.submit(transcode_director_proxy, source_video, proxy_mp4, ffmpeg_bin=settings.ffmpeg_bin)
+        f_proxy = pool.submit(
+            transcode_director_proxy, source_video, proxy_mp4,
+            ffmpeg_bin=settings.ffmpeg_bin, ffprobe_bin=settings.ffprobe_bin,
+        )
         bg_flac, stats, raw_tracks = gpu.prepare(
             video_bytes,
             stage_job_id=job_id,
@@ -570,6 +573,7 @@ def run_render_stage(
             burn_subtitles=burn_subtitles,
             subtitle_lang=target_lang,
             ffmpeg_bin=settings.ffmpeg_bin,
+            ffprobe_bin=settings.ffprobe_bin,
         )
         if rendered_video != source_video:
             rendered_video.unlink(missing_ok=True)

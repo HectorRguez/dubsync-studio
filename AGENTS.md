@@ -96,3 +96,5 @@ curl -sS --fail-with-body "${AUTH[@]}" -X POST [--data-binary @face_overrides.js
 ```
 
 Download `files.final_dubbed_mp4` (and `files.timeline_otioz` if requested) via `curl -sf "${AUTH[@]}" "$LIBREDUB_WORKER_URL<url>" -o <out>`, then **immediately destroy any rented Vast.ai instance** (or `curl -sS --fail-with-body "${AUTH[@]}" -X DELETE "$LIBREDUB_WORKER_URL/v1/jobs/$JOB_ID"` on a kept-warm local container).
+
+HDR sources (HLG, PQ) come out as SDR when a face is lip-synced, subtitles are burned in or the video is ProRes, which MP4 cannot hold.
