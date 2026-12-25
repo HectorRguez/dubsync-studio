@@ -17,7 +17,7 @@ import pytest
 from libredub.config import Settings
 from libredub.stage3_voice.engine import VoiceEngine
 from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
-from libredub.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
+from libredub.stage3_voice.synthesize import VoiceResult, plan_takes, run_voice_synthesis
 from libredub.types import DubOptions, SpeechSegment
 
 LONG_LINE = "Esta frase es muchísimo más larga de lo que cabe en una ventana tan corta."
@@ -91,7 +91,7 @@ def _dub(
         log=lambda _m: None,
     )
     return run_voice_synthesis(
-        segments, None, out, engine=engine, options=options, speaker_casting=casting,
+        plan_takes(segments), None, out, engine=engine, options=options, speaker_casting=casting,
         speaker_visuals=visuals, total_duration_s=8.0, settings=settings,
     )
 

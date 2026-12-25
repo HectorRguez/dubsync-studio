@@ -30,7 +30,7 @@ from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.wire import _from_json_safe, _to_json_safe
 from libredub.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
 from libredub.stage3_voice.engine import VoiceEngine, _write_atomic
-from libredub.stage3_voice.synthesize import run_voice_synthesis
+from libredub.stage3_voice.synthesize import plan_takes, run_voice_synthesis
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
 from libredub.stage4_lipsync.routing import (
     build_render_jobs,
@@ -296,6 +296,7 @@ def run_voice_stage(
             f"Script VTT does not name its target language: {script_vtt}. "
             "Add a header block such as `NOTE libredub: v1 | src=en | tgt=es`."
         )
+    batches = plan_takes(parsed.segments)
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
     for spk, spans in parsed.speaker_ref_windows.items():
         ref_s = round(sum(max(0.0, min(b, duration_s) - a) for a, b in spans), 3)
@@ -338,7 +339,7 @@ def run_voice_stage(
         log=log,
     )
     voice = run_voice_synthesis(
-        parsed.segments,
+        batches,
         work_dir / "bg_stem.wav",
         work_dir,
         engine=engine,

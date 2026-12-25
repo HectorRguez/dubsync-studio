@@ -270,6 +270,14 @@ def test_voice_rejects_an_unusable_clone_reference_before_gpu_work(
         run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(object()))
 
 
+@pytest.mark.parametrize("text", ["<cough>", "<cough>..."])
+def test_voice_rejects_a_cue_with_only_an_unsupported_tag_before_gpu_work(tmp_path: Path, clip: Path, text: str) -> None:
+    script = tmp_path / "dub_script.vtt"
+    script.write_text(SCRIPT_VTT.replace("¡Eres una estrella del rock and roll!", text), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"):
+        run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(object()))
+
+
 def test_voice_rejects_a_clone_reference_without_speech(
     fake_proxy: None, tmp_path: Path, clip: Path, bg_flac: bytes
 ) -> None:

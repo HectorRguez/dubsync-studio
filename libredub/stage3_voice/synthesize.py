@@ -21,6 +21,7 @@ from libredub.config import AUDIO_ATEMPO_MAX, AUDIO_ATEMPO_MIN, AUDIO_TARGET_LUF
 from libredub.stage3_voice.anchors import build_native_anchors
 from libredub.stage3_voice.batching import TTSBatch, coalesce_tts_batches
 from libredub.stage3_voice.engine import Anchor, VoiceEngine
+from libredub.stage3_voice.gpu_drama3 import clean_text_for_drama3
 from libredub.stage3_voice.mix import assemble_timeline_and_mix, isolate_speaker_audio_track
 from libredub.stage3_voice.timing import fit_segment_to_window, trim_tts_silence, wav_duration
 from libredub.types import AlignedClip, DubOptions, SpeechSegment
@@ -55,8 +56,20 @@ def _parallel(fn: Callable[[A], B], items: Iterable[A]) -> list[B]:
         return list(pool.map(fn, items))
 
 
+def plan_takes(segments: Sequence[SpeechSegment]) -> list[TTSBatch]:
+    """Group the script's cues into vocal takes, or raise `ValueError` for one with nothing to speak."""
+    batches = coalesce_tts_batches(segments)
+    for b in batches:
+        if not re.search(r"\w", clean_text_for_drama3(b.text)):
+            raise ValueError(
+                f"The cue of {b.speaker_id} at {b.start} s has nothing to speak: {b.text!r}. "
+                f"Supported vocal tags: {', '.join(f'<{tag}>' for tag in _VOCAL_TAG_OVERHEAD_S)}."
+            )
+    return batches
+
+
 def run_voice_synthesis(
-    segments: Sequence[SpeechSegment],
+    batches: list[TTSBatch],
     bg_stem_wav: Path | None,
     job_dir: Path,
     *,
@@ -74,8 +87,7 @@ def run_voice_synthesis(
     voice_dir = job_dir / "voice"
     duration_s = max(0.5, float(total_duration_s))
 
-    batches = coalesce_tts_batches(segments)
-    log(f"Stage 3: {len(segments)} clauses -> {len(batches)} continuous vocal takes.")
+    log(f"Stage 3: {sum(len(b.segments) for b in batches)} clauses -> {len(batches)} continuous vocal takes.")
 
     # 1. Anchors
     anchors, gpu_usd = _prepare_anchors(
