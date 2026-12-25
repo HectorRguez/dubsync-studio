@@ -462,7 +462,7 @@ def _render_keyframe_jpg(bgr: "np.ndarray", keyframe_boxes: list[list[float]], f
     return buf.getvalue()
 
 
-def _plan_shot(shot: dict, full_w: int, full_h: int) -> dict:
+def _plan_shot(shot: dict) -> dict:
     """Interpolate a shot's tracks and choose its keyframe and Light-ASD crop boxes (no pixels needed)."""
     import numpy as np
     from scipy.signal import medfilt
@@ -499,7 +499,7 @@ def _plan_shot(shot: dict, full_w: int, full_h: int) -> dict:
     kf_rel = _pick_keyframe_rel([tr["obs"] for tr in shot["tracks"]], obs_ranges, slen)
     return {
         "xyxys": xyxys,
-        "bboxes": [_smooth_track_bboxes(xyxy, full_w, full_h, 0) for xyxy in xyxys],
+        "bboxes": [_smooth_track_bboxes(xyxy) for xyxy in xyxys],
         "landmarks": [_interpolate_track_landmarks(tr["obs"], slen) for tr in shot["tracks"]],
         "obs_ranges": obs_ranges,
         "crop_boxes": crop_boxes,
@@ -657,7 +657,7 @@ def _extract_tracks_and_asd_gpu(
                     shot_q.put((sh, None, [], None))
                     continue
                 s0, s1 = int(sh["s0"]), int(sh["s1"])
-                plan = _plan_shot(sh, full_w, full_h)
+                plan = _plan_shot(sh)
                 crops: list[np.ndarray] = []
                 if need_crops:
                     crops = [np.full((len(boxes), 112, 112), 110, dtype=np.uint8) for boxes in plan["crop_boxes"]]

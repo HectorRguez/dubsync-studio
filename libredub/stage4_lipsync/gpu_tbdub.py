@@ -291,7 +291,6 @@ def _run_fast_tbdub_span(
                         timestep=ts_gpu,
                         ref_latents=ref,
                         audio_feats=audio,
-                        use_motion_latents=True,
                         motion_latents_num_frames=MOTION_LATENT_NUM_FRAMES,
                         audio_kv_cache=audio_kv_cache,
                         audio_kv_key=kv_key,

@@ -66,7 +66,7 @@ def test_normalize_audio_active_rms_ignores_long_trailing_silence() -> None:
 
 def test_smooth_track_bboxes_and_virtual_crop() -> None:
     raw = np.array([[400 + (i % 3), 120, 600 + (i % 3), 340] for i in range(30)], dtype=np.float32)
-    smooth = _smooth_track_bboxes(raw, slot_width=1280, height=720, x_offset=0)
+    smooth = _smooth_track_bboxes(raw)
     assert len(smooth) == 30
     # 1.26x mouth-centered square framing: every box must be square, even-sized, and enclose the raw face
     for sbox, rbox in zip(smooth, raw):

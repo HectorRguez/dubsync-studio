@@ -150,7 +150,6 @@ class AudioCppDrama3Engine:
             moe_cpu_expert_layers=profile.drama3_moe_cpu_expert_layers,
             context_length=profile.drama3_context_length,
             codec_window_frames=profile.drama3_codec_window_frames,
-            perf_mode=profile.drama3_perf_mode,
         )
 
     @property

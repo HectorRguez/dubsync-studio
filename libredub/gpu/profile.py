@@ -1,9 +1,7 @@
 """GPU hardware detection and automatic VRAM / compute-capability tuning.
 
-Auto-detects the active CUDA GPU's VRAM and SM compute capability so 24 GB cards
-(RTX 4090 sm_89, RTX 3090 sm_86, NVIDIA L4 sm_89) work out of the box with zero
-manual flags, while 32 GB+ Blackwell cards (RTX 5090 sm_120) retain their exact
-full-speed configuration (`moe_cpu_expert_layers=0`, native FP8 + SageAttention 2++).
+Picks memory offload, context size and kernels from the card's VRAM and compute capability,
+from 12 GB cards up to 32 GB+ cards that run everything on the GPU.
 """
 
 from __future__ import annotations
@@ -29,7 +27,6 @@ class GPUProfile:
     drama3_moe_cpu_expert_layers: int
     drama3_context_length: int
     drama3_codec_window_frames: int
-    drama3_perf_mode: str
     openvoice_cpu_when_drama3_hot: bool
 
     # Stage 4 (TBDub V1.1 DiT + Wan2.2_VAE)
@@ -44,13 +41,7 @@ class GPUProfile:
     stagger_tbdub_load: bool
 
     @property
-    def cc(self) -> tuple[int, int]:
-        return (self.cc_major, self.cc_minor)
-
-    @property
     def arch_tag(self) -> str:
-        if self.cc_major <= 0:
-            return "cpu"
         return f"sm{self.cc_major}{self.cc_minor}"
 
     @property
@@ -60,14 +51,6 @@ class GPUProfile:
     @property
     def is_ultra_low_vram(self) -> bool:
         return self.total_vram_gib <= ULTRA_LOW_VRAM_THRESHOLD_GIB
-
-    @property
-    def supports_fp8(self) -> bool:
-        return self.cc >= (8, 9)
-
-    @property
-    def supports_int8_tc(self) -> bool:
-        return self.cc >= (8, 0)
 
     def inductor_cache_subdir(self, torch_version: str = "") -> str:
         """Architecture- and PyTorch-version-scoped TorchInductor cache folder name.
@@ -84,9 +67,8 @@ class GPUProfile:
             except Exception:
                 ver = "2.11"
         parts = ver.split("+")[0].split(".")
-        pt_tag = f"pt{parts[0]}{parts[1]}" if len(parts) >= 2 else "pt211"
-        arch = self.arch_tag if self.cc_major > 0 else "sm120"
-        return f"inductor_cache_{arch}_{pt_tag}"
+        pt_tag = f"pt{parts[0]}{parts[1]}"
+        return f"inductor_cache_{self.arch_tag}_{pt_tag}"
 
 
 def select_dit_linear_precision(cc_major: int, cc_minor: int) -> str:
@@ -217,7 +199,6 @@ def build_gpu_profile(
         drama3_moe_cpu_expert_layers=moe_layers,
         drama3_context_length=ctx_len,
         drama3_codec_window_frames=codec_win,
-        drama3_perf_mode="cuda_perf",
         openvoice_cpu_when_drama3_hot=low_vram,
         dit_linear_precision=dit_linear,
         dit_attention_backend=dit_attn,
