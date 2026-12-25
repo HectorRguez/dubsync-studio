@@ -57,6 +57,8 @@ class LibreDubWorker:
         self._local_jobs_dir = self._base_tmp / "staged_jobs"
         self._local_jobs_dir.mkdir(parents=True, exist_ok=True)
         self._recent_job_ids: list[str] = []
+        self._rendering_job_ids: list[str] = []
+        self._prune_lock = threading.Lock()
 
     def _get_profile(self) -> GPUProfile:
         if self._gpu_profile is None:
@@ -120,9 +122,11 @@ class LibreDubWorker:
 
     def _prune_local_jobs(self) -> None:
         """Keep the staged files of the 3 newest jobs. Call it with the GPU lock held: queued jobs need theirs."""
-        while len(self._recent_job_ids) > 3:
-            old_id = self._recent_job_ids.pop(0)
-            shutil.rmtree(self._local_jobs_dir / old_id, ignore_errors=True)
+        with self._prune_lock:
+            for old_id in self._recent_job_ids[:-3]:
+                if old_id not in self._rendering_job_ids:
+                    self._recent_job_ids.remove(old_id)
+                    shutil.rmtree(self._local_jobs_dir / old_id, ignore_errors=True)
 
     def preload_engine(self, target: str) -> bool:
         """Asynchronously warm the requested GPU engine (`drama3` or `tbdub`) in a background thread.
@@ -161,8 +165,9 @@ class LibreDubWorker:
         job_dir = self._local_jobs_dir / stage_job_id
         existed = job_dir.exists()
         shutil.rmtree(job_dir, ignore_errors=True)
-        if stage_job_id in self._recent_job_ids:
-            self._recent_job_ids.remove(stage_job_id)
+        with self._prune_lock:
+            if stage_job_id in self._recent_job_ids:
+                self._recent_job_ids.remove(stage_job_id)
         return existed
 
     def _stage_job(self, stage_job_id: str, video_bytes: bytes = b"") -> tuple[Path, Path, Path, Path]:
@@ -436,31 +441,36 @@ class LibreDubWorker:
         source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
         t0 = time.monotonic()
-        _, video_25fps, _, _ = self._stage_job(stage_job_id)
-        if not video_25fps.exists():
-            if not video_bytes:
-                raise FileNotFoundError(f"Staged 25fps video missing for job '{stage_job_id}'.")
-            source_mp4, *_ = self._stage_job(stage_job_id, video_bytes)
-            normalize_video_to_25fps_bt709(source_mp4, video_25fps)
+        with self._prune_lock:  # a render reads its files before it holds the GPU lock
+            self._rendering_job_ids.append(stage_job_id)
+        try:
+            _, video_25fps, _, _ = self._stage_job(stage_job_id)
+            if not video_25fps.exists():
+                if not video_bytes:
+                    raise FileNotFoundError(f"Staged 25fps video missing for job '{stage_job_id}'.")
+                source_mp4, *_ = self._stage_job(stage_job_id, video_bytes)
+                normalize_video_to_25fps_bt709(source_mp4, video_25fps)
 
-        # Decode before taking the GPU lock: it overlaps the background TBDub load that holds the lock.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            decoding = pool.submit(_decode_video_frames_rgb, video_25fps)
-            with self._gpu_lock:
-                self._prepare_for_engine("tbdub")
-                self._ensure_tbdub_loaded()
-                frames_rgb = decoding.result()
-                ready_s = round(time.monotonic() - t0, 2)
-                mp4_bytes, stats = _run_tbdub_slice_impl(
-                    frames_rgb,
-                    render_jobs,
-                    audio_bytes_map,
-                    pipeline=self._tbdub_pipeline,
-                    fast_model_fn=self._tbdub_fast_fn,
-                    export_alpha_overlays=export_alpha_overlays,
-                    source_fps_str=source_fps_str,
-                    profile=self._get_profile(),
-                )
+            # Decode before taking the GPU lock: it overlaps the background TBDub load that holds the lock.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                decoding = pool.submit(_decode_video_frames_rgb, video_25fps)
+                with self._gpu_lock:
+                    self._prepare_for_engine("tbdub")
+                    self._ensure_tbdub_loaded()
+                    frames_rgb = decoding.result()
+                    ready_s = round(time.monotonic() - t0, 2)
+                    mp4_bytes, stats = _run_tbdub_slice_impl(
+                        frames_rgb,
+                        render_jobs,
+                        audio_bytes_map,
+                        pipeline=self._tbdub_pipeline,
+                        fast_model_fn=self._tbdub_fast_fn,
+                        export_alpha_overlays=export_alpha_overlays,
+                        source_fps_str=source_fps_str,
+                        profile=self._get_profile(),
+                    )
+        finally:
+            self._rendering_job_ids.remove(stage_job_id)
         wall_s = round(time.monotonic() - t0, 2)
         stats.update(load_and_decode_s=ready_s, wall_total_s=wall_s, actual_run_usd=gpu_cost_usd(wall_s))
         return mp4_bytes, stats

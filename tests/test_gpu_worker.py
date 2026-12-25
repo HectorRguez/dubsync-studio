@@ -149,6 +149,23 @@ def test_overlapping_jobs_keep_their_staged_files_and_old_ones_are_pruned(
     assert len(list(worker._local_jobs_dir.iterdir())) == 3
 
 
+def test_new_jobs_leave_the_files_of_a_starting_render_alone(
+    worker: LibreDubWorker, stems_calls: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    normalize = worker_mod.normalize_video_to_25fps_bt709
+
+    def _normalize(source: Path, out_mp4: Path) -> float:
+        if source.parent.name == "r":
+            for job in ("j1", "j2", "j3", "j4"):
+                worker.prepare_media_and_stems(b"NEW", stage_job_id=job)
+        return normalize(source, out_mp4)
+
+    monkeypatch.setattr(worker_mod, "normalize_video_to_25fps_bt709", _normalize)
+    assert worker.run_lipsync_slice(b"VIDEO", [], {}, stage_job_id="r")[0] == b"25fps:VIDEO"
+    worker.prepare_media_and_stems(b"NEW", stage_job_id="j5")
+    assert {p.name for p in worker._local_jobs_dir.iterdir()} == {"j3", "j4", "j5"}
+
+
 @pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadTimeout], ids=["crash", "hang"])
 @pytest.mark.parametrize(
     ("losses", "voiced", "requests"),
