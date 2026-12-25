@@ -22,10 +22,11 @@ def compute_bounded_atempo(
     *,
     min_ratio: float,
     max_ratio: float,
+    deadband: float,
 ) -> float:
-    """Tempo that fits a take to its window (`> 1.0` speeds up), within `[min_ratio, max_ratio]`; 1.0 within 2%."""
+    """Tempo that fits a take to its window (`> 1.0` speeds up), within `[min_ratio, max_ratio]`; 1.0 in the deadband."""
     raw_ratio = actual_duration_s / target_duration_s
-    if abs(raw_ratio - 1.0) <= 0.02:
+    if abs(raw_ratio - 1.0) <= deadband:
         return 1.0
 
     clamped = max(min_ratio, min(max_ratio, raw_ratio))
@@ -191,6 +192,9 @@ def fit_segment_to_window(
 
     effective_max_atempo = max_atempo
     fit_target_s = target_duration_s
+    overruns_cap = actual_duration_s > max_duration_s + 0.01
+    if overruns_cap:
+        fit_target_s = min(target_duration_s, max_duration_s)
     if actual_duration_s / max_atempo > max_duration_s + 0.01:
         effective_max_atempo = _EMERGENCY_MAX_ATEMPO
         fit_target_s = max_duration_s
@@ -200,6 +204,7 @@ def fit_segment_to_window(
         fit_target_s,
         min_ratio=min_atempo,
         max_ratio=effective_max_atempo,
+        deadband=0.0 if overruns_cap else 0.02,
     )
     # Apply subtle 8ms fade-in and smooth 25ms fade-out on every fitted clip so word endings never clip abruptly
     filters = [f"atempo={ratio:.4f}"] if ratio != 1.0 else []

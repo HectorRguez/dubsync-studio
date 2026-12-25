@@ -17,10 +17,11 @@ from libredub.stage3_voice.batching import (
     coalesce_tts_batches,
 )
 from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine, clean_text_for_drama3
-from libredub.stage3_voice.mix import assemble_timeline_and_mix
+from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo, assemble_timeline_and_mix
 from libredub.stage3_voice.timing import (
     _compress_internal_pauses_wav,
     compute_bounded_atempo,
+    fit_segment_to_window,
     trim_tts_silence,
     wav_duration,
 )
@@ -40,6 +41,15 @@ def _write_tone_wav(path: Path, *, sr: int = 24000, ch: int = 1, lead_sil_s: flo
         wf.setsampwidth(2)
         wf.setframerate(sr)
         wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return path
+
+
+def _append_tone(path: Path, tone_s: float) -> Path:
+    """Append a tone to a 24 kHz mono WAV."""
+    line = read_pcm16(path)
+    tail = read_pcm16(_write_tone_wav(path.with_name("tail.wav"), tone_s=tone_s))
+    assert line and tail
+    write_pcm16(path, line[0] + tail[0], channels=1, sample_rate=24000)
     return path
 
 
@@ -74,9 +84,9 @@ def test_trim_silence_atempo_bounds_and_anchor_pause_compression(tmp_path: Path)
     dur = wav_duration(trimmed)
     assert 1.0 <= dur <= 1.10
 
-    assert compute_bounded_atempo(2.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.0
-    assert compute_bounded_atempo(1.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.0
-    assert compute_bounded_atempo(3.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18) == 1.18
+    assert compute_bounded_atempo(2.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18, deadband=0.02) == 1.0
+    assert compute_bounded_atempo(1.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18, deadband=0.02) == 1.0
+    assert compute_bounded_atempo(3.0, 2.0, min_ratio=AUDIO_ATEMPO_MIN, max_ratio=1.18, deadband=0.02) == 1.18
 
     # Long dead-air void inside an anchor (1.0s silence between two phrases) gets capped cleanly
     sr = 44100
@@ -105,16 +115,25 @@ def test_trim_silence_atempo_bounds_and_anchor_pause_compression(tmp_path: Path)
 def test_trim_keeps_speech_after_a_pause_but_cuts_runaway_tails(
     tmp_path: Path, pause_s: float, tail_s: float, kept_s: float
 ) -> None:
-    line = read_pcm16(_write_tone_wav(tmp_path / "line.wav", tone_s=1.0, tail_sil_s=pause_s))
-    tail = read_pcm16(_write_tone_wav(tmp_path / "tail.wav", tone_s=tail_s))
-    assert line and tail
-    write_pcm16(tmp_path / "take.wav", line[0] + tail[0], channels=1, sample_rate=24000)
-    trimmed = trim_tts_silence(tmp_path / "take.wav", tmp_path / "trimmed.wav")
+    take = _append_tone(_write_tone_wav(tmp_path / "take.wav", tone_s=1.0, tail_sil_s=pause_s), tail_s)
+    trimmed = trim_tts_silence(take, tmp_path / "trimmed.wav")
     assert abs(wav_duration(trimmed) - kept_s) < 0.1
 
 
+@pytest.mark.parametrize(("cap_s", "fitted_s"), [(9.98, 9.98), (12.0, 10.15)])
+def test_take_just_over_its_cap_is_sped_up_instead_of_losing_its_last_syllable(
+    tmp_path: Path, cap_s: float, fitted_s: float
+) -> None:
+    take = _append_tone(_write_tone_wav(tmp_path / "take.wav", tone_s=9.8, tail_sil_s=0.25), 0.1)
+    out = fit_segment_to_window(
+        take, tmp_path / "fit.wav", target_duration_s=10.0, min_atempo=1.0, max_atempo=1.18, max_duration_s=cap_s
+    )
+    assert abs(wav_duration(out) - fitted_s) < 0.05
+    assert max(_pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(out))[-2:]) > -20.0
+
+
 def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
-    from libredub.stage3_voice.mix import _measure_integrated_lufs, _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
+    from libredub.stage3_voice.mix import _measure_integrated_lufs
 
     c0 = _write_tone_wav(tmp_path / "c0.wav", sr=44100, ch=2, tone_s=1.0, amp=0.25)
     bg = _write_tone_wav(tmp_path / "bg.wav", sr=44100, ch=2, tone_s=3.0, amp=0.05)
@@ -140,7 +159,6 @@ def test_assemble_timeline_and_mix_with_10hz_envelope(tmp_path: Path) -> None:
 def test_assemble_timeline_and_mix_preserves_intelligibility_over_loud_bg(tmp_path: Path) -> None:
     """A softer secondary speaker over loud music must stay clearly above the local BG level."""
     from libredub.common.pcm import active_rms_db
-    from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
 
     # Dubbed clip at ~-16 dB RMS; loud background music at ~-18 dB RMS (amp=0.18 -> ~-18 dB RMS)
     c0 = _write_tone_wav(tmp_path / "barley.wav", sr=44100, ch=2, tone_s=1.2, amp=0.22)
