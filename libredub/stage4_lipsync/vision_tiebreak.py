@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
-from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.ffmpeg import escape_filter_value, run_ffmpeg
 
 # More panels than this on one sheet are too small to read.
 MAX_SHEET_PANELS = 24
@@ -48,12 +48,6 @@ def select_anchor_shots(candidates: Sequence[dict]) -> list[dict]:
     return [c for c in ordered if int(c["shot_id"]) in selected_ids]
 
 
-def _escape_drawtext(text: str) -> str:
-    """Escape `text` for `drawtext=text='...'`: once for the option value, then once for the quotes around it."""
-    option = text.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
-    return option.replace("'", "'\\''")
-
-
 def build_contact_sheet_ffmpeg(
     anchor_candidates: Sequence[dict],
     *,
@@ -93,11 +87,11 @@ def build_contact_sheet_ffmpeg(
             p_jpg.write_bytes(c["keyframe_jpg"])
             inputs.extend(["-i", str(p_jpg)])
 
-            hdr1 = _escape_drawtext(f"S{sid} {c['time_range']} ({c['num_faces']}f)")
+            hdr1 = escape_filter_value(f"S{sid} {c['time_range']} ({c['num_faces']}f)")
             spk_short = ", ".join(
                 sp["speaker_id"].replace("SPEAKER_", "S") for sp in c["active_speakers"][:3]
             )
-            hdr2 = _escape_drawtext(f"Speaking: {spk_short}"[:54]) if spk_short else ""
+            hdr2 = escape_filter_value(f"Speaking: {spk_short}"[:54]) if spk_short else ""
 
             lbl = f"[p{idx}]"
             filter_parts.append(

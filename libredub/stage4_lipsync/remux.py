@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, run_ffmpeg
+from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, escape_filter_value, run_ffmpeg
 
 ISO639_1_TO_2: dict[str, str] = {
     "en": "eng",
@@ -35,12 +35,6 @@ def normalize_iso639_2(lang_code: str) -> str:
     if len(cleaned) == 3 and cleaned.isalpha():
         return cleaned
     return "und"
-
-
-def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape a path for a single-quoted FFmpeg filter value."""
-    escaped = str(path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-    return escaped.replace("'", r"'\''")  # nothing escapes a quote inside quotes: close, add it, reopen
 
 
 def remux_high_quality_audio(
@@ -75,7 +69,7 @@ def remux_high_quality_audio(
     subtitles: list[str] = []
     shortest = ["-shortest"]
     if has_subtitles and burn_subtitles:
-        escaped_srt = _escape_ffmpeg_filter_path(subtitle_srt)
+        escaped_srt = escape_filter_value(str(subtitle_srt.resolve()))
         force_style = (
             "FontName=DejaVu Sans,FontSize=20,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"

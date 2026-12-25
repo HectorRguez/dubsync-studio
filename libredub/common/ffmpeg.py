@@ -33,6 +33,12 @@ def run_ffmpeg(args: list[str], ffmpeg_bin: str = "ffmpeg") -> None:
         raise RuntimeError(f"FFmpeg failed ({result.returncode}): {result.stderr.strip()}")
 
 
+def escape_filter_value(text: str) -> str:
+    """Escape `text` for a single-quoted FFmpeg filter value: once for the value, then once for the quotes."""
+    escaped = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return escaped.replace("'", r"'\''")  # nothing escapes a quote inside quotes: close, add it, reopen
+
+
 def probe_media_duration(media_path: Path, ffprobe_bin: str = "ffprobe") -> float:
     """Return duration in seconds using ffprobe."""
     cmd = [
