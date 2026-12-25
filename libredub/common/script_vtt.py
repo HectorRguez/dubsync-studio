@@ -44,6 +44,8 @@ _TIMING_LIKE_RE = re.compile(_TIMING_LIKE)
 _CUE_INSIDE_NOTE_RE = re.compile(rf"^(?:NOTE\s+)?{_NOTE_KEY}(?:.*\n)+?{_CUE_LINE}", re.MULTILINE)
 _VOICE_TAG_RE = re.compile(r"<v(?:\.[^>\s]+)?\s+([^>]+)>")
 _NOTE_CONTINUATION_RE = re.compile(_NOTE_KEY)
+_NOTE_START_RE = re.compile(rf"\n(?=NOTE\b|(?i:speaker[\s_]|libredub:)|{_NOTE_KEY})")
+_FIELD_BREAK_RE = re.compile(r"\||\n(?=(?:ref|voice|visual|src|source_lang|tgt|target_lang|accent)\s*[:=])", re.IGNORECASE)
 _NO_TIMING_ERROR = (
     "Script text needs a timing line like 00:00:01.200 --> 00:00:03.480 directly above it (keep a comment in a NOTE block of its own)"
 )
@@ -75,22 +77,18 @@ def parse_vtt_timestamp(ts: str) -> float:
 
 def _parse_pipe_kv(body: str) -> dict[str, str]:
     out: dict[str, str] = {}
-    for chunk in body.split("|"):
-        part = chunk.strip()
-        if not part:
-            continue
-        if ":" in part:
-            k, v = part.split(":", 1)
-            out[k.strip().lower()] = v.strip()
-        elif "=" in part:
-            k, v = part.split("=", 1)
-            out[k.strip().lower()] = v.strip()
+    for chunk in _FIELD_BREAK_RE.split(body):
+        key, *value = re.split("[:=]", chunk, maxsplit=1)
+        if value:
+            out.setdefault(key.strip().lower(), value[0].strip())
     return out
 
 
 def _parse_ref_ranges(raw: str) -> list[list[float]]:
     windows: list[list[float]] = []
-    for m in _RANGE_RE.finditer(raw):
+    # A wrapped list goes on after a comma or with another time; any other line below it is a comment
+    spans = re.split(r"(?<!,)\n(?!\d+:\d)", raw)[0]
+    for m in _RANGE_RE.finditer(spans):
         a = parse_vtt_timestamp(m.group(1))
         b = parse_vtt_timestamp(m.group(2))
         if b <= a:
@@ -104,31 +102,30 @@ def _words_and_marks(text: str) -> list[str]:
     return re.findall(r"\w+|[^\w\s]", strip_vocal_tags(text))
 
 
-def _read_note_line(line: str, plan: DubScriptPlan, declared_speakers: set[str], cue_meta: dict[str, str]) -> None:
-    """Store a header or speaker line in ``plan`` and any other line in ``cue_meta``."""
-    nl = line.strip()
-    if nl.startswith("NOTE"):
-        nl = nl[4:].strip()
-    low = nl.lower()
-    if low.startswith("libredub:"):
-        kv = _parse_pipe_kv(nl.split(":", 1)[1])
-        plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
-        plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
-        plan.accent = kv.get("accent", plan.accent)
-    elif low.startswith("speaker "):
-        parts = [p.strip() for p in nl.split("|")]
-        spk_id = parts[0][len("speaker "):].strip()
-        if spk_id:
-            declared_speakers.add(spk_id)
-            kv = _parse_pipe_kv(" | ".join(parts[1:]))
-            if "voice" in kv and kv["voice"]:
-                plan.speaker_casting[spk_id] = kv["voice"]
-            if "visual" in kv and kv["visual"]:
-                plan.speaker_visuals[spk_id] = kv["visual"]
-            if "ref" in kv and kv["ref"]:
-                plan.speaker_ref_windows[spk_id] = _parse_ref_ranges(kv["ref"])
-    else:
-        cue_meta.update(_parse_pipe_kv(nl))
+def _read_note(lines: list[str], plan: DubScriptPlan, declared_speakers: set[str], cue_meta: dict[str, str]) -> None:
+    """Store header and speaker notes, which may be wrapped, in ``plan`` and any other line in ``cue_meta``."""
+    for note in _NOTE_START_RE.split("\n".join(ln.strip() for ln in lines)):
+        note = note.removeprefix("NOTE").strip()
+        low = note.lower()
+        if low.startswith("libredub:"):
+            kv = {k: v.split("\n")[0] for k, v in _parse_pipe_kv(note.split(":", 1)[1]).items()}
+            plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
+            plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
+            plan.accent = kv.get("accent", plan.accent)
+        elif low.startswith("speaker "):
+            spk_id = re.split(r"[|\n]", note)[0][len("speaker "):].strip()
+            if spk_id:
+                declared_speakers.add(spk_id)
+                kv = _parse_pipe_kv(note)
+                if "voice" in kv and kv["voice"]:
+                    plan.speaker_casting[spk_id] = kv["voice"].replace("\n", " ")
+                if "visual" in kv and kv["visual"]:
+                    plan.speaker_visuals[spk_id] = kv["visual"].replace("\n", " ")
+                if "ref" in kv and kv["ref"]:
+                    plan.speaker_ref_windows[spk_id] = _parse_ref_ranges(kv["ref"])
+        else:
+            for line in note.split("\n"):
+                cue_meta.update(_parse_pipe_kv(line))
 
 
 def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
@@ -153,8 +150,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         if first_line.startswith("NOTE"):
             if _CUE_INSIDE_NOTE_RE.search(block):
                 raise ValueError(f"{_NO_TIMING_ERROR}: {block!r}")
-            for line in block.splitlines():
-                _read_note_line(line, plan, declared_speakers, pending_cue_meta)
+            _read_note(block.splitlines(), plan, declared_speakers, pending_cue_meta)
             continue
 
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -172,7 +168,8 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         # Tolerate agent-authored `NOTE ...` lines accidentally placed inside a cue body
         # (below the timestamp) so metadata is parsed instead of spoken aloud by TTS.
         body_lines: list[str] = []
-        trailing_meta: dict[str, str] = {}
+        notes_above: list[str] = []
+        notes_below: list[str] = []
         in_note = False
         for ln in b_lines[1:]:
             if _TIMING_LIKE_RE.match(ln):
@@ -183,9 +180,13 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             in_note = starts_note or (in_note and bool(continues_note))
             if not in_note:
                 body_lines.append(ln)
-                continue
-            note_meta = trailing_meta if body_lines else pending_cue_meta
-            _read_note_line(ln, plan, declared_speakers, note_meta)
+            elif body_lines:
+                notes_below.append(ln)
+            else:
+                notes_above.append(ln)
+        trailing_meta: dict[str, str] = {}
+        _read_note(notes_above, plan, declared_speakers, pending_cue_meta)
+        _read_note(notes_below, plan, declared_speakers, trailing_meta)
         # A note below the dialogue is for the next cue when this cue already has one like it
         next_cue_meta: dict[str, str] = {}
         if trailing_meta.keys() & pending_cue_meta.keys():

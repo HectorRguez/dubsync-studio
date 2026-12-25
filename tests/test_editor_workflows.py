@@ -210,6 +210,38 @@ def test_note_inside_a_cue_is_metadata_not_dialogue(tmp_path: Path, note: str) -
     assert (seg.text, seg.delivery_style, seg.energy_offset_db) == ("You give up easily.", "Teasing banter", 0.5)
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("", ""),
+        (" | tgt", "\ntgt"),
+        (" | ", "\n"),
+        (" | ", " |\n  "),
+        ("00:03.000, ", "00:03.000,\n"),
+        ("00:03.000, ", "00:03.000\n"),
+        ("Bright female alto", "Bright\nfemale alto"),
+        (" | voice", "\n30-40 years old\nvoice"),
+        ("accent=Mexico City", "accent=Mexico City\nThe pace: 5-7"),
+        ("ref: ", "ref="),
+        ("NOTE speaker", "speaker"),
+        ("NOTE speaker", "\nNOTE speaker"),
+        ("Woman in red", "Woman in red\nvoice: gets hoarse"),
+        ("Woman in red", "Woman in red\nSPEAKER_01 | ref: 00:11-00:13 | voice: Male baritone"),
+    ],
+)
+def test_wrapped_header_and_speaker_notes_are_read_whole(tmp_path: Path, old: str, new: str) -> None:
+    notes = (
+        "NOTE libredub: v1 | src=en | tgt=es | accent=Mexico City\n"
+        "NOTE speaker S0 | ref: 00:01.000-00:03.000, 00:05.000-00:07.000 | voice: Bright female alto | visual: Woman in red\n"
+        "NOTE Her\nvoice: gets hoarse\n"
+    )
+    plan = _parse_script(tmp_path, f"WEBVTT\n\n{notes.replace(old, new)}\n00:01.000 --> 00:02.000\n<v S0>Hola.</v>\n")
+    assert (plan.source_lang, plan.target_lang, plan.accent) == ("en", "es", "Mexico City")
+    assert plan.speaker_ref_windows == {"S0": [[1.0, 3.0], [5.0, 7.0]]}
+    assert plan.speaker_casting == {"S0": "Bright female alto"}
+    assert plan.speaker_visuals == {"S0": "Woman in red"}
+
+
 _COMPACT_SCRIPT = """WEBVTT
 
 NOTE libredub: v1 | source_lang=en | target_lang=fr | accent=France
