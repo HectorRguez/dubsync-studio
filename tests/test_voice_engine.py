@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from libredub.common.pcm import write_pcm16
 from libredub.config import Settings
 from libredub.stage3_voice.engine import VoiceEngine
 from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
@@ -90,8 +91,10 @@ def _dub(
         options=options,
         log=lambda _m: None,
     )
+    background = out / "bg_stem.wav"
+    write_pcm16(background, bytes(8 * 44100 * 4), channels=2, sample_rate=44100)
     return run_voice_synthesis(
-        plan_takes(segments), None, out, engine=engine, options=options, speaker_casting=casting,
+        plan_takes(segments), background, out, engine=engine, options=options, speaker_casting=casting,
         speaker_visuals=visuals, total_duration_s=8.0, settings=settings,
     )
 

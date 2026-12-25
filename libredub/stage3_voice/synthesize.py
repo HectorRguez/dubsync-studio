@@ -71,7 +71,7 @@ def plan_takes(segments: Sequence[SpeechSegment]) -> list[TTSBatch]:
 
 def run_voice_synthesis(
     batches: list[TTSBatch],
-    bg_stem_wav: Path | None,
+    bg_stem_wav: Path,
     job_dir: Path,
     *,
     engine: VoiceEngine,

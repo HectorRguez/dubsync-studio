@@ -5,7 +5,6 @@ from __future__ import annotations
 import array
 import math
 import re
-import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -167,7 +166,7 @@ def assemble_timeline_and_mix(
     total_duration_s: float,
     output_wav: Path,
     dry_vocals_out: Path,
-    bg_stem_wav: Path | None = None,
+    bg_stem_wav: Path,
     target_lufs: float = -16.0,
     normalize_loudness: bool = True,
     source_vocal_rms_10hz_db: Sequence[float] | None = None,
@@ -181,7 +180,6 @@ def assemble_timeline_and_mix(
     3. One gain (`[-12, +12] dB`) and limiter masters the mix; the dry vocals get the same gain.
     """
     duration = max(0.5, total_duration_s)
-    has_bg = bg_stem_wav is not None
     raw_vocals = output_wav.with_name(f"{output_wav.stem}_raw_timeline.wav")
     premaster = output_wav.with_name(f"{output_wav.stem}_premaster.wav")
     pcm_out = ["-t", f"{duration:.3f}", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
@@ -189,7 +187,7 @@ def assemble_timeline_and_mix(
 
     try:
         bg_rms = None
-        if has_bg and source_vocal_rms_10hz_db:
+        if source_vocal_rms_10hz_db:
             bg_rms = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(bg_stem_wav))
         _fast_mix_pcm_timeline(
             clips,
@@ -198,38 +196,32 @@ def assemble_timeline_and_mix(
             source_vocal_rms_10hz_db=source_vocal_rms_10hz_db,
             bg_rms_10hz_db=bg_rms,
         )
-        if has_bg:
-            fmt = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
-            run_ffmpeg(
-                [
-                    "-i", str(raw_vocals), "-i", str(bg_stem_wav),
-                    "-filter_complex",
-                    f"[0:a]{fmt}[vox];[1:a]{fmt}[bg];[vox][bg]amix=inputs=2:duration=first:normalize=0[pre]",
-                    "-map", "[pre]", *pcm_out, str(premaster),
-                ],
-                ffmpeg_bin=ffmpeg_bin,
-            )
-        mix_in = premaster if has_bg else raw_vocals
+        fmt = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+        run_ffmpeg(
+            [
+                "-i", str(raw_vocals), "-i", str(bg_stem_wav),
+                "-filter_complex",
+                f"[0:a]{fmt}[vox];[1:a]{fmt}[bg];[vox][bg]amix=inputs=2:duration=first:normalize=0[pre]",
+                "-map", "[pre]", *pcm_out, str(premaster),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+        )
 
         gain_db = 0.0
         if normalize_loudness:
-            lufs = _measure_integrated_lufs(mix_in, ffmpeg_bin=ffmpeg_bin)
+            lufs = _measure_integrated_lufs(premaster, ffmpeg_bin=ffmpeg_bin)
             if lufs is not None and lufs > -65.0:
                 gain_db = max(-12.0, min(12.0, float(target_lufs) - lufs))
         master_af = f"volume={gain_db:+.2f}dB,alimiter=limit=0.95:level=disabled"
-        if has_bg:
-            run_ffmpeg(
-                [
-                    "-i", str(mix_in), "-i", str(raw_vocals),
-                    "-filter_complex", f"[0:a]{master_af}[mix];[1:a]{master_af}[dry]",
-                    "-map", "[mix]", *pcm_out, str(output_wav),
-                    "-map", "[dry]", *pcm_out, str(dry_vocals_out),
-                ],
-                ffmpeg_bin=ffmpeg_bin,
-            )
-        else:
-            run_ffmpeg(["-i", str(mix_in), "-af", master_af, *pcm_out, str(dry_vocals_out)], ffmpeg_bin=ffmpeg_bin)
-            shutil.copy2(dry_vocals_out, output_wav)
+        run_ffmpeg(
+            [
+                "-i", str(premaster), "-i", str(raw_vocals),
+                "-filter_complex", f"[0:a]{master_af}[mix];[1:a]{master_af}[dry]",
+                "-map", "[mix]", *pcm_out, str(output_wav),
+                "-map", "[dry]", *pcm_out, str(dry_vocals_out),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+        )
     finally:
         raw_vocals.unlink(missing_ok=True)
         premaster.unlink(missing_ok=True)

@@ -496,7 +496,7 @@ def export_nle_bundle(
     *,
     source_video: Path,
     target_lang: str,
-    bg_stem_wav: Path | None,
+    bg_stem_wav: Path,
     speaker_dry_tracks: Mapping[str, Path],
     aligned_clips: Sequence[AlignedClip],
     alpha_overlays: Sequence[AlphaOverlaySpan] = (),
@@ -524,10 +524,8 @@ def export_nle_bundle(
         shutil.copy2(source_video, src_dest)
 
     # 2. 48 kHz 24-bit PCM background & continuous per-speaker stems
-    bg_out: Path | None = None
-    if bg_stem_wav is not None:
-        bg_out = stems_dir / "bg_music_sfx.wav"
-        convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
+    bg_out = stems_dir / "bg_music_sfx.wav"
+    convert_wav_48k_24bit(bg_stem_wav, bg_out, ffmpeg_bin=ffmpeg_bin)
 
     # File names change with the script, so a new export would not replace all the files of the last one
     overlay_files = {ov.mov_path for ov in alpha_overlays}
@@ -573,7 +571,7 @@ def export_nle_bundle(
         timeline_name=tl_name,
         vinfo=vinfo,
         source_rel_url=_to_otio_abs_path(src_dest),
-        bg_stem_rel_url=_to_otio_abs_path(bg_out) if bg_out is not None else None,
+        bg_stem_rel_url=_to_otio_abs_path(bg_out),
         alpha_spans=alpha_otio_list,
         speaker_clips=speaker_clips_otio,
         segments=segments,
@@ -585,7 +583,7 @@ def export_nle_bundle(
         timeline_name=tl_name,
         vinfo=vinfo,
         source_rel_url=_to_fcp7_pathurl(src_dest),
-        bg_stem_rel_url=_to_fcp7_pathurl(bg_out) if bg_out is not None else None,
+        bg_stem_rel_url=_to_fcp7_pathurl(bg_out),
         alpha_spans=alpha_fcp7_list,
         speaker_clips=speaker_clips_fcp7,
     )
