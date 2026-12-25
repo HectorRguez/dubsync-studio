@@ -109,11 +109,12 @@ RUN mkdir -p /tmp/audio.cpp \
         -DAUDIOCPP_BUILD_SERVER=ON \
     && cmake --build /tmp/audio.cpp/build --target audiocpp_server -j4 \
     && install -m 0755 /tmp/audio.cpp/build/bin/audiocpp_server /usr/local/bin/audiocpp_server \
-    && ! objdump -d \
+    && objdump -d \
         /tmp/audio.cpp/build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.c.o \
         /tmp/audio.cpp/build/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/arch/x86/quants.c.o \
         /tmp/audio.cpp/build/CMakeFiles/audiocpp_server.dir/app/server/main.cpp.o \
-        | grep -qE '\bzmm[0-9]|vpdpbusd' \
+        > /tmp/audio.cpp/cpu.asm \
+    && ! grep -qE '\bzmm[0-9]|vpdpbusd' /tmp/audio.cpp/cpu.asm \
     && rm -rf /tmp/audio.cpp
 
 WORKDIR /app
