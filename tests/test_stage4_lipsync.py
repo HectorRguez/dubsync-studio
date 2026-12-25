@@ -369,3 +369,14 @@ def test_paste_changes_only_masked_pixels_next_to_another_speaker() -> None:
     expected[250:330, 130:220] = 200  # the box also covers x = 220..316 of the right speaker's box: untouched
     _paste_virtual_padded(frame, patch, [60, 100, 316, 356], alpha=1.0, mask_u8=mask)
     assert np.array_equal(frame, expected)
+
+
+def test_paste_rounds_semi_transparent_pixels_to_the_nearest_level() -> None:
+    level, mask = np.mgrid[0:256, 0:256].astype(np.uint8)  # every pixel level under every mask value
+    original = np.repeat(level[:, :, None], 3, axis=2)
+    for patch in (original, 255 - original):
+        frame = original.copy()
+        _paste_virtual_padded(frame, patch, [0, 0, 256, 256], alpha=1.0, mask_u8=mask)
+        weight = mask[:, :, None] / 255.0
+        exact = original * (1.0 - weight) + patch * weight
+        assert np.abs(frame - exact).max() < 0.501

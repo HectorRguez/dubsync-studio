@@ -141,7 +141,7 @@ def _paste_virtual_padded(
     m_patch = m_patch[:, :, None]
     dst_slice = dst_frame[vy1:vy2, vx1:vx2].astype(np.float32)
     dst_frame[vy1:vy2, vx1:vx2] = np.clip(
-        dst_slice * (1.0 - m_patch) + patch.astype(np.float32) * m_patch, 0.0, 255.0
+        np.round(dst_slice * (1.0 - m_patch) + patch.astype(np.float32) * m_patch), 0.0, 255.0
     ).astype(np.uint8)
 
 
