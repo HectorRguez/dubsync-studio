@@ -97,7 +97,7 @@ def run_voice_synthesis(
     # 3. Timing report for the calling agent
     flagged_count = _write_timing_report(takes, voice_dir, options.target_lang, log)
 
-    # 4. Fit
+    # 4. Fit (with a source envelope the mixer sets each line's loudness, so the script's energy is not applied)
     clips, placements = _fit_takes_to_timeline(
         takes,
         voice_dir / "aligned",

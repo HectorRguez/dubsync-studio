@@ -64,7 +64,7 @@ NOTE libredub: v1 | src=en | tgt=es | accent=Spain (Castilian Madrid)
 NOTE speaker SPEAKER_00 | ref: 00:00.850-00:02.500, 00:08.900-00:10.750 | voice: Warm male baritone, 40s, energetic cadence | visual: Man in red jacket with metal eye implant
 
 NOTE source: 'Course you're ready, you're a rockstar!
-style: Warm, encouraging banter | energy: +0.0dB
+style: Warm, encouraging banter
 
 1
 00:00:00.850 --> 00:00:03.650
