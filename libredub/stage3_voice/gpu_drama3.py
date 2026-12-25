@@ -62,9 +62,6 @@ def _wait_http_ready(
 
 def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
     """Map Stage 2 angle-bracket vocal tags to Drama 3 native tags and optional prosody hint."""
-    t = str(text or "").strip()
-    if not t:
-        return ""
     tag_map = {
         "laugh": "[laughing]",
         "chuckle": "[chuckle]",
@@ -81,9 +78,10 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
         key = re.sub(r"\s+", " ", m.group(1).strip().lower())
         return tag_map.get(key, "")
 
-    t = re.sub(r"<\s*/\s*[^>]+>", "", t)
-    t = re.sub(r"<\s*([^<>]{1,32})\s*>", _repl, t)
+    t = re.sub(r"<\s*([^<>]{1,32})\s*>", _repl, text)
     t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return ""
     style = re.sub(r"[\[\]]", "", delivery_style).strip()
     if style and not t.lower().startswith(f"[{style.lower()}]"):
         t = f"[{style}] {t}"

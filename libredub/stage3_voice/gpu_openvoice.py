@@ -103,9 +103,6 @@ class _OpenVoiceV2Converter:
         speakers_skipped: dict[str, str] = {}
 
         for spk_id, clip_entries in clips_by_speaker.items():
-            if not clip_entries:
-                continue
-
             # 1. Slice speaker's clean non-overlapping denoised reference speech (up to 20 s)
             win_list = speaker_ref_windows.get(spk_id) or []
             ref_parts: list[np.ndarray] = []
@@ -141,38 +138,15 @@ class _OpenVoiceV2Converter:
             tgt_22k = self._resample_1d(ref_concat, ref_sr, self.sr)
             tgt_se = self._extract_se(tgt_22k)
 
-            # 2. Decode source TTS clips & compute shared src_se over active speech
-            decoded_clips: list[tuple[str, np.ndarray, int, float]] = []
-            src_22k_parts: list[torch.Tensor] = []
-            src_acc_s = 0.0
-            for clip_key, raw_b in clip_entries:
-                arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
-                mono = arr.mean(axis=1)
-                orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
-                decoded_clips.append((clip_key, mono, int(c_sr), orig_rms))
-                if src_acc_s < 20.0 and len(mono) >= int(0.15 * c_sr):
-                    t22 = self._resample_1d(mono, int(c_sr), self.sr)
-                    keep_n = min(t22.shape[0], int(round((20.0 - src_acc_s) * self.sr)))
-                    if keep_n > 0:
-                        src_22k_parts.append(t22[:keep_n])
-                        src_acc_s += keep_n / float(self.sr)
-
-            if not src_22k_parts or src_acc_s < 0.3:
-                speakers_skipped[spk_id] = "src_tts_too_short"
-                continue
-
-            src_se = self._extract_se(torch.cat(src_22k_parts, dim=0))
-
-            # 3. Convert each clip preserving exact length, natural loudness, and clean fades
+            # 2. Convert each anchor clip preserving exact length, natural loudness, and clean fades
             with torch.inference_mode():
-                for clip_key, mono, c_sr, orig_rms in decoded_clips:
-                    if len(mono) < int(0.08 * c_sr):
-                        continue
+                for clip_key, raw_b in clip_entries:
+                    arr, c_sr = sf.read(_io.BytesIO(raw_b), dtype="float32", always_2d=True)
+                    mono = arr.mean(axis=1)
+                    orig_rms = float(np.sqrt(np.mean(mono**2)) + 1e-12)
                     t22 = self._resample_1d(mono, c_sr, self.sr)
-                    peak = float(t22.abs().max().item())
-                    if peak < 1e-5:
-                        continue
-                    t22_norm = (t22 / peak * 0.90).unsqueeze(0)
+                    src_se = self._extract_se(t22)
+                    t22_norm = (t22 / float(t22.abs().max()) * 0.90).unsqueeze(0)
                     spec = self._spectrogram(t22_norm)
                     spec_len = torch.LongTensor([spec.size(-1)]).to(self.device)
                     out_22k = self.model.voice_conversion(
