@@ -254,8 +254,11 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         worker.rendered_jobs.clear()
         r_voice2 = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=SAMPLE_VTT.encode("utf-8"))
         assert r_voice2.json()["ambiguous_shots_count"] == 0
-        assert client.post(f"/v1/jobs/{job_id}/render", headers=auth).status_code == 200
+        r_render2 = client.post(f"/v1/jobs/{job_id}/render", headers=auth)
+        assert r_render2.status_code == 200
         assert worker.rendered_jobs[0]["track_id"] == 1
+        # The timeline of the first render does not belong to this one
+        assert set(r_render2.json()["files"]) == {"final_dubbed_mp4", "metrics_json"}
         assert worker.audio_formats == [b"RIFF"]
 
         # The CLI renders the same work folder on a remote worker, which gets the audio as FLAC

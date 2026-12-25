@@ -302,10 +302,12 @@ class JobStore:
         paths = {
             "final_dubbed_mp4": res.get("final_dubbed_mp4"),
             "metrics_json": work_dir / "metrics.json",
-            "timeline_otioz": work_dir / "nle_bundle" / "timeline.otioz",
-            "timeline_otio": work_dir / "nle_bundle" / "timeline.otio",
-            "timeline_fcp7_xml": work_dir / "nle_bundle" / "timeline_fcp7.xml",
         }
+        if nle_bundle:
+            nle_dir = work_dir / "nle_bundle"
+            paths["timeline_otioz"] = nle_dir / "timeline.otioz"
+            paths["timeline_otio"] = nle_dir / "timeline.otio"
+            paths["timeline_fcp7_xml"] = nle_dir / "timeline_fcp7.xml"
         return {
             "ok": True,
             "job_id": job_id,
