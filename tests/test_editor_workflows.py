@@ -22,6 +22,7 @@ from libredub.common.nle_bundle import (
     probe_video_stream_info,
 )
 from libredub.common.script_vtt import parse_dub_script_vtt
+from libredub.common.subtitles import build_subtitle_cues
 from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
 from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
@@ -117,6 +118,16 @@ style: calm
     parsed_edited = parse_dub_script_vtt(edited_vtt)
     assert parsed_edited.segments[0].translated_text == "No hay vuelta atrás."
 
+    # Captions from older versions lack the French spaces of `NOTE vocal:`, which is no human edit
+    french_vtt = tmp_path / "french.vtt"
+    french_vtt.write_text(
+        "WEBVTT\n\nNOTE vocal: «\u00a0Vraiment ?\u00a0» <chuckle> Oui !\n\n"
+        "00:00:01.000 --> 00:00:02.500\n<v SPEAKER_00>« Vraiment? » Oui!</v>\n",
+        encoding="utf-8",
+    )
+    (french,) = parse_dub_script_vtt(french_vtt).segments
+    assert french.translated_text == "«\u00a0Vraiment ?\u00a0» <chuckle> Oui !"
+
     # Plain stripped VTT (as re-exported by Resolve/Premiere without NOTE blocks) parses cleanly
     stripped = tmp_path / "stripped.vtt"
     stripped.write_text(
@@ -139,6 +150,26 @@ style: calm
     (seg,) = parse_dub_script_vtt(alt_vtt).segments
     assert (seg.speaker_id, seg.translated_text) == ("SPEAKER_01", "Te rindes muy fácil. <chuckle>")
     assert (seg.text, seg.delivery_style) == ("You give up easily.", "Teasing banter")
+
+
+@pytest.mark.parametrize(
+    ("line", "caption"),
+    [
+        ("Vraiment ? <chuckle> Oui !", "Vraiment ? Oui !"),
+        ("Vraiment\u00a0? Oui\u202f!", "Vraiment\u00a0? Oui\u202f!"),
+        ("Et maintenant tu recommences ? Moi, je suis fatigué", "Et maintenant tu recommences ?\nMoi, je suis fatigué"),
+        ("Vraiment <chuckle>\u00a0? Oui\u202f<laugh> !", "Vraiment\u00a0? Oui\u202f!"),
+        ("Hola <laugh>, amigo <sigh> <breath>.", "Hola, amigo."),
+        ("Hola <laugh> , amigo <sigh> <breath> .", "Hola, amigo."),
+        ("Vraiment <chuckle> ? <sigh> ...oui", "Vraiment ? ...oui"),
+        ("¡<laugh> Hola!", "¡Hola!"),
+        ("...y luego nos fuimos.", "...y luego nos fuimos."),
+    ],
+)
+def test_caption_spacing_around_punctuation(line: str, caption: str) -> None:
+    segment = SpeechSegment(index=0, start=0.0, end=2.0, text=line, speaker_id="B")
+    (cue,) = build_subtitle_cues([segment], use_translated=False, include_speaker_labels=True)
+    assert cue.text == f"[B] {caption}"
 
 
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:

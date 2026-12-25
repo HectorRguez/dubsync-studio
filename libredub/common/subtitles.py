@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -55,7 +56,7 @@ def _wrap_into_lines(text: str, max_chars_per_line: int) -> list[str]:
     if len(cleaned) <= max_chars_per_line:
         return [cleaned]
 
-    raw_words = cleaned.split(" ")
+    raw_words = re.split(r" (?![!?:;])", cleaned)  # French puts a space before these; never start a line with one
     words: list[str] = []
     for w in raw_words:
         words.extend(_split_long_word(w, max_chars_per_line))

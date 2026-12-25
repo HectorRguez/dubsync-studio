@@ -77,6 +77,11 @@ def _parse_ref_ranges(raw: str) -> list[list[float]]:
     return windows
 
 
+def _words_and_marks(text: str) -> list[str]:
+    """Split a line without its vocal tags, so that lines differing only in spaces around punctuation compare equal."""
+    return re.findall(r"\w+|[^\w\s]", strip_vocal_tags(text))
+
+
 def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
     """Parse a standard WebVTT dubbing script (with or without LibreDub `NOTE` blocks)."""
     raw = vtt_path.read_text(encoding="utf-8-sig")
@@ -169,9 +174,10 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             pending_cue_meta.clear()
             continue
 
-        # Preserve inline vocal tags ONLY if the human did not alter the clean caption text
+        # Preserve inline vocal tags ONLY if the human did not alter the clean caption text.
+        # Older versions wrote that caption without the French space before ? ! : ;
         vocal_raw = pending_cue_meta.get("vocal", "").strip()
-        if vocal_raw and strip_vocal_tags(vocal_raw) == strip_vocal_tags(cue_text):
+        if vocal_raw and _words_and_marks(vocal_raw) == _words_and_marks(cue_text):
             translated_text = vocal_raw
         else:
             translated_text = cue_text

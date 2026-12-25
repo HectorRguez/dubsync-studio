@@ -13,8 +13,7 @@ _UNITS_PER_S_DEFAULT = 6.3
 _COMMA_PAUSE_S = 0.15
 _SENTENCE_PAUSE_S = 0.30
 
-_ANGLE_TAG_RE = re.compile(r"<([^<>]{1,32})>")
-_MULTI_SPACE_RE = re.compile(r"\s+")
+_ANGLE_TAG_RE = re.compile(r"<[^<>]{1,32}>")
 # Python's \w leaves out the vowel signs of Hindi and Arabic, so they are listed here
 _WORD_RE = re.compile(r"[^\W\d_][\w'’\u064b-\u0652\u0900-\u0963]*")
 _SYLLABLE_RE = re.compile(
@@ -31,9 +30,11 @@ _UNITS_PER_DIGIT = 2.0  # "1999" is 5 syllables in English and 11 in Spanish
 
 def strip_vocal_tags(text: str) -> str:
     """Remove all `<...>` inline vocal/scoped tags for clean subtitle/caption display."""
-    cleaned = _ANGLE_TAG_RE.sub(" ", text)
-    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
-    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    # A tag before punctuation takes its spaces along, but one between tag and mark may be French ("<laugh> ?")
+    cleaned = re.sub(rf"(?:\s*{_ANGLE_TAG_RE.pattern})+(?:(?=[,.;:!?])|\s+(?=[,.](?!\.)))", "", text)
+    cleaned = _ANGLE_TAG_RE.sub(" ", cleaned)
+    # One space each, but a French non-breaking space wins over the ones around it
+    cleaned = re.sub(r"\s*([\u00a0\u202f])\s*|\s+", lambda m: m[1] or " ", cleaned).strip()
     cleaned = re.sub(r"([¡¿])\s+", r"\1", cleaned)
     return cleaned.strip()
 
