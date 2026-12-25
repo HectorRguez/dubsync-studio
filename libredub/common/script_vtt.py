@@ -42,7 +42,7 @@ _BLOCK_BREAK_RE = re.compile(
 )
 _TIMING_LIKE_RE = re.compile(_TIMING_LIKE)
 _CUE_INSIDE_NOTE_RE = re.compile(rf"^(?:NOTE\s+)?{_NOTE_KEY}(?:.*\n)+?{_CUE_LINE}", re.MULTILINE)
-_VOICE_TAG_RE = re.compile(r"^<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.S)
+_VOICE_TAG_RE = re.compile(r"<v(?:\.[^>\s]+)?\s+([^>]+)>")
 _NOTE_CONTINUATION_RE = re.compile(_NOTE_KEY)
 _NO_TIMING_ERROR = (
     "Script text needs a timing line like 00:00:01.200 --> 00:00:03.480 directly above it (keep a comment in a NOTE block of its own)"
@@ -193,13 +193,16 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         vm = _VOICE_TAG_RE.match(payload_raw)
         if vm:
             speaker_id = vm.group(1).strip() or "SPEAKER_00"
-            cue_text = vm.group(2).strip()
+            cue_text = payload_raw[vm.end() :]
         else:
             # Also tolerate `[SPEAKER_00] text` if converted from SRT
             bm = re.match(r"^\[(SPEAKER_\d+|[A-Za-z0-9_-]{2,24})\]\s*(.+)$", payload_raw)
             if bm:
                 speaker_id = bm.group(1).strip()
                 cue_text = bm.group(2).strip()
+
+        if any(name.strip() != speaker_id for name in _VOICE_TAG_RE.findall(cue_text)):
+            raise ValueError(f"Script cue must have one speaker, with its <v> tag at the start of the text: {block!r}")
 
         cue_text = re.sub(r"</v>\s*$", "", cue_text).strip()
         if not cue_text:

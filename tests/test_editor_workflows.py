@@ -279,11 +279,13 @@ def test_note_between_two_touching_cues_belongs_to_the_next(tmp_path: Path, gap:
         ("Un.</v>", "Un.</v>\n\n3... 2... 1...", "3... 2... 1..."),
         ("00:00:04.000\n", "00:00:04.000\n\n", "<v B0>Deux."),
         ("00:00:04.000", "00:00:02.000", "00:00:03.000 --> 00:00:02.000"),
+        ("Deux.</v>", "Deux.</v>\n<v A0>Trois.</v>", "<v A0>Trois."),
+        ("<v B0>", "- <v B0>", "at the start of the text"),
     ],
     ids=[
         "bad_timestamp", "bracketed_timing", "short_arrow_untagged", "short_arrow_touches_note", "no_timing_under_note",
         "bad_timing_touches_cue", "unicode_arrow_touches_cue", "second_paragraph", "countdown_without_timing", "blank_line_below_timing",
-        "ends_before_start",
+        "ends_before_start", "two_speakers", "dash_before_speaker",
     ],
 )
 def test_script_cue_that_cannot_be_dubbed_as_written_is_reported(tmp_path: Path, old: str, new: str, quoted: str) -> None:
