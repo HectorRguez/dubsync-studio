@@ -149,7 +149,7 @@ def create_http_server(
         def _send_exception(self, exc: Exception) -> None:
             if isinstance(exc, JobError):
                 self._send_json(exc.status, {"ok": False, "error": exc.message})
-            elif isinstance(exc, json.JSONDecodeError):
+            elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
                 self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
             else:
                 traceback.print_exception(exc)
@@ -305,7 +305,7 @@ def create_http_server(
                     face_overrides_obj: dict[str, Any] | list[Any] | None = None
                     raw = self._read_body_bytes()
                     if raw.strip():
-                        body = json.loads(raw.decode("utf-8"))
+                        body = json.loads(raw)
                         # An empty object holds no options: it clears the stored overrides, as an empty list does.
                         if isinstance(body, dict) and body:
                             nle_bundle = parse_bool_flag(body.pop("nle_bundle", None), nle_bundle)
@@ -329,7 +329,7 @@ def create_http_server(
                         )
 
                 elif clean == "/rpc":
-                    body = json.loads(self._read_body_bytes().decode("utf-8"))
+                    body = json.loads(self._read_body_bytes())
                     out = handle_rpc(str(body.get("action") or ""), dict(body.get("payload") or {}), worker=worker)
 
                 else:

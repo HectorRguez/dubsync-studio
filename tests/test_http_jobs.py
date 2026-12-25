@@ -356,7 +356,10 @@ def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
 
         # Empty upload and malformed JSON return 400
         assert client.post("/v1/jobs/prepare?src=en", headers=auth, content=b"").status_code == 400
-        assert client.post(f"/v1/jobs/{job_id}/render", headers=auth, content=b"{bad json").status_code == 400
+        for body in (b"{bad json", b"\xff"):
+            for url in (f"/v1/jobs/{job_id}/render", "/rpc"):
+                r_bad = client.post(url, headers=auth, content=body)
+                assert r_bad.status_code == 400 and "Invalid JSON" in r_bad.json()["error"]
 
         # An encoded file part would be stored as text that is no video
         encoded = _multipart_body(b"\r\nREFUQQ==").replace(b"\r\n\r\n\r\n", b"\r\nContent-Transfer-Encoding: Base64\r\n\r\n")
@@ -495,8 +498,13 @@ def test_render_options_in_the_body_keep_the_face_overrides(
 ) -> None:
     base_url, token, _worker, store, _ = http_job_env
     monkeypatch.setattr(store, "run_render", lambda _worker, **kwargs: kwargs)
-    r = httpx.post(f"{base_url}/v1/jobs/j/render", json=body, headers={"Authorization": f"Bearer {token}"})
-    assert r.json()["nle_bundle"] is ("nle_bundle" in body) and r.json()["face_overrides_obj"] == overrides
+    for encoding in ("utf-8", "utf-8-sig", "utf-16"):  # Windows PowerShell saves the last two
+        r = httpx.post(
+            f"{base_url}/v1/jobs/j/render",
+            content=json.dumps(body).encode(encoding),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.json()["nle_bundle"] is ("nle_bundle" in body) and r.json()["face_overrides_obj"] == overrides
 
 
 def test_ambiguous_shots_beyond_one_sheet_get_another(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
