@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -96,3 +99,42 @@ def test_create_gpu_client_error_when_no_cuda_or_worker_url(monkeypatch: pytest.
     monkeypatch.setattr(client_mod, "_has_local_cuda", lambda: False)
     with pytest.raises(RuntimeError, match="LIBREDUB_WORKER_URL"):
         create_gpu_client(Settings())
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "raise RuntimeError('voice failed')",
+        # SIGTERM does not wait for work in other threads
+        "ThreadPoolExecutor().submit(time.sleep, 20); signal.raise_signal(signal.SIGTERM)",
+    ],
+)
+def test_local_voice_run_stops_its_voice_server_when_it_ends(tmp_path: Path, ending: str) -> None:
+    code = f"""
+import signal, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import libredub.cli as cli
+import libredub.gpu.client as client_mod
+import libredub.gpu.worker as worker_mod
+from libredub.gpu.profile import build_gpu_profile
+
+sys.modules["torch"] = None
+client_mod._has_local_cuda = lambda: True
+worker_mod.detect_gpu_profile = lambda: build_gpu_profile(name="GPU", total_vram_gib=32.0, cc_major=12, cc_minor=0)
+
+def voice(_video, _script, _out, settings):
+    worker = client_mod.create_gpu_client(settings)._worker
+    server = subprocess.Popen(["sleep", "20"], stdout=subprocess.DEVNULL, start_new_session=True)
+    worker._drama3_engine._proc = server
+    print(server.pid, worker._base_tmp, flush=True)
+    {ending}
+
+cli.run_voice_stage = voice
+cli.main(["voice", ".", "--script", ".", "--out", "."])
+"""
+    env = {**os.environ, "LIBREDUB_MODELS_DIR": str(tmp_path), "LIBREDUB_WORKER_URL": ""}
+    run = subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True, timeout=10)
+    pid, staged = run.stdout.splitlines()[-1].split(" ", 1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid), 0)
+    assert not Path(staged).exists()

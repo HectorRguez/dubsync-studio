@@ -98,7 +98,7 @@ def _preload_next_engine(gpu: GPUClient, target: str, *, caller_owns_gpu: bool) 
     """Warm the next stage's engine in the background while the agent thinks.
 
     Skipped for an in-process worker this stage created itself: that process is about to exit, which would
-    waste the load and orphan the detached `audiocpp_server`.
+    waste the load.
     """
     if os.environ.get("LIBREDUB_DISABLE_PRELOAD", "").strip() == "1":
         return

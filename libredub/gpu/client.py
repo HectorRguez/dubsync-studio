@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import json
+import os
+import signal
 import sys
 import threading
 import time
@@ -210,6 +213,14 @@ def create_gpu_client(settings: Settings) -> GPUClient:
         from libredub.gpu.worker import LibreDubWorker
 
         worker = LibreDubWorker()
+
+        def _on_sigterm(signum: int, _frame: object) -> None:
+            worker.shutdown()
+            os._exit(128 + signum)  # sys.exit() would first wait for running model and download threads
+
+        # `audiocpp_server` runs detached and would keep its VRAM after this process exits.
+        atexit.register(worker.shutdown)
+        signal.signal(signal.SIGTERM, _on_sigterm)
         worker.startup()
         return GPUClient(_worker=worker, backend_name="local_gpu")
     raise RuntimeError(
