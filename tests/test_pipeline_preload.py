@@ -280,11 +280,20 @@ def test_voice_rejects_an_unusable_clone_reference_before_gpu_work(
         run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(object()))
 
 
-@pytest.mark.parametrize("text", ["<cough>", "<cough>..."])
-def test_voice_rejects_a_cue_with_only_an_unsupported_tag_before_gpu_work(tmp_path: Path, clip: Path, text: str) -> None:
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("¡Eres una estrella del rock and roll!", "<cough>", r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"),
+        ("¡Eres una estrella del rock and roll!", "<cough>...", r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"),
+        ("00:00:00.200 --> 00:00:02.600", "00:00:20.200 --> 00:00:22.600", r"cue at 20\.2 s starts after the end of the 3\.0 s video"),
+    ],
+)
+def test_voice_rejects_an_unusable_script_before_gpu_work(
+    tmp_path: Path, clip: Path, old: str, new: str, message: str
+) -> None:
     script = tmp_path / "dub_script.vtt"
-    script.write_text(SCRIPT_VTT.replace("¡Eres una estrella del rock and roll!", text), encoding="utf-8")
-    with pytest.raises(ValueError, match=r"SPEAKER_00 at 0\.2 s has nothing to speak: '<cough>.*<laugh>"):
+    script.write_text(SCRIPT_VTT.replace(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
         run_voice_stage(clip, script, tmp_path / "work", Settings(), gpu_client=_client(object()))
 
 

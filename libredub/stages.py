@@ -299,6 +299,9 @@ def run_voice_stage(
         )
     batches = plan_takes(parsed.segments)
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
+    late = next((s for s in parsed.segments if s.start >= duration_s), None)
+    if late:
+        raise ValueError(f"Script cue at {late.start} s starts after the end of the {duration_s:.1f} s video.")
     speakers = {s.speaker_id for s in parsed.segments}
     script_refs = {spk: spans for spk, spans in parsed.speaker_ref_windows.items() if spk in speakers}
     for spk, spans in script_refs.items():
