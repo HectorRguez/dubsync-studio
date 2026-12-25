@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import tempfile
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -143,6 +144,15 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_exception(self, exc: Exception) -> None:
+            if isinstance(exc, JobError):
+                self._send_json(exc.status, {"ok": False, "error": exc.message})
+            elif isinstance(exc, json.JSONDecodeError):
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+            else:
+                traceback.print_exception(exc)
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
         def _check_auth(self) -> bool:
             if token and self.headers.get("Authorization", "") != f"Bearer {token}":
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
@@ -192,17 +202,16 @@ def create_http_server(
                     job_id = urllib.parse.unquote(m_file.group(1))
                     relpath = urllib.parse.unquote(m_file.group(2))
                     artifact = store.resolve_artifact(job_id, relpath)
-                    size = artifact.stat().st_size
+                    fh = artifact.open("rb")
+                except Exception as exc:
+                    self._send_exception(exc)
+                    return
+                with fh:
                     self.send_response(200)
                     self.send_header("Content-Type", guess_content_type(artifact))
-                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
                     self.end_headers()
-                    with artifact.open("rb") as fh:
-                        shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
-                except JobError as exc:
-                    self._send_json(exc.status, {"ok": False, "error": exc.message})
-                except Exception as exc:
-                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -216,11 +225,11 @@ def create_http_server(
                 return
             try:
                 job_id = urllib.parse.unquote(m_del.group(1))
-                self._send_json(200, store.delete_job(worker, job_id))
-            except JobError as exc:
-                self._send_json(exc.status, {"ok": False, "error": exc.message})
+                out = store.delete_job(worker, job_id)
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_exception(exc)
+                return
+            self._send_json(200, out)
 
         def do_POST(self) -> None:
             if not self._check_auth():
@@ -266,11 +275,8 @@ def create_http_server(
                         # The error reply carries no job_id, so the client could never delete this job.
                         store.delete_job(worker, job_id)
                         raise
-                    self._send_json(200, out)
-                    return
 
-                m_voice = _JOB_VOICE_RE.match(clean)
-                if m_voice:
+                elif m_voice := _JOB_VOICE_RE.match(clean):
                     job_id = urllib.parse.unquote(m_voice.group(1))
                     if "multipart/form-data" in ctype.lower():
                         with tempfile.TemporaryDirectory() as tmp:
@@ -282,11 +288,8 @@ def create_http_server(
                     else:
                         script_bytes = self._read_body_bytes()
                     out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
-                    self._send_json(200, out)
-                    return
 
-                m_render = _JOB_RENDER_RE.match(clean)
-                if m_render:
+                elif m_render := _JOB_RENDER_RE.match(clean):
                     job_id = urllib.parse.unquote(m_render.group(1))
                     nle_bundle = parse_bool_flag(qs.get("nle_bundle"), False)
                     burn_subtitles = parse_bool_flag(qs.get("burn_subtitles"), False)
@@ -316,22 +319,17 @@ def create_http_server(
                         enable_subtitles=not no_subtitles,
                         burn_subtitles=burn_subtitles,
                     )
-                    self._send_json(200, out)
-                    return
 
-                if clean == "/rpc":
+                elif clean == "/rpc":
                     body = json.loads(self._read_body_bytes().decode("utf-8"))
                     out = handle_rpc(str(body.get("action") or ""), dict(body.get("payload") or {}), worker=worker)
-                    self._send_json(200, out)
-                    return
 
-                self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})
-            except JobError as exc:
-                self._send_json(exc.status, {"ok": False, "error": exc.message})
-            except json.JSONDecodeError as exc:
-                self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                else:
+                    raise JobError(404, f"Unknown endpoint: {path}")
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_exception(exc)
+                return
+            self._send_json(200, out)
 
     return ThreadingHTTPServer((host, port), _Handler)
 

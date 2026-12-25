@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
+import libredub.gpu.server as server_mod
 from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
 from libredub.gpu.jobs import JobStore, parse_multipart_form
@@ -363,7 +364,9 @@ def test_prepare_rejects_an_upload_cut_off_midway(http_job_env, content_type: st
     assert not worker.prepare_calls and not list(store.root_dir.iterdir())
 
 
-def test_failed_prepare_leaves_no_job_behind(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_prepare_leaves_no_job_behind(
+    http_job_env, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
     base_url, token, worker, store, tmp_path = http_job_env
     video = _make_mp4(tmp_path / "clip.mp4", duration_s=0.2).read_bytes()
 
@@ -380,3 +383,19 @@ def test_failed_prepare_leaves_no_job_behind(http_job_env, monkeypatch: pytest.M
             assert r.status_code == status and error in r.json()["error"]
             assert not list(store.root_dir.iterdir())
     assert worker.cleaned[-1:] == staged  # the worker's own copy of the video
+    # The server log says where it failed, and the reply names the exception type.
+    assert r.json()["error"] == "RuntimeError: CUDA out of memory" and "in _out_of_memory" in capfd.readouterr().err
+
+
+def test_download_survives_the_job_being_deleted(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_url, token, _worker, store, _ = http_job_env
+    job_id, _, _, work_dir = store.allocate_job()
+    (work_dir / "a.bin").write_bytes(b"x" * 100)
+
+    def _delete_job(path: Path) -> str:
+        path.unlink()
+        return "application/octet-stream"
+
+    monkeypatch.setattr(server_mod, "guess_content_type", _delete_job)
+    r = httpx.get(f"{base_url}/v1/jobs/{job_id}/files/a.bin", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.content == b"x" * 100
