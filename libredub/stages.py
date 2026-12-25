@@ -31,7 +31,6 @@ from libredub.stage3_voice.engine import VoiceEngine, _write_atomic
 from libredub.stage3_voice.synthesize import run_voice_synthesis
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
 from libredub.stage4_lipsync.routing import (
-    FaceAssignments,
     build_render_jobs,
     build_shot_routing_candidates,
     build_speaker_render_turns,
@@ -235,10 +234,9 @@ def _classify_faces(
     turns = build_speaker_render_turns(
         segments,
         total_frames=int(raw_tracks.get("total_frames") or 0),
-        fps=FPS,
         cut_indices=raw_tracks.get("cut_indices") or [],
     )
-    return classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    return classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns))
 
 
 def run_voice_stage(
@@ -456,8 +454,7 @@ def run_render_stage(
         overrides = parse_face_overrides(ov_path)
         log(f"Loaded {len(overrides)} face override(s) from {ov_path.name}.")
 
-    merged_tracks = {**clear, **overrides}
-    faces = FaceAssignments(tracks=merged_tracks, stats=asd_stats, cost_usd=0.0)
+    faces = {**clear, **overrides}
     render_jobs, job_stats = build_render_jobs(raw_tracks, segments, faces, speaker_dry_tracks)
 
     gpu = gpu_client or create_gpu_client(settings)

@@ -155,7 +155,7 @@ def create_http_server(
     token: str = "",
     job_store: JobStore | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and legacy `POST /rpc`)."""
+    """Create the LibreDub HTTP server (`GET /health`, `/v1/jobs/*`, and the CLI's `POST /rpc`)."""
     store = job_store or JobStore()
 
     class _Handler(BaseHTTPRequestHandler):

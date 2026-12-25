@@ -1,4 +1,4 @@
-"""Stage 4 — Final lossless AAC + soft/burned subtitle MP4 remux."""
+"""Stage 4 — Final AAC audio + soft/burned subtitle MP4 remux."""
 
 from __future__ import annotations
 
@@ -18,10 +18,8 @@ ISO639_1_TO_2: dict[str, str] = {
     "zh": "zho",
 }
 
-def normalize_iso639_2(lang_code: str | None) -> str:
+def normalize_iso639_2(lang_code: str) -> str:
     """Convert ISO-639-1 language codes (e.g. 'es') to MP4-compliant ISO-639-2 codes ('spa')."""
-    if not lang_code:
-        return "und"
     cleaned = lang_code.strip().lower().split("-")[0].split("_")[0]
     if cleaned in ISO639_1_TO_2:
         return ISO639_1_TO_2[cleaned]
@@ -52,7 +50,7 @@ def remux_high_quality_audio(
     subtitle_lang: str = "und",
     ffmpeg_bin: str = "ffmpeg",
 ) -> Path:
-    """Remux lip-synced video with 44.1 kHz stereo 192k AAC dubbed audio and optional subtitles.
+    """Remux lip-synced video with 48 kHz stereo 192k AAC dubbed audio and optional subtitles.
 
     - Default (`burn_subtitles=False`): copies video frames (`-c:v copy`) with zero re-encoding.
       When `subtitle_srt` is provided, soft-muxes a selectable MP4 `mov_text` subtitle track
@@ -67,115 +65,27 @@ def remux_high_quality_audio(
         and subtitle_srt.stat().st_size > 0
     )
 
+    inputs = ["-i", str(video_path), "-i", str(audio_path)]
+    maps = ["-map", "0:v:0", "-map", "1:a:0"]
+    video = ["-c:v", "copy"]
+    subtitles: list[str] = []
+    shortest = ["-shortest"]
     if has_subtitles and burn_subtitles:
-        assert subtitle_srt is not None
         escaped_srt = _escape_ffmpeg_filter_path(subtitle_srt)
         force_style = (
             "FontName=DejaVu Sans,FontSize=20,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
             "BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=24"
         )
-        run_ffmpeg(
-            [
-                "-i",
-                str(video_path),
-                "-i",
-                str(audio_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-vf",
-                f"subtitles='{escaped_srt}':force_style='{force_style}'",
-                "-c:v",
-                "libx264",
-                "-crf",
-                "18",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-movflags",
-                "+faststart",
-                "-shortest",
-                str(output_mp4),
-            ],
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        return output_mp4
+        video = ["-vf", f"subtitles='{escaped_srt}':force_style='{force_style}'"]
+        video += ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+    elif has_subtitles:
+        inputs += ["-i", str(subtitle_srt)]
+        maps += ["-map", "2:0"]
+        subtitles = ["-c:s", "mov_text", "-metadata:s:s:0", f"language={normalize_iso639_2(subtitle_lang)}"]
+        shortest = []
 
-    if has_subtitles:
-        assert subtitle_srt is not None
-        iso_lang = normalize_iso639_2(subtitle_lang)
-        run_ffmpeg(
-            [
-                "-i",
-                str(video_path),
-                "-i",
-                str(audio_path),
-                "-i",
-                str(subtitle_srt),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-map",
-                "2:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-c:s",
-                "mov_text",
-                "-metadata:s:s:0",
-                f"language={iso_lang}",
-                "-movflags",
-                "+faststart",
-                str(output_mp4),
-            ],
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        return output_mp4
-
-    run_ffmpeg(
-        [
-            "-i",
-            str(video_path),
-            "-i",
-            str(audio_path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-movflags",
-            "+faststart",
-            "-shortest",
-            str(output_mp4),
-        ],
-        ffmpeg_bin=ffmpeg_bin,
-    )
+    audio = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    output = ["-movflags", "+faststart", *shortest, str(output_mp4)]
+    run_ffmpeg([*inputs, *maps, *video, *audio, *subtitles, *output], ffmpeg_bin=ffmpeg_bin)
     return output_mp4

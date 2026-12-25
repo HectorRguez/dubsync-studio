@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Sequence
+
+from libredub.common.ffmpeg import run_ffmpeg
 
 
 def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> list[dict]:
@@ -15,8 +16,6 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
     For longer videos, guarantees >=3 high-speech anchors per speaker, prioritizes multi-face
     shots, and fills remaining slots uniformly across the timeline.
     """
-    if not candidates:
-        return []
     ordered = sorted(candidates, key=lambda c: int(c["shot_id"]))
     if len(ordered) <= max_panels:
         return ordered
@@ -41,10 +40,8 @@ def select_anchor_shots(candidates: Sequence[dict], *, max_panels: int = 24) -> 
 
     remaining = [c for c in ordered if int(c["shot_id"]) not in selected_ids]
     need = max_panels - len(selected_ids)
-    if need > 0 and remaining:
-        step = max(1.0, len(remaining) / float(need))
-        for k in range(min(need, len(remaining))):
-            selected_ids.add(int(remaining[int(k * step)]["shot_id"]))
+    for k in range(need):
+        selected_ids.add(int(remaining[int(k * (len(remaining) / need))]["shot_id"]))
 
     return [c for c in ordered if int(c["shot_id"]) in selected_ids]
 
@@ -129,22 +126,8 @@ def build_contact_sheet_ffmpeg(
             )
             out_map = "[out]"
 
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            *inputs,
-            "-filter_complex",
-            fc,
-            "-map",
-            out_map,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            str(out_jpg),
-        ]
-        subprocess.run(cmd, check=True, capture_output=True)
+        run_ffmpeg(
+            [*inputs, "-filter_complex", fc, "-map", out_map, "-frames:v", "1", "-q:v", "3", str(out_jpg)],
+            ffmpeg_bin=ffmpeg_bin,
+        )
         return out_jpg.read_bytes()

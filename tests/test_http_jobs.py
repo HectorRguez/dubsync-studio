@@ -100,8 +100,8 @@ class _StubWorker:
                     "s1": 75,
                     "keyframe_jpg": self.kf_jpg,
                     "tracks": [
-                        {"track_id": 0, "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},
-                        {"track_id": 1, "bboxes": [[180, 20, 280, 120]] * 75, "asd_scores": [0.02] * 75},
+                        {"track_id": 0, "obs_range": [0, 74], "bboxes": [[20, 20, 120, 120]] * 75, "asd_scores": [0.05] * 75},
+                        {"track_id": 1, "obs_range": [0, 74], "bboxes": [[180, 20, 280, 120]] * 75, "asd_scores": [0.02] * 75},
                     ],
                 }
             ],
