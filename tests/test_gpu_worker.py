@@ -123,6 +123,16 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
     assert worker.cleanup_job("j1") is True
     assert not (worker._local_jobs_dir / "j1").exists()
 
+    # Renders that stage their video again leave the copies of other jobs, which may be running, alone.
+    for job_id in ("r1", "r2", "r3"):
+        worker.run_lipsync_slice(b"VIDEO", [], {}, stage_job_id=job_id)
+    assert (worker._local_jobs_dir / "j2").exists()
+
+    # New jobs push out old copies, also those staged again.
+    for job_id in ("j3", "j4", "j5"):
+        worker.prepare_media_and_stems(b"VIDEO", stage_job_id=job_id)
+    assert {p.name for p in worker._local_jobs_dir.iterdir()} == {"j3", "j4", "j5"}
+
 
 def test_overlapping_jobs_keep_their_staged_files_and_old_ones_are_pruned(
     worker: LibreDubWorker, stems_calls: SimpleNamespace

@@ -197,6 +197,7 @@ class JobStore:
             source_video,
             work_dir,
             cfg,
+            job_id=job_id,
             source_lang=source_lang,
             with_whisper=with_whisper,
             gpu_client=gpu,
@@ -324,7 +325,8 @@ class JobStore:
             raise JobError(404, f"Artifact not found: {relpath}")
         return candidate
 
-    def delete_job(self, job_id: str) -> dict[str, Any]:
+    def delete_job(self, worker: Any, job_id: str) -> dict[str, Any]:
         jdir = self._job_dir(job_id)
+        worker.cleanup_job(job_id)  # the worker keeps its own copy of the video until a render finishes
         shutil.rmtree(jdir)
         return {"ok": True, "job_id": job_id, "deleted": True}

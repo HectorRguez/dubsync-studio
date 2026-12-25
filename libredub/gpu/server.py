@@ -216,7 +216,7 @@ def create_http_server(
                 return
             try:
                 job_id = urllib.parse.unquote(m_del.group(1))
-                self._send_json(200, store.delete_job(job_id))
+                self._send_json(200, store.delete_job(worker, job_id))
             except JobError as exc:
                 self._send_json(exc.status, {"ok": False, "error": exc.message})
             except Exception as exc:
@@ -253,18 +253,19 @@ def create_http_server(
                         else:
                             with src_path.open("wb") as fh:
                                 fh.writelines(self._iter_body())
+                        out = store.run_prepare(
+                            worker,
+                            job_id=job_id,
+                            job_dir=jdir,
+                            source_video=src_path,
+                            work_dir=work_dir,
+                            source_lang=src_lang,
+                            with_whisper=with_whisper,
+                        )
                     except Exception:
-                        store.delete_job(job_id)
+                        # The error reply carries no job_id, so the client could never delete this job.
+                        store.delete_job(worker, job_id)
                         raise
-                    out = store.run_prepare(
-                        worker,
-                        job_id=job_id,
-                        job_dir=jdir,
-                        source_video=src_path,
-                        work_dir=work_dir,
-                        source_lang=src_lang,
-                        with_whisper=with_whisper,
-                    )
                     self._send_json(200, out)
                     return
 

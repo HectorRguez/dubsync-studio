@@ -111,6 +111,7 @@ def run_prepare_stage(
     work_dir: Path,
     settings: Settings,
     *,
+    job_id: str = "",
     source_lang: str = "",
     with_whisper: bool = False,
     gpu_client: GPUClient | None = None,
@@ -122,7 +123,7 @@ def run_prepare_stage(
 
     gpu = gpu_client or create_gpu_client(settings)
     duration_s = probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin)
-    job_id = f"libredub_{uuid.uuid4().hex[:10]}"
+    job_id = job_id or f"libredub_{uuid.uuid4().hex[:10]}"
     video_bytes = source_video.read_bytes()
 
     log(

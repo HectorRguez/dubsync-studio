@@ -280,6 +280,7 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         assert client.delete(f"/v1/jobs/{job_id}", headers=auth).status_code == 200
         assert client.get(ren["files"]["final_dubbed_mp4"], headers=auth).status_code == 404
         assert client.delete(f"/v1/jobs/{job_id_2}", headers=auth).status_code == 200
+        assert worker.cleaned[-1] == job_id_2
 
 
 def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
@@ -360,3 +361,22 @@ def test_prepare_rejects_an_upload_cut_off_midway(http_job_env, content_type: st
     assert resp.status == 400 and f"received 3000 of {len(body)} bytes" in json.loads(resp.read())["error"]
     conn.close()
     assert not worker.prepare_calls and not list(store.root_dir.iterdir())
+
+
+def test_failed_prepare_leaves_no_job_behind(http_job_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_url, token, worker, store, tmp_path = http_job_env
+    video = _make_mp4(tmp_path / "clip.mp4", duration_s=0.2).read_bytes()
+
+    staged: list[str] = []
+
+    def _out_of_memory(*_a: Any, stage_job_id: str, **_k: Any) -> None:
+        staged.append(stage_job_id)
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(worker, "prepare_media_and_stems", _out_of_memory)
+    with httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {token}"}, timeout=60.0) as client:
+        for content, status, error in ((b"", 400, "Empty video"), (b"junk", 500, "ffprobe"), (video, 500, "CUDA")):
+            r = client.post("/v1/jobs/prepare", files={"file": ("a.mp4", content)})
+            assert r.status_code == status and error in r.json()["error"]
+            assert not list(store.root_dir.iterdir())
+    assert worker.cleaned[-1:] == staged  # the worker's own copy of the video
