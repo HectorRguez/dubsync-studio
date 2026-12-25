@@ -282,13 +282,14 @@ style: angry
         ("WEBVTT\n\n", "```vtt\nWEBVTT\nKind: captions\nTranslated by Ana\n"),
         ("00:00:03.000 --> 00:00:04.000", "00:00:03,000 --> 00:00:04,000"),
         ("00:00:03.000 --> 00:00:04.000", "00:00:03 --> 00:00:04"),
+        ("00:00:04.000", "00:00:04.000 align:start position:10%"),
         ("NOTE source: Two", "NOTE old takes:\n<v B0>Two.</v>\n- 00:03.500 -> 00:04.100\n1:00 → 1:05 tightened\n\nNOTE source: Two"),
         ("<v B0>", "[B0] "),
     ],
     ids=[
         "as_documented", "note_touches_cue", "named_cue_id", "blank_line_with_spaces", "no_blank_lines",
         "line_of_spaces_inside_cue", "header_touches_webvtt", "header_in_code_fence", "srt_commas", "whole_seconds",
-        "comment_with_old_cues", "bracketed_speaker",
+        "cue_settings", "comment_with_old_cues", "bracketed_speaker",
     ],
 )
 def test_script_layout_variants_parse_the_same(tmp_path: Path, old: str, new: str) -> None:
@@ -338,6 +339,7 @@ def test_every_line_of_a_note_touching_the_dialogue_is_left_unspoken(
         ("Un.</v>", "Un.\n\nEncore.</v>", "Encore."),
         ("Un.</v>", "Un.</v>\n\n3... 2... 1...", "3... 2... 1..."),
         ("00:00:04.000\n", "00:00:04.000\n\n", "<v B0>Deux."),
+        ("00:00:04.000\n", "00:00:04.000 ", "00:00:03.000 --> 00:00:04.000 <v B0>Deux."),
         ("00:00:04.000", "00:00:02.000", "00:00:03.000 --> 00:00:02.000"),
         ("Deux.</v>", "Deux.</v>\n<v A0>Trois.</v>", "<v A0>Trois."),
         ("\n\nNOTE source: Two\nstyle: angry\n\n2\n00:00:03.000 --> 00:00:04.000", "\nNOTE source: Two", "<v B0>Deux."),
@@ -348,6 +350,7 @@ def test_every_line_of_a_note_touching_the_dialogue_is_left_unspoken(
     ids=[
         "bad_timestamp", "bracketed_timing", "short_arrow_untagged", "short_arrow_touches_note", "no_timing_under_note",
         "bad_timing_touches_cue", "unicode_arrow_touches_cue", "second_paragraph", "countdown_without_timing", "blank_line_below_timing",
+        "text_on_timing_line",
         "ends_before_start", "two_speakers", "no_timing_under_touching_note", "dash_before_speaker",
         "wrapped_note_above_dialogue", "bracketed_sound",
     ],

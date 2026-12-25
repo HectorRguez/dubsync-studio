@@ -22,7 +22,7 @@ from libredub.common.speech import strip_vocal_tags
 from libredub.types import SpeechSegment
 
 _TIMESTAMP = r"(?:\d{1,2}:)?\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?"
-_TIMESTAMP_LINE_RE = re.compile(rf"^(?P<start>{_TIMESTAMP})\s*-->\s*(?P<end>{_TIMESTAMP})(?:\s+.*)?$")
+_TIMESTAMP_LINE_RE = re.compile(rf"^(?P<start>{_TIMESTAMP})\s*-->\s*(?P<end>{_TIMESTAMP})(?:\s+[^<]*)?$")
 _TIMING = rf"[ \t]*{_TIMESTAMP}[ \t]*-->"
 # Loose on purpose: also matches a timing line with a mistyped time or arrow, so that it can be reported
 _TIMING_LIKE = r"[^\w\s]?\d\S*[ \t]*(?:-->|(?:[-=–—]+[ \t]*>|→)[ \t]*\d+:)"
