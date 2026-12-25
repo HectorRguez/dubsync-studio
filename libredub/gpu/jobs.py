@@ -6,16 +6,17 @@ loaded `LibreDubWorker` so callers only need `curl` and upload the source video 
 
 from __future__ import annotations
 
+import itertools
 import json
 import mimetypes
 import os
 import re
 import shutil
 import uuid
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser
 from email.policy import default as email_default_policy
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
@@ -70,25 +71,50 @@ def sanitize_filename(name: str | None, default: str = "input.mp4") -> str:
     return cleaned[:120]
 
 
-def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
-    """Parse `multipart/form-data` using Python stdlib (`email.parser`), returning `(fields, files)`."""
-    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
-    msg = BytesParser(policy=email_default_policy).parsebytes(header + body)
-    if not msg.is_multipart():
+def parse_multipart_form(
+    content_type: str, chunks: Iterator[bytes], upload_dir: Path
+) -> tuple[dict[str, str], dict[str, tuple[str, Path]]]:
+    """Parse a streamed `multipart/form-data` body into `(fields, files)`; files are written into `upload_dir`."""
+    parse_headers = BytesHeaderParser(policy=email_default_policy).parsebytes
+    boundary = parse_headers(f"Content-Type: {content_type}".encode("utf-8")).get_boundary()
+    if not boundary:
         raise JobError(400, "Malformed multipart/form-data payload")
+    delimiter = b"\r\n--" + boundary.encode("utf-8")
+    buf = bytearray(b"\r\n")  # the first delimiter has no line break of its own
+
+    def read_until(marker: bytes) -> Iterator[bytes]:
+        while (end := buf.find(marker)) < 0:
+            # Keep a tail that may hold the start of a marker split across two chunks.
+            yield buf[: 1 - len(marker)]
+            del buf[: 1 - len(marker)]
+            chunk = next(chunks, None)
+            if chunk is None:
+                raise JobError(400, "Malformed multipart/form-data payload")
+            buf.extend(chunk)
+        yield buf[:end]
+        del buf[: end + len(marker)]
+
     fields: dict[str, str] = {}
-    files: dict[str, tuple[str, bytes]] = {}
-    for part in msg.iter_parts():
-        name = part.get_param("name", header="content-disposition")
-        if not name:
-            continue
+    files: dict[str, tuple[str, Path]] = {}
+    b"".join(read_until(delimiter))
+    for index in itertools.count():
+        while len(buf) < 2:
+            buf.extend(next(chunks, b"--"))
+        if buf.startswith(b"--"):
+            return fields, files
+        part = parse_headers(b"".join(read_until(b"\r\n\r\n")).lstrip())
+        encoding = part.get("Content-Transfer-Encoding", "").lower()
+        if encoding in ("base64", "quoted-printable"):
+            raise JobError(400, f"Unsupported Content-Transfer-Encoding in multipart form: {encoding}")
+        name = part.get_param("name", "", header="content-disposition")
         filename = part.get_filename()
-        payload = part.get_payload(decode=True) or b""
-        if filename is not None:
-            files[str(name)] = (str(filename), payload)
+        if filename is None:
+            fields[name] = b"".join(read_until(delimiter)).decode("utf-8", errors="replace").strip()
         else:
-            fields[str(name)] = payload.decode("utf-8", errors="replace").strip()
-    return fields, files
+            path = upload_dir / f"part{index}"
+            with path.open("wb") as fh:
+                fh.writelines(read_until(delimiter))
+            files[name] = (filename, path)
 
 
 def guess_content_type(path: Path) -> str:

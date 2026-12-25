@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
+import random
+import socket
 import struct
 import subprocess
 import threading
+import tracemalloc
 import wave
 from pathlib import Path
 from typing import Any
@@ -16,7 +20,7 @@ import pytest
 
 from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes
-from libredub.gpu.jobs import JobStore
+from libredub.gpu.jobs import JobStore, parse_multipart_form
 from libredub.gpu.server import create_http_server
 
 
@@ -303,3 +307,56 @@ def test_http_jobs_blocks_path_traversal_and_bad_requests(http_job_env) -> None:
         # Empty upload and malformed JSON return 400
         assert client.post("/v1/jobs/prepare?src=en", headers=auth, content=b"").status_code == 400
         assert client.post(f"/v1/jobs/{job_id}/render", headers=auth, content=b"{bad json").status_code == 400
+
+        # An encoded file part would be stored as text that is no video
+        encoded = _multipart_body(b"\r\nREFUQQ==").replace(b"\r\n\r\n\r\n", b"\r\nContent-Transfer-Encoding: Base64\r\n\r\n")
+        multipart = {**auth, "Content-Type": "multipart/form-data; boundary=XyZ"}
+        r_encoded = client.post("/v1/jobs/prepare", headers=multipart, content=encoded)
+        assert r_encoded.status_code == 400 and "Content-Transfer-Encoding" in r_encoded.json()["error"]
+
+
+def _multipart_body(content: bytes) -> bytes:
+    return (
+        b'--XyZ\r\nContent-Disposition: form-data; name="src"\r\n\r\nen\r\n'
+        b'--XyZ\r\nContent-Disposition: form-data; name="file"; filename="a.mp4"\r\n\r\n' + content + b"\r\n--XyZ--\r\n"
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1 << 20])
+def test_multipart_upload_is_written_to_disk_unchanged(tmp_path: Path, chunk_size: int) -> None:
+    content = b"\r\n--Xy\r\r\n--\r\n\r\n\x00--XyZ" * 5 + b"\r\n"
+    if chunk_size == 1 << 20:
+        content += random.Random(0).randbytes(16 << 20)
+    body = _multipart_body(content)
+    chunks = (body[i : i + chunk_size] for i in range(0, len(body), chunk_size))
+    tracemalloc.start()
+    try:
+        fields, files = parse_multipart_form("multipart/form-data; boundary=XyZ", chunks, tmp_path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    name, path = files["file"]
+    assert fields == {"src": "en"} and name == "a.mp4" and path.read_bytes() == content
+    assert peak < 8 << 20
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [("video/mp4", b"v" * 5000), ("multipart/form-data; boundary=XyZ", _multipart_body(b"v" * 5000))],
+)
+def test_prepare_rejects_an_upload_cut_off_midway(http_job_env, content_type: str, body: bytes) -> None:
+    base_url, token, worker, store, _ = http_job_env
+    conn = http.client.HTTPConnection(base_url.removeprefix("http://"), timeout=10.0)
+    conn.putrequest("POST", "/v1/jobs/prepare")
+    for key, value in (
+        ("Authorization", f"Bearer {token}"),
+        ("Content-Type", content_type),
+        ("Content-Length", str(len(body))),
+    ):
+        conn.putheader(key, value)
+    conn.endheaders(body[:3000])
+    conn.sock.shutdown(socket.SHUT_WR)
+    resp = conn.getresponse()
+    assert resp.status == 400 and f"received 3000 of {len(body)} bytes" in json.loads(resp.read())["error"]
+    conn.close()
+    assert not worker.prepare_calls and not list(store.root_dir.iterdir())

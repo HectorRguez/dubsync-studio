@@ -13,10 +13,11 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from libredub.config import Settings
 from libredub.gpu.jobs import (
@@ -25,6 +26,7 @@ from libredub.gpu.jobs import (
     guess_content_type,
     parse_bool_flag,
     parse_multipart_form,
+    sanitize_filename,
     validate_job_id,
 )
 from libredub.gpu.weights import ensure_all_weights
@@ -159,24 +161,17 @@ def create_http_server(
                 raise JobError(400, f"Negative Content-Length: {n}")
             return n
 
-        def _read_body_bytes(self) -> bytes:
-            length = self._content_length()
-            if length <= 0:
-                return b""
-            return self.rfile.read(length)
+        def _iter_body(self) -> Iterator[bytes]:
+            length = remaining = self._content_length()
+            while remaining > 0:
+                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise JobError(400, f"Incomplete upload: received {length - remaining} of {length} bytes")
+                remaining -= len(chunk)
+                yield chunk
 
-        def _stream_body_to_file(self, dst_path: Path) -> None:
-            length = self._content_length()
-            if length <= 0:
-                raise JobError(400, "Empty upload body")
-            remaining = length
-            with dst_path.open("wb") as fh:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    remaining -= len(chunk)
+        def _read_body_bytes(self) -> bytes:
+            return b"".join(self._iter_body())
 
         def _parse_url(self) -> tuple[str, dict[str, str]]:
             parsed = urllib.parse.urlsplit(self.path)
@@ -242,22 +237,25 @@ def create_http_server(
                     src_lang = qs.get("src", "")
                     with_whisper = parse_bool_flag(qs.get("with_whisper"), False)
                     filename = qs.get("filename") or self.headers.get("X-Filename") or "input.mp4"
-                    if "multipart/form-data" in ctype.lower():
-                        fields, files = parse_multipart_form(ctype, self._read_body_bytes())
-                        if not files:
-                            raise JobError(400, "Missing uploaded video file in multipart form (use -F file=@video.mp4)")
-                        up_name, up_bytes = files.get("file") or files.get("video") or next(iter(files.values()))
-                        src_lang = fields.get("src", src_lang)
-                        with_whisper = parse_bool_flag(fields.get("with_whisper"), with_whisper)
-                        job_id, jdir, src_path, work_dir = store.allocate_job(up_name or filename)
-                        src_path.write_bytes(up_bytes)
-                    else:
-                        job_id, jdir, src_path, work_dir = store.allocate_job(filename)
-                        try:
-                            self._stream_body_to_file(src_path)
-                        except Exception:
-                            store.delete_job(job_id)
-                            raise
+                    job_id, jdir, src_path, work_dir = store.allocate_job(filename)
+                    try:
+                        if "multipart/form-data" in ctype.lower():
+                            with tempfile.TemporaryDirectory(dir=jdir) as tmp:
+                                fields, files = parse_multipart_form(ctype, self._iter_body(), Path(tmp))
+                                if not files:
+                                    raise JobError(
+                                        400, "Missing uploaded video file in multipart form (use -F file=@video.mp4)"
+                                    )
+                                up_name, up_path = files.get("file") or files.get("video") or next(iter(files.values()))
+                                src_path = up_path.rename(src_path.with_name(sanitize_filename(up_name or filename)))
+                            src_lang = fields.get("src", src_lang)
+                            with_whisper = parse_bool_flag(fields.get("with_whisper"), with_whisper)
+                        else:
+                            with src_path.open("wb") as fh:
+                                fh.writelines(self._iter_body())
+                    except Exception:
+                        store.delete_job(job_id)
+                        raise
                     out = store.run_prepare(
                         worker,
                         job_id=job_id,
@@ -273,14 +271,15 @@ def create_http_server(
                 m_voice = _JOB_VOICE_RE.match(clean)
                 if m_voice:
                     job_id = urllib.parse.unquote(m_voice.group(1))
-                    raw = self._read_body_bytes()
                     if "multipart/form-data" in ctype.lower():
-                        _, files = parse_multipart_form(ctype, raw)
-                        if not files:
-                            raise JobError(400, "Missing dub_script.vtt in multipart form (use -F script=@dub_script.vtt)")
-                        _, script_bytes = files.get("script") or files.get("file") or next(iter(files.values()))
+                        with tempfile.TemporaryDirectory() as tmp:
+                            _, files = parse_multipart_form(ctype, self._iter_body(), Path(tmp))
+                            if not files:
+                                raise JobError(400, "Missing dub_script.vtt in multipart form (use -F script=@dub_script.vtt)")
+                            _, script_path = files.get("script") or files.get("file") or next(iter(files.values()))
+                            script_bytes = script_path.read_bytes()
                     else:
-                        script_bytes = raw
+                        script_bytes = self._read_body_bytes()
                     out = store.run_voice(worker, job_id=job_id, script_vtt_bytes=script_bytes)
                     self._send_json(200, out)
                     return
