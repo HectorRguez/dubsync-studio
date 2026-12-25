@@ -2,7 +2,8 @@
 
 Security design:
   - JSON-only transport (zero `pickle`): thumbnail bytes inside `raw_tracks` are base64-encoded in JSON.
-  - Binds `127.0.0.1` without `LIBREDUB_WORKER_TOKEN`, `0.0.0.0` with it; `--allow-insecure-no-auth` overrides.
+  - Binds `127.0.0.1` without `LIBREDUB_WORKER_TOKEN`, `0.0.0.0` with it. `--host` sets another address, but a
+    non-loopback one without a token is refused unless `--allow-insecure-no-auth` is given.
   - No arbitrary local filesystem `video_path` inputs accepted over RPC.
 """
 
@@ -337,7 +338,13 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
     """Serve the LibreDub GPU worker over HTTP (`GET /health`, `/v1/jobs/*`, `POST /rpc`)."""
     token = (os.environ.get("LIBREDUB_WORKER_TOKEN") or os.environ.get("DUBSYNC_WORKER_TOKEN") or "").strip()
     bind_host = host or ("0.0.0.0" if token else "127.0.0.1")
-    if bind_host not in ("127.0.0.1", "localhost", "::1") and not token and not allow_insecure_no_auth:
+    if token:
+        auth = "token"
+    elif bind_host in ("127.0.0.1", "localhost", "::1"):
+        auth = "loopback-only"
+    elif allow_insecure_no_auth:
+        auth = "NONE, anyone who can reach this port can use the worker; set LIBREDUB_WORKER_TOKEN to prevent that"
+    else:
         raise RuntimeError(
             "Refusing to bind non-loopback address without LIBREDUB_WORKER_TOKEN. "
             "Set LIBREDUB_WORKER_TOKEN or bind 127.0.0.1."
@@ -349,7 +356,7 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
     httpd = create_http_server(bind_host, port, worker=worker, token=token)
     print(
         f"[LibreDubWorker] HTTP server listening on http://{bind_host}:{port} "
-        f"(/v1/jobs/*, /rpc; auth={'token' if token else 'loopback'})",
+        f"(/v1/jobs/*, /rpc; auth={auth})",
         flush=True,
     )
     try:

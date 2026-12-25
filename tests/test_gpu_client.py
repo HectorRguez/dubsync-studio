@@ -11,9 +11,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
+import libredub.gpu.server as server_mod
 import libredub.gpu.worker as worker_mod
 from libredub.config import Settings, gpu_cost_usd
 from libredub.gpu.client import GPUClient, create_gpu_client
@@ -144,6 +146,32 @@ def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatc
     monkeypatch.delenv("DUBSYNC_WORKER_TOKEN", raising=False)
     with pytest.raises(RuntimeError, match="LIBREDUB_WORKER_TOKEN"):
         serve_http(host="0.0.0.0", port=8080)
+
+
+@pytest.mark.parametrize(
+    ("dotenv", "argv", "address", "auth"),
+    [
+        ("", [], "127.0.0.1:8080", "loopback-only"),
+        ("", ["--host", "0.0.0.0", "--allow-insecure-no-auth"], "0.0.0.0:8080", "NONE"),
+    ],
+)
+def test_server_startup_line_names_address_and_access(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    dotenv: str,
+    argv: list[str],
+    address: str,
+    auth: str,
+) -> None:
+    (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("os.environ", {})
+    monkeypatch.setattr(server_mod, "LibreDubWorker", MagicMock())
+    monkeypatch.setattr(server_mod, "create_http_server", MagicMock())
+    server_mod.main(argv)
+    out = capsys.readouterr().out
+    assert f"http://{address} " in out and f"auth={auth}" in out
 
 
 def test_create_gpu_client_error_when_no_cuda_or_worker_url(monkeypatch: pytest.MonkeyPatch) -> None:
