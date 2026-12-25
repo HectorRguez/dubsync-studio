@@ -1,4 +1,4 @@
-"""Core data types shared across Stages 1–5."""
+"""Core data types shared across Stages 1–4."""
 
 from __future__ import annotations
 

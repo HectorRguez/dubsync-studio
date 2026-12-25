@@ -9,7 +9,7 @@ One sequential worker (`libredub/gpu/worker.py`) unloads weights between stages 
 | GPU tier | Tested hardware | Auto-configured kernels & offloading | Peak VRAM | End-to-end (28 s clip) |
 |---|---|---|---:|---:|
 | **32 GB+** (`sm_120`/`90`) | RTX 5090 | Drama 3 100% GPU (`moe_cpu=0`) · FP8 + Sage2++ · `chunk_t=4` | **24.98 GiB** *(S4: 18.9)* | **2m 55s** (~6.3x RT) |
-| **24 GB Ada** (`sm_89`) | RTX 4090, L4 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · FP8 + Sage2++ · `chunk_t=2` | **20.70 GiB** *(S4: 15.3)* | **~4m 43s** (~10x RT) |
+| **24 GB Ada** (`sm_89`) | RTX 4090, L4 | Drama 3 `moe_cpu=10` (12 on L4) + `mmap` · OV2 CPU · FP8 + Sage2++ · `chunk_t=2` | **20.70 GiB** *(S4: 15.3)* | **~4m 43s** (~10x RT) |
 | **24 GB Ampere** (`sm_86`) | RTX 3090 | Drama 3 `moe_cpu=10` + `mmap` · OV2 CPU · INT8 W8A8 + Sage2 Triton · `chunk_t=2` | **20.75 GiB** | **~6m 36s** (~14x RT) |
 | **16 GB** (`sm_86`/`89`/`120`) | RTX 5060 Ti | Drama 3 `moe_cpu=26` + `mmap` · `B=1` CFG · VAE/DiT swap · `chunk_t=1` | **13.70 GiB** *(S4: 8.9)* | **~7m 52s** (~17x RT) |
 
@@ -27,7 +27,7 @@ Direct cross-lingual cloning tends to carry source-language accent into target s
   </picture>
 </p>
 
-Dropping CFG branches as noise decays (`3 -> 2 -> 1` across 8 steps) reduces TBDub V1.1 from 36 to **17 NFEs** while improving sharpness by 8%. `FastDiT` selects native FP8 (`sm_120`/`sm_89`) + SageAttention 2++ or INT8 W8A8 (`sm_86`) + Sage2 Triton (**6.41 s/clip** on RTX 5090, **10.2 s/clip** on RTX 4090), while chunked `Wan2.2_VAE` decoding and `B=1` sequential CFG keep Stage 4 peak VRAM at **18.9 / 15.3 / 8.9 GiB** (32 / 24 / 16 GB).
+Dropping CFG branches as noise decays (`3 -> 2 -> 1` across 8 steps) reduces TBDub V1.1 from 36 to **17 NFEs** while improving sharpness by 8%. `FastDiT` selects native FP8 (`sm_120`/`sm_89`) + SageAttention 2++ or INT8 W8A8 (`sm_86`) + Sage2 Triton (**6.41 s/clip** on RTX 5090 with the earlier INT8 kernel, **10.2 s/clip** on RTX 4090), while chunked `Wan2.2_VAE` decoding and `B=1` sequential CFG keep Stage 4 peak VRAM at **18.9 / 15.3 / 8.9 GiB** (32 / 24 / 16 GB).
 
 ## End-to-End Timing Breakdown
 
@@ -35,7 +35,7 @@ Dropping CFG branches as noise decays (`3 -> 2 -> 1` across 8 steps) reduces TBD
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/gantt-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/gantt-light.svg" />
-    <img alt="End-to-end timing for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm): Prepare 1m 20s, Direct 1m 13s, Voice 1m 22s, Face Route 8s, Lip-Sync 10m 29s, Remux 12s." src="assets/gantt-light.svg" width="100%" />
+    <img alt="End-to-end timing for a 2m 20s 3-speaker 1080p video on 1x RTX 5090 (14m 35s warm): Prepare 1m 20s, Direct 1m 13s, Voice 1m 22s, Lip-Sync 10m 29s, Remux 12s." src="assets/gantt-light.svg" width="100%" />
   </picture>
 </p>
 

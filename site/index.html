@@ -22,7 +22,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400..600&family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=36">
+  <link rel="stylesheet" href="styles.css?v=37">
 </head>
 <body>
   <div class="ambient" aria-hidden="true"><i data-ambient></i></div>
@@ -46,7 +46,7 @@
 
       <a class="nav-cta" href="https://github.com/HectorRguez/libredub" target="_blank" rel="noopener">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.95c-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+          <use href="#i-gh"/>
         </svg>
         <span>GitHub</span>
         <svg class="ext" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.5l5-5M3.5 2.5h4v4"/></svg>
@@ -64,7 +64,7 @@
       <div class="player player--demo" data-demo-stage>
         <div class="stage stage--cinema">
           <div class="hero-langs glass-dark seg scroll-x" data-demo-tracks role="group" aria-label="Language"><span class="thumb"></span></div>
-          <video data-demo-video crossorigin="anonymous" playsinline preload="metadata"></video>
+          <video data-demo-video playsinline preload="metadata"></video>
           <button class="stage-hit stage-hit--hero" data-demo-bigplay type="button"></button>
           <p class="stage-msg">This video could not load. Check your connection and press play again.</p>
           <div class="hud glass-dark fade">
@@ -96,7 +96,7 @@
   <main>
     <!-- 2. Pipeline: four stages taking turns on one GPU -->
     <section id="pipeline" class="sec" aria-labelledby="pipeline-heading">
-      <header class="sec-head vh">
+      <header class="vh">
         <h2 id="pipeline-heading">Four stages. <span>One 16 GB+ GPU.</span></h2>
       </header>
 
@@ -172,7 +172,7 @@
 
     <!-- 3. Beyond MP4: editor-ready NLE export -->
     <section id="nle" class="sec" aria-labelledby="nle-heading">
-      <header class="sec-head vh">
+      <header class="vh">
         <h2 id="nle-heading">Beyond MP4. <span>Open it in Resolve or Premiere.</span></h2>
       </header>
 
@@ -221,7 +221,7 @@
               </div>
             </div>
 
-            <div class="tl-row tl-row--a1">
+            <div class="tl-row">
               <div class="tl-head">
                 <span class="trk trk-a1">A1</span>
                 <span class="tl-name">Music &amp; SFX<small>clean stem</small></span>
@@ -231,7 +231,7 @@
               </div>
             </div>
 
-            <div class="tl-row tl-row--a2">
+            <div class="tl-row">
               <div class="tl-head">
                 <span class="trk trk-a2">A2</span>
                 <span class="tl-name">Speaker 1<small>dry dialogue</small></span>
@@ -246,7 +246,7 @@
               </div>
             </div>
 
-            <div class="tl-row tl-row--a3">
+            <div class="tl-row">
               <div class="tl-head">
                 <span class="trk trk-a3">A3</span>
                 <span class="tl-name">Speaker 2<small>dry dialogue</small></span>
@@ -299,7 +299,7 @@
 
     <!-- 4. Samples & comparisons -->
     <section id="samples" class="sec" aria-labelledby="samples-heading">
-      <header class="sec-head vh">
+      <header class="vh">
         <h2 id="samples-heading">Samples</h2>
       </header>
       <div class="compare-stack" data-samples></div>
@@ -327,6 +327,6 @@
     </p>
   </footer>
 
-  <script src="app.js?v=37" defer></script>
+  <script src="app.js?v=38" defer></script>
 </body>
 </html>

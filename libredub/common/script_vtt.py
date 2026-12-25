@@ -2,7 +2,7 @@
 
 Encodes all Stage 2 (Director) metadata cleanly inside standard WebVTT `NOTE` blocks so the
 same `.vtt` file works natively in DaVinci Resolve, Adobe Premiere Pro, Subtitle Edit, and
-plain text editors while carrying everything Stages 3–5 need with zero sidecar JSON:
+plain text editors while carrying everything Stages 3–4 need with zero sidecar JSON:
 
 - Header `NOTE libredub: v1 | src=... | tgt=... | accent=...`
 - Per-speaker `NOTE speaker SPEAKER_XX | ref: MM:SS.mmm-MM:SS.mmm, ... | voice: ... | visual: ...`

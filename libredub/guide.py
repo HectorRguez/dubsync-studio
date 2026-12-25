@@ -25,7 +25,7 @@ Check for a local GPU first: `nvidia-smi --query-gpu=name,memory.total --format=
      ```bash
      pip install vastai && vastai set api-key "<YOUR_VAST_API_KEY>"
      ```
-  2. **Ask confirmation before spending**, quoting live verified offers (~$0.08–$0.65/hr → ~$0.03–$0.12/min of video including cold model download; 24 GB+ GPUs like RTX 3090/4090/5090 are 3–4× faster than 16 GB cards for similar total cost):
+  2. **Ask confirmation before spending**, quoting live verified offers (~$0.08–$0.65/hr → ~$0.03–$0.12/min of video including cold model download; an RTX 5090 is ~2.7×, a 4090 ~1.7× and a 3090 ~1.2× as fast as a 16 GB card):
      ```bash
      vastai search offers 'verified=true rentable=true compute_cap>=860 cuda_vers>=12.8 gpu_ram>=16 disk_space>=65 inet_down>=500 direct_port_count>=1 geolocation!=CN num_gpus=1' -o 'dph_total+' --limit 5
      ```

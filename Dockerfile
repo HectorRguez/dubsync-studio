@@ -1,6 +1,6 @@
 # LibreDub — Local Single-GPU Image (16 GB+ CUDA: RTX 3090 sm_86, RTX 4090 / L4 sm_89, RTX 5060 Ti / 5090 sm_120)
 #
-# Start the GPU worker (used by coding agents via `libredub prepare|voice|render`):
+# Start the GPU worker (see AGENTS.md):
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$HOME/.cache/libredub/models:/models" \
 #     ghcr.io/hectorrguez/libredub:latest
 #
@@ -26,8 +26,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HF_HUB_ENABLE_HF_TRANSFER=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.12 python3.12-venv python3.12-dev python3-pip \
-    git git-lfs ffmpeg libsndfile1 libsox-dev libgl1 libglib2.0-0 \
+    python3.12 python3.12-venv python3.12-dev \
+    git ffmpeg libsndfile1 libgl1 libglib2.0-0 \
     build-essential cmake ninja-build curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3.12 -m venv /opt/venv \
@@ -39,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --index-url https://download.pytorch.org/whl/cu128 \
     torch==2.11.0 torchvision torchaudio
 
-# Python runtime dependencies for Stages 1, 3, and 5 (including audio-separator, OpenVoice v2, and TBDub/DiffSynth)
+# Python runtime dependencies for Stages 1, 3, and 4 (including audio-separator, OpenVoice v2, and TBDub/DiffSynth)
 RUN pip install \
     "audio-separator[gpu]>=0.30.0" \
     "onnxruntime-gpu" \

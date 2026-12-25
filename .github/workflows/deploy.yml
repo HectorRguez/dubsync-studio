@@ -9,15 +9,6 @@ on:
       - "site/**"
       - "LICENSE"
   workflow_dispatch:
-    inputs:
-      cuda_arch:
-        description: "CUDA archs for audio.cpp (default 86;89;120 for RTX 30/40/50 series & L4)"
-        required: false
-        default: "86;89;120"
-      torch_cuda_arch_list:
-        description: "TORCH_CUDA_ARCH_LIST for SageAttention (default 8.6;8.9;12.0)"
-        required: false
-        default: "8.6;8.9;12.0"
 
 concurrency:
   group: docker-ghcr-${{ github.ref }}
@@ -29,20 +20,7 @@ permissions:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - name: Run unit tests
-        run: |
-          pip install -e ".[dev]"
-          pytest -q
+    uses: ./.github/workflows/ci.yml
 
   build-and-push:
     name: Build & Push GHCR Image
@@ -83,9 +61,6 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64
-          build-args: |
-            CUDA_ARCH=${{ inputs.cuda_arch || '86;89;120' }}
-            TORCH_CUDA_ARCH_LIST=${{ inputs.torch_cuda_arch_list || '8.6;8.9;12.0' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=libredub-cuda-multiarch
