@@ -234,10 +234,18 @@ def test_rpc_job_ids_cannot_reach_outside_the_job_folder(
 
 def test_web_pages_cannot_post_to_a_worker_without_a_token(worker: LibreDubWorker, http: httpx.Client) -> None:
     staged = worker._local_jobs_dir / "j1"
-    staged.mkdir()
     body = '{"action": "cleanup", "payload": {"stage_job_id": "j1"}}'
-    # What a browser sends for `fetch(url, {method: "POST", mode: "no-cors", body})` from another site.
-    headers = {"Content-Type": "text/plain;charset=UTF-8", "Origin": "https://evil.example"}
-    assert http.post("/rpc", content=body, headers={**headers, "Sec-Fetch-Site": "cross-site"}).status_code == 403
-    assert staged.is_dir()
-    assert http.post("/rpc", content=body).json() == {"ok": True, "removed": True}
+    lan = {"Host": "192.168.1.5:8080"}  # browsers send no Sec-Fetch-Site to such an address
+    for headers, status in (
+        ({"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, 403),
+        ({"Origin": "http://localhost:3000", "Sec-Fetch-Site": "same-site"}, 403),
+        ({**lan, "Origin": "https://evil.example"}, 403),
+        ({**lan, "Origin": "null"}, 403),
+        ({**lan, "Origin": "http://192.168.1.5:8080"}, 200),
+        # A page on the worker's own address, behind a reverse proxy that rewrites Host
+        ({"Origin": "https://dub.example", "Sec-Fetch-Site": "same-origin"}, 200),
+        ({}, 200),  # curl
+    ):
+        staged.mkdir(exist_ok=True)
+        assert http.post("/rpc", content=body, headers=headers).status_code == status, headers
+        assert staged.is_dir() is (status == 403)

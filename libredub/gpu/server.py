@@ -236,8 +236,12 @@ def create_http_server(
         def do_POST(self) -> None:
             if not self._check_auth():
                 return
-            # Without a token, any web page open in the user's browser could POST here.
-            if not token and self.headers.get("Sec-Fetch-Site") == "cross-site":
+            # Without a token, any web page open in the user's browser could POST here. Browsers send
+            # Sec-Fetch-Site only to https and localhost addresses; elsewhere Origin has to match Host.
+            origin = self.headers.get("Origin")
+            cross_origin = origin and origin.partition("://")[2] != self.headers.get("Host")
+            site = self.headers.get("Sec-Fetch-Site", "cross-site" if cross_origin else "same-origin")
+            if not token and site in ("cross-site", "same-site"):
                 self._send_json(403, {"ok": False, "error": "cross-site browser requests need LIBREDUB_WORKER_TOKEN"})
                 return
             path, qs = self._parse_url()
