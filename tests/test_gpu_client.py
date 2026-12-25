@@ -209,7 +209,7 @@ def voice(_video, _script, _out, settings):
     worker = client_mod.create_gpu_client(settings)._worker
     server = subprocess.Popen(["sleep", "20"], stdout=subprocess.DEVNULL, start_new_session=True)
     worker._drama3_engine._proc = server
-    print(server.pid, worker._base_tmp, flush=True)
+    print(server.pid, worker._base_tmp, file=sys.__stdout__, flush=True)
     {ending}
 
 cli.run_voice_stage = voice

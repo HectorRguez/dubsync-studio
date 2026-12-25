@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ import pytest
 import libredub.common.ffmpeg as ffmpeg_mod
 import libredub.gpu.worker as worker_mod
 import libredub.stages as stages_mod
+from libredub.cli import main as cli_main
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes, transcode_director_proxy
 from libredub.config import Settings
 from libredub.gpu.client import GPUClient
@@ -193,6 +195,17 @@ def test_stage_does_not_preload_a_worker_that_dies_with_the_process(
     monkeypatch.setattr(stages_mod, "create_gpu_client", lambda _settings: _client(worker))
     run_prepare_stage(clip, tmp_path / "work", Settings())
     assert worker.preloads == []
+
+
+def test_cli_prints_only_the_json_result_on_stdout(
+    fake_proxy: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(stages_mod, "create_gpu_client", lambda _settings: _client(_StubWorker(bg_flac)))
+    assert cli_main(["prepare", str(clip), "--out", str(tmp_path / "work")]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["shots"] == 2
+    assert "Prepare done" in captured.err
 
 
 def test_prepare_uses_the_local_wav_without_flac(
