@@ -17,9 +17,8 @@ from libredub.common.script_vtt import hash_voice_job
 from libredub.config import BUNDLED_ANCHOR_MODEL
 from libredub.gpu.client import GPUClient
 from libredub.stage3_voice.batching import TTSBatch
+from libredub.stage3_voice.gpu_openvoice import OPENVOICE_TAU
 from libredub.types import DubOptions
-
-OPENVOICE_TAU = 0.3
 
 Anchor = tuple[bytes, str]  # (wav bytes, spoken text)
 
@@ -62,7 +61,6 @@ class VoiceEngine:
         self._anchor_cache = voice_dir / "anchor_cache"
         self._line_cache = voice_dir / "drama3_cache"
 
-    # -- Anchors -----------------------------------------------------------
     def _anchor_path(self, speaker_id: str) -> Path:
         # Text goes through the WebVTT script on resumes, which collapses whitespace and swaps "|" for "/".
         recipe = [
@@ -94,7 +92,6 @@ class VoiceEngine:
             {spk: [(f"anchor_{spk}", wav)] for spk, (wav, _text) in native.items()},
             stage_job_id=self._job_id,
             fallback_video_bytes=self._video_bytes,
-            tau=OPENVOICE_TAU,
         )
         anchors: dict[str, Anchor] = {}
         for spk, (wav, text) in native.items():
@@ -104,11 +101,13 @@ class VoiceEngine:
                 _write_atomic(path, cloned)
                 _write_atomic(path.with_suffix(".txt"), text.encode("utf-8"))
             else:
-                self._log(f"Warning: [{spk}] has no usable reference audio; dubbing with an uncloned native voice.")
+                reason = stats.get("speakers_skipped", {}).get(spk)
+                self._log(
+                    f"Warning: [{spk}] has no usable reference audio ({reason}); dubbing with an uncloned native voice."
+                )
             anchors[spk] = (cloned or wav, text)
         return anchors, stats
 
-    # -- Lines -------------------------------------------------------------
     def synthesize_batches(
         self, anchors: dict[str, Anchor], batches: list[TTSBatch]
     ) -> tuple[dict[int, Path], dict[str, Any]]:
@@ -116,7 +115,7 @@ class VoiceEngine:
         anchor_hash = {spk: hashlib.sha256(wav).hexdigest()[:16] for spk, (wav, _text) in anchors.items()}
         path_by_idx = {
             b.index: self._line_cache
-            / f"{hash_voice_job(b.speaker_id, b.text, b.delivery_style, anchor_hash.get(b.speaker_id, ''))}.wav"
+            / f"{hash_voice_job(b.speaker_id, b.text, b.delivery_style, anchor_hash[b.speaker_id])}.wav"
             for b in batches
         }
         misses = [b for b in batches if not path_by_idx[b.index].exists()]
@@ -143,4 +142,4 @@ class VoiceEngine:
                 if wav:
                     _write_atomic(path_by_idx[b.index], wav)
         ready = {idx: path for idx, path in path_by_idx.items() if path.exists()}
-        return ready, {**stats, "cache_hits": hits, "cache_misses": len(misses)}
+        return ready, stats

@@ -76,7 +76,6 @@ class LibreDubWorker:
             profile,
             model_path=str(drama3_gguf_path()),
             server_bin=AUDIOCPP_SERVER_BIN,
-            port=8012,
             voice_dir=self._base_tmp / "audiocpp_voices",
         )
         print(
@@ -301,7 +300,6 @@ class LibreDubWorker:
         *,
         stage_job_id: str,
         fallback_video_bytes: bytes = b"",
-        tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         t0 = time.monotonic()
         profile = self._get_profile()
@@ -345,7 +343,7 @@ class LibreDubWorker:
                 converter = _OpenVoiceV2Converter(*ensure_openvoice_v2_weights(), device=openvoice_device)
                 try:
                     converted_map, stats = converter.convert_speaker_clips(
-                        clean_44k, speaker_ref_windows, clips_by_speaker, tau=tau
+                        clean_44k, speaker_ref_windows, clips_by_speaker
                     )
                 finally:
                     del converter
@@ -408,14 +406,12 @@ class LibreDubWorker:
                             key = str(job["key"])
                             spk_id = str(job["speaker_id"])
                             ref_path_str, ref_txt = ref_paths[spk_id]
-                            raw_text = str(job.get("text") or "").strip()
-                            style = str(job.get("delivery_style") or "").strip()
-                            clean_txt = clean_text_for_drama3(raw_text, delivery_style=style)
+                            clean_txt = clean_text_for_drama3(job["text"], delivery_style=job["delivery_style"])
                             if not clean_txt:
                                 failed[key] = "empty text"
                                 continue
                             payload = {
-                                "model": self._drama3_engine.api_model_name,
+                                "model": self._drama3_engine.served_model_name,
                                 "input": clean_txt,
                                 "voice_ref": ref_path_str,
                                 "reference_text": ref_txt,

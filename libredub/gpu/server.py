@@ -70,7 +70,6 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker) -> 
             clips_by_spk,
             stage_job_id=str(payload["stage_job_id"]),
             fallback_video_bytes=fb_bytes,
-            tau=float(payload.get("tau", 0.3)),
         )
         return {
             "ok": True,

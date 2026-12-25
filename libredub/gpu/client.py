@@ -107,7 +107,6 @@ class GPUClient:
         *,
         stage_job_id: str,
         fallback_video_bytes: bytes = b"",
-        tau: float = 0.3,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         if self._worker is not None:
             return self._worker.convert_voices_batch(
@@ -115,7 +114,6 @@ class GPUClient:
                 clips_by_speaker,
                 stage_job_id=stage_job_id,
                 fallback_video_bytes=fallback_video_bytes,
-                tau=tau,
             )
         payload: dict[str, Any] = {
             "speaker_ref_windows": speaker_ref_windows,
@@ -124,7 +122,6 @@ class GPUClient:
                 for spk, pairs in clips_by_speaker.items()
             },
             "stage_job_id": stage_job_id,
-            "tau": tau,
         }
         out = self._rpc_with_staged_video("convert_voices", payload, "fallback_video_b64", fallback_video_bytes)
         converted = {k: _b64d(v) for k, v in out["converted_b64"].items()}

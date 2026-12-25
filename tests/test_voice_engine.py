@@ -16,6 +16,7 @@ import pytest
 
 from libredub.config import Settings
 from libredub.stage3_voice.engine import VoiceEngine
+from libredub.stage3_voice.mix import _pcm16_stereo_10hz_rms_db, _read_pcm16_stereo
 from libredub.stage3_voice.synthesize import VoiceResult, run_voice_synthesis
 from libredub.types import DubOptions, SpeechSegment
 
@@ -106,7 +107,9 @@ def test_first_run_flags_out_of_band_line_in_timing_report(tmp_path: Path) -> No
     report = json.loads((tmp_path / "voice" / "timing_report.json").read_text(encoding="utf-8"))
     assert report["flagged"][0]["batch_index"] == 2
     assert report["flagged"][0]["direction"] == "tighten"
-    assert set(res.speaker_dry_tracks) == {"SPEAKER_00", "SPEAKER_01"}
+    for spk, audible, silent in (("SPEAKER_00", slice(4, 18), slice(30, 55)), ("SPEAKER_01", slice(32, 45), slice(0, 28))):
+        levels = _pcm16_stereo_10hz_rms_db(_read_pcm16_stereo(res.speaker_dry_tracks[spk]))
+        assert min(levels[audible]) > -40.0 and max(levels[silent]) < -70.0
     assert res.gpu_cost_usd == pytest.approx(0.003)
     assert res.segment_placements[2][1] <= 8.0
 
@@ -132,8 +135,9 @@ def test_resume_speaks_only_the_edited_line_and_keeps_every_voice(tmp_path: Path
 def test_recasting_or_new_clone_reference_rebuilds_only_that_voice(tmp_path: Path) -> None:
     gpu = _FakeGPU()
     _dub(gpu, tmp_path, _script())
+    gpu.lines_spoken.clear()
     _dub(gpu, tmp_path, _script(), casting={"SPEAKER_00": "Warm male", "SPEAKER_01": "Gravelly older female"})
-    assert gpu.anchors_created == 3
+    assert (gpu.anchors_created, gpu.lines_spoken) == (3, ["Muy bien, gracias por preguntar."])
     _dub(gpu, tmp_path, _script(), refs={"SPEAKER_00": [[0.4, 2.0]], "SPEAKER_01": [[3.0, 5.0]]})
     assert gpu.anchors_created == 4
 
@@ -142,7 +146,7 @@ def test_failed_line_in_pass_1_is_reported_and_retried_alone(tmp_path: Path) -> 
     gpu = _FakeGPU()
     bad = "Muy bien, gracias por preguntar."
     gpu.fail_texts = {bad}
-    with pytest.raises(RuntimeError, match=r"Drama 3 failed on 1/3 line\(s\).*SPEAKER_01"):
+    with pytest.raises(RuntimeError, match=r"Drama 3 failed on 1/3 line\(s\).*SPEAKER_01.*Details: \['Muy bien"):
         _dub(gpu, tmp_path, _script())
 
     gpu.fail_texts = set()

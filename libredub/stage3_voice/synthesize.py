@@ -170,7 +170,7 @@ def _prepare_anchors(
         accent=options.accent,
         log=log,
     )
-    cloned, stats = engine.convert_anchors(native.by_speaker)
+    cloned, stats = engine.convert_anchors(native)
     return {**anchors, **cloned}, float(stats.get("usd") or 0.0)
 
 

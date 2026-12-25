@@ -83,7 +83,7 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
     class _Converter:
         def __init__(self, *_a: Any, **_k: Any) -> None: ...
 
-        def convert_speaker_clips(self, vocals: Path, refs: Any, clips: Any, *, tau: float):
+        def convert_speaker_clips(self, vocals: Path, refs: Any, clips: Any):
             used_vocals.append(vocals.read_bytes())
             return {"anchor": b"cloned"}, {}
 

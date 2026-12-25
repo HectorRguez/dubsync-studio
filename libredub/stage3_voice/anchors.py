@@ -11,8 +11,6 @@ from __future__ import annotations
 import functools
 import json
 import re
-import wave
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
@@ -69,23 +67,10 @@ _MALE_RE = re.compile(
 )
 
 
-@dataclass
-class NativeAnchors:
-    """One native-accent anchor audio file and its verbatim spoken text per speaker."""
-
-    by_speaker: dict[str, tuple[Path, str]] = field(default_factory=dict)
-
-
 @functools.lru_cache(maxsize=1)
 def load_anchor_manifest() -> dict[str, dict[str, dict[str, str]]]:
     manifest_path = ANCHORS_DIR / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Bundled anchor manifest missing: {manifest_path}")
     return json.loads(manifest_path.read_text(encoding="utf-8"))
-
-
-def supported_anchor_locales() -> list[str]:
-    return sorted(load_anchor_manifest().keys())
 
 
 def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
@@ -119,7 +104,7 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
     # 3. Direct base-language mapping
     mapped = _BASE_LANG_DEFAULTS.get(base)
-    if mapped and mapped in manifest:
+    if mapped:
         return mapped
 
     supported = ", ".join(sorted(manifest.keys()))
@@ -131,9 +116,7 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
 
 def infer_speaker_gender(casting: str = "", visual: str = "") -> str:
     """Return `'f'` or `'m'` from speaker casting/visual descriptions (defaults to `'m'`)."""
-    blob = f"{casting or ''} {visual or ''}".strip()
-    if not blob:
-        return "m"
+    blob = f"{casting} {visual}"
     f_hits = len(_FEMALE_RE.findall(blob))
     m_hits = len(_MALE_RE.findall(blob))
     if f_hits > m_hits:
@@ -157,10 +140,8 @@ def load_native_anchor(
     manifest = load_anchor_manifest()
     locale = resolve_anchor_locale(target_lang, accent)
     gender = infer_speaker_gender(casting, visual)
-    entry = manifest[locale].get(gender) or next(iter(manifest[locale].values()))
+    entry = manifest[locale][gender]
     audio_path = ANCHORS_DIR / entry["file"]
-    if not audio_path.exists():
-        raise FileNotFoundError(f"Bundled anchor audio missing: {audio_path}")
     return audio_path, entry["text"], locale, gender
 
 
@@ -172,7 +153,7 @@ def build_native_anchors(
     target_lang: str,
     accent: str = "",
     log: Callable[[str], None] = lambda _m: None,
-) -> NativeAnchors:
+) -> dict[str, tuple[Path, str]]:
     """Select one bundled, natural-pace native anchor per speaker (no GPU, no fallback)."""
     visuals = speaker_visuals or {}
     by_speaker: dict[str, tuple[Path, str]] = {}
@@ -185,22 +166,7 @@ def build_native_anchors(
         )
         log(f"[{spk}] Selected bundled native anchor {locale}_{gender} ({audio_path.name}).")
         by_speaker[spk] = (audio_path, text)
-    return NativeAnchors(by_speaker=by_speaker)
-
-
-def write_wav_bytes(audio_bytes: bytes, output_wav: Path) -> Path:
-    """Write WAV or raw 24 kHz mono PCM16 bytes to a valid PCM16 WAV file."""
-    output_wav.parent.mkdir(parents=True, exist_ok=True)
-    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
-        output_wav.write_bytes(audio_bytes)
-        return output_wav
-
-    with wave.open(str(output_wav), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(24000)
-        wf.writeframes(audio_bytes)
-    return output_wav
+    return by_speaker
 
 
 def safe_speaker_key(speaker_id: str) -> str:

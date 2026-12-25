@@ -8,7 +8,7 @@ import wave
 from pathlib import Path
 
 from libredub.common.speech import estimate_speech_units, strip_vocal_tags
-from libredub.stage3_voice.anchors import build_native_anchors, write_wav_bytes
+from libredub.stage3_voice.anchors import build_native_anchors
 from libredub.stage3_voice.batching import (
     TTSBatch,
     coalesce_tts_batches,
@@ -40,10 +40,7 @@ def _write_tone_wav(path: Path, *, sr: int = 24000, ch: int = 1, lead_sil_s: flo
     return path
 
 
-def test_raw_pcm_wav_wrapping_and_speech_units(tmp_path: Path) -> None:
-    raw_pcm = struct.pack("<2400h", *([0] * 2400))
-    out = write_wav_bytes(raw_pcm, tmp_path / "out.wav")
-    assert abs(wav_duration(out) - 0.1) < 0.01
+def test_vocal_tag_stripping_and_speech_units() -> None:
     assert strip_vocal_tags("¡Hola! <chuckle> ¿Qué tal?") == "¡Hola! ¿Qué tal?"
     assert estimate_speech_units("Hello <laugh> world", "en") > estimate_speech_units("Hello world", "en")
 
@@ -177,8 +174,8 @@ def test_bundled_native_anchors_catalog_and_zero_fallback() -> None:
         target_lang="es",
         accent="Spain (Castilian Madrid)",
     )
-    assert res.by_speaker["SPEAKER_00"][0].name == "es-ES_m.flac"
-    assert res.by_speaker["SPEAKER_01"][0].name == "es-ES_f.flac"
+    assert res["SPEAKER_00"][0].name == "es-ES_m.flac"
+    assert res["SPEAKER_01"][0].name == "es-ES_f.flac"
 
     with pytest.raises(ValueError, match="No bundled native anchor"):
         build_native_anchors(

@@ -1,9 +1,7 @@
 """Stage 3c (GPU) — Native C++/CUDA `0xShug0/audio.cpp` engine for Fish Audio Drama 3.
 
-Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head) on 16 GB+ GPUs.
-Auto-scales `moe_cpu_expert_layers`, `context_length`, and `codec_window_frames` via `GPUProfile`:
-  - 32 GB+ GPUs (RTX 5090): `moe_cpu_expert_layers=0`, `context_length=4096` (~24.98 GiB VRAM, 5.4x RT)
-  - 24 GB GPUs (RTX 4090/3090/L4): `moe_cpu_expert_layers=6..8`, `context_length=2048`, `codec_window_frames=32`
+Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head).
+Memory settings (`moe_cpu_expert_layers`, `context_length`, `codec_window_frames`) come from `GPUProfile`.
 Isolates the server in its own process group (`start_new_session=True`) so shutdown kills ONLY
 `audiocpp_server` and never touches unrelated GPU processes on the host.
 """
@@ -16,7 +14,6 @@ import re
 import signal
 import subprocess
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,26 +25,14 @@ if TYPE_CHECKING:
     from libredub.gpu.profile import GPUProfile
 
 
-def _stop_proc_group(proc: subprocess.Popen[Any] | None, *, grace_s: float = 5.0) -> None:
+def _stop_proc_group(proc: subprocess.Popen[Any], *, grace_s: float = 5.0) -> None:
     """Terminate ONLY the child server's own process group (never touches unrelated host GPU jobs)."""
-    if proc is None:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-    except ProcessLookupError:
-        return
     if proc.poll() is None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
+        os.killpg(proc.pid, signal.SIGTERM)
         try:
             proc.wait(timeout=grace_s)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            os.killpg(proc.pid, signal.SIGKILL)
             try:
                 proc.wait(timeout=5.0)
             except Exception:
@@ -58,14 +43,14 @@ def _wait_http_ready(
     url: str,
     *,
     timeout_s: float = 300.0,
-    proc: subprocess.Popen[Any] | None = None,
-    log_path: Path | None = None,
+    proc: subprocess.Popen[Any],
+    log_path: Path,
 ) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
+        if proc.poll() is not None:
             tail = ""
-            if log_path is not None and log_path.exists():
+            if log_path.exists():
                 tail = "\n" + log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
             raise RuntimeError(f"audiocpp_server exited prematurely with rc={proc.returncode}{tail}")
         try:
@@ -101,17 +86,15 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
     t = re.sub(r"<\s*/\s*[^>]+>", "", t)
     t = re.sub(r"<\s*([^<>]{1,32})\s*>", _repl, t)
     t = re.sub(r"\s+", " ", t).strip()
-    style = str(delivery_style or "").strip()
-    if style:
-        style_clean = re.sub(r"[\[\]]", "", style).strip()
-        if style_clean and not t.lower().startswith(f"[{style_clean.lower()}]"):
-            t = f"[{style_clean}] {t}"
+    style = re.sub(r"[\[\]]", "", delivery_style).strip()
+    if style and not t.lower().startswith(f"[{style.lower()}]"):
+        t = f"[{style}] {t}"
     return t
 
 
 @dataclass
 class AudioCppDrama3Engine:
-    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 (16 GB+ GPUs)."""
+    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3."""
 
     model_path: str
     server_bin: str = "/usr/local/bin/audiocpp_server"
@@ -128,8 +111,6 @@ class AudioCppDrama3Engine:
     top_k: int = 4097
     state: str = "unloaded"
     _proc: subprocess.Popen[Any] | None = field(default=None, init=False, repr=False)
-    _cfg_path: Path | None = field(default=None, init=False, repr=False)
-    _log_path: Path | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def from_gpu_profile(
@@ -138,14 +119,11 @@ class AudioCppDrama3Engine:
         *,
         model_path: str,
         server_bin: str = "/usr/local/bin/audiocpp_server",
-        port: int = 8012,
         voice_dir: Path | None = None,
     ) -> "AudioCppDrama3Engine":
-        """Create an engine auto-tuned for the detected `GPUProfile`."""
         return cls(
             model_path=model_path,
             server_bin=server_bin,
-            port=port,
             voice_dir=voice_dir,
             moe_cpu_expert_layers=profile.drama3_moe_cpu_expert_layers,
             context_length=profile.drama3_context_length,
@@ -155,10 +133,6 @@ class AudioCppDrama3Engine:
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
-
-    @property
-    def api_model_name(self) -> str:
-        return self.served_model_name
 
     def build_server_config(self) -> dict[str, Any]:
         session_options: dict[str, Any] = {
@@ -183,8 +157,8 @@ class AudioCppDrama3Engine:
                     "id": self.served_model_name,
                     "family": "fish_drama3",
                     "path": str(self.model_path),
-                    # `tts` allows both unconditioned default-voice anchors (Stage 3a) and
-                    # `voice_ref` + `reference_text` voice cloning (Stage 3c) on one loaded model.
+                    # `tts` also clones from `voice_ref` + `reference_text`; `clon` returned HTTP 400
+                    # for requests without a reference.
                     "task": "tts",
                     "mode": "offline",
                     "session_options": session_options,
@@ -222,8 +196,6 @@ class AudioCppDrama3Engine:
         cfg_path = Path(f"/tmp/libredub_audiocpp_drama3_{self.port}.json")
         log_path = Path(f"/tmp/libredub_audiocpp_drama3_{self.port}.log")
         cfg_path.write_text(json.dumps(self.build_server_config(), indent=2), encoding="utf-8")
-        self._cfg_path = cfg_path
-        self._log_path = log_path
 
         env = dict(os.environ)
         env["AUDIOCPP_PERF_MODE"] = str(self.perf_mode)
@@ -250,7 +222,7 @@ class AudioCppDrama3Engine:
         self.state = "awake"
 
     def unload(self, recorder: GanttRecorder) -> None:
-        if self._proc is None and self.state == "unloaded":
+        if self._proc is None:
             return
         with recorder.span(
             stage="Swap",
