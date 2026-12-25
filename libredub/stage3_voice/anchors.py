@@ -53,7 +53,7 @@ _ES_LATAM_RE = re.compile(
 _EN_REGION_RE = re.compile(
     r"\b(?:(?P<us>america|united states|new england|(?:u\.?s|usa)\b)"
     r"|british|britain|united kingdom|england|london|received pronunciation|scottish|scotland|irish|ireland"
-    r"|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp)\b)",
+    r"|welsh|wales|austral|new zealand|(?:u\.?k|gb|rp|au|nz|ie)\b)",
     re.IGNORECASE,
 )
 
@@ -74,7 +74,7 @@ def load_anchor_manifest() -> dict[str, dict[str, dict[str, str]]]:
 
 
 def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
-    """Resolve `(target_lang, accent)` to an exact bundled locale key, or raise `ValueError`."""
+    """Return the bundled locale closest to `(target_lang, accent)`, or raise `ValueError` for an unknown language."""
     manifest = load_anchor_manifest()
     by_lower = {k.lower(): k for k in manifest}
 
@@ -92,12 +92,12 @@ def resolve_anchor_locale(target_lang: str, accent: str = "") -> str:
     if base == "es":
         if _ES_SPAIN_RE.search(acc):
             return "es-ES"
-        if _ES_LATAM_RE.search(acc):
+        if _ES_LATAM_RE.search(acc) or "-" in norm:  # a region other than ES, such as es-AR
             return "es-419"
         return _BASE_LANG_DEFAULTS["es"]
 
     if base == "en":
-        region = _EN_REGION_RE.search(acc)
+        region = _EN_REGION_RE.search(f"{acc} {norm}")
         if region and not region["us"]:
             return "en-GB"
         return _BASE_LANG_DEFAULTS["en"]

@@ -47,7 +47,12 @@ def test_untranscribed_vocal_tail_stays_inside_its_window(start, end) -> None:
 def test_anchor_locale_and_gender_resolution() -> None:
     assert resolve_anchor_locale("es", "Spain (Castilian Madrid)") == "es-ES"
     assert resolve_anchor_locale("es", "Mexico (Latin America)") == "es-419"
+    assert resolve_anchor_locale("es-MX", "neutral") == "es-419"
+    assert resolve_anchor_locale("es-AR", "Buenos Aires") == "es-419"
+    assert resolve_anchor_locale("es-US", "Spain") == "es-ES"
     assert resolve_anchor_locale("en", "British London") == "en-GB"
+    assert resolve_anchor_locale("en-AU", "neutral") == "en-GB"
+    assert resolve_anchor_locale("en-AU", "American") == "en-US"
     assert resolve_anchor_locale("en", "") == "en-US"
     assert infer_speaker_gender("Warm male baritone") == "m"
     assert infer_speaker_gender("Crisp poised female alto") == "f"
