@@ -114,7 +114,7 @@ def build_subtitle_cues(
 ) -> list[SubtitleCue]:
     """Build ordered, non-overlapping subtitle cues from ASR or Voice-placed segments."""
     raw_entries: list[tuple[float, float, str]] = []
-    for seg in sorted(segments, key=lambda s: (s.start, s.index)):
+    for seg in segments:
         text = (seg.translated_text or seg.text) if use_translated else seg.text
         cleaned = strip_vocal_tags(text)
         if not cleaned:
@@ -127,6 +127,8 @@ def build_subtitle_cues(
         end_s = max(start_s + 0.05, float(end))
 
         raw_entries.append((start_s, end_s, cleaned))
+    # Placed times can swap clauses of overlapping speakers, so order by the time shown
+    raw_entries.sort(key=lambda e: e[0])
 
     # Ensure monotonic, non-overlapping boundaries between consecutive cues
     normalized: list[tuple[float, float, str]] = []
@@ -163,7 +165,8 @@ def build_subtitle_cues(
             )
             cursor = chunk_end
 
-    return cues
+    # The parts of a long caption can run past the start of another speaker's
+    return sorted(cues, key=lambda c: c.start_s)
 
 
 def render_srt(cues: Sequence[SubtitleCue]) -> str:

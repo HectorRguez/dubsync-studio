@@ -172,6 +172,30 @@ def test_caption_spacing_around_punctuation(line: str, caption: str) -> None:
     assert cue.text == f"[B] {caption}"
 
 
+def test_captions_stay_in_time_order_when_placement_swaps_overlapping_speakers() -> None:
+    segments = [
+        SpeechSegment(index=0, start=0.0, end=2.0, text="Primera parte", speaker_id="A"),
+        SpeechSegment(index=1, start=1.9, end=2.3, text="Sí", speaker_id="B"),
+        SpeechSegment(index=2, start=2.1, end=4.0, text="segunda parte", speaker_id="A"),
+    ]
+    placements = {0: (0.02, 1.52), 1: (1.9, 2.3), 2: (1.595, 3.02)}
+    cues = build_subtitle_cues(segments, use_translated=True, segment_placements=placements)
+    assert [(c.start_s, c.end_s, c.text) for c in cues] == [
+        (0.02, 1.52, "Primera parte"),
+        (1.595, 1.9, "segunda parte"),
+        (1.9, 2.3, "Sí"),
+    ]
+
+
+def test_captions_stay_in_time_order_when_a_long_one_is_split_beside_another_speaker() -> None:
+    segments = [
+        SpeechSegment(index=0, start=1.0, end=9.0, text="Una frase bastante larga " * 5, speaker_id="A"),
+        SpeechSegment(index=1, start=1.0, end=3.0, text="¡Para ya, por favor!", speaker_id="B"),
+    ]
+    starts = [c.start_s for c in build_subtitle_cues(segments, use_translated=False)]
+    assert len(starts) == 3 and starts == sorted(starts)
+
+
 def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
     patch = np.full((64, 64, 3), 220, dtype=np.uint8)
     mask = np.zeros((64, 64), dtype=np.uint8)
