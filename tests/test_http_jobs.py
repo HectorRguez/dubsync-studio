@@ -65,14 +65,13 @@ class _StubWorker:
         bg_wav = tmp_path / "bg_src.wav"
         bg_wav.write_bytes(_make_wav_bytes(3.0, sr=44100, freq=180.0))
         self.bg_flac = encode_wav_to_flac_bytes(bg_wav)
-        self.anchor_wav = _make_wav_bytes(1.6, sr=24000, freq=260.0)
         self.short_take_wav = _make_wav_bytes(0.6, sr=24000, freq=340.0)
         self.prepare_calls: list[dict[str, Any]] = []
         self.rendered_jobs: list[dict[str, Any]] = []
         self.rendered_nle = False
         self.cleaned: list[str] = []
 
-    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, transcribe: bool = False, source_lang: str = ""):
+    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, transcribe: bool = False, source_lang: str = "", **_kw):
         self.prepare_calls.append({"transcribe": transcribe, "source_lang": source_lang})
         stats: dict[str, Any] = {
             "usd": 0.002,
@@ -226,6 +225,15 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env) -> None:
         assert len(worker.rendered_jobs) == 1 and worker.rendered_jobs[0]["track_id"] == 1
         assert "final_dubbed_mp4" in ren["files"]
         assert "timeline_otioz" in ren["files"]
+        assert set(ren["costs_usd"]) == {"prepare_gpu", "voice_gpu", "render_gpu", "total"}
+        assert len(worker.cleaned) == 1
+
+        # The stored face_overrides.json settles the ambiguous shot for later voice and render calls
+        worker.rendered_jobs.clear()
+        r_voice2 = client.post(f"/v1/jobs/{job_id}/voice", headers=auth, content=SAMPLE_VTT.encode("utf-8"))
+        assert r_voice2.json()["ambiguous_shots_count"] == 0
+        assert client.post(f"/v1/jobs/{job_id}/render", headers=auth).status_code == 200
+        assert worker.rendered_jobs[0]["track_id"] == 1
 
         r_mp4 = client.get(ren["files"]["final_dubbed_mp4"], headers=auth)
         assert r_mp4.status_code == 200 and len(r_mp4.content) > 1000

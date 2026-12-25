@@ -86,7 +86,6 @@ def _dub(
         ref_windows=refs or {"SPEAKER_00": [[0.2, 2.2]], "SPEAKER_01": [[3.0, 5.0]]},
         speaker_casting=casting,
         options=options,
-        settings=settings,
         log=lambda _m: None,
     )
     return run_voice_synthesis(

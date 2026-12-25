@@ -142,10 +142,7 @@ class LibreDubWorker:
         Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
         behind Stage 2 directing, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
         Serialized safely by `self._gpu_lock` so active GPU stages never collide.
-        `LIBREDUB_DISABLE_PRELOAD=1` turns this into a no-op that returns `False`.
         """
-        if os.environ.get("LIBREDUB_DISABLE_PRELOAD", "").strip() == "1":
-            return False
         tgt = str(target or "").strip().lower()
         if tgt not in ("drama3", "tbdub"):
             return False
@@ -288,7 +285,7 @@ class LibreDubWorker:
                 from libredub.stage1_prepare.windows import extract_vocal_windows_from_envelope
 
                 asr_input = asr_vox_16k if (asr_vox_16k is not None and asr_vox_16k.exists()) else clean_vox_16k
-                speech_wins = extract_vocal_windows_from_envelope(stems_stats.get("vocal_env_25hz_db") or [], fps=25.0)
+                speech_wins = extract_vocal_windows_from_envelope(stems_stats["vocal_env_25hz_db"], fps=25.0)
                 with self._recorder.span(
                     stage="Stage 1 Prepare",
                     sub_stage="Whisper large-v3-turbo ASR",

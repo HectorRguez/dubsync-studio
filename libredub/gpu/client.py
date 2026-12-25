@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from libredub.config import Settings
@@ -92,9 +93,11 @@ class GPUClient:
         stage_job_id: str,
         transcribe: bool = False,
         source_lang: str = "",
+        bg_wav_out_path: Path | None = None,
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
+        """Run Stage 1. Only an in-process worker writes `bg_wav_out_path`; it then returns no FLAC bytes."""
         if self._worker is not None:
-            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id}
+            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id, "bg_wav_out_path": bg_wav_out_path}
             if transcribe:
                 kwargs["transcribe"] = True
                 kwargs["source_lang"] = source_lang

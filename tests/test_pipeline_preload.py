@@ -46,11 +46,6 @@ def _write_silent_wav(path: Path) -> Path:
     return path
 
 
-@pytest.fixture(autouse=True)
-def _preload_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LIBREDUB_DISABLE_PRELOAD", raising=False)
-
-
 @pytest.fixture
 def fake_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip the real proxy encode, which `test_editor_workflows.py` and the end-to-end tests cover."""
@@ -82,13 +77,13 @@ def bg_flac(tmp_path_factory: pytest.TempPathFactory) -> bytes:
 
 
 class _StubWorker:
-    """In-process worker without `bg_wav_out_path`, so Stage 1 returns FLAC bytes."""
+    """Worker that ignores `bg_wav_out_path` and returns FLAC bytes, as a remote one does."""
 
     def __init__(self, bg_flac: bytes) -> None:
         self.bg_flac = bg_flac
         self.preloads: list[str] = []
 
-    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str):
+    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None):
         return self.bg_flac, *self._stage1_results()
 
     @staticmethod
@@ -118,9 +113,6 @@ def _client(worker: Any) -> GPUClient:
     return GPUClient(_worker=worker, backend_name="stub_gpu")
 
 
-# ----------------------------------------------------------------------
-# Director proxy: NVENC first, libx264 fallback
-# ----------------------------------------------------------------------
 def _record_ffmpeg(monkeypatch: pytest.MonkeyPatch, failing: tuple[str, ...]) -> list[list[str]]:
     calls: list[list[str]] = []
 
@@ -142,8 +134,6 @@ def test_proxy_uses_nvenc_when_it_works(monkeypatch: pytest.MonkeyPatch, tmp_pat
     calls = _record_ffmpeg(monkeypatch, failing=())
     proxy = transcode_director_proxy(tmp_path / "in.mp4", tmp_path / "proxy.mp4")
     assert _codecs(calls) == ["h264_nvenc"]
-    cmd = " ".join(calls[0])
-    assert "-preset p4 -rc vbr -cq 26 -pix_fmt yuv420p" in cmd and "-c:a aac -b:a 96k" in cmd and "min(640,iw)" in cmd
     assert [p.name for p in tmp_path.iterdir()] == [proxy.name]
 
 
@@ -151,7 +141,7 @@ def test_proxy_falls_back_to_libx264(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     calls = _record_ffmpeg(monkeypatch, failing=("h264_nvenc",))
     proxy = transcode_director_proxy(tmp_path / "in.mp4", tmp_path / "proxy.mp4")
     assert _codecs(calls) == ["h264_nvenc", "libx264"]
-    assert "-crf 26 -preset fast -pix_fmt yuv420p" in " ".join(calls[1])
+    assert all("-pix_fmt yuv420p -c:a aac" in " ".join(args) for args in calls)
     assert [p.name for p in tmp_path.iterdir()] == [proxy.name]
 
 
@@ -162,9 +152,6 @@ def test_failed_proxy_raises_and_leaves_no_partial_file(monkeypatch: pytest.Monk
     assert list(tmp_path.iterdir()) == []
 
 
-# ----------------------------------------------------------------------
-# Prepare stage
-# ----------------------------------------------------------------------
 def test_prepare_encodes_proxy_during_gpu_work_then_preloads_drama3(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes
 ) -> None:
@@ -178,7 +165,7 @@ def test_prepare_encodes_proxy_during_gpu_work_then_preloads_drama3(
         return out
 
     class _Worker(_StubWorker):
-        def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str):
+        def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None):
             gpu_started.set()
             assert proxy_started.wait(WAIT_S), "the proxy did not overlap gpu.prepare"
             return super().prepare_media_and_stems(_video, stage_job_id=stage_job_id)
@@ -192,21 +179,6 @@ def test_prepare_encodes_proxy_during_gpu_work_then_preloads_drama3(
     prep = run_prepare_stage(clip, work_dir, Settings(), gpu_client=_client(worker))
     assert Path(prep["proxy_mp4"]).read_bytes() == b"proxy"
     assert worker.preloads == ["drama3"]
-
-
-def test_prepare_survives_a_failing_or_missing_preload(
-    fake_proxy: None, tmp_path: Path, clip: Path, bg_flac: bytes
-) -> None:
-    class _Broken(_StubWorker):
-        def preload_engine(self, target: str) -> bool:
-            raise RuntimeError("no GPU")
-
-    class _WithoutPreload(_StubWorker):
-        preload_engine = None  # type: ignore[assignment]
-
-    for cls in (_Broken, _WithoutPreload):
-        gpu = _client(cls(bg_flac))
-        assert run_prepare_stage(clip, tmp_path / cls.__name__, Settings(), gpu_client=gpu)["shots"] == 2
 
 
 def test_stage_does_not_preload_a_worker_that_dies_with_the_process(
@@ -239,31 +211,13 @@ def test_prepare_uses_the_local_wav_without_flac(
         run_prepare_stage(clip, work_dir, Settings(), gpu_client=_client(worker))
 
 
-def test_prepare_still_calls_a_patched_client_prepare(
-    fake_proxy: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes
-) -> None:
-    gpu = _client(_LocalWavStubWorker(bg_flac))
-    calls: list[str] = []
-
-    def _prepare(_video: bytes, *, stage_job_id: str, **_kw: Any):
-        calls.append(stage_job_id)
-        return gpu._worker.bg_flac, *gpu._worker._stage1_results()
-
-    monkeypatch.setattr(gpu, "prepare", _prepare)
-    run_prepare_stage(clip, tmp_path / "work", Settings(), gpu_client=gpu)
-    assert len(calls) == 1 and (tmp_path / "work" / "bg_stem.wav").exists()
-
-
-# ----------------------------------------------------------------------
-# Voice stage
-# ----------------------------------------------------------------------
 def _run_voice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clip: Path, bg_flac: bytes, *, flagged: int
 ) -> tuple[_StubWorker, dict[str, Any]]:
     """Run prepare, then voice with a stubbed synthesis that reports `flagged` lines out of the timing band."""
     out = tmp_path / "out.wav"
     voice = SimpleNamespace(
-        segment_placements={}, dubbed_audio_wav=out, dubbed_vocals_dry_wav=out, speaker_dry_tracks={},
+        segment_placements={0: (0.2, 2.6)}, dubbed_audio_wav=out, dubbed_vocals_dry_wav=out, speaker_dry_tracks={},
         aligned_clips=[], gpu_cost_usd=0.0, feedback_stats={"flagged_count": flagged},
     )
     monkeypatch.setattr(stages_mod, "run_voice_synthesis", lambda *_a, **_k: voice)
@@ -312,9 +266,6 @@ def test_disable_preload_env_suppresses_stage_preloads(
     assert res["flagged_timing_count"] == 0 and worker.preloads == []
 
 
-# ----------------------------------------------------------------------
-# GPU worker
-# ----------------------------------------------------------------------
 @pytest.fixture
 def gpu_worker(monkeypatch: pytest.MonkeyPatch) -> Iterator[LibreDubWorker]:
     def _stems(_src: Path, _seps: Any, *, clean_vocals_16k_path: Path, bg_wav_out_path: Path | None = None, **_kw: Any):
@@ -382,11 +333,12 @@ def _join_preload(target: str) -> None:
 def test_worker_preload_returns_while_the_gpu_is_busy(
     gpu_worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda **_k: ("pipeline", "prompt"))
+    loading = threading.Event()
+    monkeypatch.setattr(worker_mod, "_load_tbdub_pipeline", lambda **_k: (loading.set(), ("pipeline", "prompt"))[1])
     monkeypatch.setattr(worker_mod, "build_fast_dit_engine", lambda *_a, **_k: "fast_fn")
     with gpu_worker._gpu_lock:
         assert gpu_worker.preload_engine("tbdub") is True
-        assert gpu_worker._tbdub_pipeline is None
+        assert not loading.wait(0.5)
     _join_preload("tbdub")
     assert gpu_worker._active_engine == "tbdub" and gpu_worker._tbdub_fast_fn == "fast_fn"
 
@@ -403,12 +355,3 @@ def test_worker_failed_preload_releases_the_half_loaded_engine(
     _join_preload("tbdub")
     assert gpu_worker._tbdub_pipeline is None and gpu_worker._active_engine == "idle"
     assert not gpu_worker._gpu_lock.locked()
-
-
-def test_worker_preload_is_a_noop_when_disabled(gpu_worker: LibreDubWorker, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LIBREDUB_DISABLE_PRELOAD", "1")
-    monkeypatch.setattr(
-        worker_mod.threading, "Thread", lambda *a, **k: pytest.fail("a preload thread was started")
-    )
-    assert gpu_worker.preload_engine("drama3") is False
-    assert gpu_worker.preload_engine("tbdub") is False

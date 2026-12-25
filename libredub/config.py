@@ -21,7 +21,6 @@ RTX5090_EST_USD_PER_HR = float(
 
 
 def gpu_cost_usd(wall_s: float) -> float:
-    """Estimated GPU cost of `wall_s` seconds."""
     return round(max(0.0, float(wall_s)) * RTX5090_EST_USD_PER_HR / 3600.0, 5)
 
 
@@ -47,15 +46,11 @@ class Settings:
     audio_target_lufs: float = AUDIO_TARGET_LUFS
     audio_atempo_min: float = AUDIO_ATEMPO_MIN
     audio_atempo_max: float = AUDIO_ATEMPO_MAX
-    active_anchor_model: str = BUNDLED_ANCHOR_MODEL
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None) -> "Settings":
+    def from_env(cls) -> "Settings":
         """Load settings from environment variables (with optional `.env` fallback)."""
-        if env_file is not None:
-            _load_dotenv(env_file)
-        else:
-            _load_dotenv(Path.cwd() / ".env")
+        _load_dotenv(Path.cwd() / ".env")
 
         return cls(
             worker_url=(

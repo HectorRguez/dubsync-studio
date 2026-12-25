@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from libredub.common.script_vtt import hash_voice_job
-from libredub.config import Settings
+from libredub.config import BUNDLED_ANCHOR_MODEL
 from libredub.gpu.client import GPUClient
 from libredub.stage3_voice.batching import TTSBatch
 from libredub.types import DubOptions
@@ -43,7 +43,6 @@ class VoiceEngine:
         ref_windows: dict[str, list[list[float]]],
         speaker_casting: dict[str, str],
         options: DubOptions,
-        settings: Settings,
         log: Callable[[str], None],
     ) -> None:
         self._gpu = gpu
@@ -57,7 +56,7 @@ class VoiceEngine:
             options.target_lang,
             options.accent,
             "",  # slot of a removed option: keeps existing anchor caches valid
-            settings.active_anchor_model,
+            BUNDLED_ANCHOR_MODEL,
             OPENVOICE_TAU,
         ]
         self._anchor_cache = voice_dir / "anchor_cache"

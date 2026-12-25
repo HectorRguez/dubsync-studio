@@ -10,26 +10,24 @@ directly with zero external LLM API keys:
 
 from __future__ import annotations
 
-import copy
-import inspect
 import json
 import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from libredub.common.ffmpeg import encode_wav_to_flac_bytes, probe_media_duration, run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import AlphaOverlaySpan, export_nle_bundle, probe_video_stream_info
 from libredub.common.script_vtt import parse_dub_script_vtt, write_dub_script_vtt
 from libredub.common.subtitles import generate_subtitle_files
-from libredub.config import FPS, Settings
+from libredub.config import BUNDLED_ANCHOR_MODEL, FPS, Settings
 from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.wire import _from_json_safe, _to_json_safe
 from libredub.stage1_prepare.windows import build_speaker_reference_windows, extract_vocal_windows_from_envelope
-from libredub.stage3_voice.engine import VoiceEngine
+from libredub.stage3_voice.engine import VoiceEngine, _write_atomic
 from libredub.stage3_voice.synthesize import run_voice_synthesis
 from libredub.stage4_lipsync.remux import remux_high_quality_audio
 from libredub.stage4_lipsync.routing import (
@@ -43,40 +41,37 @@ from libredub.stage4_lipsync.vision_tiebreak import build_contact_sheet_ffmpeg, 
 from libredub.types import AlignedClip, DubOptions, SpeechSegment
 
 
+def log(msg: str) -> None:
+    print(f"[libredub] {msg}", flush=True)
+
+
 def _write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    _write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def _build_overview_contact_sheet(raw_tracks: dict[str, Any], out_jpg: Path, *, ffmpeg_bin: str) -> Path | None:
     """Build a visual shot overview contact sheet for text+image agents from Stage 1 tracked shots."""
-    shots = raw_tracks.get("shots") or []
+    shots = raw_tracks["shots"]
     candidates: list[dict[str, Any]] = []
     for sh in shots:
         if not sh.get("keyframe_jpg"):
             continue
-        s0, s1 = int(sh.get("s0", 0)), int(sh.get("s1", 0))
-        tracks = sh.get("tracks") or []
+        s0, s1 = int(sh["s0"]), int(sh["s1"])
+        tracks = sh["tracks"]
         candidates.append(
             {
-                "shot_id": int(sh.get("shot_id", 0)),
+                "shot_id": int(sh["shot_id"]),
                 "time_range": f"{s0 / FPS:.1f}s-{s1 / FPS:.1f}s",
                 "num_faces": len(tracks),
                 "total_speech_f": max(1, s1 - s0),
                 "keyframe_jpg": bytes(sh["keyframe_jpg"]),
                 "active_speakers": [{"speaker_id": f"{len(tracks)}f"}],
-                "tracks": tracks,
             }
         )
-    if not candidates:
-        return None
     picked = select_anchor_shots(candidates, max_panels=24)
     sheet = build_contact_sheet_ffmpeg(picked, ffmpeg_bin=ffmpeg_bin)
     if not sheet:
         return None
-    out_jpg.parent.mkdir(parents=True, exist_ok=True)
     out_jpg.write_bytes(sheet)
     return out_jpg
 
@@ -106,51 +101,18 @@ def parse_face_overrides(path: Path) -> dict[tuple[int, str], int | None]:
     return out
 
 
-class _BgWavWorker:
-    """Stand-in for an in-process worker that has Stage 1 write the background stem straight to `bg_wav`."""
-
-    def __init__(self, worker: Any, bg_wav: Path) -> None:
-        self._worker = worker
-        self._bg_wav = bg_wav
-
-    def prepare_media_and_stems(self, video_bytes: bytes, **kwargs: Any) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
-        return self._worker.prepare_media_and_stems(video_bytes, bg_wav_out_path=self._bg_wav, **kwargs)
-
-
-def _client_writing_bg_wav(gpu: GPUClient, bg_wav: Path) -> GPUClient:
-    """Client whose `prepare()` skips the FLAC round trip when its worker runs in this process and supports it."""
-    worker = getattr(gpu, "_worker", None)
-    prepare_fn = getattr(worker, "prepare_media_and_stems", None)
-    if not isinstance(gpu, GPUClient) or not callable(prepare_fn):
-        return gpu
-    if "bg_wav_out_path" not in inspect.signature(prepare_fn).parameters:
-        return gpu
-    local = copy.copy(gpu)
-    local._worker = _BgWavWorker(worker, bg_wav)
-    return local
-
-
 def _preload_next_engine(gpu: GPUClient, target: str, *, caller_owns_gpu: bool) -> None:
-    """Warm the next stage's engine in the background while the agent thinks. Never raises.
+    """Warm the next stage's engine in the background while the agent thinks.
 
     Skipped for an in-process worker this stage created itself: that process is about to exit, which would
     waste the load and orphan the detached `audiocpp_server`.
     """
     if os.environ.get("LIBREDUB_DISABLE_PRELOAD", "").strip() == "1":
         return
-    if not caller_owns_gpu and getattr(gpu, "_worker", None) is not None:
-        return
-    try:
-        preload = getattr(gpu, "preload", None) or getattr(gpu, "preload_engine", None)
-        if callable(preload):
-            preload(target)
-    except Exception:
-        pass
+    if caller_owns_gpu or gpu._worker is None:
+        gpu.preload(target)
 
 
-# ----------------------------------------------------------------------
-# Step 1: Prepare
-# ----------------------------------------------------------------------
 def run_prepare_stage(
     source_video: Path,
     work_dir: Path,
@@ -159,12 +121,9 @@ def run_prepare_stage(
     source_lang: str = "",
     with_whisper: bool = False,
     gpu_client: GPUClient | None = None,
-    log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 on GPU and persist resumable state + proxy MP4 + shot sheet + optional Whisper transcript."""
-    log = log_cb or (lambda msg: print(f"[libredub] {msg}", flush=True))
     t0 = time.monotonic()
-    work_dir.mkdir(parents=True, exist_ok=True)
     prep_dir = work_dir / "prepare"
     prep_dir.mkdir(parents=True, exist_ok=True)
 
@@ -184,11 +143,12 @@ def run_prepare_stage(
     with ThreadPoolExecutor(max_workers=1) as pool:
         # Compact proxy for native audio/video agents (and lightweight preview), encoded while the GPU works
         f_proxy = pool.submit(transcode_director_proxy, source_video, proxy_mp4, ffmpeg_bin=settings.ffmpeg_bin)
-        bg_flac, stats, raw_tracks = _client_writing_bg_wav(gpu, bg_wav_partial).prepare(
+        bg_flac, stats, raw_tracks = gpu.prepare(
             video_bytes,
             stage_job_id=job_id,
             transcribe=with_whisper,
             source_lang=source_lang,
+            bg_wav_out_path=bg_wav_partial,
         )
         f_proxy.result()
 
@@ -205,38 +165,34 @@ def run_prepare_stage(
     else:
         raise RuntimeError("Stage 1 returned no background stem.")
 
-    vocal_env = list(stats.get("vocal_env_25hz_db") or [])
+    vocal_env = stats["vocal_env_25hz_db"]
     speech_windows = extract_vocal_windows_from_envelope(vocal_env, fps=FPS)
 
-    # Shot overview contact sheet (for visual speaker context on text+image agents)
     overview_jpg = _build_overview_contact_sheet(
         raw_tracks, prep_dir / "contact_sheet.jpg", ffmpeg_bin=settings.ffmpeg_bin
     )
 
     transcript = stats.pop("transcript", None)
     transcript_json: Path | None = None
-    if isinstance(transcript, dict):
+    if transcript:
         transcript_json = prep_dir / "transcript.json"
         _write_json(transcript_json, transcript)
 
     shot_boundaries = [
-        [round(int(s.get("s0", 0)) / float(FPS), 2), round(int(s.get("s1", 0)) / float(FPS), 2)]
-        for s in (raw_tracks.get("shots") or [])
+        [round(int(s["s0"]) / FPS, 2), round(int(s["s1"]) / FPS, 2)]
+        for s in raw_tracks["shots"]
     ]
     _write_json(prep_dir / "raw_tracks.json", _to_json_safe(raw_tracks))
     state = {
         "job_id": job_id,
-        "source_video": str(source_video.resolve()),
         "duration_s": round(duration_s, 3),
         "bg_wav": str(bg_wav),
         "vocal_rms_10hz_db": stats.get("vocals_rms_10hz_db"),
-        "vocal_env_25hz_db": vocal_env,
         "speech_windows": [[round(a, 2), round(b, 2)] for a, b in speech_windows],
         "shot_boundaries": shot_boundaries,
-        "prepare_gpu_usd": round(float(stats.get("usd") or 0.0), 5),
+        "prepare_gpu_usd": round(stats["usd"], 5),
         "prepare_s": round(time.monotonic() - t0, 2),
         "shots": len(shot_boundaries),
-        "total_frames": int(raw_tracks.get("total_frames") or 0),
     }
     _write_json(prep_dir / "state.json", state)
     _preload_next_engine(gpu, "drama3", caller_owns_gpu=gpu_client is not None)
@@ -252,7 +208,7 @@ def run_prepare_stage(
         "proxy_mp4": str(proxy_mp4),
         "contact_sheet_jpg": str(overview_jpg) if overview_jpg else None,
         "transcript_json": str(transcript_json) if transcript_json else None,
-        "untranscribed_vocal_tails": (transcript or {}).get("untranscribed_vocal_tails", []) if isinstance(transcript, dict) else [],
+        "untranscribed_vocal_tails": transcript["untranscribed_vocal_tails"] if transcript else [],
         "script_vtt_target": str(work_dir / "dub_script.vtt"),
     }
     log(f"Prepare done in {state['prepare_s']:.1f}s ({state['shots']} shots, {len(speech_windows)} vocal windows).")
@@ -272,9 +228,19 @@ def _load_prepare_state(work_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]
     return state, raw_tracks
 
 
-# ----------------------------------------------------------------------
-# Step 2: Voice (+ Timing Report + Ambiguous Shot Check)
-# ----------------------------------------------------------------------
+def _classify_faces(
+    raw_tracks: dict[str, Any], segments: list[SpeechSegment]
+) -> tuple[dict[tuple[int, str], int | None], list[dict], dict]:
+    """Light-ASD face routing. Voice flags ambiguous shots with it, and render must reach the same result."""
+    turns = build_speaker_render_turns(
+        segments,
+        total_frames=int(raw_tracks.get("total_frames") or 0),
+        fps=FPS,
+        cut_indices=raw_tracks.get("cut_indices") or [],
+    )
+    return classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+
+
 def run_voice_stage(
     source_video: Path,
     script_vtt: Path,
@@ -282,15 +248,13 @@ def run_voice_stage(
     settings: Settings,
     *,
     gpu_client: GPUClient | None = None,
-    log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 3 voice synthesis from an agent/user-authored WebVTT script and check for timing/face issues."""
-    log = log_cb or (lambda msg: print(f"[libredub] {msg}", flush=True))
     t0 = time.monotonic()
     gpu = gpu_client or create_gpu_client(settings)
 
     if not (work_dir / "prepare" / "state.json").exists():
-        run_prepare_stage(source_video, work_dir, settings, gpu_client=gpu, log_cb=log)
+        run_prepare_stage(source_video, work_dir, settings, gpu_client=gpu)
     prep_state, raw_tracks = _load_prepare_state(work_dir)
 
     parsed = parse_dub_script_vtt(script_vtt)
@@ -301,16 +265,15 @@ def run_voice_stage(
         source_lang=parsed.source_lang or "en",
         target_lang=parsed.target_lang or "es",
         accent=parsed.accent or parsed.target_lang or "es",
-        script_vtt=script_vtt,
     )
     vocal_rms_10hz = prep_state.get("vocal_rms_10hz_db")
     derived_refs = build_speaker_reference_windows(parsed.segments, source_vocal_rms_10hz_db=vocal_rms_10hz)
-    ref_windows = {**derived_refs, **{k: v for k, v in parsed.speaker_ref_windows.items() if v}}
+    ref_windows = {**derived_refs, **parsed.speaker_ref_windows}
 
     video_bytes = source_video.read_bytes()
-    job_id = str(prep_state.get("job_id") or f"libredub_{uuid.uuid4().hex[:10]}")
+    job_id = str(prep_state["job_id"])
     bg_wav = Path(prep_state["bg_wav"])
-    duration_s = float(prep_state.get("duration_s") or probe_media_duration(source_video, ffprobe_bin=settings.ffprobe_bin))
+    duration_s = float(prep_state["duration_s"])
 
     engine = VoiceEngine(
         gpu,
@@ -320,7 +283,6 @@ def run_voice_stage(
         ref_windows=ref_windows,
         speaker_casting=dict(parsed.speaker_casting),
         options=options,
-        settings=settings,
         log=log,
     )
     voice = run_voice_synthesis(
@@ -340,8 +302,8 @@ def run_voice_stage(
     placed_segments = [
         replace(
             seg,
-            placed_start=voice.segment_placements.get(seg.index, (seg.placed_start, seg.placed_end))[0],
-            placed_end=voice.segment_placements.get(seg.index, (seg.placed_start, seg.placed_end))[1],
+            placed_start=voice.segment_placements[seg.index][0],
+            placed_end=voice.segment_placements[seg.index][1],
         )
         for seg in parsed.segments
     ]
@@ -362,13 +324,7 @@ def run_voice_stage(
 
     # Check Light-ASD face routing now so the calling agent can inspect ambiguous shots BEFORE rendering.
     # Subtract any shots already resolved in an existing face_overrides.json so re-runs report 0 once handled.
-    turns = build_speaker_render_turns(
-        placed_segments,
-        total_frames=int(raw_tracks.get("total_frames") or 0),
-        fps=FPS,
-        cut_indices=raw_tracks.get("cut_indices") or [],
-    )
-    _clear, unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    _clear, unclear, _asd_stats = _classify_faces(raw_tracks, placed_segments)
     existing_overrides_path = work_dir / "face_overrides.json"
     if unclear and existing_overrides_path.exists():
         try:
@@ -378,11 +334,11 @@ def run_voice_stage(
                 for c in unclear
                 if any(
                     (int(c["shot_id"]), str(sp["speaker_id"])) not in existing_ov
-                    for sp in (c.get("active_speakers") or [])
+                    for sp in c["active_speakers"]
                 )
             ]
-        except Exception:
-            pass
+        except (ValueError, TypeError) as exc:
+            log(f"Warning: ignoring unreadable {existing_overrides_path.name} ({exc}).")
     ambig_jpg = work_dir / "ambiguous_shots.jpg"
     ambig_json = work_dir / "ambiguous_shots.json"
     ambig_jpg_out: str | None = None
@@ -405,10 +361,10 @@ def run_voice_stage(
                 "shots": [
                     {
                         "shot_id": int(c["shot_id"]),
-                        "time_range": c.get("time_range", ""),
-                        "num_faces": int(c.get("num_faces", 0)),
-                        "speaking": [str(sp["speaker_id"]) for sp in (c.get("active_speakers") or [])],
-                        "available_tracks": [int(tr["track_id"]) for tr in (c.get("tracks") or [])],
+                        "time_range": c["time_range"],
+                        "num_faces": int(c["num_faces"]),
+                        "speaking": [str(sp["speaker_id"]) for sp in c["active_speakers"]],
+                        "available_tracks": [int(tr["track_id"]) for tr in c["tracks"]],
                     }
                     for c in anchors
                 ],
@@ -420,32 +376,15 @@ def run_voice_stage(
         ambig_json.unlink(missing_ok=True)
 
     voice_state = {
-        "script_vtt": str(script_vtt.resolve()),
-        "source_lang": options.source_lang,
         "target_lang": options.target_lang,
-        "accent": options.accent,
-        "speaker_casting": dict(parsed.speaker_casting),
-        "speaker_visuals": dict(parsed.speaker_visuals),
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
         "dubbed_vocals_dry_wav": str(voice.dubbed_vocals_dry_wav),
         "speaker_dry_tracks": {k: str(v) for k, v in voice.speaker_dry_tracks.items()},
-        "aligned_clips": [
-            {
-                "index": c.index,
-                "start_s": c.start_s,
-                "end_s": c.end_s,
-                "audio_path": str(c.audio_path),
-                "applied_atempo": c.applied_atempo,
-                "speaker_id": c.speaker_id,
-            }
-            for c in voice.aligned_clips
-        ],
+        "aligned_clips": [{**asdict(c), "audio_path": str(c.audio_path)} for c in voice.aligned_clips],
         "segment_placements": {str(k): list(v) for k, v in voice.segment_placements.items()},
-        "segments": [s.model_dump() for s in placed_segments],
-        "anchor_model": settings.active_anchor_model,
+        "segments": [asdict(s) for s in placed_segments],
         "voice_s": round(time.monotonic() - t0, 2),
         "gpu_cost_usd": voice.gpu_cost_usd,
-        "asd_stats": asd_stats,
     }
     _write_json(work_dir / "voice" / "voice_state.json", voice_state)
 
@@ -453,7 +392,7 @@ def run_voice_stage(
     summary = {
         "work_dir": str(work_dir),
         "voice_s": voice_state["voice_s"],
-        "anchor_model": settings.active_anchor_model,
+        "anchor_model": BUNDLED_ANCHOR_MODEL,
         "gpu_cost_usd": voice.gpu_cost_usd,
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
         "flagged_timing_count": int(voice.feedback_stats.get("flagged_count") or 0),
@@ -473,9 +412,6 @@ def run_voice_stage(
     return summary
 
 
-# ----------------------------------------------------------------------
-# Step 3: Render & Export
-# ----------------------------------------------------------------------
 def run_render_stage(
     source_video: Path,
     work_dir: Path,
@@ -486,10 +422,8 @@ def run_render_stage(
     enable_subtitles: bool = True,
     burn_subtitles: bool = False,
     gpu_client: GPUClient | None = None,
-    log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 4 TBDub lip-sync, audio remux, subtitles, and optional NLE bundle from cached Stages 1 & 3."""
-    log = log_cb or (lambda msg: print(f"[libredub] {msg}", flush=True))
     t0 = time.monotonic()
 
     prep_state, raw_tracks = _load_prepare_state(work_dir)
@@ -501,17 +435,7 @@ def run_render_stage(
     vstate = json.loads(voice_state_p.read_text(encoding="utf-8"))
 
     segments = [SpeechSegment(**s) for s in vstate["segments"]]
-    aligned_clips = [
-        AlignedClip(
-            index=int(c["index"]),
-            start_s=float(c["start_s"]),
-            end_s=float(c["end_s"]),
-            audio_path=Path(c["audio_path"]),
-            applied_atempo=float(c.get("applied_atempo", 1.0)),
-            speaker_id=str(c.get("speaker_id", "SPEAKER_00")),
-        )
-        for c in vstate["aligned_clips"]
-    ]
+    aligned_clips = [AlignedClip(**{**c, "audio_path": Path(c["audio_path"])}) for c in vstate["aligned_clips"]]
     placements = {int(k): (float(v[0]), float(v[1])) for k, v in vstate["segment_placements"].items()}
     dubbed_audio_wav = Path(vstate["dubbed_audio_wav"])
     dubbed_vocals_dry_wav = Path(vstate["dubbed_vocals_dry_wav"])
@@ -519,16 +443,10 @@ def run_render_stage(
     bg_wav = Path(prep_state["bg_wav"])
     job_id = str(prep_state["job_id"])
     duration_s = float(prep_state["duration_s"])
-    target_lang = str(vstate.get("target_lang") or "es")
+    target_lang = str(vstate["target_lang"])
 
     # Resolve faces: Light-ASD clear + agent face_overrides.json
-    turns = build_speaker_render_turns(
-        segments,
-        total_frames=int(raw_tracks.get("total_frames") or 0),
-        fps=FPS,
-        cut_indices=raw_tracks.get("cut_indices") or [],
-    )
-    clear, _unclear, asd_stats = classify_shots_by_asd(build_shot_routing_candidates(raw_tracks, turns, fps=FPS))
+    clear, _unclear, asd_stats = _classify_faces(raw_tracks, segments)
     overrides: dict[tuple[int, str], int | None] = {}
     ov_path = face_overrides_path or (work_dir / "face_overrides.json")
     if ov_path.exists():
@@ -550,10 +468,12 @@ def run_render_stage(
         if render_jobs:
             log(f"Stage 4 (Lip-Sync): rendering {len(render_jobs)} span(s) on {gpu.backend_name}...")
             wav_by_key = {p.name: p for p in (*speaker_dry_tracks.values(), dubbed_vocals_dry_wav)}
-            audio = {
-                key: encode_wav_to_flac_bytes(wav_by_key.get(key, dubbed_vocals_dry_wav), ffmpeg_bin=settings.ffmpeg_bin)
-                for key in sorted({str(job["audio_key"]) for job in render_jobs})
-            }
+            audio: dict[str, bytes] = {}
+            for key in sorted({str(job["audio_key"]) for job in render_jobs}):
+                wav = wav_by_key[key]
+                # FLAC only pays off as an upload; a worker in this process decodes the WAV itself.
+                in_process = gpu._worker is not None
+                audio[key] = wav.read_bytes() if in_process else encode_wav_to_flac_bytes(wav, ffmpeg_bin=settings.ffmpeg_bin)
             kwargs: dict[str, Any] = {}
             if nle_bundle:
                 kwargs["export_alpha_overlays"] = True
@@ -628,8 +548,8 @@ def run_render_stage(
 
     render_s = round(time.monotonic() - t0, 2)
     costs = {
-        "prepare_gpu": round(float(prep_state.get("prepare_gpu_usd") or 0.0), 5),
-        "voice_gpu": round(float(vstate.get("gpu_cost_usd") or 0.0), 5),
+        "prepare_gpu": prep_state["prepare_gpu_usd"],
+        "voice_gpu": round(vstate["gpu_cost_usd"], 5),
         "render_gpu": round(render_usd, 5),
     }
     costs["total"] = round(sum(costs.values()), 5)
@@ -637,8 +557,8 @@ def run_render_stage(
         "duration_s": round(duration_s, 2),
         "backend": gpu.backend_name,
         "timings": {
-            "prepare_s": prep_state.get("prepare_s", 0.0),
-            "voice_s": vstate.get("voice_s", 0.0),
+            "prepare_s": prep_state["prepare_s"],
+            "voice_s": vstate["voice_s"],
             "render_s": render_s,
         },
         "costs_usd": costs,
