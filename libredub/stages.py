@@ -301,7 +301,6 @@ def run_voice_stage(
         source_lang=parsed.source_lang or "en",
         target_lang=parsed.target_lang or "es",
         accent=parsed.accent or parsed.target_lang or "es",
-        accent_style_prompt=parsed.accent_style_prompt or "",
         script_vtt=script_vtt,
     )
     vocal_rms_10hz = prep_state.get("vocal_rms_10hz_db")
@@ -356,7 +355,6 @@ def run_voice_stage(
             source_lang=options.source_lang,
             target_lang=options.target_lang,
             accent=options.accent,
-            accent_style_prompt=options.accent_style_prompt,
             speaker_casting=dict(parsed.speaker_casting),
             speaker_visuals=dict(parsed.speaker_visuals),
             speaker_ref_windows=ref_windows,
@@ -426,7 +424,6 @@ def run_voice_stage(
         "source_lang": options.source_lang,
         "target_lang": options.target_lang,
         "accent": options.accent,
-        "accent_style_prompt": options.accent_style_prompt,
         "speaker_casting": dict(parsed.speaker_casting),
         "speaker_visuals": dict(parsed.speaker_visuals),
         "dubbed_audio_wav": str(voice.dubbed_audio_wav),
@@ -580,8 +577,6 @@ def run_render_stage(
                 mov_p.write_bytes(ov["mov_bytes"])
                 overlays.append(
                     AlphaOverlaySpan(
-                        span_index=idx,
-                        speaker_id=str(ov.get("speaker_id") or "SPEAKER_00"),
                         start_s=float(ov.get("start_s", 0.0)),
                         end_s=float(ov.get("end_s", 0.0)),
                         mov_path=mov_p,
@@ -593,9 +588,7 @@ def run_render_stage(
                 rendered_video = silent_mp4
 
         subs = (
-            generate_subtitle_files(
-                segments, work_dir, aligned_clips=aligned_clips, segment_placements=placements
-            )
+            generate_subtitle_files(segments, work_dir, segment_placements=placements)
             if enable_subtitles
             else None
         )

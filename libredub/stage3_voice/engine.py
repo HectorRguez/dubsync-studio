@@ -56,7 +56,7 @@ class VoiceEngine:
             hashlib.sha256(video_bytes).hexdigest(),
             options.target_lang,
             options.accent,
-            options.accent_style_prompt,
+            "",  # slot of a removed option: keeps existing anchor caches valid
             settings.active_anchor_model,
             OPENVOICE_TAU,
         ]

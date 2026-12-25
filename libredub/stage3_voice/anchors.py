@@ -176,12 +176,11 @@ def build_native_anchors(
     source_lang: str = "",
     target_lang: str,
     accent: str = "",
-    accent_style_prompt: str = "",
     settings: Settings | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> NativeAnchors:
     """Select one bundled, natural-pace native anchor per speaker (no GPU, no fallback)."""
-    del out_dir, source_lang, accent_style_prompt, settings
+    del out_dir, source_lang, settings
     if not batches_by_speaker:
         return NativeAnchors()
 

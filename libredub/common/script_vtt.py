@@ -39,7 +39,6 @@ class DubScriptPlan:
     source_lang: str = ""
     target_lang: str = ""
     accent: str = ""
-    accent_style_prompt: str = ""
     speaker_casting: dict[str, str] = field(default_factory=dict)
     speaker_visuals: dict[str, str] = field(default_factory=dict)
     speaker_ref_windows: dict[str, list[list[float]]] = field(default_factory=dict)
@@ -47,17 +46,10 @@ class DubScriptPlan:
 
 def parse_vtt_timestamp(ts: str) -> float:
     """Parse ``HH:MM:SS.mmm``, ``MM:SS.mmm``, or raw float seconds into seconds."""
-    s = ts.strip().replace(",", ".")
-    if ":" not in s:
-        return max(0.0, float(s))
-    parts = s.split(":")
-    if len(parts) == 2:
-        mins, secs = parts
-        return max(0.0, int(mins) * 60.0 + float(secs))
-    if len(parts) == 3:
-        hrs, mins, secs = parts
-        return max(0.0, int(hrs) * 3600.0 + int(mins) * 60.0 + float(secs))
-    raise ValueError(f"Invalid WebVTT timestamp: {ts!r}")
+    seconds = 0.0
+    for part in ts.split(":"):
+        seconds = seconds * 60.0 + float(part)
+    return seconds
 
 
 def _format_ref_ts(seconds: float) -> str:
@@ -89,14 +81,18 @@ def _parse_pipe_kv(body: str) -> dict[str, str]:
     return out
 
 
+def _merge_cue_meta(meta: dict[str, str], note: str) -> None:
+    kv = _parse_pipe_kv(note)
+    if "src" in kv and "source" not in kv:
+        kv["source"] = kv["src"]
+    meta.update(kv)
+
+
 def _parse_ref_ranges(raw: str) -> list[list[float]]:
     windows: list[list[float]] = []
     for m in _RANGE_RE.finditer(raw):
-        try:
-            a = parse_vtt_timestamp(m.group(1))
-            b = parse_vtt_timestamp(m.group(2))
-        except ValueError:
-            continue
+        a = parse_vtt_timestamp(m.group(1))
+        b = parse_vtt_timestamp(m.group(2))
         if b > a + 0.05:
             windows.append([round(a, 3), round(b, 3)])
     return windows
@@ -109,7 +105,6 @@ def write_dub_script_vtt(
     source_lang: str,
     target_lang: str,
     accent: str,
-    accent_style_prompt: str = "",
     speaker_casting: Mapping[str, str] | None = None,
     speaker_visuals: Mapping[str, str] | None = None,
     speaker_ref_windows: Mapping[str, Sequence[Sequence[float]]] | None = None,
@@ -128,8 +123,6 @@ def write_dub_script_vtt(
         f"tgt={_escape_note_val(target_lang)}",
         f"accent={_escape_note_val(accent)}",
     ]
-    if accent_style_prompt.strip():
-        hdr_parts.append(f"accent_style={_escape_note_val(accent_style_prompt)}")
     lines.append("NOTE " + " | ".join(hdr_parts))
     lines.append("")
 
@@ -220,8 +213,6 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             note_lines = block.splitlines()
             for nline in note_lines:
                 nl = nline.strip()
-                if not nl:
-                    continue
                 if nl.startswith("NOTE"):
                     nl = nl[4:].strip()
                 if not nl:
@@ -254,7 +245,6 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                         plan.source_lang = kv.get("src", kv.get("source_lang", plan.source_lang))
                         plan.target_lang = kv.get("tgt", kv.get("target_lang", plan.target_lang))
                         plan.accent = kv.get("accent", plan.accent)
-                        plan.accent_style_prompt = kv.get("accent_style", plan.accent_style_prompt)
                 elif low.startswith("speaker "):
                     parts = [p.strip() for p in nl.split("|")]
                     spk_id = parts[0][len("speaker "):].strip()
@@ -269,15 +259,9 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
                             if parsed_refs:
                                 plan.speaker_ref_windows[spk_id] = parsed_refs
                 else:
-                    kv = _parse_pipe_kv(nl)
-                    if "src" in kv and "source" not in kv:
-                        kv["source"] = kv["src"]
-                    for key in ("source", "style", "cues", "energy", "slot", "vocal"):
-                        if key in kv:
-                            pending_cue_meta[key] = kv[key]
+                    _merge_cue_meta(pending_cue_meta, nl)
             continue
 
-        # Parse cue block
         b_lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
         ts_idx = -1
         ts_match = None
@@ -301,12 +285,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
         body_lines: list[str] = []
         for ln in b_lines[ts_idx + 1 :]:
             if ln.startswith("NOTE ") or ln == "NOTE":
-                kv = _parse_pipe_kv(ln[4:].strip())
-                if "src" in kv and "source" not in kv:
-                    kv["source"] = kv["src"]
-                for key in ("source", "style", "cues", "energy", "slot", "vocal"):
-                    if key in kv:
-                        pending_cue_meta[key] = kv[key]
+                _merge_cue_meta(pending_cue_meta, ln[4:].strip())
                 continue
             body_lines.append(ln)
 
@@ -337,7 +316,7 @@ def parse_dub_script_vtt(vtt_path: Path) -> DubScriptPlan:
             translated_text = cue_text
 
         source_text = pending_cue_meta.get("source", "").strip() or translated_text
-        delivery_style = (pending_cue_meta.get("style") or pending_cue_meta.get("cues") or "").strip()
+        delivery_style = pending_cue_meta.get("style", "").strip()
 
         energy_db = 0.0
         raw_energy = pending_cue_meta.get("energy", "").strip().lower().replace("db", "").strip()

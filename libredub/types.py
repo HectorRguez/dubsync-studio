@@ -56,7 +56,6 @@ class DubOptions:
     source_lang: str = "en"
     target_lang: str = "es"
     accent: str = "Spain (Castilian Madrid)"
-    accent_style_prompt: str = ""
     multi_speaker: bool = True
     mix_room_tone: bool = True
     enable_subtitles: bool = True

@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import pytest
 
-from libredub.common.ffmpeg import _longest_edge_scale_filter, run_ffmpeg, transcode_director_proxy
+from libredub.common.ffmpeg import run_ffmpeg, transcode_director_proxy
 from libredub.common.nle_bundle import (
     AlphaOverlaySpan,
     export_nle_bundle,
@@ -114,7 +114,7 @@ def test_webvtt_script_roundtrip_and_human_edit_precedence(tmp_path: Path) -> No
     assert parsed.speaker_casting["SPEAKER_00"] == "Mid-30s male baritone"
     assert parsed.speaker_visuals["SPEAKER_01"] == "Woman right"
     assert parsed.speaker_ref_windows["SPEAKER_00"] == [[0.8, 4.2], [11.5, 16.9]]
-    assert len(parsed.segments) == 2
+    assert [(s.start, s.end) for s in parsed.segments] == [(1.2, 3.48), (3.64, 5.12)]
     # Unedited cue preserves inline vocal tag from `NOTE vocal:`
     assert parsed.segments[0].translated_text == "<sigh> ¡No podemos volver atrás ahora!"
     assert parsed.segments[0].delivery_style == "urgent, shouting"
@@ -190,7 +190,10 @@ def test_straight_alpha_frame_and_prores4444_encode(tmp_path: Path) -> None:
 
     mov = tmp_path / "shot_001_SPEAKER_00_alpha.mov"
     _encode_rgba_frames_prores4444([rgba] * 5, mov, target_fps_str="24000/1001")
-    assert mov.exists() and mov.stat().st_size > 1000
+    decoded = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mov), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+    frames = np.frombuffer(decoded, dtype=np.uint8).reshape(-1, 128, 160, 4)
+    assert len(frames) == 5
+    assert np.all(np.abs(frames[:, 60, 70, 3].astype(int) - 100) <= 3)
 
     probe = json.loads(
         subprocess.check_output(
@@ -226,7 +229,7 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
         speaker_dry_tracks={"SPEAKER_00": spk0_wav},
         aligned_clips=[AlignedClip(index=0, start_s=0.25, end_s=1.05, audio_path=line0_wav, speaker_id="SPEAKER_00")],
         alpha_overlays=[
-            AlphaOverlaySpan(span_index=0, speaker_id="SPEAKER_00", start_s=0.25, end_s=0.5, mov_path=alpha_mov)
+            AlphaOverlaySpan(start_s=0.25, end_s=0.5, mov_path=alpha_mov)
         ],
         segments=[SpeechSegment(index=0, start=0.25, end=1.05, text="Hi", speaker_id="SPEAKER_00", translated_text="Hola")],
     )
@@ -235,10 +238,18 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     assert otio["OTIO_SCHEMA"] == "Timeline.1"
     track_names = [t["name"] for t in otio["tracks"]["children"]]
     assert track_names == ["V1_Original", "V2_LipSync_Alpha", "A1_Music_SFX", "A2_SPEAKER_00"]
+    # Frame counts at 24000/1001 fps: the overlay sits at 0.25-0.5 s and the dialogue line at 0.25-1.05 s
+    _v1, v2, _a1, a2 = (
+        [(ch["OTIO_SCHEMA"], ch["source_range"]["duration"]["value"]) for ch in t["children"]]
+        for t in otio["tracks"]["children"]
+    )
+    assert v2 == [("Gap.1", 6), ("Clip.2", 6)]
+    assert a2 == [("Gap.1", 6), ("Clip.2", 19)]
     # Zero stray effects anywhere (prevents Resolve OTIO crash bug) and raw absolute paths (no file://)
     for t in otio["tracks"]["children"]:
         assert t["effects"] == []
         for ch in t["children"]:
+            assert ch["effects"] == []
             if ch["OTIO_SCHEMA"] == "Clip.2":
                 url = ch["media_references"]["DEFAULT_MEDIA"]["target_url"]
                 assert not url.startswith("file://")
@@ -265,10 +276,8 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
     assert xml_root.tag == "xmeml"
     assert xml_root.findtext(".//sequence/rate/timebase") == "24"
     assert xml_root.findtext(".//sequence/rate/ntsc") == "TRUE"
-    assert all(
-        (el.text or "").startswith("file://localhost/")
-        for el in xml_root.findall(".//file/pathurl")
-    )
+    pathurls = [el.text or "" for el in xml_root.findall(".//file/pathurl")]
+    assert len(pathurls) == 4 and all(u.startswith("file://localhost/") for u in pathurls)
 
     bg_info = json.loads(
         subprocess.check_output(
@@ -286,7 +295,6 @@ def test_export_nle_bundle_otio_fcp7_and_48k_24bit_stems(tmp_path: Path) -> None
 
 
 def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
-    assert "if(gte(iw,ih)" in _longest_edge_scale_filter(640)
     vert_src = _make_test_mp4(tmp_path / "vert.mp4", w=720, h=1280, fps="30/1", dur_s=0.4)
     proxy = transcode_director_proxy(vert_src, tmp_path / "vert_proxy.mp4")
     info = probe_video_stream_info(proxy)
