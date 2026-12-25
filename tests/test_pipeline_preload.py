@@ -83,7 +83,7 @@ class _StubWorker:
         self.bg_flac = bg_flac
         self.preloads: list[str] = []
 
-    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None):
+    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None, **_kw: Any):
         return self.bg_flac, *self._stage1_results()
 
     @staticmethod
@@ -102,7 +102,9 @@ class _LocalWavStubWorker(_StubWorker):
 
     writes_wav = True
 
-    def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None):
+    def prepare_media_and_stems(
+        self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None, **_kw: Any
+    ):
         assert bg_wav_out_path is not None
         if self.writes_wav:
             _write_silent_wav(bg_wav_out_path)
@@ -165,7 +167,7 @@ def test_prepare_encodes_proxy_during_gpu_work_then_preloads_drama3(
         return out
 
     class _Worker(_StubWorker):
-        def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None):
+        def prepare_media_and_stems(self, _video: bytes, *, stage_job_id: str, bg_wav_out_path: Path | None = None, **_kw: Any):
             gpu_started.set()
             assert proxy_started.wait(WAIT_S), "the proxy did not overlap gpu.prepare"
             return super().prepare_media_and_stems(_video, stage_job_id=stage_job_id)

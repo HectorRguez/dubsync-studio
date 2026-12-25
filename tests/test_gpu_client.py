@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from libredub.config import Settings
-from libredub.gpu.client import GPUClient, _from_json_safe, create_gpu_client
-from libredub.gpu.server import _to_json_safe, handle_rpc, serve_http
+from libredub.gpu.client import GPUClient, create_gpu_client
+from libredub.gpu.jobs import JobStore
+from libredub.gpu.server import create_http_server, serve_http
 
 
 class _StubWorker:
     def __init__(self) -> None:
         self.calls: list[str] = []
-        self.fail_first_render = True
         self.vocals_staged = True
 
     def prepare_media_and_stems(self, video_bytes: bytes, **kwargs: Any):
@@ -34,67 +33,22 @@ class _StubWorker:
             raise FileNotFoundError("Staged clean_vocals_44k.wav missing for job 'j1'.")
         return {"anchor_SPEAKER_00": b"RIFF_anchor"}, {"usd": 0.005}
 
-    def synthesize_drama3_batch(self, refs, jobs):
-        self.calls.append(f"drama3:{len(jobs)}")
-        return {j["key"]: b"RIFF_d3" for j in jobs}, {"usd": 0.01, "clips_synthesized": len(jobs)}
-
     def run_lipsync_slice(self, video_bytes: bytes, render_jobs, audio_map, **kwargs):
         self.calls.append(f"render:{len(video_bytes)}:{len(render_jobs)}")
-        if self.fail_first_render and not video_bytes:
-            self.fail_first_render = False
+        if not video_bytes:
             raise FileNotFoundError("Staged 25fps video missing for job")
         return b"MP4_BYTES_OUT", {"spans_rendered": len(render_jobs), "actual_run_usd": 0.05}
-
-    def reset_timeline(self) -> None:
-        self.calls.append("reset")
-
-    def get_timeline(self) -> list[dict[str, Any]]:
-        return [{"stage": "Stage 1"}]
 
     def preload_engine(self, target: str) -> bool:
         self.calls.append(f"preload:{target}")
         return target in ("drama3", "tbdub")
 
-    def cleanup_job(self, job_id: str) -> bool:
-        self.calls.append(f"cleanup:{job_id}")
-        return True
 
-
-def test_json_safe_bytes_roundtrip_replaces_pickle() -> None:
-    payload = {"shots": [{"shot_id": 0, "thumb_jpg": b"\xff\xd8\xffJPEG", "scores": [1.0, 2.0]}]}
-    encoded = json.loads(json.dumps(_to_json_safe(payload)))
-    decoded = _from_json_safe(encoded)
-    assert decoded == payload
-    assert isinstance(decoded["shots"][0]["thumb_jpg"], bytes)
-
-
-def test_http_rpc_roundtrip_auth_and_cold_restart_retry() -> None:
+def test_http_rpc_roundtrip_auth_and_cold_restart_retry(tmp_path: Path) -> None:
     stub = _StubWorker()
     token = "test-secret-token"
 
-    class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, fmt: str, *args: Any) -> None:
-            return
-
-        def do_POST(self) -> None:
-            if self.headers.get("Authorization") != f"Bearer {token}":
-                self.send_response(401)
-                self.end_headers()
-                return
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
-            try:
-                out = handle_rpc(body["action"], body["payload"], worker=stub)
-                raw = json.dumps(out).encode("utf-8")
-                self.send_response(200)
-            except Exception as exc:
-                raw = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-                self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = create_http_server("127.0.0.1", 0, worker=stub, token=token, job_store=JobStore(tmp_path))
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()

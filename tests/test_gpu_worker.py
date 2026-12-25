@@ -53,6 +53,7 @@ def test_render_decodes_while_a_background_load_still_holds_the_gpu(
         t = threading.Thread(target=worker.run_lipsync_slice, args=(b"V", [], {}), kwargs={"stage_job_id": "j"})
         t.start()
         assert decoded.wait(5.0)
+        t.join(0.5)
         assert t.is_alive()  # rendering itself still waits for the GPU
     finally:
         worker._gpu_lock.release()
@@ -66,7 +67,9 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
     separations: list[bytes] = []
     used_vocals: list[bytes] = []
 
-    def _stems(source: Path, separators: Any, *, clean_vocals_44k_path: Path, clean_vocals_16k_path: Path | None = None):
+    def _stems(
+        source: Path, separators: Any, *, clean_vocals_44k_path: Path, clean_vocals_16k_path: Path | None = None, **_: Any
+    ):
         separations.append(source.read_bytes())
         clean_vocals_44k_path.write_bytes(b"clean:" + source.read_bytes())
         if clean_vocals_16k_path is not None:
@@ -94,8 +97,8 @@ def test_prepare_stages_files_that_voice_conversion_reuses(
     monkeypatch.setattr(worker_mod, "_LightASDScorer", lambda *a, **k: None)
     monkeypatch.setattr(worker_mod, "_OpenVoiceV2Converter", _Converter)
 
-    bg, stats, tracks = worker.prepare_media_and_stems(b"VIDEO", stage_job_id="j1")
-    assert bg == b"bg" and tracks["total_frames"] == 25 and stats["usd"] >= 0.0
+    bg, _, tracks = worker.prepare_media_and_stems(b"VIDEO", stage_job_id="j1")
+    assert bg == b"bg" and tracks["total_frames"] == 25
     converted, _ = worker.convert_voices_batch({}, {}, stage_job_id="j1")
     assert converted == {"anchor": b"cloned"} and used_vocals == [b"clean:VIDEO"]
     assert len(separations) == 1

@@ -1,9 +1,9 @@
-"""Single-GPU worker lifecycle manager (24 GB+ CUDA GPUs: RTX 3090, RTX 4090, L4, RTX 5090).
+"""Single-GPU worker lifecycle manager (16 GB+ CUDA GPUs).
 
 Orchestrates sequential VRAM handoffs across one GPU using auto-detected `GPUProfile`:
   1. Stage 1 Prepare: 3-pass RoFormer + BF16 Resemble || NVENC 25fps + RetinaFace/OC-SORT -> Light-ASD -> free VRAM.
   2. Stage 3a Anchor: OpenVoice v2 timbre adaptation (runs on CPU when Drama 3 is hot on <=26 GB GPUs).
-  3. Stage 3c Voice:  audio.cpp Drama 3 (auto-scales `moe_cpu_expert_layers` & `context_length` to VRAM) -> unload.
+  3. Stage 3c Voice:  audio.cpp Drama 3 (auto-scales `moe_cpu_expert_layers` & `context_length` to VRAM), stays loaded until another stage needs the GPU.
   4. Stage 4 Lip-Sync:  TBDub V1.1 Teacher (auto-selects FP8/INT8/BF16 + SageAttention/SDPA + Wan2.2_VAE chunk_t).
 """
 
@@ -44,7 +44,7 @@ from libredub.stage4_lipsync.gpu_tbdub import _decode_video_frames_rgb, _load_tb
 
 
 class LibreDubWorker:
-    """Single-GPU worker managing Stage 1, Stage 3, and Stage 4 sequentially across 24 GB+ CUDA GPUs."""
+    """Single-GPU worker managing Stage 1, Stage 3, and Stage 4 sequentially across 16 GB+ CUDA GPUs."""
 
     def __init__(self, *, gpu_profile: GPUProfile | None = None) -> None:
         self._gpu_lock = threading.Lock()
@@ -125,8 +125,8 @@ class LibreDubWorker:
                 self._free_local_torch()
         self._active_engine = target
 
-    def _prune_local_jobs(self, keep: int = 3) -> None:
-        while len(self._recent_job_ids) > keep:
+    def _prune_local_jobs(self) -> None:
+        while len(self._recent_job_ids) > 3:
             old_id = self._recent_job_ids.pop(0)
             shutil.rmtree(self._local_jobs_dir / old_id, ignore_errors=True)
 
@@ -139,8 +139,8 @@ class LibreDubWorker:
     def preload_engine(self, target: str) -> bool:
         """Asynchronously warm the requested GPU engine (`drama3` or `tbdub`) in a background thread.
 
-        Used by the pipeline orchestrator to hide model loading (e.g. Drama 3's ~9.6s cold boot
-        behind Stage 2 directing, and TBDub + Wan2.2_VAE load behind subtitles and FLAC encoding).
+        Called when a stage ends, so models load while the agent works: Drama 3 (~9.6s cold boot) after
+        prepare, TBDub + Wan2.2_VAE after a voice run with no flagged timing.
         Serialized safely by `self._gpu_lock` so active GPU stages never collide.
         """
         tgt = str(target or "").strip().lower()
@@ -148,27 +148,19 @@ class LibreDubWorker:
             return False
 
         def _bg_load() -> None:
-            try:
-                with self._gpu_lock:
-                    try:
-                        if tgt == "drama3":
-                            if self._active_engine == "drama3" and self._drama3_engine and self._drama3_engine.state == "awake":
-                                return
-                            self._prepare_for_engine("drama3")
-                            ensure_drama3_weights()
-                            assert self._drama3_engine is not None
-                            self._drama3_engine.ensure_awake(self._recorder)
-                        elif tgt == "tbdub":
-                            if self._active_engine == "tbdub" and self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
-                                return
-                            self._prepare_for_engine("tbdub")
-                            self._ensure_tbdub_loaded()
-                    except Exception:
-                        # Release a half-loaded engine so the stage that needs it retries with free VRAM.
-                        self._prepare_for_engine("idle")
-                        raise
-            except Exception as exc:
-                print(f"[LibreDubWorker/preload] Background preload '{tgt}' skipped: {exc}", flush=True)
+            with self._gpu_lock:
+                try:
+                    self._prepare_for_engine(tgt)
+                    if tgt == "drama3":
+                        ensure_drama3_weights()
+                        assert self._drama3_engine is not None
+                        self._drama3_engine.ensure_awake(self._recorder)
+                    else:
+                        self._ensure_tbdub_loaded()
+                except Exception as exc:
+                    # Release a half-loaded engine so the stage that needs it retries with free VRAM.
+                    self._prepare_for_engine("idle")
+                    print(f"[LibreDubWorker/preload] Background preload '{tgt}' skipped: {exc}", flush=True)
 
         threading.Thread(target=_bg_load, name=f"libredub-preload-{tgt}", daemon=True).start()
         return True
@@ -197,9 +189,6 @@ class LibreDubWorker:
             job_dir / "clean_vocals_16k.wav",
         )
 
-    # ------------------------------------------------------------------
-    # Stage 1: Stems + Denoise || 25fps NVENC + RetinaFace + OC-SORT -> Light-ASD
-    # ------------------------------------------------------------------
     def prepare_media_and_stems(
         self,
         video_bytes: bytes,
@@ -217,7 +206,7 @@ class LibreDubWorker:
         t0 = time.monotonic()
         if stage_job_id not in self._recent_job_ids:
             self._recent_job_ids.append(stage_job_id)
-        self._prune_local_jobs(keep=3)
+        self._prune_local_jobs()
         source_mp4, video_25fps, clean_vox_44k, clean_vox_16k = self._stage_job(stage_job_id, video_bytes)
         asr_vox_16k = clean_vox_16k.with_name("asr_vocals_16k.wav") if transcribe else None
 
@@ -248,19 +237,14 @@ class LibreDubWorker:
                     engine="prepare",
                     phase="compute",
                 ):
-                    stems_kwargs: dict[str, Any] = {
-                        "clean_vocals_44k_path": clean_vox_44k,
-                        "clean_vocals_16k_path": clean_vox_16k,
-                    }
-                    if asr_vox_16k is not None:
-                        stems_kwargs["asr_vocals_16k_path"] = asr_vox_16k
-                    if bg_wav_out_path is not None:
-                        stems_kwargs["bg_wav_out_path"] = bg_wav_out_path
                     f_stems = pool.submit(
                         _run_stems_impl,
                         source_mp4,
                         self._stems_seps,
-                        **stems_kwargs,
+                        clean_vocals_44k_path=clean_vox_44k,
+                        clean_vocals_16k_path=clean_vox_16k,
+                        asr_vocals_16k_path=asr_vox_16k,
+                        bg_wav_out_path=bg_wav_out_path,
                     )
                     norm_s = f_norm.result()
 
@@ -284,7 +268,6 @@ class LibreDubWorker:
                 from libredub.stage1_prepare.gpu_whisper import transcribe_whisper_turbo
                 from libredub.stage1_prepare.windows import extract_vocal_windows_from_envelope
 
-                asr_input = asr_vox_16k if (asr_vox_16k is not None and asr_vox_16k.exists()) else clean_vox_16k
                 speech_wins = extract_vocal_windows_from_envelope(stems_stats["vocal_env_25hz_db"], fps=25.0)
                 with self._recorder.span(
                     stage="Stage 1 Prepare",
@@ -293,18 +276,16 @@ class LibreDubWorker:
                     phase="compute",
                 ):
                     stems_stats["transcript"] = transcribe_whisper_turbo(
-                        asr_input,
+                        asr_vox_16k,
                         vocal_windows=speech_wins,
                         source_lang=source_lang,
                         device="cuda:0",
                     )
-                self._free_local_torch()
 
             raw_tracks["stats"]["norm_s"] = round(norm_s, 2)
 
         wall_s = round(time.monotonic() - t0, 2)
         raw_tracks["stats"]["wall_s"] = wall_s
-        stems_stats["combined_prepare_s"] = wall_s
         stems_stats["usd"] = gpu_cost_usd(wall_s)
         print(
             f"[LibreDubWorker/prepare] {raw_tracks['total_frames']}f in {wall_s:.2f}s "
@@ -313,9 +294,6 @@ class LibreDubWorker:
         )
         return bg_flac, stems_stats, raw_tracks
 
-    # ------------------------------------------------------------------
-    # Stage 3a: OpenVoice v2 Native Anchor Timbre Adaptation
-    # ------------------------------------------------------------------
     def convert_voices_batch(
         self,
         speaker_ref_windows: dict[str, list[list[float]]],
@@ -379,22 +357,15 @@ class LibreDubWorker:
                         self._active_engine = "idle"
 
         wall_s = round(time.monotonic() - t0, 2)
-        stats["wall_s"] = wall_s
         stats["usd"] = gpu_cost_usd(wall_s)
         return converted_map, stats
 
-    # ------------------------------------------------------------------
-    # Stage 3c: audio.cpp Drama 3 (stays HOT across Hydrogen Pass-2!)
-    # ------------------------------------------------------------------
     def synthesize_drama3_batch(
         self,
         refs: dict[str, dict[str, Any]],
         jobs: list[dict[str, Any]],
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         t0 = time.monotonic()
-        if not jobs:
-            return {}, {"clips_synthesized": 0, "wall_s": 0.0, "usd": 0.0}
-
         with self._gpu_lock:
             self._prepare_for_engine("drama3")
             ensure_drama3_weights()
@@ -405,12 +376,8 @@ class LibreDubWorker:
                 work = Path(tmp)
                 ref_paths: dict[str, tuple[str, str]] = {}
                 for spk_id, ref_info in refs.items():
-                    wav_b = ref_info.get("wav_bytes") or b""
-                    ref_txt = str(ref_info.get("text") or "").strip()
-                    if not wav_b or not ref_txt:
-                        continue
-                    safe_k = "".join(c if c.isalnum() or c == "_" else "_" for c in str(spk_id))
-                    rp = work / f"ref_{safe_k}.wav"
+                    wav_b, ref_txt = ref_info["wav_bytes"], ref_info["text"]
+                    rp = work / f"ref_{len(ref_paths)}.wav"
                     if len(wav_b) >= 4 and wav_b[:4] == b"fLaC":
                         import io as _io
                         import soundfile as sf
@@ -440,9 +407,6 @@ class LibreDubWorker:
                         for job in jobs:
                             key = str(job["key"])
                             spk_id = str(job["speaker_id"])
-                            if spk_id not in ref_paths:
-                                failed[key] = f"missing ref for {spk_id}"
-                                continue
                             ref_path_str, ref_txt = ref_paths[spk_id]
                             raw_text = str(job.get("text") or "").strip()
                             style = str(job.get("delivery_style") or "").strip()
@@ -463,31 +427,24 @@ class LibreDubWorker:
                                     "max_tokens": 1024,
                                 },
                             }
-                            last_err = ""
                             for attempt in range(2):
                                 try:
                                     resp = http_client.post("/v1/audio/speech", json=payload)
                                     if resp.status_code >= 400:
-                                        detail = resp.text.strip()[:800]
-                                        raise RuntimeError(f"HTTP {resp.status_code} from audiocpp_server: {detail}")
-                                    wav_out = resp.content
-                                    if len(wav_out) < 200:
-                                        raise RuntimeError(f"Short WAV response ({len(wav_out)} bytes)")
-                                    synth_wavs[key] = wav_out
-                                    last_err = ""
+                                        raise RuntimeError(f"HTTP {resp.status_code} from audiocpp_server: {resp.text}")
+                                    if len(resp.content) < 200:
+                                        raise RuntimeError(f"Short WAV response ({len(resp.content)} bytes)")
+                                    synth_wavs[key] = resp.content
+                                    failed.pop(key, None)
                                     break
                                 except Exception as exc:
-                                    last_err = str(exc)
-                                    time.sleep(0.5 * (attempt + 1))
-                            if last_err:
-                                failed[key] = last_err[:800]
+                                    failed[key] = repr(exc)[:800]
+                                    if attempt == 0:
+                                        time.sleep(0.5)
 
         wall_s = round(time.monotonic() - t0, 2)
         stats = {
-            "engine": "audiocpp_drama3",
-            "clips_synthesized": len(synth_wavs),
             "clips_failed": failed,
-            "wall_s": wall_s,
             "usd": gpu_cost_usd(wall_s),
         }
         print(
@@ -496,9 +453,6 @@ class LibreDubWorker:
         )
         return synth_wavs, stats
 
-    # ------------------------------------------------------------------
-    # Stage 4: TBDub V1.1 Lip-Sync (FP8 weights + Sage2++ + default compile + Wan2.2_VAE)
-    # ------------------------------------------------------------------
     def _ensure_tbdub_loaded(self) -> None:
         if self._tbdub_pipeline is not None and self._tbdub_fast_fn is not None:
             return

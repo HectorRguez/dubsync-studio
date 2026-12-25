@@ -1,4 +1,4 @@
-"""LibreDub — Single-GPU RTX 5090 video dubbing and visual lip-sync pipeline."""
+"""LibreDub — Single-GPU video dubbing and visual lip-sync pipeline."""
 
 from __future__ import annotations
 

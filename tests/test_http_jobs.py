@@ -124,6 +124,9 @@ class _StubWorker:
         self.cleaned.append(stage_job_id)
         return True
 
+    def preload_engine(self, _target: str) -> bool:
+        return True
+
 
 SAMPLE_VTT = """WEBVTT
 

@@ -1,6 +1,6 @@
 """Stage 3c (GPU) — Native C++/CUDA `0xShug0/audio.cpp` engine for Fish Audio Drama 3.
 
-Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head) on 24 GB+ GPUs.
+Runs `Jmica/Drama-3-GGUF` V2 (`Q4_K` experts + `FP32` routers + `BF16` embed/head) on 16 GB+ GPUs.
 Auto-scales `moe_cpu_expert_layers`, `context_length`, and `codec_window_frames` via `GPUProfile`:
   - 32 GB+ GPUs (RTX 5090): `moe_cpu_expert_layers=0`, `context_length=4096` (~24.98 GiB VRAM, 5.4x RT)
   - 24 GB GPUs (RTX 4090/3090/L4): `moe_cpu_expert_layers=6..8`, `context_length=2048`, `codec_window_frames=32`
@@ -111,7 +111,7 @@ def clean_text_for_drama3(text: str, *, delivery_style: str = "") -> str:
 
 @dataclass
 class AudioCppDrama3Engine:
-    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 (24 GB+ GPUs)."""
+    """Native C++/CUDA GGML `audiocpp_server` engine for Fish Audio Drama 3 (16 GB+ GPUs)."""
 
     model_path: str
     server_bin: str = "/opt/audio.cpp/build/bin/audiocpp_server"

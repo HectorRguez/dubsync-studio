@@ -1,4 +1,4 @@
-"""Local HTTP RPC server for the single-GPU RTX 5090 worker.
+"""Local HTTP RPC server for the single-GPU worker.
 
 Security design:
   - JSON-only transport (zero `pickle`): thumbnail bytes inside `raw_tracks` are base64-encoded in JSON.
@@ -52,7 +52,7 @@ def get_worker() -> LibreDubWorker:
 
 
 def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker | None = None) -> dict[str, Any]:
-    """Dispatch a single JSON RPC action to the local RTX 5090 worker."""
+    """Dispatch a single JSON RPC action to the local GPU worker."""
     act = str(action or "").strip().lower()
     if act == "health":
         return {"ok": True, "status": "ready"}
@@ -415,7 +415,7 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="LibreDub local RTX 5090 GPU worker server")
+    parser = argparse.ArgumentParser(description="LibreDub GPU worker server")
     parser.add_argument(
         "--host",
         default=os.environ.get("LIBREDUB_WORKER_HOST") or os.environ.get("DUBSYNC_WORKER_HOST") or "",

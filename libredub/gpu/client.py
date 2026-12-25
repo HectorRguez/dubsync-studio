@@ -1,8 +1,4 @@
-"""Single-GPU RTX 5090 client (in-process local GPU or local HTTP worker).
-
-Uses JSON-only transport (zero `pickle`) when talking to a local HTTP worker,
-or invokes `LibreDubWorker` directly in-process when running on a local CUDA GPU.
-"""
+"""Client for the GPU worker: in-process on a local CUDA GPU, or JSON over HTTP (no `pickle`)."""
 
 from __future__ import annotations
 
@@ -22,12 +18,7 @@ from libredub.gpu.wire import _b64d, _b64e, _from_json_safe
 
 @dataclass
 class GPUClient:
-    """Client for the single-GPU RTX 5090 LibreDub worker.
-
-    Transport priority:
-      1. `_worker` (in-process `LibreDubWorker` on local CUDA GPU, or test stub)
-      2. `worker_url` (local HTTP `POST {worker_url}/rpc` — e.g. persistent Docker worker)
-    """
+    """`_worker` (in-process or a test stub) wins over `worker_url` (`POST {worker_url}/rpc`)."""
 
     worker_url: str = ""
     worker_token: str = ""
@@ -36,11 +27,6 @@ class GPUClient:
     _worker: Any = None
 
     def _rpc(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if not self.worker_url:
-            raise RuntimeError(
-                "No local CUDA GPU or LIBREDUB_WORKER_URL configured. "
-                "Run inside the CUDA container on a 24 GB+ GPU, or set LIBREDUB_WORKER_URL=http://127.0.0.1:8080."
-            )
         base = self.worker_url.rstrip("/")
         url = base if base.endswith("/rpc") else f"{base}/rpc"
         headers = {"Content-Type": "application/json"}
@@ -70,10 +56,7 @@ class GPUClient:
             raise RuntimeError(f"GPU worker HTTP {exc.code} on '{action}': {detail}") from exc
         finally:
             done_evt.set()
-        out = json.loads(raw) if raw.strip() else {}
-        if not out.get("ok", True):
-            raise RuntimeError(f"GPU worker '{action}' failed: {out.get('error')}")
-        return out
+        return json.loads(raw)
 
     def _rpc_with_staged_video(
         self, action: str, payload: dict[str, Any], video_field: str, video_bytes: bytes
@@ -97,20 +80,24 @@ class GPUClient:
     ) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
         """Run Stage 1. Only an in-process worker writes `bg_wav_out_path`; it then returns no FLAC bytes."""
         if self._worker is not None:
-            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id, "bg_wav_out_path": bg_wav_out_path}
-            if transcribe:
-                kwargs["transcribe"] = True
-                kwargs["source_lang"] = source_lang
-            return self._worker.prepare_media_and_stems(video_bytes, **kwargs)
-        payload: dict[str, Any] = {"stage_job_id": stage_job_id, "video_b64": _b64e(video_bytes)}
-        if transcribe:
-            payload["transcribe"] = True
-            payload["source_lang"] = source_lang
+            return self._worker.prepare_media_and_stems(
+                video_bytes,
+                stage_job_id=stage_job_id,
+                transcribe=transcribe,
+                source_lang=source_lang,
+                bg_wav_out_path=bg_wav_out_path,
+            )
+        payload = {
+            "stage_job_id": stage_job_id,
+            "video_b64": _b64e(video_bytes),
+            "transcribe": transcribe,
+            "source_lang": source_lang,
+        }
         out = self._rpc("prepare", payload)
         return (
-            _b64d(out.get("bg_flac_b64")),
-            dict(out.get("stems_stats") or {}),
-            _from_json_safe(out.get("raw_tracks") or {}),
+            _b64d(out["bg_flac_b64"]),
+            dict(out["stems_stats"]),
+            _from_json_safe(out["raw_tracks"]),
         )
 
     def convert_voices(
@@ -140,8 +127,8 @@ class GPUClient:
             "tau": tau,
         }
         out = self._rpc_with_staged_video("convert_voices", payload, "fallback_video_b64", fallback_video_bytes)
-        converted = {k: _b64d(v) for k, v in (out.get("converted_b64") or {}).items()}
-        return converted, dict(out.get("stats") or {})
+        converted = {k: _b64d(v) for k, v in out["converted_b64"].items()}
+        return converted, dict(out["stats"])
 
     def synthesize_drama3(
         self,
@@ -155,8 +142,8 @@ class GPUClient:
             for spk, info in refs.items()
         }
         out = self._rpc("synthesize_drama3", {"refs": refs_payload, "jobs": jobs})
-        wavs = {k: _b64d(v) for k, v in (out.get("wavs_b64") or {}).items()}
-        return wavs, dict(out.get("stats") or {})
+        wavs = {k: _b64d(v) for k, v in out["wavs_b64"].items()}
+        return wavs, dict(out["stats"])
 
     def render(
         self,
@@ -169,15 +156,13 @@ class GPUClient:
         source_fps_str: str = "",
     ) -> tuple[bytes, dict[str, Any]]:
         if self._worker is not None:
-            kwargs: dict[str, Any] = {"stage_job_id": stage_job_id}
-            if export_alpha_overlays:
-                kwargs["export_alpha_overlays"] = True
-                kwargs["source_fps_str"] = source_fps_str
             return self._worker.run_lipsync_slice(
                 video_bytes,
                 render_jobs,
                 audio_bytes_map,
-                **kwargs,
+                stage_job_id=stage_job_id,
+                export_alpha_overlays=export_alpha_overlays,
+                source_fps_str=source_fps_str,
             )
 
         payload = {
@@ -188,7 +173,7 @@ class GPUClient:
             "source_fps_str": str(source_fps_str or ""),
         }
         out = self._rpc_with_staged_video("render", payload, "video_b64", video_bytes)
-        return _b64d(out.get("mp4_b64")), dict(_from_json_safe(out.get("stats") or {}))
+        return _b64d(out["mp4_b64"]), dict(_from_json_safe(out["stats"]))
 
     def reset_timeline(self) -> None:
         if self._worker is not None:
@@ -209,19 +194,14 @@ class GPUClient:
 
     def preload(self, target: str) -> bool:
         """Hint the worker to asynchronously warm an engine (`drama3` or `tbdub`) while CPU/API stages run."""
-        if not target:
-            return False
         if self._worker is not None:
-            fn = getattr(self._worker, "preload_engine", None)
-            return bool(fn(target)) if callable(fn) else False
+            return self._worker.preload_engine(target)
         try:
             return bool(self._rpc("preload", {"target": str(target)}).get("scheduled", False))
         except Exception:
             return False
 
     def cleanup(self, stage_job_id: str) -> bool:
-        if not stage_job_id:
-            return False
         if self._worker is not None:
             return bool(self._worker.cleanup_job(stage_job_id))
         try:
@@ -235,7 +215,7 @@ def _has_local_cuda() -> bool:
         import torch
 
         return bool(torch.cuda.is_available())
-    except Exception:
+    except ImportError:
         return False
 
 
@@ -255,6 +235,6 @@ def create_gpu_client(settings: Settings) -> GPUClient:
         return GPUClient(_worker=worker, backend_name="local_gpu")
     raise RuntimeError(
         "No local CUDA GPU detected and LIBREDUB_WORKER_URL is not set. "
-        "Run on a local 24 GB+ CUDA GPU (or inside the CUDA Docker image), "
+        "Run on a local 16 GB+ CUDA GPU (or inside the CUDA Docker image), "
         "or point LIBREDUB_WORKER_URL to a running `python -m libredub.gpu.server` instance."
     )

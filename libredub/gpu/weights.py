@@ -1,4 +1,4 @@
-"""Ungated model weight management for single-GPU LibreDub (24 GB+ CUDA GPUs).
+"""Ungated model weight management for single-GPU LibreDub (16 GB+ CUDA GPUs).
 
 Uses `LIBREDUB_MODELS_DIR` if set, otherwise `/models` (or `./models` if present).
 """
