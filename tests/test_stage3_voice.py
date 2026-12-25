@@ -59,6 +59,19 @@ def test_vocal_tag_stripping_and_speech_units() -> None:
     assert estimate_speech_units("Hello <laugh> world", "en") == estimate_speech_units("Hello world", "en") == 3.0
 
 
+@pytest.mark.parametrize(
+    ("lang", "text", "units"),
+    [
+        ("en", "Take the plate home", 4.0),
+        ("en-GB", "Take the plate. Go home", 6.6),
+        ("zh", "我们今天必须把这件事情做完", 13.0),
+        ("zh_CN", "我们今天必须把这件事情做完", 13.0),
+    ],
+)
+def test_speech_units_per_language(lang: str, text: str, units: float) -> None:
+    assert estimate_speech_units(text, lang) == units
+
+
 def test_coalesce_tts_batches_and_drama3_tag_mapping() -> None:
     segs = [
         SpeechSegment(index=0, start=0.0, end=2.0, text="a", translated_text="Hello there", speaker_id="SPEAKER_00"),
