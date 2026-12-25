@@ -178,8 +178,12 @@ class AudioCppDrama3Engine:
             str(log_path),
         ]
 
+    @property
+    def is_awake(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and self.state == "awake"
+
     def ensure_awake(self, *, timeout_s: float = 180.0) -> None:
-        if self._proc is not None and self._proc.poll() is None and self.state == "awake":
+        if self.is_awake:
             return
         if not Path(self.server_bin).exists():
             raise FileNotFoundError(f"audiocpp_server binary not found: {self.server_bin}")

@@ -352,6 +352,7 @@ class LibreDubWorker:
 
                 synth_wavs: dict[str, bytes] = {}
                 failed: dict[str, str] = {}
+                restarted = False
 
                 import httpx
 
@@ -382,6 +383,12 @@ class LibreDubWorker:
                         }
                         for attempt in range(2):
                             try:
+                                if not self._drama3_engine.is_awake:
+                                    if restarted:
+                                        failed.setdefault(key, "audiocpp_server stopped again after a restart")
+                                        break
+                                    restarted = True
+                                    self._drama3_engine.ensure_awake()
                                 resp = http_client.post("/v1/audio/speech", json=payload)
                                 if resp.status_code >= 400:
                                     raise RuntimeError(f"HTTP {resp.status_code} from audiocpp_server: {resp.text}")
@@ -392,7 +399,9 @@ class LibreDubWorker:
                                 break
                             except Exception as exc:
                                 failed[key] = repr(exc)[:800]
-                                if attempt == 0:
+                                if isinstance(exc, httpx.TimeoutException):
+                                    self._drama3_engine.unload()  # hung: only a restart helps
+                                elif attempt == 0 and self._drama3_engine.is_awake:
                                     time.sleep(0.5)
 
         wall_s = round(time.monotonic() - t0, 2)

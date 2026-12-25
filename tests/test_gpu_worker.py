@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +19,7 @@ from libredub.gpu.jobs import JobStore
 from libredub.gpu.server import create_http_server
 from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.worker import LibreDubWorker
+from libredub.stage3_voice.gpu_drama3 import AudioCppDrama3Engine
 
 
 @pytest.fixture
@@ -134,6 +137,54 @@ def test_overlapping_jobs_keep_their_staged_files_and_old_ones_are_pruned(
     for job in jobs:
         worker.convert_voices_batch({}, {}, stage_job_id=job, fallback_video_bytes=b"V")
     assert len(list(worker._local_jobs_dir.iterdir())) == 3
+
+
+@pytest.mark.parametrize("error", [httpx.RemoteProtocolError, httpx.ReadTimeout], ids=["crash", "hang"])
+@pytest.mark.parametrize(
+    ("losses", "voiced", "requests"),
+    [(1, ["a", "b", "c", "d"], 5), (2, ["a"], 3)],
+    ids=["recovers", "gives-up"],
+)
+def test_voice_restarts_a_lost_drama3_server_once(
+    worker: LibreDubWorker,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[httpx.TransportError],
+    losses: int,
+    voiced: list[str],
+    requests: int,
+) -> None:
+    events: list[str] = []
+
+    class _Engine(AudioCppDrama3Engine):
+        is_awake = False
+
+        def ensure_awake(self) -> None:
+            if not self.is_awake:
+                events.append("start")
+            self.is_awake = True
+
+        def unload(self) -> None:
+            self.is_awake = False
+
+    def _speech(request: httpx.Request) -> httpx.Response:
+        text = json.loads(request.content)["input"]
+        events.append(text)
+        if text == "b" and events.count("b") <= losses:
+            engine.is_awake = error is httpx.ReadTimeout  # a hung server still runs
+            raise error("server lost")
+        return httpx.Response(200, content=b"RIFF" * 100)
+
+    engine = worker._drama3_engine = _Engine(model_path="")
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(**kw, transport=httpx.MockTransport(_speech)))
+    monkeypatch.setattr(worker_mod, "ensure_drama3_weights", lambda: None)
+    soundfile = SimpleNamespace(read=lambda *_a, **_k: (None, 24000), write=lambda *_a, **_k: None)
+    monkeypatch.setitem(sys.modules, "soundfile", soundfile)
+
+    jobs = [{"key": k, "speaker_id": "S", "text": k, "delivery_style": ""} for k in "abcd"]
+    wavs, stats = worker.synthesize_drama3_batch({"S": {"wav_bytes": b"", "text": "ref"}}, jobs)
+    assert list(wavs) == voiced and [*voiced, *stats["clips_failed"]] == list("abcd")
+    assert events.count("start") == 2 and len(events) - 2 == requests
 
 
 @pytest.fixture
