@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from libredub.common.ffmpeg import normalize_video_to_25fps_bt709
-from libredub.config import gpu_cost_usd
+from libredub.config import gpu_cost_usd, gpu_hourly_usd
 from libredub.gpu.profile import GPUProfile, detect_gpu_profile
 from libredub.gpu.weights import (
     AUDIOCPP_SERVER_BIN,
@@ -83,7 +83,8 @@ class LibreDubWorker:
             f"drama3_ctx={self._drama3_engine.context_length}, "
             f"dit={profile.dit_linear_precision}+{profile.dit_attention_backend}, "
             f"vae_chunk_t={profile.vae_chunk_t}, seq_cfg={profile.dit_sequential_cfg}, "
-            f"swap_vae_dit={profile.offload_vae_for_dit}/{profile.offload_dit_for_vae(profile.dit_linear_precision)}",
+            f"swap_vae_dit={profile.offload_vae_for_dit}/{profile.offload_dit_for_vae(profile.dit_linear_precision)}, "
+            f"usd_per_hour={gpu_hourly_usd()}",
             flush=True,
         )
 

@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,9 +14,11 @@ from typing import Any
 
 import pytest
 
-from libredub.config import Settings
+import libredub.gpu.worker as worker_mod
+from libredub.config import Settings, gpu_cost_usd
 from libredub.gpu.client import GPUClient, create_gpu_client
 from libredub.gpu.jobs import JobStore
+from libredub.gpu.profile import build_gpu_profile
 from libredub.gpu.server import create_http_server, serve_http
 
 
@@ -188,3 +191,28 @@ cli.main(["voice", ".", "--script", ".", "--out", "."])
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid), 0)
     assert not Path(staged).exists()
+
+
+def test_server_uses_the_hourly_gpu_price_from_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = {"LIBREDUB_MODELS_DIR": str(tmp_path), "LIBREDUB_JOBS_DIR": str(tmp_path / "jobs")}
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    profile = build_gpu_profile(name="GPU", total_vram_gib=32.0, cc_major=12, cc_minor=0)
+    monkeypatch.setattr(worker_mod, "detect_gpu_profile", lambda: profile)
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", lambda _self: None)
+    monkeypatch.chdir(tmp_path)
+    assert gpu_cost_usd(3600.0) == 0.4
+
+    (tmp_path / ".env").write_text("LIBREDUB_GPU_HOURLY_USD=36\nLIBREDUB_WORKER_TOKEN=remote\n", encoding="utf-8")
+    serve_http(port=0)
+    assert gpu_cost_usd(100.0) == 1.0
+    started = capsys.readouterr().out
+    assert "usd_per_hour=36.0" in started
+    assert "http://127.0.0.1:" in started  # the token in .env does not open the server to the network
+
+    env["LIBREDUB_GPU_HOURLY_USD"] = "$0.40"
+    with pytest.raises(ValueError, match="LIBREDUB_GPU_HOURLY_USD must be a number"):
+        serve_http(port=0)

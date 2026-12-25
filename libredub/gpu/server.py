@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from libredub.config import Settings
 from libredub.gpu.jobs import (
     JobError,
     JobStore,
@@ -344,6 +345,8 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
             "Refusing to bind non-loopback address without LIBREDUB_WORKER_TOKEN. "
             "Set LIBREDUB_WORKER_TOKEN or bind 127.0.0.1."
         )
+    # Load `.env` only now: a token in it is meant for the CLI and must not open this server to the network.
+    Settings.from_env()
     worker = LibreDubWorker()
     worker.startup()
     httpd = create_http_server(bind_host, port, worker=worker, token=token)

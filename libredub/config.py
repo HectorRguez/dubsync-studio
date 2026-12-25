@@ -12,12 +12,18 @@ AUDIO_ATEMPO_MIN = 1.0
 AUDIO_ATEMPO_MAX = 1.18
 FPS = 25
 
-# Estimated hourly GPU cost for metrics (override with LIBREDUB_GPU_HOURLY_USD)
-RTX5090_EST_USD_PER_HR = float(os.environ.get("LIBREDUB_GPU_HOURLY_USD") or "0.40")
+
+def gpu_hourly_usd() -> float:
+    """Estimated hourly GPU cost for metrics, read on use because `.env` is loaded after import."""
+    raw = os.environ.get("LIBREDUB_GPU_HOURLY_USD") or "0.40"
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"LIBREDUB_GPU_HOURLY_USD must be a number such as 0.40, not {raw!r}") from exc
 
 
 def gpu_cost_usd(wall_s: float) -> float:
-    return round(max(0.0, float(wall_s)) * RTX5090_EST_USD_PER_HR / 3600.0, 5)
+    return round(max(0.0, float(wall_s)) * gpu_hourly_usd() / 3600.0, 5)
 
 
 def _load_dotenv(env_file: Path) -> None:
