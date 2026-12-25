@@ -81,9 +81,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.cmd == "voice":
                 script_vtt = args.script.expanduser().resolve()
-                if not script_vtt.exists():
-                    print(f"Error: script VTT not found: {script_vtt}", file=sys.stderr)
-                    return 1
                 res = run_voice_stage(src_mp4, script_vtt, out_dir, settings)
             else:
                 ov = args.face_overrides.expanduser().resolve() if args.face_overrides else None

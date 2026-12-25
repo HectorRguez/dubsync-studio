@@ -101,6 +101,7 @@ def test_agents_md_matches_cli_guide(capsys: pytest.CaptureFixture[str]) -> None
     ("command", "message"),
     [
         (["voice", "--script", "script.vtt"], "does not name its target language"),
+        (["voice", "--script", "missing.vtt"], "missing.vtt"),
         (["render"], "Run `libredub prepare"),
     ],
 )
