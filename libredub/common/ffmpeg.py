@@ -61,6 +61,21 @@ def probe_media_duration(media_path: Path, ffprobe_bin: str = "ffprobe") -> floa
     return max(0.0, float(duration_str))
 
 
+def tone_map_filter(source: Path, ffprobe_bin: str = "ffprobe") -> str:
+    """Return what to append to a filter chain to turn HDR `source` (HLG or PQ) into BT.709: nothing for SDR."""
+    cmd = [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"]
+    probe = subprocess.run([*cmd, str(source)], capture_output=True, text=True, check=False)
+    transfer = probe.stdout.split("\n")[0].strip(",")
+    if transfer not in ("arib-std-b67", "smpte2084"):
+        return ""
+    # Files may leave out the BT.2020 tags. White at 203 nits (BT.2408) and `mobius` keep mid-grey where SDR has it.
+    # Without `peak`, FFmpeg 6 takes it from the file's MaxCLL tag, on another scale than `npl`.
+    return (
+        f",zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:p=bt709:npl=203,format=gbrpf32le,"
+        "tonemap=mobius:desat=0:peak=10,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+    )
+
+
 def encode_wav_to_flac_bytes(wav_path: Path, *, ffmpeg_bin: str = "ffmpeg") -> bytes:
     """Compress a 44.1 kHz WAV to lossless FLAC bytes for compact GPU transport."""
     with tempfile.TemporaryDirectory(prefix="libredub_flac_") as tmp:
@@ -102,6 +117,7 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
     Uses hardware `h264_nvenc` (2.67x faster on RTX 5090) with automatic `libx264` fallback.
     """
     t0 = time.monotonic()
+    tone_map = tone_map_filter(source)
     plans = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "17", "-pix_fmt", "yuv420p",
          "-g", str(FPS), "-no-scenecut", "1"],
@@ -112,7 +128,7 @@ def normalize_video_to_25fps_bt709(source: Path, out_mp4: Path) -> float:
         [
             [
                 "-i", str(source), *SOURCE_CLOCK,
-                "-an", "-vf", f"fps={FPS},{FRAME_SIZE_FILTER},{BT709_FILTER}", *codec, *BT709_FLAGS,
+                "-an", "-vf", f"fps={FPS},{FRAME_SIZE_FILTER}{tone_map},{BT709_FILTER}", *codec, *BT709_FLAGS,
             ]
             for codec in plans
         ],
@@ -134,19 +150,21 @@ def transcode_director_proxy(
     proxy_mp4: Path,
     *,
     ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
 ) -> Path:
     """Create a compact <=640px (longest edge) H.264 + 96k AAC proxy MP4 for agent inspection.
 
     Uses hardware `h264_nvenc` with automatic `libx264` fallback.
     """
     proxy_mp4.parent.mkdir(parents=True, exist_ok=True)
+    scale = _PROXY_SCALE_FILTER + tone_map_filter(source_video, ffprobe_bin)
     plans = (
         ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-pix_fmt", "yuv420p"],
         ["-c:v", "libx264", "-crf", "26", "-preset", "fast", "-pix_fmt", "yuv420p"],
     )
     _first_working_encode(
         [
-            ["-i", str(source_video), *SOURCE_CLOCK, "-vf", _PROXY_SCALE_FILTER, *codec, "-c:a", "aac", "-b:a", "96k"]
+            ["-i", str(source_video), *SOURCE_CLOCK, "-vf", scale, *codec, "-c:a", "aac", "-b:a", "96k"]
             for codec in plans
         ],
         proxy_mp4,

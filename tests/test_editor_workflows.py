@@ -591,6 +591,31 @@ def test_proxy_and_normalized_video_sizes(
     assert probe_video_stream_info(src).frame_size == expected_normalized
 
 
+@pytest.mark.parametrize(("transfer", "signal"), [("bt709", 0.42), ("arib-std-b67", 0.38), ("smpte2084", 0.38)])
+def test_reencoded_video_is_sdr_with_the_same_mid_grey(tmp_path: Path, transfer: str, signal: float) -> None:
+    source = tmp_path / "source.mp4"
+    grey = f"color=s=96x64:r=25:d=0.2,format=yuv420p10,geq=lum={64 + 876 * signal}:cb=512:cr=512"
+    run_ffmpeg(["-f", "lavfi", "-i", f"{grey},setparams=color_trc={transfer}", "-c:v", "libx264", "-color_trc", transfer, str(source)])
+    dub = _make_sine_wav(tmp_path / "dub.wav", dur_s=0.2)
+    srt = tmp_path / "subtitles.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:00,200\nHola\n", encoding="utf-8")
+    normalized = tmp_path / "normalized.mp4"
+    normalize_video_to_25fps_bt709(source, normalized)
+    proxy = transcode_director_proxy(source, tmp_path / "proxy.mp4")
+    burned = remux_high_quality_audio(source, dub, tmp_path / "burned.mp4", subtitle_srt=srt, burn_subtitles=True)
+    copied = remux_high_quality_audio(source, dub, tmp_path / "copied.mp4")
+
+    def _transfer(video: Path) -> str:
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"]
+        return subprocess.check_output([*cmd, video], text=True).strip()
+
+    for video in (normalized, proxy, burned):
+        assert _transfer(video) == "bt709"
+        frame = subprocess.check_output(["ffmpeg", "-v", "error", "-i", video, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        assert frame[0] == pytest.approx(16 + 219 * 0.42, abs=2)
+    assert _transfer(copied) == transfer
+
+
 @pytest.mark.parametrize("burn_subtitles", [False, True])
 def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: bool) -> None:
     source = tmp_path / "screen.webm"

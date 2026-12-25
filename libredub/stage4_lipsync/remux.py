@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, escape_filter_value, run_ffmpeg
+from libredub.common.ffmpeg import FRAME_SIZE_FILTER, SOURCE_CLOCK, escape_filter_value, run_ffmpeg, tone_map_filter
 from libredub.common.speech import base_lang
 
 ISO639_1_TO_2: dict[str, str] = {
@@ -47,6 +47,7 @@ def remux_high_quality_audio(
     burn_subtitles: bool = False,
     subtitle_lang: str = "und",
     ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
 ) -> Path:
     """Remux lip-synced video with 48 kHz stereo 192k AAC dubbed audio and optional subtitles.
 
@@ -56,6 +57,7 @@ def remux_high_quality_audio(
       tagged with its ISO-639-2 language code.
     - Burn-in (`burn_subtitles=True`): renders styled captions directly into the video via
       FFmpeg's `subtitles=` filter (libass) and re-encodes video with `libx264`.
+    - Re-encoding turns HDR video into SDR; copying keeps it HDR.
     """
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
     has_subtitles = (
@@ -67,6 +69,7 @@ def remux_high_quality_audio(
     inputs = ["-i", str(video_path), "-i", str(audio_path)]
     maps = ["-map", "0:v:0", "-map", "1:a:0"]
     h264 = ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
+    picture = FRAME_SIZE_FILTER + tone_map_filter(video_path, ffprobe_bin)
     subtitles: list[str] = []
     shortest = ["-shortest"]
     if has_subtitles and burn_subtitles:
@@ -76,7 +79,7 @@ def remux_high_quality_audio(
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
             "BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=24"
         )
-        video = ["-vf", f"{FRAME_SIZE_FILTER},subtitles='{escaped_srt}':force_style='{force_style}'", *h264]
+        video = ["-vf", f"{picture},subtitles='{escaped_srt}':force_style='{force_style}'", *h264]
     else:
         video = ["-c:v", "copy"]
         try:  # does MP4 accept this codec? One frame is enough to know, and nothing is written
@@ -85,7 +88,7 @@ def remux_high_quality_audio(
                 ffmpeg_bin=ffmpeg_bin,
             )
         except RuntimeError:
-            video = ["-vf", FRAME_SIZE_FILTER, *h264]
+            video = ["-vf", picture, *h264]
         if has_subtitles:
             inputs += ["-i", str(subtitle_srt)]
             maps += ["-map", "2:0"]
