@@ -242,9 +242,13 @@ def test_http_jobs_auth_and_full_lifecycle(http_job_env, monkeypatch: pytest.Mon
         assert len(worker.cleaned) == 1
 
         # Malformed overrides are refused without replacing the stored ones
-        for bad in ({"shot_id": "one", "speaker_id": "S"}, {"shot_id": None, "speaker_id": "S"}):
-            r_bad = client.post(f"/v1/jobs/{job_id}/render", headers=auth, json={"assignments": [bad]})
-            assert r_bad.status_code == 400 and "Invalid face_overrides" in r_bad.json()["error"]
+        for bad, error in (
+            ({"assignments": [{"shot_id": "one", "speaker_id": "S"}]}, "Invalid face_overrides"),
+            ({"assignments": [{"shot_id": None, "speaker_id": "S"}]}, "Invalid face_overrides"),
+            ({"nle_bundle": True, "enable_subtitles": False}, "enable_subtitles"),
+        ):
+            r_bad = client.post(f"/v1/jobs/{job_id}/render", headers=auth, json=bad)
+            assert r_bad.status_code == 400 and error in r_bad.json()["error"]
 
         # The stored face_overrides.json settles the ambiguous shot for later voice and render calls
         worker.rendered_jobs.clear()
@@ -404,3 +408,24 @@ def test_download_survives_the_job_being_deleted(http_job_env, monkeypatch: pyte
     monkeypatch.setattr(server_mod, "guess_content_type", _delete_job)
     r = httpx.get(f"{base_url}/v1/jobs/{job_id}/files/a.bin", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200 and r.content == b"x" * 100
+
+
+_ASSIGNMENTS = {"assignments": [{"shot_id": 1, "speaker_id": "SPEAKER_00", "track_id": 0}]}
+
+
+@pytest.mark.parametrize(
+    ("body", "overrides"),
+    [
+        ({**_ASSIGNMENTS, "nle_bundle": True}, _ASSIGNMENTS),
+        ({"face_overrides": _ASSIGNMENTS, "nle_bundle": True}, _ASSIGNMENTS),
+        ({"nle_bundle": True}, None),
+        ({}, {}),  # clears the stored overrides
+    ],
+)
+def test_render_options_in_the_body_keep_the_face_overrides(
+    http_job_env, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], overrides: dict[str, Any] | None
+) -> None:
+    base_url, token, _worker, store, _ = http_job_env
+    monkeypatch.setattr(store, "run_render", lambda _worker, **kwargs: kwargs)
+    r = httpx.post(f"{base_url}/v1/jobs/j/render", json=body, headers={"Authorization": f"Bearer {token}"})
+    assert r.json()["nle_bundle"] is ("nle_bundle" in body) and r.json()["face_overrides_obj"] == overrides

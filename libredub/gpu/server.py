@@ -298,17 +298,16 @@ def create_http_server(
                     raw = self._read_body_bytes()
                     if raw.strip():
                         body = json.loads(raw.decode("utf-8"))
-                        if isinstance(body, dict) and (
-                            "nle_bundle" in body
-                            or "burn_subtitles" in body
-                            or "no_subtitles" in body
-                            or "face_overrides" in body
-                        ):
-                            nle_bundle = parse_bool_flag(body.get("nle_bundle"), nle_bundle)
-                            burn_subtitles = parse_bool_flag(body.get("burn_subtitles"), burn_subtitles)
-                            no_subtitles = parse_bool_flag(body.get("no_subtitles"), no_subtitles)
-                            if body.get("face_overrides") is not None:
-                                face_overrides_obj = body["face_overrides"]
+                        # An empty object holds no options: it clears the stored overrides, as an empty list does.
+                        if isinstance(body, dict) and body:
+                            nle_bundle = parse_bool_flag(body.pop("nle_bundle", None), nle_bundle)
+                            burn_subtitles = parse_bool_flag(body.pop("burn_subtitles", None), burn_subtitles)
+                            no_subtitles = parse_bool_flag(body.pop("no_subtitles", None), no_subtitles)
+                            face_overrides_obj = body.pop("face_overrides", None)
+                            if "assignments" in body:
+                                face_overrides_obj = body
+                            elif body:
+                                raise JobError(400, f"Unknown keys in the render body: {', '.join(body)}")
                         else:
                             face_overrides_obj = body
                     out = store.run_render(
