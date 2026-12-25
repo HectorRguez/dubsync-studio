@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -142,6 +144,83 @@ def test_streaming_encoder_and_ffmpeg_rgb_decoder_roundtrip(tmp_path) -> None:
     assert len(decoded_slice) == 8
     assert np.array_equal(decoded_slice[0], decoded_all[5])
     assert np.array_equal(decoded_slice[-1], decoded_all[12])
+
+
+def _start_stub_encoder(monkeypatch, tmp_path, script: str):
+    from libredub.stage4_lipsync import gpu_tbdub
+
+    monkeypatch.setattr(gpu_tbdub, "_build_h264_encode_cmd", lambda *_a: ["sh", "-c", script])
+    return gpu_tbdub._StreamingVideoEncoder(tmp_path / "out.mp4", 256, 256)
+
+
+def _call_in_thread(fn) -> tuple[threading.Thread, list[BaseException]]:
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+@pytest.mark.parametrize("blocked_in", ["write", "finish"])
+def test_streaming_encoder_never_blocks_on_full_queue_when_ffmpeg_dies(monkeypatch, tmp_path, blocked_in) -> None:
+    ready = tmp_path / "ready"
+    enc = _start_stub_encoder(
+        monkeypatch, tmp_path, f"echo 'No space left on device' >&2; touch '{ready}'; exec sleep 60"
+    )
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)  # Larger than the pipe: the first frame blocks the writer
+
+    def _write_forever() -> None:
+        while True:
+            enc.write(frame)
+
+    if blocked_in == "write":
+        producer, errors = _call_in_thread(_write_forever)
+    else:
+        for _ in range(65):
+            enc.write(frame)
+        producer, errors = _call_in_thread(enc.finish)
+    deadline = time.monotonic() + 10.0
+    while not (ready.exists() and enc._q.full()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    enc._proc.kill()
+    producer.join(timeout=10.0)
+    assert not producer.is_alive()
+
+    assert "No space left on device" in str(errors[0])
+    if blocked_in == "write":
+        # Later spans keep flushing after the first failure
+        with pytest.raises(RuntimeError, match="No space left on device"):
+            _write_forever()
+        enc.abort()
+    enc._thread.join(timeout=10.0)
+    assert not enc._thread.is_alive()
+
+
+def test_streaming_encoder_abort_stops_writer_on_full_queue(monkeypatch, tmp_path) -> None:
+    enc = _start_stub_encoder(monkeypatch, tmp_path, "exec sleep 60")
+    for _ in range(65):
+        enc.write(np.zeros((256, 256, 3), dtype=np.uint8))
+    enc.abort()
+    enc._thread.join(timeout=10.0)
+    assert not enc._thread.is_alive()
+
+
+def test_streaming_encoder_survives_more_stderr_than_the_pipe_holds(monkeypatch, tmp_path) -> None:
+    enc = _start_stub_encoder(
+        monkeypatch, tmp_path, "echo 'bad frame' >&2; head -c 200000 /dev/zero >&2; cat >/dev/null; exit 1"
+    )
+    enc.write(np.zeros((256, 256, 3), dtype=np.uint8))
+    producer, errors = _call_in_thread(enc.finish)
+    producer.join(timeout=10.0)
+    enc._proc.kill()
+    assert not producer.is_alive()
+    assert "rc=1" in str(errors[0]) and "bad frame" in str(errors[0])
 
 
 def _frontal_crop_landmarks(bbox: list[int]) -> list[list[float]]:

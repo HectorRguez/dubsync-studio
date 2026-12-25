@@ -589,8 +589,19 @@ class _StreamingVideoEncoder:
         self._err: list[BaseException] = []
         self._write_s: float = 0.0
         self._closed = False
+        self._stderr = b""
+        self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
+        self._stderr_thread.start()
         self._thread = threading.Thread(target=self._writer_loop, daemon=True)
         self._thread.start()
+
+    def _stderr_loop(self) -> None:
+        assert self._proc.stderr is not None
+        self._stderr = self._proc.stderr.read()
+
+    def _wait_ffmpeg(self) -> tuple[int, str]:
+        self._stderr_thread.join()
+        return self._proc.wait(), self._stderr.decode("utf-8", errors="ignore")
 
     def _writer_loop(self) -> None:
         assert self._proc.stdin is not None
@@ -604,11 +615,15 @@ class _StreamingVideoEncoder:
                 self._write_s += time.monotonic() - tw0
             self._proc.stdin.close()
         except BaseException as exc:
-            self._err.append(exc)
             try:
                 self._proc.stdin.close()
             except Exception:
                 pass
+            _rc, stderr_out = self._wait_ffmpeg()
+            self._err.append(RuntimeError(f"Streaming {self.enc_name} writer failed: {exc} ({stderr_out[:200]})"))
+            # Keep draining until the sentinel so producers never stay blocked on a full queue
+            while fr is not None:
+                fr = self._q.get()
 
     def write(self, frame_rgb) -> None:
         if self._err:
@@ -622,11 +637,10 @@ class _StreamingVideoEncoder:
         t_wait0 = time.monotonic()
         self._q.put(None)
         self._thread.join()
-        stderr_out = self._proc.stderr.read().decode("utf-8", errors="ignore") if self._proc.stderr else ""
-        rc = self._proc.wait()
+        rc, stderr_out = self._wait_ffmpeg()
         exposed_s = time.monotonic() - t_wait0
         if self._err:
-            raise RuntimeError(f"Streaming {self.enc_name} writer failed: {self._err[0]} ({stderr_out[:200]})")
+            raise self._err[0]
         if rc != 0 or not self.out_path.exists() or self.out_path.stat().st_size <= 1000:
             raise RuntimeError(f"Streaming {self.enc_name} failed (rc={rc}): {stderr_out.strip()[:240]}")
         return self.enc_name, exposed_s
@@ -636,12 +650,12 @@ class _StreamingVideoEncoder:
             return
         self._closed = True
         try:
-            self._q.put_nowait(None)
+            self._proc.kill()
         except Exception:
             pass
         try:
-            self._proc.kill()
-        except Exception:
+            self._q.put(None, timeout=2.0)
+        except queue.Full:
             pass
         self._thread.join(timeout=2.0)
 
