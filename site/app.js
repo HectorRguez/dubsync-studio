@@ -55,23 +55,24 @@
       if (video.dataset.tried) wrap.classList.add('is-error');
     });
   }
-  const toggle = (video) => {
+  const toggle = (wrap, video) => {
     video.dataset.tried = '1';
-    if (video.paused || video.ended) video.play().catch(() => {}); else video.pause();
+    const failed = video.error;
+    if (failed) swap(wrap, video, video.src);
+    if (failed || video.paused || video.ended) video.play().catch(() => {}); else video.pause();
   };
 
   function swap(wrap, video, src) {
     const started = wrap.classList.contains('is-started');
-    const at = video.currentTime || 0;
+    const at = video.currentTime;
     const wasPlaying = !video.paused && !video.ended;
     wrap.classList.remove('is-error');
     video.src = src;
     if (!started) return;
-    video.addEventListener('loadedmetadata', () => {
-      video.currentTime = Math.min(at, Math.max(0, video.duration - 0.15));
-      if (wasPlaying) video.play().catch(() => {});
-    }, { once: true });
     video.load();
+    // Set before the metadata arrives, this is where the video will start, and currentTime already returns it.
+    video.currentTime = at;
+    if (wasPlaying) video.play().catch(() => {});
   }
 
   function syncThumb(group) {
@@ -105,7 +106,7 @@
     const setPlayLabels = () => playBtns.forEach((b) => b.setAttribute('aria-label', videoEl.paused ? 'Play' : 'Pause'));
     ['play', 'pause', 'ended'].forEach((ev) => videoEl.addEventListener(ev, setPlayLabels));
     setPlayLabels();
-    playBtns.forEach((b) => b.addEventListener('click', () => toggle(videoEl)));
+    playBtns.forEach((b) => b.addEventListener('click', () => toggle(stageEl, videoEl)));
 
     const total = () => (isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : fallbackDurS());
     const paint = () => {
@@ -126,16 +127,14 @@
     seekEl.addEventListener('input', () => {
       const ratio = Number(seekEl.value) / 1000;
       seekEl.style.setProperty('--p', ratio * 100 + '%');
-      if (isFinite(videoEl.duration)) videoEl.currentTime = ratio * videoEl.duration;
-      else curEl.textContent = clock(ratio * fallbackDurS());
+      videoEl.currentTime = ratio * total();
+      curEl.textContent = clock(videoEl.currentTime);
     });
     seekEl.addEventListener('change', () => {
       if (isFinite(videoEl.duration)) return;
-      const ratio = Number(seekEl.value) / 1000;
       stageEl.classList.add('is-started');
-      videoEl.addEventListener('loadedmetadata', () => { videoEl.currentTime = ratio * videoEl.duration; }, { once: true });
       videoEl.preload = 'metadata';
-      videoEl.load();
+      swap(stageEl, videoEl, videoEl.src);
     });
     muteBtn.setAttribute('aria-label', 'Mute');
     muteBtn.addEventListener('click', () => {
