@@ -153,6 +153,7 @@ def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatc
     [
         ("", [], "127.0.0.1:8080", "loopback-only"),
         ("", ["--host", "0.0.0.0", "--allow-insecure-no-auth"], "0.0.0.0:8080", "NONE"),
+        ("LIBREDUB_WORKER_TOKEN=s\nLIBREDUB_WORKER_PORT=9000\n", [], "0.0.0.0:9000", "token"),
     ],
 )
 def test_server_startup_line_names_address_and_access(
@@ -234,13 +235,11 @@ def test_server_uses_the_hourly_gpu_price_from_dotenv(
     monkeypatch.chdir(tmp_path)
     assert gpu_cost_usd(3600.0) == 0.4
 
-    (tmp_path / ".env").write_text("LIBREDUB_GPU_HOURLY_USD=36\nLIBREDUB_WORKER_TOKEN=remote\n", encoding="utf-8")
-    serve_http(port=0)
+    (tmp_path / ".env").write_text("LIBREDUB_GPU_HOURLY_USD=36\n", encoding="utf-8")
+    server_mod.main(["--port", "0"])
     assert gpu_cost_usd(100.0) == 1.0
-    started = capsys.readouterr().out
-    assert "usd_per_hour=36.0" in started
-    assert "http://127.0.0.1:" in started  # the token in .env does not open the server to the network
+    assert "usd_per_hour=36.0" in capsys.readouterr().out
 
     env["LIBREDUB_GPU_HOURLY_USD"] = "$0.40"
     with pytest.raises(ValueError, match="LIBREDUB_GPU_HOURLY_USD must be a number"):
-        serve_http(port=0)
+        server_mod.main(["--port", "0"])
