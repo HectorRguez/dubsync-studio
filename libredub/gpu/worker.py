@@ -90,6 +90,7 @@ class LibreDubWorker:
 
     def shutdown(self) -> None:
         if self._drama3_engine is not None:
+            self._drama3_engine.closed = True  # a request still running in another thread must not restart it
             self._drama3_engine.unload()
         self._free_local_torch()
         shutil.rmtree(self._base_tmp, ignore_errors=True)

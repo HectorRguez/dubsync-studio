@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -185,42 +186,77 @@ def test_create_gpu_client_error_when_no_cuda_or_worker_url(monkeypatch: pytest.
 
 
 @pytest.mark.parametrize(
-    "ending",
+    ("start", "ending", "exit_code"),
     [
-        "raise RuntimeError('voice failed')",
+        ("cli.main(['voice', '.', '--script', '.', '--out', '.'])", "raise RuntimeError('voice failed')", 1),
         # SIGTERM does not wait for work in other threads
-        "ThreadPoolExecutor().submit(time.sleep, 20); signal.raise_signal(signal.SIGTERM)",
+        (
+            "cli.main(['voice', '.', '--script', '.', '--out', '.'])",
+            "ThreadPoolExecutor().submit(time.sleep, 20); signal.raise_signal(signal.SIGTERM)",
+            143,
+        ),
+        ("server_mod.main([])", "signal.raise_signal(signal.SIGINT)", -signal.SIGINT),
+        ("server_mod.main([])", "signal.raise_signal(signal.SIGTERM)", 143),
+        # A closed terminal sends SIGHUP, which nohup ignores
+        ("signal.signal(signal.SIGHUP, signal.SIG_DFL); server_mod.main([])", "signal.raise_signal(signal.SIGHUP)", 129),
+        (
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN); server_mod.main([])",
+            "signal.raise_signal(signal.SIGHUP); signal.raise_signal(signal.SIGTERM)",
+            143,
+        ),
     ],
 )
-def test_local_voice_run_stops_its_voice_server_when_it_ends(tmp_path: Path, ending: str) -> None:
+def test_worker_process_stops_its_voice_server_when_it_ends(
+    tmp_path: Path, start: str, ending: str, exit_code: int
+) -> None:
+    voice_server = tmp_path / "audiocpp_server"
+    voice_server.write_text('#!/bin/sh\necho $$ >> "$0.pids"\nexec sleep 20\n', encoding="utf-8")
+    voice_server.chmod(0o755)
     code = f"""
-import signal, subprocess, sys, time
+import signal, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 import libredub.cli as cli
 import libredub.gpu.client as client_mod
+import libredub.gpu.server as server_mod
 import libredub.gpu.worker as worker_mod
+import libredub.stage3_voice.gpu_drama3 as drama3_mod
 from libredub.gpu.profile import build_gpu_profile
 
 sys.modules["torch"] = None
 client_mod._has_local_cuda = lambda: True
 worker_mod.detect_gpu_profile = lambda: build_gpu_profile(name="GPU", total_vram_gib=32.0, cc_major=12, cc_minor=0)
+drama3_mod._wait_http_ready = lambda *_a, **_k: None
 
-def voice(_video, _script, _out, settings):
-    worker = client_mod.create_gpu_client(settings)._worker
-    server = subprocess.Popen(["sleep", "20"], stdout=subprocess.DEVNULL, start_new_session=True)
-    worker._drama3_engine._proc = server
-    print(server.pid, worker._base_tmp, file=sys.__stdout__, flush=True)
+def voice(worker):
+    engine = worker._drama3_engine
+    engine.server_bin = engine.model_path = {str(voice_server)!r}
+    engine.port = 0
+
+    def request():
+        while True:  # a voice request restarts a server that stopped
+            engine.ensure_awake()
+            time.sleep(0.01)
+
+    threading.Thread(target=request, daemon=True).start()
+    while not engine.is_awake:
+        time.sleep(0.01)
+    print(worker._base_tmp, file=sys.__stdout__, flush=True)
     {ending}
 
-cli.run_voice_stage = voice
-cli.main(["voice", ".", "--script", ".", "--out", "."])
+cli.run_voice_stage = lambda _video, _script, _out, settings: voice(client_mod.create_gpu_client(settings)._worker)
+server_mod.create_http_server = lambda *_a, worker, **_k: SimpleNamespace(
+    serve_forever=lambda: voice(worker), server_close=lambda: None
+)
+{start}
 """
     env = {**os.environ, "LIBREDUB_MODELS_DIR": str(tmp_path), "LIBREDUB_WORKER_URL": ""}
     run = subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True, timeout=10)
-    pid, staged = run.stdout.splitlines()[-1].split(" ", 1)
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid), 0)
-    assert not Path(staged).exists()
+    assert run.returncode == exit_code
+    for pid in Path(f"{voice_server}.pids").read_text(encoding="utf-8").split():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+    assert not Path(run.stdout.splitlines()[-1]).exists()
 
 
 def test_server_uses_the_hourly_gpu_price_from_dotenv(

@@ -236,6 +236,16 @@ def _has_local_cuda() -> bool:
         return False
 
 
+def shut_down_on_signals(worker: Any) -> None:
+    def _on_signal(signum: int, _frame: object) -> None:
+        worker.shutdown()
+        os._exit(128 + signum)  # sys.exit() would first wait for running model and download threads
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) != signal.SIG_IGN:  # nohup ignores SIGHUP
+            signal.signal(signum, _on_signal)
+
+
 def create_gpu_client(settings: Settings) -> GPUClient:
     """Create the single-GPU client (HTTP worker if configured, else local in-process GPU)."""
     if settings.worker_url:
@@ -248,14 +258,9 @@ def create_gpu_client(settings: Settings) -> GPUClient:
         from libredub.gpu.worker import LibreDubWorker
 
         worker = LibreDubWorker()
-
-        def _on_sigterm(signum: int, _frame: object) -> None:
-            worker.shutdown()
-            os._exit(128 + signum)  # sys.exit() would first wait for running model and download threads
-
         # `audiocpp_server` runs detached and would keep its VRAM after this process exits.
         atexit.register(worker.shutdown)
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        shut_down_on_signals(worker)
         worker.startup()
         return GPUClient(_worker=worker, backend_name="local_gpu")
     raise RuntimeError(

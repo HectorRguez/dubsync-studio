@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from libredub.config import _load_dotenv
+from libredub.gpu.client import shut_down_on_signals
 from libredub.gpu.jobs import (
     JobError,
     JobStore,
@@ -350,6 +351,7 @@ def serve_http(host: str | None = None, port: int = 8080, *, allow_insecure_no_a
             "Set LIBREDUB_WORKER_TOKEN or bind 127.0.0.1."
         )
     worker = LibreDubWorker()
+    shut_down_on_signals(worker)
     worker.startup()
     httpd = create_http_server(bind_host, port, worker=worker, token=token)
     print(

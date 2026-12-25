@@ -106,6 +106,7 @@ class AudioCppDrama3Engine:
     top_p: float = 0.85
     top_k: int = 4097
     state: str = "unloaded"
+    closed: bool = False
     _proc: subprocess.Popen[Any] | None = field(default=None, init=False, repr=False)
 
     @classmethod
@@ -191,6 +192,8 @@ class AudioCppDrama3Engine:
             raise FileNotFoundError(f"Drama 3 GGUF model not found: {self.model_path}")
 
         self.unload()
+        if self.closed:
+            raise RuntimeError("The worker is shutting down")
         voice_dir = self.voice_dir or Path("/tmp/libredub_audiocpp_voices")
         voice_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = Path(f"/tmp/libredub_audiocpp_drama3_{self.port}.json")
