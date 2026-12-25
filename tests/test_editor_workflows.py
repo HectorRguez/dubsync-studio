@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import resource
 import subprocess
 import wave
 import zipfile
@@ -23,6 +24,7 @@ from libredub.common.nle_bundle import (
 from libredub.common.script_vtt import parse_dub_script_vtt
 from libredub.stage4_lipsync.gpu_composite import _build_straight_alpha_frame
 from libredub.stage4_lipsync.gpu_tbdub import _encode_rgba_frames_prores4444
+from libredub.stage4_lipsync.remux import remux_high_quality_audio
 from libredub.types import AlignedClip, SpeechSegment
 
 
@@ -327,3 +329,36 @@ def test_proxy_and_normalized_video_sizes(
     proxy = transcode_director_proxy(src, tmp_path / "proxy.mp4")
     sizes = [(info.width, info.height) for info in map(probe_video_stream_info, (proxy, normalized))]
     assert sizes == [expected_proxy, expected_normalized]
+
+
+@pytest.mark.parametrize("burn_subtitles", [False, True])
+def test_final_mp4_from_a_codec_mp4_cannot_hold(tmp_path: Path, burn_subtitles: bool) -> None:
+    source = tmp_path / "screen.webm"
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=161x91:r=25:d=0.4", "-c:v", "libvpx", str(source)])
+    srt = tmp_path / "subtitles.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:00,400\nHola\n", encoding="utf-8")
+    final = remux_high_quality_audio(
+        source,
+        _make_sine_wav(tmp_path / "dub.wav", dur_s=0.4),
+        tmp_path / "final_dubbed.mp4",
+        subtitle_srt=srt,
+        burn_subtitles=burn_subtitles,
+        subtitle_lang="es",
+    )
+    streams = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(final)], text=True
+    )
+    assert streams.split() == (["h264", "aac"] if burn_subtitles else ["h264", "aac", "mov_text"])
+
+
+def test_final_mp4_is_not_recompressed_when_the_disk_is_full(tmp_path: Path) -> None:
+    source = tmp_path / "lipsynced.mp4"
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=0.4", "-c:v", "libx264", "-qp", "1", "-g", "1", str(source)])
+    dub = _make_sine_wav(tmp_path / "dub.wav", dur_s=0.4)
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (source.stat().st_size * 3 // 4, limits[1]))  # stands in for the disk
+    try:
+        with pytest.raises(RuntimeError, match="FFmpeg failed"):
+            remux_high_quality_audio(source, dub, tmp_path / "final_dubbed.mp4")
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)

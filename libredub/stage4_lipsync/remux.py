@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from libredub.common.ffmpeg import run_ffmpeg
+from libredub.common.ffmpeg import EVEN_SIZE_FILTER, run_ffmpeg
 
 ISO639_1_TO_2: dict[str, str] = {
     "en": "eng",
@@ -52,7 +53,8 @@ def remux_high_quality_audio(
 ) -> Path:
     """Remux lip-synced video with 48 kHz stereo 192k AAC dubbed audio and optional subtitles.
 
-    - Default (`burn_subtitles=False`): copies video frames (`-c:v copy`) with zero re-encoding.
+    - Default (`burn_subtitles=False`): copies video frames (`-c:v copy`) with zero re-encoding, or
+      re-encodes them with `libx264` when MP4 cannot hold the source codec (ProRes, VP8).
       When `subtitle_srt` is provided, soft-muxes a selectable MP4 `mov_text` subtitle track
       tagged with its ISO-639-2 language code.
     - Burn-in (`burn_subtitles=True`): renders styled captions directly into the video via
@@ -67,7 +69,7 @@ def remux_high_quality_audio(
 
     inputs = ["-i", str(video_path), "-i", str(audio_path)]
     maps = ["-map", "0:v:0", "-map", "1:a:0"]
-    video = ["-c:v", "copy"]
+    h264 = ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
     subtitles: list[str] = []
     shortest = ["-shortest"]
     if has_subtitles and burn_subtitles:
@@ -77,13 +79,21 @@ def remux_high_quality_audio(
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
             "BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=24"
         )
-        video = ["-vf", f"subtitles='{escaped_srt}':force_style='{force_style}'"]
-        video += ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
-    elif has_subtitles:
-        inputs += ["-i", str(subtitle_srt)]
-        maps += ["-map", "2:0"]
-        subtitles = ["-c:s", "mov_text", "-metadata:s:s:0", f"language={normalize_iso639_2(subtitle_lang)}"]
-        shortest = []
+        video = ["-vf", f"{EVEN_SIZE_FILTER},subtitles='{escaped_srt}':force_style='{force_style}'", *h264]
+    else:
+        video = ["-c:v", "copy"]
+        try:  # does MP4 accept this codec? One frame is enough to know, and nothing is written
+            run_ffmpeg(
+                ["-i", str(video_path), "-map", "0:v:0", *video, "-frames:v", "1", "-f", "mp4", os.devnull],
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        except RuntimeError:
+            video = ["-vf", EVEN_SIZE_FILTER, *h264]
+        if has_subtitles:
+            inputs += ["-i", str(subtitle_srt)]
+            maps += ["-map", "2:0"]
+            subtitles = ["-c:s", "mov_text", "-metadata:s:s:0", f"language={normalize_iso639_2(subtitle_lang)}"]
+            shortest = []
 
     audio = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     output = ["-movflags", "+faststart", *shortest, str(output_mp4)]
