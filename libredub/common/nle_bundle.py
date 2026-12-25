@@ -67,7 +67,7 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate,duration:stream_side_data=rotation:format=duration",
+        "stream=width,height,avg_frame_rate,r_frame_rate,duration:stream_side_data=rotation:format=duration",
         "-of",
         "json",
         str(video_path),
@@ -81,8 +81,11 @@ def probe_video_stream_info(video_path: Path, *, ffprobe_bin: str = "ffprobe") -
     h = int(st["height"])
     if any(sd.get("rotation", 0) % 180 == 90 for sd in st.get("side_data_list", [])):
         w, h = h, w  # phones store portrait video as rotated landscape frames
-    num, den = map(int, st["avg_frame_rate"].split("/"))
-    if num <= 0 or den <= 0 or (num / den) > 240.0:
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        num, den = map(int, st[key].split("/"))
+        if num > 0 and den > 0 and num / den <= 240.0:
+            break
+    else:
         num, den = 25, 1
 
     dur_raw = data.get("format", {}).get("duration") or st.get("duration") or 0.0

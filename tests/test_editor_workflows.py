@@ -295,6 +295,13 @@ def test_probe_reports_a_rotated_phone_video_as_displayed(tmp_path: Path) -> Non
     assert (info.width, info.height) == (180, 320)
 
 
+def test_probe_uses_the_stream_rate_when_there_is_no_average(tmp_path: Path) -> None:
+    clip = tmp_path / "one_frame.ts"
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc=s=64x64:r=30", "-frames:v", "1", "-c:v", "libx264", str(clip)])
+    # FFmpeg reports the field rate here: twice the real rate, so every source frame still falls on a timeline frame
+    assert probe_video_stream_info(clip).fps == 60
+
+
 def test_vertical_9x16_longest_edge_proxy_scaling(tmp_path: Path) -> None:
     vert_src = _make_test_mp4(tmp_path / "vert.mp4", w=720, h=1280, fps="30/1", dur_s=0.4)
     proxy = transcode_director_proxy(vert_src, tmp_path / "vert_proxy.mp4")
