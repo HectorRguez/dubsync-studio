@@ -77,7 +77,20 @@ def test_anchor_locale_and_gender_resolution() -> None:
             "|BBC English|Queen's English|King’s English|not American, British|not American but British|non-rhotic British",
         ),
         ("es", "es-ES", "es|Spanish|Castellano|España|Madrid|Iberian|es_ES|Platinum blonde voice"),
-        ("es", "es-419", "Latino|LATAM|Mexican|México|es-MX|es_419|CDMX|Colombian|Cuban|Afrocaribeño|Caribbean|Mexican with a Siberian edge"),
+        (
+            "es",
+            "es-ES",
+            "es-ES|Castellano de Madrid|Spain, not Latin American|Castellano, no latino|Castellano neutro, sin acento latino"
+            "|Castellano (not Latin American)",
+        ),
+        (
+            "es",
+            "es-419",
+            "Latino|LATAM|Mexican|México|es-MX|es_419|CDMX|Colombian|Cuban|Afrocaribeño|Caribbean|Mexican with a Siberian edge"
+            "|es-AR|es_CO|Castellano rioplatense|Castellano argentino|Porteño|Venezolano|Ecuatoriano|Puerto Rican|Dominican"
+            "|Honduran|Costa Rican|South American|Hispanoamérica|Mexican, not Castilian|Mexicano sin acento de Madrid",
+        ),
+        ("es-AR", "es-419", "Castellano rioplatense|Castellano"),
     ],
 )
 def test_accent_hints_match_words_not_substrings(lang: str, locale: str, accents: str) -> None:

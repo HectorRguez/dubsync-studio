@@ -40,13 +40,15 @@ _BASE_LANG_DEFAULTS: dict[str, str] = {
 }
 
 # Hints match from the start of a word, so "Mexican" counts as "mexic" but "Siberian" is not "iberian".
+# "Castellano" is no hint: it is also what Argentinians call their Spanish.
 _ES_SPAIN_RE = re.compile(
-    r"\b(spain|españa|espana|castilian|castellano|madrid|iberian|peninsular|es-es)",
+    r"\b(spain|españa|espana|castilian|madrid|iberian|peninsular|es-es)",
     re.IGNORECASE,
 )
 _ES_LATAM_RE = re.compile(
-    r"\b(latam|latin|mexic|méxic|colomb|argentin|chile|peru|perú|venezuel|ecuador|uruguay|paraguay|boliv|guatemal"
-    r"|(afro)?(cuba|carib)|(419|(cd)?mx)\b)",
+    r"\b(latam|latin|\w*am[eé]ric|mexic|méxic|colomb|argentin|chile|peru|perú|venezuel|venezol|ecuador|ecuatorian|uruguay"
+    r"|paraguay|boliv|guatemal|hondur|nicarag|salvador|panam|costa ric|costarric|dominican|puerto ric|puertorri"
+    r"|rioplatense|porteñ|(afro)?(cuba|carib)|(419|(cd)?mx|es-(?!es)[a-z]{2})\b)",
     re.IGNORECASE,
 )
 # The first region named wins. "English" alone is no hint: with tgt=en it only names the language.
