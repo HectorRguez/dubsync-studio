@@ -108,13 +108,6 @@ def handle_rpc(action: str, payload: dict[str, Any], worker: LibreDubWorker) -> 
             "stats": _to_json_safe(stats),
         }
 
-    if act == "reset_timeline":
-        worker.reset_timeline()
-        return {"ok": True}
-
-    if act == "get_timeline":
-        return {"ok": True, "events": _to_json_safe(worker.get_timeline())}
-
     if act == "preload":
         return {"ok": True, "scheduled": worker.preload_engine(str(payload.get("target") or ""))}
 

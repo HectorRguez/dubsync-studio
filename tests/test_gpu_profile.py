@@ -177,7 +177,7 @@ def test_worker_24gb_runs_openvoice_on_cpu_when_drama3_is_hot(
     unloaded: list[bool] = []
 
     class _FakeDrama3:
-        def unload(self, _rec: Any) -> None:
+        def unload(self) -> None:
             unloaded.append(True)
 
     class _Converter:

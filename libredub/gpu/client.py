@@ -27,8 +27,7 @@ class GPUClient:
     _worker: Any = None
 
     def _rpc(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        base = self.worker_url.rstrip("/")
-        url = base if base.endswith("/rpc") else f"{base}/rpc"
+        url = f"{self.worker_url}/rpc"
         headers = {"Content-Type": "application/json"}
         if self.worker_token:
             headers["Authorization"] = f"Bearer {self.worker_token}"
@@ -171,23 +170,6 @@ class GPUClient:
         }
         out = self._rpc_with_staged_video("render", payload, "video_b64", video_bytes)
         return _b64d(out["mp4_b64"]), dict(_from_json_safe(out["stats"]))
-
-    def reset_timeline(self) -> None:
-        if self._worker is not None:
-            self._worker.reset_timeline()
-            return
-        try:
-            self._rpc("reset_timeline", {})
-        except Exception:
-            pass
-
-    def get_timeline(self) -> list[dict[str, Any]]:
-        if self._worker is not None:
-            return self._worker.get_timeline()
-        try:
-            return list(self._rpc("get_timeline", {}).get("events") or [])
-        except Exception:
-            return []
 
     def preload(self, target: str) -> bool:
         """Hint the worker to asynchronously warm an engine (`drama3` or `tbdub`) while CPU/API stages run."""

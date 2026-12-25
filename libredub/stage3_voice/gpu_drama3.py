@@ -19,8 +19,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from libredub.gpu.timeline import GanttRecorder
-
 if TYPE_CHECKING:
     from libredub.gpu.profile import GPUProfile
 
@@ -182,7 +180,7 @@ class AudioCppDrama3Engine:
             str(log_path),
         ]
 
-    def ensure_awake(self, recorder: GanttRecorder, *, timeout_s: float = 180.0) -> None:
+    def ensure_awake(self, *, timeout_s: float = 180.0) -> None:
         if self._proc is not None and self._proc.poll() is None and self.state == "awake":
             return
         if not Path(self.server_bin).exists():
@@ -190,7 +188,7 @@ class AudioCppDrama3Engine:
         if not Path(self.model_path).exists():
             raise FileNotFoundError(f"Drama 3 GGUF model not found: {self.model_path}")
 
-        self.unload(recorder)
+        self.unload()
         voice_dir = self.voice_dir or Path("/tmp/libredub_audiocpp_voices")
         voice_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = Path(f"/tmp/libredub_audiocpp_drama3_{self.port}.json")
@@ -200,37 +198,25 @@ class AudioCppDrama3Engine:
         env = dict(os.environ)
         env["AUDIOCPP_PERF_MODE"] = str(self.perf_mode)
         cmd = self.build_command(cfg_path, log_path)
-        with recorder.span(
-            stage="Stage 3 Voice",
-            sub_stage="Cold start audio.cpp Drama 3",
-            engine="audiocpp_drama3",
-            phase="load",
-        ):
-            self._proc = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            _wait_http_ready(
-                f"{self.base_url}/health",
-                timeout_s=timeout_s,
-                proc=self._proc,
-                log_path=log_path,
-            )
+        self._proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _wait_http_ready(
+            f"{self.base_url}/health",
+            timeout_s=timeout_s,
+            proc=self._proc,
+            log_path=log_path,
+        )
         self.state = "awake"
 
-    def unload(self, recorder: GanttRecorder) -> None:
+    def unload(self) -> None:
         if self._proc is None:
             return
-        with recorder.span(
-            stage="Swap",
-            sub_stage="Unload audio.cpp Drama 3",
-            engine="audiocpp_drama3",
-            phase="unload",
-        ):
-            _stop_proc_group(self._proc)
-            self._proc = None
-            self.state = "unloaded"
-            time.sleep(0.5)
+        _stop_proc_group(self._proc)
+        self._proc = None
+        self.state = "unloaded"
+        time.sleep(0.5)
