@@ -270,7 +270,7 @@ def classify_shots_by_asd(
       - `score >= asd_active_thresh` and leads any runner-up by `>= clear_margin` -> direct track match.
       - `top_score <= asd_silent_thresh` -> nobody on screen is speaking (cutaway / B-roll / off-screen) -> skip (`None`).
       - Gray zone (`asd_silent_thresh < top_score < asd_active_thresh`), close multi-face tie, track
-        collision between two speakers, missing `asd_scores`, or genuine simultaneous crosstalk
+        collision between two speakers, missing `asd_scores` (older jobs), or genuine simultaneous crosstalk
         (`>=2` speakers overlapping by `>= crosstalk_min_frames` with `>=2` active faces) -> escalate
         ONLY that shot to `ambiguous_candidates` for the calling agent's `face_overrides.json`.
       - Shots under `MIN_ESCALATION_FRAMES` never escalate: what Light-ASD cannot settle is skipped (`None`).
@@ -295,7 +295,7 @@ def classify_shots_by_asd(
         tracks = c["tracks"]
         active_spks = c["active_speakers"]
 
-        # Tracks have no scores when the vocals track or Light-ASD was unavailable: leave the shot to the calling agent.
+        # Only a raw_tracks.json saved by an older version can lack scores: leave the shot to the calling agent.
         if any(not tr.get("asd_scores") for tr in tracks):
             _escalate_or_skip(c)
             continue
