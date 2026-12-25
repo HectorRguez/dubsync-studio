@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -11,6 +13,7 @@ from libredub.stage1_prepare.gpu_active_speaker import (
     _compute_mfcc_13,
     _extract_tracks_and_asd_gpu,
     _keyframe_dims,
+    _LightASDScorer,
     _layout_track_labels,
     _pick_keyframe_rel,
 )
@@ -166,6 +169,27 @@ def test_compute_mfcc_13_returns_expected_frame_shape() -> None:
         [19.478, 19.51, 2.644, -13.184, -26.179, -32.508, -28.699, -17.654, -2.376, 10.798, 18.874, 18.701, 12.379],
         atol=0.01,
     )
+
+
+@pytest.mark.parametrize("n_frames", [60, 3710])
+def test_score_track_batches_long_tracks_and_keeps_frame_order(n_frames: int) -> None:
+    torch = pytest.importorskip("torch")
+    batch_frames: list[int] = []
+
+    def _forward_av(aud, vid):
+        batch_frames.append(vid.shape[0] * vid.shape[1])
+        return vid[:, :, 0, 0].reshape(-1) + aud[:, ::4, 0].reshape(-1)
+
+    scorer = object.__new__(_LightASDScorer)
+    scorer.device = "cpu"
+    scorer.net = SimpleNamespace(model=SimpleNamespace(forward_av=_forward_av), lossAV=torch.nn.Identity())
+    ramp = np.arange(n_frames)
+    # 0..249 fits the uint8 crops; the audio carries the rest of the frame index
+    crops = np.broadcast_to((ramp % 250).astype(np.uint8)[:, None, None], (n_frames, 112, 112)).copy()
+    mfcc = np.repeat((ramp - ramp % 250).astype(np.float32), 4)[:, None].repeat(13, axis=1)
+    scores = scorer.score_track(mfcc, crops)
+    assert np.allclose(scores[2:-2], ramp[2:-2])
+    assert max(batch_frames) <= 1500
 
 
 def test_decode_retinaface_detections_boxes_and_5pt_landmarks() -> None:

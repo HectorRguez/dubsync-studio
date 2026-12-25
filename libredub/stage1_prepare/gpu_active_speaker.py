@@ -18,6 +18,8 @@ from libredub.stage1_prepare.gpu_tracking import (
 
 # Longest video (3 min at 25 fps) whose detector-size grayscale frames stay in RAM: ~1 GB at 640x352.
 _MAX_RAM_GRAY_FRAMES = 4500
+# Light-ASD frames per GPU batch: each full-size activation takes 0.28 GiB, and four are alive at the peak.
+_MAX_ASD_BATCH_FRAMES = 1500
 _TRACK_PALETTE = (
     (0, 230, 255),
     (80, 255, 110),
@@ -209,11 +211,10 @@ class _LightASDScorer:
                 step_v = dur_s * 25
                 step_a = dur_s * 100
                 n_full = t_len // step_v
-                batches: list[tuple[np.ndarray, np.ndarray]] = []
-                if n_full:
-                    full_a = aud[: n_full * step_a].reshape(n_full, step_a, 13)
-                    full_v = vid[: n_full * step_v].reshape(n_full, step_v, 112, 112)
-                    batches.append((full_a, full_v))
+                full_a = aud[: n_full * step_a].reshape(n_full, step_a, 13)
+                full_v = vid[: n_full * step_v].reshape(n_full, step_v, 112, 112)
+                per = _MAX_ASD_BATCH_FRAMES // step_v
+                batches = [(full_a[i : i + per], full_v[i : i + per]) for i in range(0, n_full, per)]
                 if t_len % step_v:
                     batches.append((aud[None, n_full * step_a :], vid[None, n_full * step_v :]))
 
