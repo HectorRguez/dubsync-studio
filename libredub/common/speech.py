@@ -34,23 +34,13 @@ def get_speech_pace(target_lang: str) -> float:
 
 
 def estimate_speech_units(text: str, target_lang: str) -> float:
-    """Estimate spoken syllables/morae/characters (plus internal pauses and vocal tags) for `text`."""
+    """Estimate spoken syllables/morae/characters (plus internal pauses) for `text`, leaving out vocal tags."""
     rate = get_speech_pace(target_lang)
     lang = (target_lang or "").lower()
 
-    tag_units = 0.0
-    for m in _ANGLE_TAG_RE.finditer(text or ""):
-        tag = _MULTI_SPACE_RE.sub(" ", m.group(1)).strip().lower()
-        if tag == "laugh":
-            tag_units += 0.55 * rate
-        elif tag in ("chuckle", "sigh", "gasp"):
-            tag_units += 0.40 * rate
-        elif tag in ("breath", "short pause"):
-            tag_units += 0.25 * rate
-
     plain = strip_vocal_tags(text or "")
     if not plain:
-        return tag_units
+        return 0.0
 
     inner = plain.rstrip(" .!?…\"'”’)]")
     comma_count = inner.count(",") + inner.count(";")
@@ -69,4 +59,4 @@ def estimate_speech_units(text: str, target_lang: str) -> float:
                 syls -= 1
             spoken += max(1, syls)
 
-    return max(1.0, round(spoken + pause_units + tag_units, 1))
+    return max(1.0, round(spoken + pause_units, 1))

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -208,21 +209,12 @@ _VOCAL_TAG_OVERHEAD_S: dict[str, float] = {
 
 def _flag_mismatched_takes(takes: Sequence[_Take], target_lang: str) -> list[dict]:
     """Describe the takes that leave long dead air or would need an unnatural speed-up."""
-    base_rate = get_speech_pace(target_lang)
-    units = {t.batch.index: estimate_speech_units(t.batch.text, target_lang) for t in takes}
-    rate_samples: dict[str, list[float]] = {}
-    for t in takes:
-        if t.duration_s >= 0.45 and units[t.batch.index] >= 2.0:
-            rate_samples.setdefault(t.batch.speaker_id, []).append(units[t.batch.index] / t.duration_s)
-    voice_rate = {
-        spk: round(max(base_rate * 0.65, min(base_rate * 1.45, sorted(rates)[len(rates) // 2])), 2)
-        for spk, rates in rate_samples.items()
-        if len(rates) >= 2
-    }
-
     flagged: list[dict] = []
     for t in takes:
         b = t.batch
+        units = estimate_speech_units(b.text, target_lang)
+        if not units:
+            continue  # only vocal tags: there are no words to add or cut
         target_s = max(0.25, b.duration)
         tags = [m.group(1).lower() for m in _VOCAL_TAG_RE.finditer(b.text or "")]
         tag_overhead_s = sum(_VOCAL_TAG_OVERHEAD_S.get(tag, 0.35) for tag in tags)
@@ -237,16 +229,22 @@ def _flag_mismatched_takes(takes: Sequence[_Take], target_lang: str) -> list[dic
             direction = "tighten"
         else:
             continue
-        rate = voice_rate.get(b.speaker_id, base_rate)
+        # Add or cut words at the pace of this very take, so the target always agrees with the direction.
+        words_s = t.duration_s - tag_overhead_s
+        if direction == "expand":
+            # A take cut short, or a laugh shorter than its allowance, measures faster than anyone speaks.
+            words_s = max(words_s, units / get_speech_pace(target_lang))
+        units_per_s = units / words_s
+        round_away = math.floor if direction == "tighten" else math.ceil
         entry: dict[str, object] = {
             "batch_index": b.index,
             "speaker_id": b.speaker_id,
             "direction": direction,
             "target_s": target_s,
             "actual_s": t.duration_s,
-            "voice_units_per_s": rate,
-            "target_units": max(2, int(round(max(0.25, target_s - tag_overhead_s) * rate))),
-            "current_units": units[b.index],
+            "voice_units_per_s": round(units_per_s, 2),
+            "target_units": max(1, round_away(units + units_per_s * (target_s - t.duration_s))),
+            "current_units": units,
             "source_text": " ".join(s.text.strip() for s in b.segments if (s.text or "").strip()),
             "current_text": b.text,
             "delivery_style": b.delivery_style,

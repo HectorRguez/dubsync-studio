@@ -25,6 +25,7 @@ from libredub.stage3_voice.timing import (
     trim_tts_silence,
     wav_duration,
 )
+from libredub.stage3_voice.synthesize import _flag_mismatched_takes, _Take
 from libredub.types import AlignedClip, SpeechSegment
 
 
@@ -55,7 +56,7 @@ def _append_tone(path: Path, tone_s: float) -> Path:
 
 def test_vocal_tag_stripping_and_speech_units() -> None:
     assert strip_vocal_tags("¡Hola! <chuckle> ¿Qué tal?") == "¡Hola! ¿Qué tal?"
-    assert estimate_speech_units("Hello <laugh> world", "en") > estimate_speech_units("Hello world", "en")
+    assert estimate_speech_units("Hello <laugh> world", "en") == estimate_speech_units("Hello world", "en") == 3.0
 
 
 def test_coalesce_tts_batches_and_drama3_tag_mapping() -> None:
@@ -249,9 +250,13 @@ def test_bundled_native_anchors_catalog_and_zero_fallback() -> None:
         )
 
 
-def test_vocal_tag_time_is_not_flagged_as_overlong() -> None:
-    from libredub.stage3_voice.synthesize import _Take, _flag_mismatched_takes
+@pytest.mark.parametrize("take_s", [1.0, 4.0])
+def test_line_without_words_is_not_flagged(take_s: float) -> None:
+    (batch,) = coalesce_tts_batches([SpeechSegment(index=0, start=0.0, end=2.0, text="<laugh>")])
+    assert _flag_mismatched_takes([_Take(batch, Path("/tmp/x.wav"), take_s)], "es") == []
 
+
+def test_vocal_tag_time_is_not_flagged_as_overlong() -> None:
     # A short line with a <chuckle> tag (2.83s vs 2.20s window) should NOT be over-flagged to tighten
     chuckle_batch = TTSBatch(
         index=5,
@@ -265,3 +270,25 @@ def test_vocal_tag_time_is_not_flagged_as_overlong() -> None:
     )
     flagged = _flag_mismatched_takes([_Take(chuckle_batch, Path("/tmp/x.wav"), 2.83)], "es")
     assert flagged == []
+
+
+@pytest.mark.parametrize(
+    ("text", "take_s", "direction", "rate", "current", "target"),
+    [
+        ("Buenos días, vengo por el paquete.", 1.4, "expand", 6.9, 11.0, 16),
+        ("Buenos días, vengo por el paquete.", 2.8, "tighten", 3.93, 11.0, 7),  # a slow speaker's only line
+        ("<laugh> Buenos días, vengo por el paquete.", 3.65, "tighten", 3.93, 11.0, 4),
+        ("Buenos días.", 1.2, "expand", 2.5, 3.0, 5),  # a slow speaker
+        ("Buenos días.", 2.6, "tighten", 1.15, 3.0, 2),
+        ("<laugh> Hola amigos míos", 1.5, "expand", 6.9, 6.0, 10),
+        ("<laugh> Hola amigos míos", 0.8, "expand", 6.9, 6.0, 15),  # a laugh shorter than its usual time
+        ("Hola amigos míos", 0.2, "expand", 6.9, 6.0, 19),  # a take cut short
+    ],
+)
+def test_timing_report_target_agrees_with_direction(
+    text: str, take_s: float, direction: str, rate: float, current: float, target: int
+) -> None:
+    (batch,) = coalesce_tts_batches([SpeechSegment(index=0, start=0.0, end=2.0, text="source", translated_text=text)])
+    (entry,) = _flag_mismatched_takes([_Take(batch, Path("/tmp/x.wav"), take_s)], "es")
+    assert (entry["direction"], entry["voice_units_per_s"]) == (direction, rate)
+    assert (entry["current_units"], entry["target_units"]) == (current, target)
