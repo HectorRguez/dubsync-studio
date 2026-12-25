@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import atexit
+import http.client
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -19,6 +21,33 @@ from libredub.config import Settings
 from libredub.gpu.wire import _b64d, _b64e, _from_json_safe
 
 
+class _KeepAlive:
+    """TCP keepalive: the worker sends nothing until a stage ends, so only probes reveal a dead connection."""
+
+    def connect(self) -> None:
+        super().connect()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # Probe after a minute: the default of two hours is too late, also for routers that drop idle connections.
+        idle_option = socket.TCP_KEEPIDLE if hasattr(socket, "TCP_KEEPIDLE") else socket.TCP_KEEPALIVE  # macOS
+        self.sock.setsockopt(socket.IPPROTO_TCP, idle_option, 60)
+
+
+class _HTTPConnection(_KeepAlive, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_KeepAlive, http.client.HTTPSConnection):
+    pass
+
+
+class _KeepAliveHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPConnection, req)
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req)
+
+
 @dataclass
 class GPUClient:
     """`_worker` (in-process or a test stub) wins over `worker_url` (`POST {worker_url}/rpc`)."""
@@ -26,7 +55,6 @@ class GPUClient:
     worker_url: str = ""
     worker_token: str = ""
     backend_name: str = "local_gpu"
-    request_timeout_s: float = 1800.0
     _worker: Any = None
 
     def _rpc(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -51,11 +79,14 @@ class GPUClient:
         hb = threading.Thread(target=_heartbeat, daemon=True)
         hb.start()
         try:
-            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
+            # No timeout: seven minutes of video already take about 30 minutes to render on an RTX 5090.
+            with urllib.request.build_opener(_KeepAliveHandler).open(req) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:4000]
             raise RuntimeError(f"GPU worker HTTP {exc.code} on '{action}': {detail}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"Connection to the GPU worker at {self.worker_url} failed during '{action}': {exc}") from exc
         finally:
             done_evt.set()
         return json.loads(raw)

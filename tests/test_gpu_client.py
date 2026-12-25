@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +86,54 @@ def test_http_rpc_roundtrip_auth_and_cold_restart_retry(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_rpc_waits_as_long_as_the_worker_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sockets: list[socket.socket] = []
+    connect = socket.create_connection
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sockets.append(connect(*a, **k)) or sockets[-1])
+    waiting: list[tuple[float | None, int, int]] = []
+
+    class _Worker(_StubWorker):
+        def run_lipsync_slice(self, *args: Any, **kwargs: Any):
+            sock = sockets[-1]
+            keepalive = sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            waiting.append((sock.gettimeout(), keepalive, sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE)))
+            return b"MP4", {}
+
+    srv = create_http_server("127.0.0.1", 0, worker=_Worker(), job_store=JobStore(tmp_path))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    client = GPUClient(worker_url=f"http://127.0.0.1:{srv.server_address[1]}")
+    try:
+        assert client.render([], {}, stage_job_id="j1")[0] == b"MP4"
+        # No time limit, but the system notices when the connection is gone.
+        assert waiting == [(None, 1, 60)]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lost_connection_names_the_worker_and_the_stage() -> None:
+    class _DiesWhileSending(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"start")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _DiesWhileSending)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    client = GPUClient(worker_url=f"http://127.0.0.1:{srv.server_address[1]}")
+    failure = f"Connection to the GPU worker at {client.worker_url} failed during 'render'"
+    try:
+        with pytest.raises(RuntimeError, match=f"{failure}: IncompleteRead"):
+            client.render([], {}, stage_job_id="j1")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    with pytest.raises(RuntimeError, match=f"{failure}: .*refused"):
+        client.render([], {}, stage_job_id="j1")
 
 
 def test_server_refuses_public_bind_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
