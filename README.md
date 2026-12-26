@@ -24,6 +24,9 @@ Paste this into **Claude Code**, **Codex**, **Antigravity**, or **Cursor**. Your
 Clone https://github.com/HectorRguez/libredub, read AGENTS.md, and dub film.mp4 into Spanish.
 ```
 
+> [!WARNING]
+> For the orchestration, models with native audio processing work best. They can hear the tone, pauses and laughs of the original and direct the new voices to match. Models without it work from a transcript and still frames, so the dub can lose some of that expression.
+
 Ask your agent to include a **DaVinci Resolve / Premiere Pro timeline** if you want an editable project (`timeline.otioz`, `timeline.otio`, or FCP7 XML) with the untouched original video on V1, per-shot lip-sync overlays on V2, and separate music/SFX and per-speaker dialogue tracks.
 
 ### Direct Docker worker (no coding agent required)
